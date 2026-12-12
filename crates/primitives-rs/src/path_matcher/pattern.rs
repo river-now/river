@@ -298,16 +298,16 @@ pub fn patterns_can_match_one_path(patterns: PatternComparison<'_>) -> bool {
 /// more segments. A trailing slash adds no segment, and a path matches a
 /// pattern without a trailing slash whether or not it ends with a slash, so
 /// the slash decides no overlap.
-struct PathForm<'a> {
+pub(super) struct PathForm<'a> {
 	/// Static and dynamic segments, in order.
-	prefix: &'a [Segment],
+	pub(super) prefix: &'a [Segment],
 	/// Whether the form also matches paths with more segments than the
 	/// prefix.
-	open: bool,
+	pub(super) open: bool,
 }
 
 impl PathForm<'_> {
-	fn overlaps(&self, other: &PathForm<'_>) -> bool {
+	pub(super) fn overlaps(&self, other: &PathForm<'_>) -> bool {
 		let shared = self.prefix.len().min(other.prefix.len());
 		let segments_agree = self.prefix[..shared]
 			.iter()
@@ -328,7 +328,7 @@ impl PathForm<'_> {
 	}
 }
 
-fn path_forms(pattern: &Pattern) -> Vec<PathForm<'_>> {
+pub(super) fn path_forms(pattern: &Pattern) -> Vec<PathForm<'_>> {
 	let (prefix, ends_with_splat) = match pattern.segments().split_last() {
 		Some((Segment::Splat, prefix)) => (prefix, true),
 		Some((Segment::Index, prefix)) => (prefix, false),

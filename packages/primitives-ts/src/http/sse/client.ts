@@ -101,6 +101,11 @@ export class SseFrameTooLargeError extends Data.TaggedError(
 	"SseFrameTooLargeError",
 )<{}> {}
 
+/** Fetch cannot send the exact committed event ID in the reconnect request. */
+export class SseResumeIdError extends Data.TaggedError(
+	"SseResumeIdError",
+)<{}> {}
+
 /** Underlying transport failure during Fetch or body reading. */
 export class SseTransportError extends Data.TaggedError("SseTransportError")<{
 	/** Underlying error thrown by `fetch` or the response body reader. */
@@ -138,6 +143,7 @@ export type SseClientError =
 	| SseContentTypeError
 	| SseMissingBodyError
 	| SseFrameTooLargeError
+	| SseResumeIdError
 	| SseTransportError
 	| SseTimeoutError
 	| SseReconnectExhaustedError;
@@ -166,7 +172,7 @@ type ActiveAttempt = {
 type StreamPhase =
 	| { readonly kind: "initial" }
 	| { readonly kind: "open"; readonly attempt: ActiveAttempt }
-	| { readonly kind: "reconnect-wait" };
+	| { readonly kind: "reconnect-wait"; readonly request: Request };
 
 function checkDelay(value: number): boolean {
 	return (
@@ -203,6 +209,41 @@ function takeReconnectAttempt(
 	return state.remainingAttempts === 0
 		? undefined
 		: { ...state, remainingAttempts: state.remainingAttempts - 1 };
+}
+
+function createResumeRequest(
+	base: Request,
+	id: string,
+): Result.Result<Request, SseResumeIdError> {
+	if (id === "") {
+		return Result.succeed(base);
+	}
+	const encoded = encodeUtf8(id, { invalidText: "reject" });
+	if (Result.isFailure(encoded)) {
+		return Result.fail(new SseResumeIdError());
+	}
+	let header = "";
+	for (const byte of encoded.success) {
+		// Some Fetch implementations accept control bytes that HTTP forbids.
+		if ((byte < 0x20 && byte !== 0x09) || byte === 0x7f) {
+			return Result.fail(new SseResumeIdError());
+		}
+		header += String.fromCharCode(byte);
+	}
+	// Fetch trims boundary whitespace and can omit a header under a request
+	// guard. Resuming with a different cursor could skip or replay events.
+	const result = Result.try(() => {
+		const request = new Request(base);
+		request.headers.set(HTTP_HEADER_LAST_EVENT_ID, header);
+		return request;
+	});
+	if (
+		Result.isFailure(result) ||
+		result.success.headers.get(HTTP_HEADER_LAST_EVENT_ID) !== header
+	) {
+		return Result.fail(new SseResumeIdError());
+	}
+	return Result.succeed(result.success);
 }
 
 function parseEventStreamBody(
@@ -273,6 +314,7 @@ function validateSseOptions(input: SseClientOptions): Result.Result<
 	) {
 		return Result.fail(new SseOptionsError({}));
 	}
+	baseRequest.headers.set(HTTP_HEADER_ACCEPT, SSE_MEDIA_TYPE);
 	return Result.succeed({
 		baseRequest,
 		fetchFn: input.fetchFn,
@@ -312,7 +354,9 @@ function withOptionalTimeout<A, E>(
  * HTTP 204 ends the stream cleanly. Other non-200 statuses, invalid MIME
  * types, missing bodies, and frame-size overflows fail immediately without
  * reconnecting. Transient transport errors, deadlines, and EOFs consume the
- * lifetime `reconnect` budget and resume with `Last-Event-ID`.
+ * lifetime `reconnect` budget and resume with `Last-Event-ID`. If Fetch cannot
+ * send the exact ID, for example because it starts or ends with a space or
+ * tab, the stream fails with `SseResumeIdError` before sending a new request.
  */
 export function createSseStream(
 	input: SseClientOptions,
@@ -350,20 +394,33 @@ export function createSseStream(
 
 			function scheduleReconnect(
 				reason: SseReconnectExhaustedReason,
-			): Effect.Effect<StreamPhase, SseReconnectExhaustedError> {
+			): Effect.Effect<
+				StreamPhase,
+				SseReconnectExhaustedError | SseResumeIdError
+			> {
 				const next = takeReconnectAttempt(resume);
 				if (next === undefined) {
 					return Effect.fail(
 						new SseReconnectExhaustedError({ reason }),
 					);
 				}
+				const request = createResumeRequest(
+					config.baseRequest,
+					next.lastEventId,
+				);
+				if (Result.isFailure(request)) {
+					return Effect.fail(request.failure);
+				}
 				resume = next;
 				reportState("reconnecting");
-				return Effect.succeed({ kind: "reconnect-wait" });
+				return Effect.succeed({
+					kind: "reconnect-wait",
+					request: request.success,
+				});
 			}
 
 			function openAttempt(
-				mode: "initial" | "retry",
+				request: Request,
 			): Effect.Effect<
 				| { readonly kind: "opened"; readonly attempt: ActiveAttempt }
 				| { readonly kind: "ended" }
@@ -371,34 +428,14 @@ export function createSseStream(
 				SseClientError
 			> {
 				return Effect.gen(function* () {
-					reportState(
-						mode === "initial" ? "connecting" : "reconnecting",
-					);
 					const attemptScope = yield* Scope.fork(
 						streamScope,
 						"sequential",
 					);
 
-					const headers = new Headers(config.baseRequest.headers);
-					headers.set(HTTP_HEADER_ACCEPT, SSE_MEDIA_TYPE);
-					if (resume.lastEventId !== "") {
-						const encoded = encodeUtf8(resume.lastEventId, {
-							invalidText: "replace",
-						});
-						const bytes = Result.isSuccess(encoded)
-							? encoded.success
-							: new Uint8Array(0);
-						let header = "";
-						for (const byte of bytes) {
-							header += String.fromCharCode(byte);
-						}
-						headers.set(HTTP_HEADER_LAST_EVENT_ID, header);
-					}
-
 					const fetchEffect = Scope.provide(
 						fetchScoped({
-							request: config.baseRequest,
-							options: { headers },
+							request,
 							...(config.fetchFn === undefined
 								? {}
 								: { fetchFn: config.fetchFn }),
@@ -508,9 +545,13 @@ export function createSseStream(
 								yield* Effect.sleep(
 									Duration.millis(resume.delayMillis),
 								);
+							} else {
+								reportState("connecting");
 							}
 							const result = yield* openAttempt(
-								phase.kind === "initial" ? "initial" : "retry",
+								phase.kind === "initial"
+									? config.baseRequest
+									: phase.request,
 							);
 							if (result.kind === "ended") {
 								return undefined;

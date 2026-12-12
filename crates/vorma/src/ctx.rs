@@ -30,7 +30,7 @@ pub(crate) struct RequestFacts {
 /// What a request asks Vorma for.
 #[derive(Clone)]
 pub(crate) enum RequestKind {
-	/// A page: its document or its navigation payload.
+	/// A page: its document, its navigation payload, or its asset preload list.
 	Page {
 		matched: MatchedPage,
 		head_rules: Arc<HeadRules>,
@@ -50,13 +50,26 @@ pub(crate) enum RequestKind {
 /// What a page request asks for.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PageRequestMode {
-	/// The page's HTML document, for a request without `vorma-json`.
+	/// The rendered page. Vorma runs the page's task middleware and server loaders.
+	Render(PageRenderMode),
+	/// The page's asset preload list, available only with
+	/// [`crate::AppBuilder::enable_asset_preloading`]. Vorma runs the page's
+	/// task middleware and skips its server loaders.
+	AssetPreload(RequestedBuild),
+}
+
+/// The representation of a rendered page.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PageRenderMode {
+	/// The page's HTML document, for a request without `vorma-json` or
+	/// `vorma-assets`.
 	Document,
 	/// The page's navigation payload, for a request with `vorma-json`.
 	NavPayload(RequestedBuild),
 }
 
-/// The build that a navigation payload request names in `vorma-json`.
+/// The build that a navigation payload request names in `vorma-json`, or that
+/// an asset preload request names in `vorma-assets`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RequestedBuild {
 	/// The browser client's build ID. A request from another build than the
@@ -82,12 +95,18 @@ impl RequestKind {
 	fn requested_client_build_id(&self) -> Option<String> {
 		match self {
 			Self::Page {
-				mode: PageRequestMode::NavPayload(RequestedBuild::Named(id)),
+				mode:
+					PageRequestMode::Render(PageRenderMode::NavPayload(RequestedBuild::Named(id)))
+					| PageRequestMode::AssetPreload(RequestedBuild::Named(id)),
 				..
 			} => Some(id.clone()),
 			Self::Page {
 				mode:
-					PageRequestMode::Document | PageRequestMode::NavPayload(RequestedBuild::Unnamed),
+					PageRequestMode::Render(
+						PageRenderMode::Document
+						| PageRenderMode::NavPayload(RequestedBuild::Unnamed),
+					)
+					| PageRequestMode::AssetPreload(RequestedBuild::Unnamed),
 				..
 			} => None,
 			Self::ApiEndpoint {
@@ -234,9 +253,10 @@ pub struct TaskMiddlewareCtx<State> {
 	/// The request's method, URI, headers, and extensions. Vorma reads the
 	/// body itself.
 	///
-	/// For a page request, the URI omits Vorma's transport parameter,
-	/// `vorma-json`, so that a link built from it opens the page as a document
-	/// even when the request is a client navigation's data request.
+	/// For a page request, the URI omits Vorma's transport parameters,
+	/// `vorma-json` and `vorma-assets`, so that a link built from it opens the
+	/// page as a document even when the request is a client navigation's data
+	/// request or an asset preload request.
 	/// The method, the path, the headers, and the extensions are as they
 	/// arrived, and the host server still sees the raw request. For an
 	/// endpoint call, the URI is as it arrived.
@@ -254,11 +274,10 @@ pub struct TaskMiddlewareCtx<State> {
 	/// The build that this server uses for the response: the latest build
 	/// that it knows of.
 	pub latest_known_client_build_id: String,
-	/// The build that the request names: the browser's build on an endpoint
-	/// call or a navigation data request. `None` when the request names no
-	/// build, as on a first page load, from a caller outside Vorma, or on a
-	/// navigation data request with `vorma-json=_`, which
-	/// [`AppService`](crate::AppService) describes.
+	/// The browser build on an endpoint call, navigation request, or asset
+	/// preload request. This field is `None` when the request names no build,
+	/// including document requests and requests with `vorma-json=_` or
+	/// `vorma-assets=_`. See [`AppService`](crate::AppService).
 	pub requested_client_build_id: Option<String>,
 	/// The page or endpoint that Vorma matched for this request. Middleware
 	/// runs after the match and before any loader or endpoint starts.
@@ -286,11 +305,14 @@ pub struct ViewLoaderCtx<State, Params, Input> {
 	pub pattern: &'static str,
 	/// All view patterns that matched this page, from the outermost view to the innermost.
 	pub matched_page: MatchedPage,
+	/// The requested representation. Use it for response headers. Loaders must
+	/// return consistent application data for equivalent document and navigation requests.
+	pub mode: PageRenderMode,
 	/// The request's method, URI, headers, and extensions.
 	///
-	/// The URI omits Vorma's transport parameter, `vorma-json`, so that a link
-	/// built from it opens the page as a document even when the request is a
-	/// client navigation's data request. The method, the path, the
+	/// The URI omits Vorma's transport parameters, `vorma-json` and
+	/// `vorma-assets`, so that a link built from it opens the page as a document
+	/// even when the request is a client navigation's data request. The method, the path, the
 	/// headers, and the extensions are as they arrived, and the host server
 	/// still sees the raw request.
 	pub request_parts: Arc<Parts>,
@@ -329,11 +351,14 @@ pub struct NotFoundLoaderCtx<State> {
 	pub state: Arc<State>,
 	/// All view positions rendered for this not-found response, outermost first.
 	pub matched_page: MatchedPage,
+	/// The requested representation. Use it for response headers. Loaders must
+	/// return consistent application data for equivalent document and navigation requests.
+	pub mode: PageRenderMode,
 	/// The request's method, URI, headers, and extensions.
 	///
-	/// The URI omits Vorma's transport parameter, `vorma-json`, so that a link
-	/// built from it opens the page as a document even when the request is a
-	/// client navigation's data request.
+	/// The URI omits Vorma's transport parameters, `vorma-json` and
+	/// `vorma-assets`, so that a link built from it opens the page as a document
+	/// even when the request is a client navigation's data request.
 	pub request_parts: Arc<Parts>,
 	/// Typed request-scoped values attached by [`crate::TaskMiddleware`] via
 	/// [`Continue::set_extension`](crate::Continue::set_extension).
@@ -441,14 +466,16 @@ impl RequestFacts {
 	) -> ViewLoaderCtx<State, Params, Input> {
 		let RequestKind::Page {
 			matched,
+			mode: PageRequestMode::Render(mode),
 			csp_sources,
 			..
 		} = &self.kind
 		else {
-			unreachable!("only a page request invokes view loaders");
+			unreachable!("only a rendered page request invokes view loaders");
 		};
 		ViewLoaderCtx {
 			matched_page: matched.clone(),
+			mode: mode.clone(),
 			state: handler_facts.state,
 			params: handler_facts.params,
 			input: handler_facts.input,
@@ -470,14 +497,16 @@ impl RequestFacts {
 	) -> NotFoundLoaderCtx<State> {
 		let RequestKind::Page {
 			matched,
+			mode: PageRequestMode::Render(mode),
 			csp_sources,
 			..
 		} = &self.kind
 		else {
-			unreachable!("only a page request invokes a not-found view loader");
+			unreachable!("only a rendered page request invokes a not-found view loader");
 		};
 		NotFoundLoaderCtx {
 			matched_page: matched.clone(),
+			mode: mode.clone(),
 			state,
 			request_parts: Arc::clone(&self.request_parts),
 			middleware_extensions: Arc::clone(&self.middleware_extensions),

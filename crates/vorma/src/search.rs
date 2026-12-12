@@ -18,10 +18,9 @@
 //!    non-scalar arrays (`Vec<Object>`, `Vec<Option<Object>>`, `Vec<Vec<T>>`,
 //!    `Vec<Tuple>`). Duplicate keys fail.
 //!
-//! The name `vorma-json` belongs to Vorma's wire protocol: the browser sets it
-//! on page reads, and the server strips it from a page's query before loaders
-//! run. A search shape cannot declare a top-level field or permitted map key
-//! with that name.
+//! Vorma reserves `vorma-json` and `vorma-assets` and removes them from the
+//! page query before middleware runs. Search shapes must not declare either
+//! name as a top-level field or permitted map key.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::error::Error;
@@ -31,7 +30,7 @@ use primitives_rs::tsgen::{
 	self as tsgen, FieldDef, FieldPresence, TsGen, TypeDef, TypePhase, TypeRef, TypeRegistry,
 };
 use serde_json::{Map, Number, Value};
-use vorma_contract::contract::VIEW_PAYLOAD_QUERY_KEY;
+use vorma_contract::contract::TRANSPORT_QUERY_KEYS;
 pub use vorma_contract::search::{
 	PermittedStrings, SearchField, SearchFieldShape, SearchJsonKind, SearchScalar, SearchShape,
 };
@@ -61,7 +60,7 @@ impl fmt::Display for SearchShapeError {
 			Self::Defs(error) => write!(f, "{error}"),
 			Self::ReservedName { name } => write!(
 				f,
-				"field {name:?} uses a reserved name; Vorma's wire protocol reserves {VIEW_PAYLOAD_QUERY_KEY:?}"
+				"field {name:?} uses a reserved name; Vorma's wire protocol reserves {name:?}"
 			),
 			Self::Unsupported { path, reason } if path.is_empty() => {
 				write!(f, "unsupported search input: {reason}")
@@ -88,7 +87,7 @@ fn unsupported_error(path: &str, reason: impl Into<String>) -> SearchShapeError 
 /// The root must be a struct or a string-keyed map. Every top-level field must
 /// fall into one of the three value-disjoint encoding forms (`scalar`,
 /// `scalar-array`, or `json`), and no top-level field or permitted root map key
-/// may be named [`VIEW_PAYLOAD_QUERY_KEY`].
+/// may be named by one of the [`TRANSPORT_QUERY_KEYS`].
 pub fn derive_search_shape<T: TsGen>() -> Result<SearchShape, SearchShapeError> {
 	let mut registry = TypeRegistry::default();
 	T::collect_type_defs_for(TypePhase::Deserialize, &mut registry)
@@ -190,10 +189,12 @@ impl<'a> ShapeDerivation<'a> {
 			TypeRef::Record(record) => {
 				let key = self.derive_permitted_strings(&record.key, "")?;
 				if let PermittedStrings::OneOf(values) = &key
-					&& values.iter().any(|value| value == VIEW_PAYLOAD_QUERY_KEY)
+					&& let Some(reserved) = values
+						.iter()
+						.find(|value| TRANSPORT_QUERY_KEYS.contains(&value.as_str()))
 				{
 					return Err(SearchShapeError::ReservedName {
-						name: VIEW_PAYLOAD_QUERY_KEY.to_owned(),
+						name: reserved.clone(),
 					});
 				}
 				let value = self.derive_root_record_value(&record.value, "*")?;
@@ -246,7 +247,7 @@ impl<'a> ShapeDerivation<'a> {
 	) -> Result<(), SearchShapeError> {
 		for field in fields {
 			let name = field.name();
-			if name == VIEW_PAYLOAD_QUERY_KEY {
+			if TRANSPORT_QUERY_KEYS.contains(&name) {
 				return Err(SearchShapeError::ReservedName {
 					name: name.to_owned(),
 				});
@@ -880,7 +881,7 @@ impl<'a> QueryIndex<'a> {
 				value,
 			} => {
 				for &key in &self.keys {
-					if key == VIEW_PAYLOAD_QUERY_KEY {
+					if TRANSPORT_QUERY_KEYS.contains(&key) {
 						return Err(SearchParamsError::Invalid {
 							path: key.to_owned(),
 							expected: "a non-reserved search parameter name",
@@ -969,23 +970,53 @@ fn parse_field_value<'a>(
 					path: path.to_owned(),
 					expected: "valid JSON",
 				})?;
-			match expected {
-				SearchJsonKind::Object if !parsed.is_object() => {
-					return Err(SearchParamsError::Invalid {
-						path: path.to_owned(),
-						expected: "a JSON object",
-					});
-				}
-				SearchJsonKind::Array if !parsed.is_array() => {
-					return Err(SearchParamsError::Invalid {
-						path: path.to_owned(),
-						expected: "a JSON array",
-					});
-				}
-				_ => {}
+			if !value_matches_field_shape(shape, false, &parsed) {
+				return Err(SearchParamsError::Invalid {
+					path: path.to_owned(),
+					expected: match expected {
+						SearchJsonKind::Object => "a JSON object",
+						SearchJsonKind::Array => "a JSON array of objects, arrays, or null",
+					},
+				});
 			}
+			validate_json_value(&parsed, MAX_JSON_FIELD_DEPTH).map_err(|error| {
+				SearchParamsError::Invalid {
+					path: path.to_owned(),
+					expected: match error {
+						JsonValueError::TooDeep => "JSON within the search depth limit",
+						JsonValueError::NonFinite => "JSON with finite numbers",
+					},
+				}
+			})?;
 			Ok((parsed, Some(raw)))
 		}
+	}
+}
+
+// serde_json accepts 127 nested containers. The loader decodes all fields
+// together inside one search object, leaving 126 for each JSON field.
+const MAX_JSON_FIELD_DEPTH: usize = 126;
+
+enum JsonValueError {
+	TooDeep,
+	NonFinite,
+}
+
+fn validate_json_value(value: &Value, remaining: usize) -> Result<(), JsonValueError> {
+	match value {
+		Value::Array(_) | Value::Object(_) if remaining == 0 => Err(JsonValueError::TooDeep),
+		Value::Array(items) => items
+			.iter()
+			.try_for_each(|item| validate_json_value(item, remaining - 1)),
+		Value::Object(fields) => fields
+			.values()
+			.try_for_each(|item| validate_json_value(item, remaining - 1)),
+		// serde_json's arbitrary_precision feature can preserve numbers that
+		// the browser would decode as infinity.
+		Value::Number(number) if number.as_f64().is_none_or(|n| !n.is_finite()) => {
+			Err(JsonValueError::NonFinite)
+		}
+		_ => Ok(()),
 	}
 }
 
@@ -1100,6 +1131,16 @@ fn value_matches_scalar(scalar: &SearchScalar, value: &Value) -> bool {
 pub enum SearchSerializeError {
 	/// The root value is not a JSON object.
 	RootNotObject,
+	/// A JSON field exceeds the depth the server can deserialize.
+	JsonTooDeep {
+		/// The top-level key of the JSON field.
+		key: String,
+	},
+	/// A number falls outside the browser's finite range.
+	NonFiniteNumber {
+		/// The top-level key containing the number.
+		key: String,
+	},
 	/// A top-level array mixes non-null scalars with `null`, arrays, or objects.
 	MixedTopLevelArray {
 		/// The top-level key holding the mixed array.
@@ -1111,6 +1152,14 @@ impl fmt::Display for SearchSerializeError {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		match self {
 			Self::RootNotObject => f.write_str("search input must be a JSON object"),
+			Self::JsonTooDeep { key } => write!(
+				f,
+				"JSON nesting under search key {key:?} exceeds the search depth limit"
+			),
+			Self::NonFiniteNumber { key } => write!(
+				f,
+				"a number under search key {key:?} exceeds the browser's finite range"
+			),
 			Self::MixedTopLevelArray { key } => write!(
 				f,
 				"the top-level array under search key {key:?} mixes scalars with null, arrays, or objects"
@@ -1139,6 +1188,10 @@ pub fn serialize_search_params(
 
 	let mut entries = Vec::new();
 	for (key, child) in sorted {
+		validate_json_value(child, MAX_JSON_FIELD_DEPTH).map_err(|error| match error {
+			JsonValueError::TooDeep => SearchSerializeError::JsonTooDeep { key: key.clone() },
+			JsonValueError::NonFinite => SearchSerializeError::NonFiniteNumber { key: key.clone() },
+		})?;
 		match child {
 			Value::Null => {}
 			Value::Bool(boolean) => entries.push((key.clone(), boolean.to_string())),

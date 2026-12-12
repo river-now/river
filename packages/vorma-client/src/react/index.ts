@@ -8,9 +8,10 @@
  */
 
 import type { ComponentType } from "react";
-import { brandRendererNeutralView } from "../adapter/index.ts";
+import { brandRendererNeutralView, defineErrorView } from "../adapter/index.ts";
 import type {
 	ChildErrorProps,
+	ErrorViewProps,
 	ClientLoaderFn,
 	NotFoundClientLoaderFn,
 	NotFoundViewDef as GenericNotFoundViewDef,
@@ -20,18 +21,26 @@ import type {
 	ViewOptions as GenericViewOptions,
 	ViewProps as GenericViewProps,
 } from "../adapter/index.ts";
-import type { ViewPattern } from "../engine/public-client.ts";
+import type { ErrorViewPattern, ViewPattern } from "../engine/public-client.ts";
 import { PATTERN_PROTOCOL } from "../protocol/contract.ts";
-import { useLinkState, useUrlSync, useVormaClient } from "./hooks.ts";
+import { useLinkState, useTheme, useUrlSync, useVormaClient } from "./hooks.ts";
 import type { UseUrlSyncOptions } from "./hooks.ts";
 import { Link } from "./link.tsx";
 import type { LinkProps } from "./link.tsx";
 import { createVormaClient } from "./runtime.tsx";
 import type { DefaultLinkProps, VormaClientOptions } from "./runtime.tsx";
 
-export { Link, createVormaClient, useLinkState, useUrlSync, useVormaClient };
+export {
+	Link,
+	createVormaClient,
+	useLinkState,
+	useTheme,
+	useUrlSync,
+	useVormaClient,
+};
 
 export type {
+	ChildErrorProps,
 	DefaultLinkProps,
 	LinkProps,
 	UseUrlSyncOptions,
@@ -48,10 +57,19 @@ export type ViewProps<
 > = GenericViewProps<Pattern, ClientOutput, ComponentType, HasClientLoader>;
 
 /** Options accepted by `@vorma/client/react`'s `createView`. */
-export type ViewOptions<Pattern extends ViewPattern> = GenericViewOptions<
-	Pattern,
-	ComponentType<ChildErrorProps<Pattern>>
->;
+export type ViewOptions<Pattern extends ViewPattern> =
+	GenericViewOptions<Pattern> & {
+		/** Renders descendant failures in the outlet after closer error components fail or are absent. */
+		readonly childErrorComponent?: ComponentType<ChildErrorProps>;
+	};
+
+/** Exports a route's error component from its independent module. */
+export function createErrorView<const Pattern extends ErrorViewPattern>(def: {
+	readonly pattern: Pattern;
+	readonly component: ComponentType<ErrorViewProps<NoInfer<Pattern>>>;
+}) {
+	return defineErrorView(def);
+}
 
 /**
  * A React view definition read by `vorma-build` and `@vorma/client`.
@@ -61,7 +79,8 @@ export type ViewOptions<Pattern extends ViewPattern> = GenericViewOptions<
 export type ViewDef<Pattern extends ViewPattern, ClientOutput> = GenericViewDef<
 	Pattern,
 	ClientOutput,
-	ComponentType<never>
+	ComponentType<never>,
+	ComponentType<ChildErrorProps>
 >;
 
 /**

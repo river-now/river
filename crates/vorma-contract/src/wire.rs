@@ -41,10 +41,40 @@ pub struct CompiledPatternWire<'a> {
 	pub segments: &'a [Segment],
 }
 
+/// Assets for the component that handles a failure at one route position.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ErrorViewWire<'a> {
+	/// The route selects one definition when multiple routes share a module.
+	pub pattern: &'a str,
+	/// The module URL for the error component.
+	pub import_url: &'a str,
+	/// The styles that apply while the error component renders.
+	#[serde(skip_serializing_if = "<[String]>::is_empty")]
+	pub css_bundles: &'a [String],
+}
+
+impl<'a> ErrorViewWire<'a> {
+	/// Describes the route's independently loadable error component.
+	pub fn new(pattern: &'a str, module: &'a crate::contract::ClientModuleMetadata) -> Self {
+		Self {
+			pattern,
+			import_url: &module.import_url,
+			css_bundles: &module.css_bundle_urls,
+		}
+	}
+}
+
 /// One matched route position on the wire. Only successful positions have records.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RouteRecordWire<'a> {
+	/// Optional error component for this position.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub error_view: Option<ErrorViewWire<'a>>,
+	/// Static styles in this view's cascade order.
+	#[serde(skip_serializing_if = "<[String]>::is_empty")]
+	pub css_bundles: &'a [String],
 	/// Declared route pattern or reserved not-found pattern identifier.
 	pub pattern: &'a str,
 	/// Decoded dynamic path parameters in pattern order.
@@ -53,10 +83,6 @@ pub struct RouteRecordWire<'a> {
 	/// Decoded splat path segments when the pattern ends with `*`.
 	#[serde(skip_serializing_if = "<[String]>::is_empty")]
 	pub splat_values: &'a [String],
-	/// Present only for views that define a `clientLoader`, so routes without
-	/// a client loader do not transmit matcher segments on the wire.
-	#[serde(skip_serializing_if = "Option::is_none")]
-	pub compiled_pattern: Option<CompiledPatternWire<'a>>,
 	/// Server-owned URL search parameter shape when this position parses search input.
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub search_shape: Option<&'a SearchShape>,
@@ -109,6 +135,9 @@ pub struct FailureWire<'a> {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PageFailureWire<'a> {
+	/// Optional error component for this position.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub error_view: Option<ErrorViewWire<'a>>,
 	/// Zero-based index of the failing position in the matched route chain.
 	pub index: usize,
 	/// Failure status and optional public error payload.
@@ -180,15 +209,54 @@ impl DocumentAttrsWire<'_> {
 pub struct PageWire<'a> {
 	/// Successful route position records in outermost-to-innermost order.
 	pub routes: Vec<RouteRecordWire<'a>>,
+	/// Number of leading positions common to all paths matching the leaf pattern.
+	/// An absent field gives no guarantee for other paths.
+	#[serde(
+		rename = "guaranteedPrefixLength",
+		skip_serializing_if = "Option::is_none"
+	)]
+	pub guaranteed_prefix_length: Option<std::num::NonZeroUsize>,
 	/// Failure at the first position that did not render, if any.
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub failure: Option<PageFailureWire<'a>>,
 }
 
-/// One route entry inside an authorized immediate transition pack on the wire.
+/// How the client can resolve a destination that matches a pack route.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PackResolution {
+	/// The pack determines the winning route.
+	Local,
+	/// The pack determines the route, but the full chain must own every query key.
+	StrictSearch,
+	/// The server resolves this member or outside exception when it wins the match.
+	Server,
+}
+
+/// A GET pattern in an immediate pack. The pattern is already in wire form.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PackGetEndpointWire<'a> {
+	/// Canonical pattern text.
+	pub pattern: &'a str,
+	/// Segments for the flat matcher.
+	pub segments: &'a [Segment],
+	/// Whether the path must end in a slash.
+	pub has_trailing_slash: bool,
+}
+
+/// One route entry inside a local immediate transition pack on the wire.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImmediatePackRouteWire<'a> {
+	/// Optional error component for this position.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub error_view: Option<ErrorViewWire<'a>>,
+	/// Static styles in this view's cascade order.
+	#[serde(skip_serializing_if = "<[String]>::is_empty")]
+	pub css_bundles: &'a [String],
+	/// Resolution policy when this route is the destination.
+	pub resolution: PackResolution,
 	/// Declared route pattern.
 	pub pattern: &'a str,
 	/// Compiled path matcher segments for local pack matching.
@@ -196,9 +264,6 @@ pub struct ImmediatePackRouteWire<'a> {
 	/// Whether this route executes a Rust server loader.
 	#[serde(skip_serializing_if = "std::ops::Not::not")]
 	pub has_server_loader: bool,
-	/// Whether this route's client view defines a `clientLoader`.
-	#[serde(skip_serializing_if = "std::ops::Not::not")]
-	pub has_client_loader: bool,
 	/// Server-owned URL search parameter shape when declared.
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub search_shape: Option<&'a SearchShape>,
@@ -207,28 +272,22 @@ pub struct ImmediatePackRouteWire<'a> {
 	pub client_only_search_shape: Option<&'a SearchShape>,
 }
 
-/// One authorized immediate transition pack attached to a bootstrap or navigation payload.
+/// One layout-scoped immediate transition pack attached to a bootstrap or navigation payload.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImmediatePackWire<'a> {
 	/// Unique pack identifier.
 	pub id: &'a str,
-	/// Registered shell layout pattern whose commit authorized this pack.
+	/// The layout that selects this pack.
 	pub shell_pattern: &'a str,
-	/// Published URL path of the co-bundled pack ES module entry chunk.
+	/// Published URL of the module that exports the pack’s views and local routes.
 	pub import_url: &'a str,
 	/// Published URL paths of static chunk dependencies to preload.
 	#[serde(skip_serializing_if = "<[String]>::is_empty")]
 	pub dep_urls: &'a [String],
-	/// Published URL paths of CSS bundles required by this pack in cascade order.
+	/// Styles to prepare for this pack. Each route defines its own cascade order.
 	#[serde(skip_serializing_if = "<[String]>::is_empty")]
 	pub css_bundle_urls: &'a [String],
-	/// Immediate routes bundled into this pack.
-	pub routes: Vec<ImmediatePackRouteWire<'a>>,
-	/// Registered more-specific sibling patterns outside the pack that can shadow
-	/// a dynamic or splat route inside this pack.
-	#[serde(skip_serializing_if = "Vec::is_empty")]
-	pub shadow_patterns: Vec<CompiledPatternWire<'a>>,
 }
 
 /// Browser navigation JSON payload returned for `?vorma-json` requests.
@@ -246,12 +305,22 @@ pub struct NavPayload<'a> {
 	/// Additional module preload URLs beyond the client entry's static dependencies.
 	#[serde(skip_serializing_if = "<[String]>::is_empty")]
 	pub deps: &'a [String],
-	/// Route-specific CSS bundle URLs beyond the client entry's CSS bundles.
-	#[serde(skip_serializing_if = "<[String]>::is_empty")]
-	pub css_bundles: &'a [String],
-	/// Authorized immediate transition packs whose shell matched and committed in this response.
+	/// Layout-scoped immediate transition packs whose shell matched and committed in this response.
 	#[serde(skip_serializing_if = "Vec::is_empty")]
 	pub immediate_packs: Vec<ImmediatePackWire<'a>>,
+}
+
+/// A page's assets that an asset preload request discloses, beyond the client
+/// entry's own.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssetPreloadPayload<'a> {
+	/// Module URLs to preload: each disclosed view module and its static
+	/// dependencies, in order and without duplicates.
+	pub modules: Vec<&'a str>,
+	/// CSS bundle URLs of the disclosed views, in order and without
+	/// duplicates.
+	pub css_bundles: Vec<&'a str>,
 }
 
 /// Initial HTML document bootstrap payload embedded in `#vorma-data-json`.
@@ -273,7 +342,7 @@ pub struct BootstrapPayload<'a> {
 	/// Present as `true` only for development builds.
 	#[serde(skip_serializing_if = "std::ops::Not::not")]
 	pub is_dev: bool,
-	/// Authorized immediate transition packs whose shell matched and committed in this response.
+	/// Layout-scoped immediate transition packs whose shell matched and committed in this response.
 	#[serde(skip_serializing_if = "Vec::is_empty")]
 	pub immediate_packs: Vec<ImmediatePackWire<'a>>,
 }

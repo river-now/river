@@ -1,10 +1,12 @@
 import * as Schema from "effect/Schema";
 import type * as Component from "effect/ui/Component";
 import type * as Html from "effect/ui/html/Html";
+import type * as View from "effect/ui/View";
 import type {
 	BeforeLeaveFn,
 	BeforePageCommitFn,
 	ChildErrorProps,
+	ErrorViewProps,
 	ClientLoaderFn,
 	NotFoundClientLoaderFn,
 	NotFoundViewDef as GenericNotFoundViewDef,
@@ -17,7 +19,8 @@ import type {
 import type { LinkBehaviorProps } from "../engine/adapter-shared/link.ts";
 import type {
 	NavTarget,
-	ViewDeclaredErrorOf,
+	ErrorViewDeclaredErrorOf,
+	ErrorViewPattern,
 	ViewPattern,
 } from "../engine/public-client.ts";
 import type { EFFECT_UI_CONTRACT } from "./contract.ts";
@@ -35,8 +38,8 @@ export function opaqueSchema<Value>(): Schema.Codec<Value, unknown> {
 
 /**
  * Props received by an Effect UI view component for `Pattern` and its
- * `ClientOutput`. Layout views render nested child routes through
- * `slots: ["outlet"]` (`h.slots.outlet`) instead of a function prop.
+ * `ClientOutput`. Layouts place `h.slots.outlet` where their matched child
+ * should render. Stateful layouts declare the slot with `slots: ["outlet"]`.
  */
 export type ViewProps<
 	Pattern extends ViewPattern = ViewPattern,
@@ -58,7 +61,7 @@ export type NotFoundViewProps<ClientOutput = undefined> = Omit<
 /** Props received by the root `defaultErrorComponent`. */
 export type DefaultErrorProps = {
 	/** Committed page or boot error rendered by the default error screen. */
-	readonly error: PageError<ViewDeclaredErrorOf<ViewPattern>>;
+	readonly error: PageError<ErrorViewDeclaredErrorOf<ErrorViewPattern>>;
 };
 
 /**
@@ -79,11 +82,24 @@ export type EffectUiViewComponent<Props, R = unknown> = {
 	readonly init: (props: Props) => unknown;
 };
 
-/** Effect UI component accepted as a `childErrorComponent` or `defaultErrorComponent`. */
-export type EffectUiErrorComponent<Props, R = unknown> = EffectUiViewComponent<
+/** A pure HTML view reads the current props and explicitly places any child outlet. */
+export type ReadOnlyViewFn<
 	Props,
-	R
->;
+	Slot extends OutletSlotName = never,
+	R = unknown,
+> = (
+	h: View.WithTags<never, Props, Html.Elements> & Component.SlotHelpers<Slot>,
+) => View.Content<never, R>;
+
+/** Route input for a stateful Effect UI component or a read-only view. */
+export type EffectUiRouteComponent<Props> =
+	| EffectUiViewComponent<Props>
+	| ReadOnlyViewFn<Props, OutletSlotName>;
+
+/** Renders an application-defined error boundary with a component or a pure HTML view. */
+export type EffectUiErrorComponent<Props, R = unknown> =
+	| EffectUiViewComponent<Props, R>
+	| ReadOnlyViewFn<Props, never, R>;
 
 /** Runtime-erased Effect UI component stored inside a `ViewDef` or adapter context. */
 export type EffectUiRuntimeComponent = Component.Mountable<
@@ -148,11 +164,19 @@ export type NotFoundViewDef<ClientOutput = undefined> = GenericNotFoundViewDef<
 	EffectUiRuntimeComponent
 >;
 
-/** Typed `props` schema helper for a view's `childErrorComponent`. */
-export function childErrorPropsSchema<const Pattern extends ViewPattern>(
+/** Typed `props` schema helper for a route's error component. */
+export function errorViewPropsSchema<const Pattern extends ErrorViewPattern>(
 	_pattern: Pattern,
-): Schema.Codec<ChildErrorProps<Pattern>, unknown> {
-	return opaqueSchema<ChildErrorProps<Pattern>>();
+): Schema.Codec<ErrorViewProps<Pattern>, unknown> {
+	return opaqueSchema<ErrorViewProps<Pattern>>();
+}
+
+/** Typed props for a layout's descendant error component. */
+export function childErrorPropsSchema(): Schema.Codec<
+	ChildErrorProps,
+	unknown
+> {
+	return opaqueSchema<ChildErrorProps>();
 }
 
 /** Typed `props` schema helper for `defaultErrorComponent`. */
@@ -167,10 +191,8 @@ export function defaultErrorPropsSchema(): Schema.Codec<
 export type ViewOptions<Pattern extends ViewPattern = ViewPattern> = {
 	/** Route pattern owned by this view definition. */
 	readonly pattern: Pattern;
-	/** Renders in place of a failed immediate child, inside this view's `outlet` slot. */
-	readonly childErrorComponent?: EffectUiErrorComponent<
-		ChildErrorProps<Pattern>
-	>;
+	/** Renders descendant failures in the outlet after closer error components fail or are absent. */
+	readonly childErrorComponent?: EffectUiErrorComponent<ChildErrorProps>;
 	/** Optional guard invoked before navigating away from this view. */
 	readonly beforeLeave?: BeforeLeaveFn;
 	/** Optional hook invoked before committing a prepared destination page while this view is mounted. */

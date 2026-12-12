@@ -25,6 +25,8 @@ import {
 	writeBrowserHistoryEntry,
 } from "../dom/history.ts";
 import { preloadModules } from "../dom/module-preload.ts";
+import { startScrollRestoration } from "../dom/scroll-restoration.ts";
+import type { ScrollRestorationState } from "../dom/scroll-restoration.ts";
 import { applyScroll, readScrollPosition } from "../dom/scroll.ts";
 import type { PageStylesheets } from "../dom/stylesheets.ts";
 import {
@@ -32,9 +34,12 @@ import {
 	listStylesheetBundles,
 	loadStyledModule,
 	planStylesheets,
+	preloadStylesheets,
 	prepareStylesheets,
 	readDocumentStylesheets,
+	replaceDevStylesheet,
 } from "../dom/stylesheets.ts";
+import { installDocumentTheme } from "../dom/theme.ts";
 import type {
 	HostDocumentPlan,
 	HostHistoryEntry,
@@ -43,8 +48,13 @@ import type {
 	NavigationHost,
 } from "../engine/host.ts";
 import { importDynamicModule } from "../engine/modules.ts";
+import { THEME_ENABLED } from "../engine/theme.ts";
 import type { RendererNeutralViewDef } from "../engine/views.ts";
-import { DOCUMENT_PROTOCOL, HOST_HOOKS_SYMBOL } from "../protocol/contract.ts";
+import {
+	DOCUMENT_PROTOCOL,
+	HOST_HOOKS_SYMBOL,
+	THEME_CONFIG_ATTR,
+} from "../protocol/contract.ts";
 import { createRandomId } from "../random-id.ts";
 import {
 	cancelBrowserTraversal,
@@ -68,6 +78,8 @@ export type BrowserHostRuntimeHooks = {
 	readonly loadStyledModule: typeof loadStyledModule;
 	/** Triggers in-place page revalidation from the development live-reload script. */
 	readonly onDevRevalidate?: () => void;
+	/** Retains layout styles when the development script replaces a loaded link. */
+	readonly onDevStylesheetReplaced?: typeof replaceDevStylesheet;
 	/** Retires stale cached page outputs after the development script swaps plain CSS links. */
 	readonly onDevCssLinks?: (
 		replacements?: ReadonlyArray<readonly [string, string]>,
@@ -93,10 +105,9 @@ export type BrowserHostOptions = {
 	}) => RendererNeutralViewDef | undefined;
 	/**
 	 * Optional host-supplied resident immediate packs for bundled local routes
-	 * (for example in installed Electron or mobile WebView clients). Routes
-	 * listed here transition at `t = 0 ms` on cold first visits without waiting
-	 * for a server pack payload, while any sibling patterns in `shadowPatterns`
-	 * continue falling back to server resolution.
+	 * (for example in installed Electron or mobile WebView clients). The
+	 * client can resolve routes locally according to each route's policy
+	 * once the pack's stylesheets are ready.
 	 */
 	readonly residentImmediatePacks?: ReadonlyArray<HostResidentImmediatePack>;
 };
@@ -104,18 +115,61 @@ export type BrowserHostOptions = {
 const ELEMENT_IDS = DOCUMENT_PROTOCOL.elementIds;
 
 const browserStylesheetsByHandle = new WeakMap<
-	HostStylesheetSet,
-	PageStylesheets
+	HostStylesheetSet[number],
+	PageStylesheets[number]
 >();
 
 function wrapBrowserStylesheets(
 	stylesheets: PageStylesheets,
 ): HostStylesheetSet {
-	const handle: HostStylesheetSet = {
-		bundles: listStylesheetBundles(stylesheets),
-	};
-	browserStylesheetsByHandle.set(handle, stylesheets);
-	return handle;
+	return listStylesheetBundles(stylesheets).map((bundle, index) => {
+		const handle = { bundle };
+		browserStylesheetsByHandle.set(handle, stylesheets[index]!);
+		return handle;
+	});
+}
+
+/** Writes, adopts, boots, or keeps the browser history entry for a commit. */
+function writeHistoryEntry({
+	href,
+	historyState,
+	historyEntry,
+}: Parameters<NavigationHost["writeHistoryEntry"]>[0]): Result.Result<
+	HostHistoryEntry,
+	unknown
+> {
+	if (historyEntry.kind === "keep") {
+		return Result.succeed(historyEntry.entry);
+	}
+	if (historyEntry.kind === "write") {
+		return writeBrowserHistoryEntry({
+			href,
+			placement: historyEntry.placement,
+			userState: historyState,
+			entryKey: createRandomId(),
+		});
+	}
+	const read = readBrowserHistoryEntry();
+	if (Result.isFailure(read)) {
+		return Result.fail(read.failure);
+	}
+	const entry = read.success;
+	if (historyEntry.kind === "boot") {
+		return writeBrowserHistoryEntry({
+			href: entry.href,
+			placement: "replace-in-new-epoch",
+			userState: entry.userState,
+			entryKey: entry.entryKey ?? createRandomId(),
+		});
+	}
+	return entry.entryKey === undefined
+		? writeBrowserHistoryEntry({
+				href: entry.href,
+				placement: "replace",
+				userState: entry.userState,
+				entryKey: createRandomId(),
+			})
+		: Result.succeed<HostHistoryEntry>(entry);
 }
 
 /**
@@ -131,6 +185,12 @@ export function createBrowserHost(
 	options?: BrowserHostOptions,
 ): NavigationHost<HTMLElement> {
 	let navState: BrowserHostNavState = { kind: "idle" };
+	let scrollRestoration: ScrollRestorationState = { kind: "idle" };
+	function stopScrollRestoration(): void {
+		if (scrollRestoration.kind === "pending") {
+			scrollRestoration.stopFn();
+		}
+	}
 
 	return {
 		resolveMountTarget: (override) => {
@@ -173,39 +233,17 @@ export function createBrowserHost(
 
 		readHistoryEntry: () => readBrowserHistoryEntry(),
 
-		writeHistoryEntry: ({ href, historyState, historyEntry }) => {
-			if (historyEntry.kind === "keep") {
-				return Result.succeed(historyEntry.entry);
+		writeHistoryEntry: (input) => {
+			const written = writeHistoryEntry(input);
+			// A pending restoration belongs to the entry that it restores.
+			if (
+				Result.isSuccess(written) &&
+				scrollRestoration.kind === "pending" &&
+				written.success.entryKey !== scrollRestoration.entryKey
+			) {
+				stopScrollRestoration();
 			}
-			if (historyEntry.kind === "write") {
-				return writeBrowserHistoryEntry({
-					href,
-					placement: historyEntry.placement,
-					userState: historyState,
-					entryKey: createRandomId(),
-				});
-			}
-			const read = readBrowserHistoryEntry();
-			if (Result.isFailure(read)) {
-				return Result.fail(read.failure);
-			}
-			const entry = read.success;
-			if (historyEntry.kind === "boot") {
-				return writeBrowserHistoryEntry({
-					href: entry.href,
-					placement: "replace-in-new-epoch",
-					userState: entry.userState,
-					entryKey: entry.entryKey ?? createRandomId(),
-				});
-			}
-			return entry.entryKey === undefined
-				? writeBrowserHistoryEntry({
-						href: entry.href,
-						placement: "replace",
-						userState: entry.userState,
-						entryKey: createRandomId(),
-					})
-				: Result.succeed<HostHistoryEntry>(entry);
+			return written;
 		},
 
 		moveHistory: (delta) => moveHistory(delta),
@@ -293,8 +331,12 @@ export function createBrowserHost(
 			});
 		},
 
+		preloadAssets: (assets) => {
+			preloadModules(assets.moduleUrls, "low");
+			preloadStylesheets(assets.cssBundles);
+		},
 		preloadModules: (urls) => {
-			preloadModules(urls);
+			preloadModules(urls, "auto");
 		},
 
 		planDocumentUpdate: ({
@@ -302,7 +344,35 @@ export function createBrowserHost(
 			previousDocumentAttrs,
 			nextDocumentAttrs,
 			stylesheets,
+			stylesheetsOnly,
 		}) => {
+			const concreteStylesheets: Array<PageStylesheets[number]> = [];
+			for (const handle of stylesheets) {
+				const sheet = browserStylesheetsByHandle.get(handle);
+				if (sheet === undefined) {
+					return Result.fail(
+						new Error(
+							`Unknown stylesheet handle for ${handle.bundle}.`,
+						),
+					);
+				}
+				concreteStylesheets.push(sheet);
+			}
+			const stylesheetsPlan = planStylesheets(concreteStylesheets);
+			if (Result.isFailure(stylesheetsPlan)) {
+				return Result.fail(
+					new Error(
+						`The document has no prepared stylesheet for ${stylesheetsPlan.failure.bundles.map((bundle) => JSON.stringify(bundle)).join(", ")}.`,
+						{ cause: stylesheetsPlan.failure },
+					),
+				);
+			}
+			if (stylesheetsOnly) {
+				return Result.succeed({
+					applyFn: () =>
+						applyStylesheetsPlan(stylesheetsPlan.success),
+				});
+			}
 			const headPlan = planHead(head);
 			if (Result.isFailure(headPlan)) {
 				return Result.fail(headPlan.failure);
@@ -313,17 +383,6 @@ export function createBrowserHost(
 			});
 			if (Result.isFailure(attrsPlan)) {
 				return Result.fail(attrsPlan.failure);
-			}
-			const concreteStylesheets =
-				browserStylesheetsByHandle.get(stylesheets) ?? [];
-			const stylesheetsPlan = planStylesheets(concreteStylesheets);
-			if (Result.isFailure(stylesheetsPlan)) {
-				return Result.fail(
-					new Error(
-						`The document has no prepared stylesheet for ${stylesheetsPlan.failure.bundles.map((bundle) => JSON.stringify(bundle)).join(", ")}.`,
-						{ cause: stylesheetsPlan.failure },
-					),
-				);
 			}
 			const plan: HostDocumentPlan = {
 				applyFn: () => {
@@ -338,8 +397,7 @@ export function createBrowserHost(
 						return Result.fail(appliedAttrs.failure);
 					}
 					// Apply parsed stylesheets synchronously in the same task as DOM updates.
-					applyStylesheetsPlan(stylesheetsPlan.success);
-					return Result.succeed(undefined);
+					return applyStylesheetsPlan(stylesheetsPlan.success);
 				},
 			};
 			return Result.succeed(plan);
@@ -356,9 +414,25 @@ export function createBrowserHost(
 		recallScroll: (key) => recallScroll(key),
 
 		applyScrollAndFocus: ({ target, moveFocus }) => {
+			stopScrollRestoration();
 			const applied = applyScroll(target);
 			if (Result.isFailure(applied)) {
 				return Result.fail(applied.failure);
+			}
+			if (!("hash" in target)) {
+				const entry = readBrowserHistoryEntry();
+				const restoration = startScrollRestoration({
+					target,
+					entryKey: Result.isSuccess(entry)
+						? entry.success.entryKey
+						: undefined,
+					onStopFn: () => {
+						if (scrollRestoration === restoration) {
+							scrollRestoration = { kind: "idle" };
+						}
+					},
+				});
+				scrollRestoration = restoration;
 			}
 			if (moveFocus) {
 				const focused = moveFocusAfterScroll(applied.success);
@@ -368,6 +442,19 @@ export function createBrowserHost(
 			}
 			return Result.succeed(undefined);
 		},
+
+		...(THEME_ENABLED
+			? {
+					installTheme: (input) => {
+						const config = document.head
+							.querySelector(`script[${THEME_CONFIG_ATTR}]`)
+							?.getAttribute(THEME_CONFIG_ATTR);
+						return config === undefined || config === null
+							? Effect.void
+							: installDocumentTheme({ ...input, config });
+					},
+				}
+			: {}),
 
 		attachRuntimeHooks: ({ devMode, onDevRevalidate, onDevCssLinks }) => {
 			return Effect.acquireRelease(
@@ -386,6 +473,8 @@ export function createBrowserHost(
 							? {
 									onDevRevalidate,
 									onDevCssLinks,
+									onDevStylesheetReplaced:
+										replaceDevStylesheet,
 								}
 							: {}),
 					};
@@ -519,6 +608,7 @@ export function createBrowserHost(
 							handlePointerInput,
 						);
 						history.scrollRestoration = previousScrollRestoration;
+						stopScrollRestoration();
 						handlers.onPointerModalityChange("other");
 						navState = { kind: "idle" };
 					});

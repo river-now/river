@@ -20,9 +20,8 @@ import type {
 	NavigationHost,
 } from "./host.ts";
 import type { ImmediatePackRegistry } from "./immediate-packs.ts";
-import type { ActiveImmediateReconciliation } from "./immediate-reconciliation.ts";
-import type { KeyedResourceRecord } from "./layer-resources.ts";
 import type { Preparation } from "./prepare.ts";
+import type { ClientGeneration } from "./resources.ts";
 import type { RouteCacheStore } from "./route-cache.ts";
 import type { ClientRuntime, ClientTimerHandle } from "./runtime.ts";
 import type {
@@ -62,10 +61,9 @@ export type RendererOwnership =
 	| { readonly kind: "mounted"; readonly unmountFn: MountRootTeardown }
 	| {
 			readonly kind: "closing";
-			readonly finishFn: () => Effect.Effect<void>;
-			readonly done: Deferred.Deferred<void>;
+			readonly root: Deferred.Deferred<MountRootTeardown | undefined>;
 	  }
-	| { readonly kind: "closed"; readonly done: Effect.Effect<void> };
+	| { readonly kind: "closed" };
 
 export type BootMetadata = {
 	readonly clientBuildId: string;
@@ -109,8 +107,6 @@ export type FreshnessAttempt =
 	| { readonly phase: "failed"; readonly coveredSequence: number };
 
 export type FreshnessFacts = {
-	/** Every registered demand advances this quantitative ordering value. */
-	readonly epoch: number;
 	readonly state:
 		| { readonly kind: "idle" }
 		| {
@@ -148,12 +144,12 @@ export type CandidateRole =
 type CandidateCompletion =
 	| {
 			readonly kind: "pending";
-			waiter: Deferred.Deferred<NavExit> | undefined;
+			waiter: Deferred.Deferred<NavResult, NavError> | undefined;
 	  }
 	| {
 			readonly kind: "accepted";
 			readonly exit: NavExit;
-			waiter: Deferred.Deferred<NavExit> | undefined;
+			waiter: Deferred.Deferred<NavResult, NavError> | undefined;
 	  }
 	| { readonly kind: "ended"; readonly exit: NavExit };
 
@@ -166,7 +162,7 @@ export type Candidate = {
 	readonly scope: Scope.Closeable;
 	role: CandidateRole;
 	intent: NavIntent;
-	readonly generation: number;
+	readonly generation: ClientGeneration;
 	/** Preserves an uncommitted host traversal when a push or replace navigation supersedes it before commit. */
 	readonly unsettledTraversal: HostUnsettledTraversal | undefined;
 	preparation: PreparationOwnership;
@@ -176,7 +172,7 @@ export type Candidate = {
 /** An active revalidation run managed independently from `navMachine`. */
 export type ActiveRevalidation = {
 	readonly scope: Scope.Closeable;
-	readonly generation: number;
+	readonly generation: ClientGeneration;
 	readonly skipWorkIndicator: boolean;
 	readonly href: string;
 	readonly historyState: unknown;
@@ -192,25 +188,27 @@ export type CachedQueryAnswer = {
 	readonly pattern: string;
 	readonly exit: Exit.Exit<QueryEndpointSuccess, QueryEndpointError>;
 	readonly settledAt: number;
-	readonly generation: number;
-	readonly epoch: number;
-	readonly cacheEpoch: number;
 };
 
 /** In-flight query fetch shared across mounted `createQueryAtom` instances with the same cache key. */
 export type SharedQueryFetch = {
 	readonly pattern: string;
-	readonly listeners: Set<
-		(exit: Exit.Exit<QueryEndpointSuccess, QueryEndpointError>) => void
-	>;
+	readonly listeners: Set<{
+		readonly cache: boolean;
+		readonly receive: (
+			exit: Exit.Exit<QueryEndpointSuccess, QueryEndpointError>,
+		) => void;
+	}>;
 	readonly includeWork: () => void;
 	readonly cancel: () => void;
 };
 
 /** Mounted `createQueryAtom` handle registered on `ctx.activeQueries`. */
 export type ActiveQueryHandle = {
-	readonly getPattern: () => string | undefined;
-	readonly refresh: () => Effect.Effect<RevalidationExit>;
+	readonly pattern: string;
+	readonly clear: () => void;
+	readonly invalidate: () => void;
+	readonly awaitRefresh: () => Effect.Effect<RevalidationExit>;
 	readonly stop: () => void;
 };
 
@@ -231,10 +229,8 @@ export type ClientCtx = {
 	readonly runtime: ClientRuntime;
 	/** The application's lifetime `Scope`. */
 	readonly scope: Scope.Closeable;
-	/** Output resources outlive preparation and remain available during renderer teardown. */
-	readonly outputResourceScope: Scope.Closeable;
-	/** Long-lived keyed resources acquired via `ctx.retainResource`. */
-	readonly retainedResources: Map<string, KeyedResourceRecord>;
+	/** Full invalidation replaces this identity before interrupting old work. */
+	generation: ClientGeneration;
 	releaseFrameOutputs: () => void;
 	/** Highest frame revision confirmed as rendered by the active adapter. */
 	acknowledgedRevision: number;
@@ -256,8 +252,6 @@ export type ClientCtx = {
 	/** Authorized immediate packs and bundled host registries for 0 ms immediate transitions. */
 	readonly immediatePacks: ImmediatePackRegistry;
 	readonly queryCache: ClientCache<CachedQueryAnswer>;
-	/** Per-endpoint cache invalidation epochs so late pre-invalidation responses never overwrite newer cache entries. */
-	readonly endpointCacheEpochs: Map<string, number>;
 	/** In-flight query fetches shared across concurrent `createQueryAtom` mounts. */
 	readonly sharedQueryFetches: Map<string, SharedQueryFetch>;
 	/** Per-client application work tracker backed by `primitives-ts/async-work/activity-indicator`. */
@@ -278,7 +272,6 @@ export type ClientCtx = {
 	/** Completes true once boot finishes cleanly, or false on boot failure or disposal. */
 	readonly bootSettled: Deferred.Deferred<boolean>;
 	lastSequence: number;
-	generation: number;
 	frameRevision: number;
 	scrollApplication:
 		| { readonly kind: "unavailable" }
@@ -287,7 +280,12 @@ export type ClientCtx = {
 	navMachine: NavMachine;
 	activeRevalidation: ActiveRevalidation | undefined;
 	/** Background reconciliation active for the currently committed immediate frame, if any. */
-	activeImmediateReconciliation: ActiveImmediateReconciliation | undefined;
+	activeImmediateReconciliation:
+		| {
+				readonly scope: Scope.Closeable;
+				readonly releaseHiddenWork: (frame: CommittedFrame) => void;
+		  }
+		| undefined;
 	freshness: FreshnessFacts;
 	rendererOwnership: RendererOwnership;
 	/** Mounted `createQueryAtom` handles refreshed on revalidation or invalidation. */
@@ -295,7 +293,6 @@ export type ClientCtx = {
 	/** The endpoint calls that are unfinished, by supersede key. */
 	readonly runsBySupersedeKey: Map<string, EndpointRun>;
 	readonly endpointRuns: Set<EndpointRun>;
-	lastSkewKey: string | undefined;
 };
 
 export type EndpointInterruption =

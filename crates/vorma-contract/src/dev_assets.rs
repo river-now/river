@@ -139,28 +139,53 @@ pub fn dev_client_script() -> &'static str {
 		if (current) current.after(next);
 		else document.head.prepend(next);
 	}
+	// Events describe consecutive builds. The applied link can lag behind
+	// several builds if a download fails or another edit arrives first.
+	const latestByLink = new WeakMap();
+	const pendingLinks = new WeakSet();
 	function swapLinks(pairs) {
 		if (!Array.isArray(pairs) || pairs.length === 0) {
 			window.location.reload();
 			return;
 		}
+		const replacements = new Map(pairs);
 		const links = Array.from(document.querySelectorAll('link[rel="stylesheet"]'));
-		for (const [oldHref, newHref] of pairs) {
-			for (const link of links) {
-				if (link.hasAttribute(CFG.cssPreloadAttr)) continue;
-				if (link.getAttribute("href") !== oldHref) continue;
-				const next = link.cloneNode();
-				next.setAttribute("href", newHref);
-				if (next.hasAttribute(CFG.cssBundleAttr)) {
-					next.setAttribute(CFG.cssBundleAttr, newHref);
-				}
-				next.onload = () => link.remove();
-				next.onerror = () => {
-					next.remove();
-					show("Stylesheet update failed.", true);
-				};
-				link.after(next);
+		for (const link of links) {
+			if (pendingLinks.has(link) || link.hasAttribute(CFG.cssPreloadAttr)) continue;
+			const previous = latestByLink.get(link);
+			const newHref = replacements.get((previous ?? link).getAttribute("href"));
+			if (!newHref) continue;
+			previous?.remove();
+			if (link.getAttribute("href") === newHref) {
+				latestByLink.delete(link);
+				continue;
 			}
+			const next = link.cloneNode();
+			next.setAttribute("href", newHref);
+			next.removeAttribute(CFG.cssBundleAttr);
+			latestByLink.set(link, next);
+			pendingLinks.add(next);
+			next.onload = () => {
+				if (latestByLink.get(link) !== next || !link.isConnected ||
+					link.hasAttribute(CFG.cssPreloadAttr)) {
+					next.remove();
+					return;
+				}
+				latestByLink.delete(link);
+				pendingLinks.delete(next);
+				if (link.hasAttribute(CFG.cssBundleAttr)) {
+					next.setAttribute(CFG.cssBundleAttr, newHref);
+					hostHooks()?.onDevStylesheetReplaced?.({ previous: link, next });
+				}
+				link.remove();
+			};
+			next.onerror = () => {
+				next.remove();
+				if (latestByLink.get(link) === next && link.isConnected) {
+					show("Stylesheet update failed.", true);
+				}
+			};
+			link.after(next);
 		}
 		clear();
 		const hooks = hostHooks();

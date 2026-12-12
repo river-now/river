@@ -6,7 +6,8 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Atom from "effect/reactivity/Atom";
 import * as AtomRegistry from "effect/reactivity/AtomRegistry";
-import type * as Scope from "effect/Scope";
+import * as Result from "effect/Result";
+import * as Scope from "effect/Scope";
 import {
 	applicationContextsAtom,
 	coreCommittedFrameAtom,
@@ -16,6 +17,8 @@ import {
 import type { LinkAtomKey, LinkAtomSnapshot } from "./atoms.ts";
 import { createClientCtx, createManagedClientFromCtx } from "./client.ts";
 import {
+	commitRenderFailure,
+	selectStylesheets,
 	awaitFrameCommit as awaitRenderedFrameCommit,
 	confirmFrameCommit as confirmRenderedFrameCommit,
 } from "./commit.ts";
@@ -31,12 +34,14 @@ import type {
 	MountRootTeardown,
 	RendererBinding,
 } from "./ctx.ts";
+import { prepareErrorView } from "./error-view.ts";
 import { ClientBootError } from "./errors.ts";
 import { reportFailure, reportUnhandledNavError } from "./events.ts";
 import type { NavigationHost } from "./host.ts";
 import { createLinkIntent as createInternalLinkIntent } from "./link-intent.ts";
 import type { LinkIntent } from "./link-intent.ts";
 import { toBrowserPageError } from "./page-error.ts";
+import type { RetainResourceFn } from "./resources.ts";
 import { getCoreState, updateState } from "./state.ts";
 import { checkNavigableHref, resolveTargetHref } from "./targets.ts";
 import type {
@@ -45,7 +50,7 @@ import type {
 	VormaClientService,
 } from "./types.ts";
 import { brandRendererNeutralView } from "./views.ts";
-import type { RendererNeutralViewDef, RetainResourceFn } from "./views.ts";
+import type { RendererNeutralViewDef } from "./views.ts";
 
 export type {
 	FrameCommitAck,
@@ -90,7 +95,7 @@ export type Frame = {
 	readonly revision: number;
 	/** Full committed destination URL of this frame. */
 	readonly href: string;
-	/** Ordered matched route entries from outermost layout to innermost leaf. */
+	/** Successful positions from outermost layout up to the first failure, exclusive. */
 	readonly entries: ReadonlyArray<RouteEntry>;
 	/** First position error on this frame, or `undefined` when every position succeeded. */
 	readonly error: FrameError | undefined;
@@ -146,33 +151,35 @@ export const committedFrameAtom: Atom.Atom<Frame | undefined> = Atom.readable(
 );
 
 /**
- * A position's error components: the component that renders a failure at the
- * position, and the default component that renders a failure of that
- * component, which is undefined when the position's component is the default
- * component itself.
+ * Try the route's own presentation, then successful ancestor layouts from
+ * nearest to outermost, then the application default. A component that fails
+ * must not catch its own failure, even if several layouts share it.
  */
 export function selectErrorComponents<ErrorComponent>(input: {
 	readonly frame: Frame;
 	readonly defaultErrorComponent: ErrorComponent;
 	readonly positionIndex: number;
 }): {
-	readonly positionErrorComponent: ErrorComponent;
-	readonly fallbackErrorComponent: ErrorComponent | undefined;
+	readonly component: ErrorComponent;
+	readonly fallbacks: ReadonlyArray<ErrorComponent>;
 } {
-	const parent = input.frame.entries[input.positionIndex - 1];
-	const childErrorComponent = parent?.view?.childErrorComponent as
-		| ErrorComponent
-		| undefined;
-	return childErrorComponent === undefined ||
-		childErrorComponent === input.defaultErrorComponent
-		? {
-				positionErrorComponent: input.defaultErrorComponent,
-				fallbackErrorComponent: undefined,
-			}
-		: {
-				positionErrorComponent: childErrorComponent,
-				fallbackErrorComponent: input.defaultErrorComponent,
-			};
+	const { frame, positionIndex, defaultErrorComponent } = input;
+	const components = new Set<ErrorComponent>();
+	if (
+		frame.error?.positionIndex === positionIndex &&
+		frame.error.presentation !== undefined
+	) {
+		components.add(frame.error.presentation.component as ErrorComponent);
+	}
+	for (let i = positionIndex - 1; i >= 0; i--) {
+		const component = frame.entries[i]?.view?.childErrorComponent;
+		if (component !== undefined) {
+			components.add(component as ErrorComponent);
+		}
+	}
+	components.add(defaultErrorComponent);
+	const [component = defaultErrorComponent, ...fallbacks] = components;
+	return { component, fallbacks };
 }
 
 export { checkNavigableHref, resolveTargetHref };
@@ -258,32 +265,156 @@ function reportRenderFailureOnCtx(
 	},
 ): void {
 	reportFailure(ctx, "render", input.cause);
-	updateState(ctx, (state) => {
-		const frame = state.frame;
-		if (
-			frame === undefined ||
-			frame.revision !== input.revision ||
-			(frame.error !== undefined &&
-				frame.error.positionIndex <= input.positionIndex)
-		) {
-			return state;
-		}
-		return {
-			...state,
-			frame: {
-				...frame,
-				error: {
-					positionIndex: input.positionIndex,
-					pattern: input.pattern,
-					error: toBrowserPageError({
-						kind: "render-failure",
-						pattern: input.pattern,
-						cause: input.cause,
-					}),
+	const state = getCoreState(ctx);
+	const frame = state.frame;
+	if (
+		state.lifecycle === "disposed" ||
+		frame === undefined ||
+		frame.revision !== input.revision ||
+		!Number.isInteger(input.positionIndex) ||
+		input.positionIndex < 0 ||
+		input.positionIndex > frame.entries.length ||
+		(frame.error !== undefined &&
+			frame.error.positionIndex < input.positionIndex)
+	) {
+		return;
+	}
+	const existing = frame.error;
+	const handlingError = existing?.positionIndex === input.positionIndex;
+	if (!handlingError && input.positionIndex === frame.entries.length) {
+		return;
+	}
+	if (handlingError && !existing.presentation?.stylesheets.length) {
+		return;
+	}
+	// Keep the adapter's mounted fallback and the original page error when
+	// the error component fails. Only the successful layouts still own CSS.
+	const failure: FrameError = handlingError
+		? {
+				...existing,
+				presentation: {
+					component: existing.presentation?.component,
+					stylesheets: [],
 				},
+			}
+		: {
+				positionIndex: input.positionIndex,
+				pattern: input.pattern,
+				error: toBrowserPageError({
+					kind: "render-failure",
+					pattern: input.pattern,
+					cause: input.cause,
+				}),
+			};
+	const assets = frame.records[input.positionIndex]?.errorView;
+	const failedRevision = frame.revision;
+	function present(error: FrameError) {
+		const current = getCoreState(ctx).frame;
+		if (
+			current === undefined ||
+			(current.revision !== failedRevision && current.error !== failure)
+		) {
+			return;
+		}
+		const applied = Result.flatMap(
+			selectStylesheets(current, error),
+			(stylesheets) => {
+				if (
+					stylesheets.length === current.stylesheets.length &&
+					stylesheets.every(
+						(sheet, index) => sheet === current.stylesheets[index],
+					)
+				) {
+					return Result.succeed(current.stylesheets);
+				}
+				return Result.flatMap(
+					ctx.host.planDocumentUpdate({
+						head: current.head,
+						previousDocumentAttrs: current.documentAttrs,
+						nextDocumentAttrs: current.documentAttrs,
+						stylesheets,
+						stylesheetsOnly: true,
+					}),
+					(plan) => {
+						return Result.map(
+							ctx.host.applyDocumentUpdate(plan),
+							() => stylesheets,
+						);
+					},
+				);
 			},
-		};
-	});
+		);
+		const retiring = !handlingError && error === failure;
+		if (Result.isFailure(applied)) {
+			reportFailure(ctx, "error-view", applied.failure);
+			// A document error cannot keep the failed subtree mounted.
+			if (!retiring) {
+				return;
+			}
+		}
+		if (
+			getCoreState(ctx).frame !== current ||
+			getCoreState(ctx).lifecycle === "disposed"
+		) {
+			return;
+		}
+		const stylesheets = Result.isSuccess(applied)
+			? applied.success
+			: current.stylesheets;
+		if (retiring) {
+			const published = commitRenderFailure(
+				ctx,
+				current,
+				error,
+				stylesheets,
+			);
+			if (Result.isFailure(published)) {
+				reportFailure(ctx, "render", published.failure.cause);
+			}
+			return;
+		}
+		const next = { ...current, error, stylesheets };
+		updateState(ctx, (state) => {
+			return state.frame === current ? { ...state, frame: next } : state;
+		});
+	}
+	present(failure);
+	if (
+		!handlingError &&
+		assets !== undefined &&
+		getCoreState(ctx).frame?.error === failure
+	) {
+		// The failed layer can already be closed, or retained by a cache.
+		// Error assets belong to the active failure alone.
+		const superseded = Effect.callback<void>((resume) => {
+			const unsubscribe = ctx.registry.subscribe(
+				coreCommittedFrameAtom,
+				(next) => {
+					if (next?.error !== failure) {
+						resume(Effect.void);
+					}
+				},
+				{ immediate: true },
+			);
+			return Effect.sync(unsubscribe);
+		});
+		ctx.runtime.forkInScope(
+			ctx.scope,
+			Effect.raceFirst(
+				superseded,
+				Effect.scoped(
+					Effect.map(
+						prepareErrorView(ctx, failure, assets),
+						(error) => {
+							if (error?.presentation !== undefined) {
+								present(error);
+							}
+						},
+					),
+				),
+			),
+		);
+	}
 }
 
 /** Creates a `VormaAdapterHost` bound directly to `ctx` and `client`. */
@@ -342,7 +473,7 @@ export function createClientDefinitionWithAdapter<
 >(
 	input: AdapterDefinitionOptions<Services, ServicesError, MountTarget>,
 ): VormaClientDefinition<Services, ServicesError> {
-	const acquireContext: Effect.Effect<
+	const assembleContext: Effect.Effect<
 		Context.Context<VormaClient | AtomRegistry.AtomRegistry | Services>,
 		ClientBootError | ServicesError,
 		Scope.Scope
@@ -529,6 +660,12 @@ export function createClientDefinitionWithAdapter<
 		return assembledContext;
 	});
 
+	// A caller may finalize unrelated clients in parallel. Each client still
+	// needs its own ordered teardown from browser program through registry.
+	const acquireContext = Effect.gen(function* () {
+		const lifetime = yield* Scope.fork(yield* Effect.scope, "sequential");
+		return yield* Scope.provide(lifetime)(assembleContext);
+	});
 	const layer = Layer.effectContext(acquireContext);
 	const boot = Effect.map(acquireContext, (services) =>
 		Context.get(services, VormaClient),

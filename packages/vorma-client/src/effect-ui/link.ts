@@ -235,7 +235,14 @@ const VormaLinkMount = Mount.make(
 			let lastReportedInvalidMsg: string | undefined;
 
 			function syncConfig(args: LinkMountArgs): void {
-				latest = toLinkBehavior(args);
+				const next = toLinkBehavior(args);
+				if (
+					next.href !== latest.href ||
+					next.prefetch !== latest.prefetch
+				) {
+					interaction.reset();
+				}
+				latest = next;
 				if (
 					args.invalidMsg !== undefined &&
 					args.invalidMsg !== lastReportedInvalidMsg

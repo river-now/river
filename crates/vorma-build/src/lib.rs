@@ -6,14 +6,8 @@
 //!
 //! # Build Guarantees
 //!
-//! - **Zero browser execution during builds:** View discovery, `clientLoader`
-//!   detection, and TypeScript generation use static OXC AST analysis.
-//! - **Immediate packs and visibility-scope verification:** Declared
-//!   `immediate_pack` groups emit virtual co-bundled entries with cascade-ordered
-//!   CSS and `shadowPatterns`. When routes declare `.visibility_scope(...)`,
-//!   Rolldown splits shared chunks by visibility scope and a post-bundle
-//!   verifier fails the build if a lower-scope entry can reach a higher-scope
-//!   view file, chunk, or CSS bundle.
+//! - **Zero browser execution during builds:** The build reads declarations and
+//!   parses TypeScript without evaluating application modules.
 //! - **Conservative CSS Module pruning:** Local CSS Module classes that no
 //!   JavaScript module references are pruned statically; any CSS Module
 //!   accessed dynamically, spread, passed as an object, or wildcard-re-exported

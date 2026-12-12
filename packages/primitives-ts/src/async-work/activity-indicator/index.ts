@@ -8,6 +8,7 @@ import * as Result from "effect/Result";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { MAX_TIMER_MILLIS } from "../../contract.ts";
+import { installInChildScope } from "../installation.ts";
 import type { ActivitySource } from "./activity-tracker.ts";
 
 export {
@@ -119,7 +120,9 @@ function getIndicatorSnapshot(
  *
  * Closing the surrounding `Scope` cancels any pending delay fiber, removes all
  * source subscriptions, resets the readable state to inactive and hidden
- * without a final notification, and closes the `changes` stream.
+ * without a final notification, and closes the `changes` stream. A failed
+ * or interrupted installation releases any subscriptions and pending timers
+ * before control returns to the caller.
  */
 export function createActivityIndicator(input: {
 	readonly sources: ReadonlyArray<ActivitySource>;
@@ -133,7 +136,7 @@ export function createActivityIndicator(input: {
 	ActivityIndicatorConfigError,
 	Scope.Scope
 > {
-	return Effect.gen(function* () {
+	const install = Effect.gen(function* () {
 		for (const [delay, delayMillis] of [
 			["show", input.showDelayMillis],
 			["hide", input.hideDelayMillis],
@@ -401,6 +404,7 @@ export function createActivityIndicator(input: {
 			);
 		}
 
+		visibility = { kind: "hidden" };
 		// Register disposal after source subscriptions so LIFO closes mark the
 		// indicator disposed and interrupt any pending timer before unsubscribing.
 		yield* Effect.addFinalizer(() => {
@@ -415,7 +419,6 @@ export function createActivityIndicator(input: {
 			});
 		});
 
-		visibility = { kind: "hidden" };
 		reconcileActivity();
 
 		return {
@@ -424,4 +427,5 @@ export function createActivityIndicator(input: {
 			changes: Stream.fromPubSub(pubsub),
 		};
 	});
+	return installInChildScope(install);
 }

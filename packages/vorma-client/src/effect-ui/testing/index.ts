@@ -10,8 +10,6 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import type * as AtomRegistry from "effect/reactivity/AtomRegistry";
-import * as Schema from "effect/Schema";
-import * as Html from "effect/ui/html/Html";
 import type { VormaClient } from "../../engine/coordinator.ts";
 import {
 	buildMemoryPageResponse,
@@ -28,6 +26,7 @@ import type {
 	MemoryScrollAndFocusCall,
 	MemoryStylesheetMode,
 	MemoryWireRoute,
+	VormaTestAssetPreloadCall,
 	VormaTestCalls,
 	VormaTestClient,
 	VormaTestClientHandlers,
@@ -40,8 +39,7 @@ import type {
 } from "../../testing/index.ts";
 import { VormaCommandsLayer } from "../commands.ts";
 import type { VormaCommandServices } from "../commands.ts";
-import { EFFECT_UI_CONTRACT } from "../contract.ts";
-import { defaultErrorPropsSchema } from "../schemas.ts";
+import { errorComponent } from "../read-only.ts";
 import type {
 	DefaultErrorProps,
 	DefaultLinkProps,
@@ -51,18 +49,7 @@ import type {
 import { effectUiAdapterCtxAtom } from "../services.ts";
 import type { EffectUiAdapterCtx } from "../services.ts";
 
-const DefaultTestErrorComponent = Html.component({
-	name: EFFECT_UI_CONTRACT.componentNames.testError,
-	props: defaultErrorPropsSchema(),
-	model: Schema.Struct({}),
-	message: Schema.Never,
-}).make({
-	init: () => {
-		return {};
-	},
-	update: ($) => $.model,
-	view: (h) => h.div,
-});
+const DefaultTestError = errorComponent<DefaultErrorProps>((h) => h.div);
 
 /** Options accepted by `createVormaTestLayer`. */
 export type VormaEffectUiTestLayerOptions = {
@@ -116,8 +103,9 @@ export function createVormaTestLayer(
 					});
 				const adapterCtx: EffectUiAdapterCtx = {
 					host: activeClient.host,
-					defaultErrorComponent: (options?.defaultErrorComponent ??
-						DefaultTestErrorComponent) as unknown as EffectUiRuntimeComponent,
+					defaultErrorComponent: errorComponent(
+						options?.defaultErrorComponent ?? DefaultTestError,
+					) as unknown as EffectUiRuntimeComponent,
 					defaultLinkProps: options?.defaultLinkProps,
 				};
 				activeClient.registry.set(
@@ -154,6 +142,7 @@ export {
 	type MemoryScrollAndFocusCall,
 	type MemoryStylesheetMode,
 	type MemoryWireRoute,
+	type VormaTestAssetPreloadCall,
 	type VormaTestCalls,
 	type VormaTestClient,
 	type VormaTestClientHandlers,

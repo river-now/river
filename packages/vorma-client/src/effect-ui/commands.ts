@@ -7,6 +7,7 @@ import type {
 	AnyApiEndpointCall,
 	ApiEndpointError,
 	ApiEndpointSuccess,
+	AssetPreloadError,
 	InvalidateClientDataOptions,
 	NavError,
 	NavOptions,
@@ -77,6 +78,26 @@ export class VormaPrefetch extends Command.Service<VormaPrefetch>()(
 		Effect.gen(function* () {
 			const client = yield* VormaClient;
 			return ({ target }) => client.prefetch(target);
+		}),
+	);
+}
+
+/** Effect UI Command service that runs `client.preloadAssets` with fiber-interruption cancellation. */
+export class VormaPreloadAssets extends Command.Service<VormaPreloadAssets>()(
+	EFFECT_UI_CONTRACT.serviceIds.commands.preloadAssets,
+	{
+		args: {
+			target: opaqueSchema<NavTarget>(),
+		},
+		success: Schema.Void,
+		error: opaqueSchema<AssetPreloadError>(),
+	},
+) {
+	/** Layer providing `VormaPreloadAssets` from `VormaClient`. */
+	static readonly layer = this.toLayer(
+		Effect.gen(function* () {
+			const client = yield* VormaClient;
+			return ({ target }) => client.preloadAssets(target);
 		}),
 	);
 }
@@ -153,6 +174,7 @@ export const VormaCommandsLayer = Layer.mergeAll(
 	VormaNavigate.layer,
 	VormaGo.layer,
 	VormaPrefetch.layer,
+	VormaPreloadAssets.layer,
 	VormaRevalidate.layer,
 	VormaInvalidateClientData.layer,
 	VormaCallApiEndpoint.layer,
@@ -163,6 +185,7 @@ export type VormaCommandServices =
 	| VormaNavigate
 	| VormaGo
 	| VormaPrefetch
+	| VormaPreloadAssets
 	| VormaRevalidate
 	| VormaInvalidateClientData
 	| VormaCallApiEndpoint;
@@ -190,6 +213,11 @@ export function forwardCommand() {
 /** Creates a typed prefetch Command. Match with `Command.match({ onSuccess, onFailure })` in `update`. */
 export function prefetchCommand(target: NavTarget) {
 	return VormaPrefetch.make({ target });
+}
+
+/** Creates an asset preload Command. Match with `Command.match({ onSuccess, onFailure })` in `update`. */
+export function preloadAssetsCommand(target: NavTarget) {
+	return VormaPreloadAssets.make({ target });
 }
 
 /** Creates a revalidation Command. Match with `Command.match({ onSuccess, onFailure })` in `update`. */

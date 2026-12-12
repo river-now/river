@@ -17,6 +17,7 @@ import * as UiSchema from "effect/ui/UiSchema";
 import type * as View from "effect/ui/View";
 import {
 	createClientDefinitionWithAdapter,
+	selectErrorComponents,
 	toBrowserPageError,
 } from "../adapter/index.ts";
 import type {
@@ -33,6 +34,7 @@ import type { VormaClient } from "../engine/public-client.ts";
 import { VormaCommandsLayer } from "./commands.ts";
 import type { VormaCommandServices } from "./commands.ts";
 import { EFFECT_UI_CONTRACT } from "./contract.ts";
+import { errorComponent } from "./read-only.ts";
 import { opaqueSchema } from "./schemas.ts";
 import type {
 	DefaultErrorProps,
@@ -62,7 +64,7 @@ export type VormaClientOptions<
 > = CoreOptions<Services, ServicesError, HTMLElement> & {
 	/** Optional explicit mount root element; defaults to `#vorma-root` when using the browser host. */
 	readonly rootElement?: HTMLElement;
-	/** Renders a failure when the parent view has no `childErrorComponent`, and renders a failed boot. */
+	/** Handles boot failures and failures without a working route error component. */
 	readonly defaultErrorComponent: EffectUiErrorComponent<
 		DefaultErrorProps,
 		VormaProvidedServices | NoInfer<Services>
@@ -87,12 +89,7 @@ type RuntimeViewProps = {
 type PositionRecoveryState =
 	| { readonly kind: "healthy"; readonly epoch: number }
 	| {
-			readonly kind: "view-render-failed";
-			readonly epoch: number;
-			readonly failedAtRevision: number;
-	  }
-	| {
-			readonly kind: "error-component-failed";
+			readonly kind: "failed";
 			readonly epoch: number;
 			readonly failedAtRevision: number;
 	  };
@@ -253,12 +250,7 @@ class ReportRenderFailureCommand extends Command.Service<ReportRenderFailureComm
 
 const PositionOutletMessage = UiSchema.TaggedEnum({
 	SlotChanged: {},
-	ChildRenderFailed: {
-		revision: Schema.Number,
-		pattern: Schema.UndefinedOr(Schema.String),
-		cause: Schema.Unknown,
-	},
-	ErrorComponentFailed: {
+	RenderFailed: {
 		revision: Schema.Number,
 		pattern: Schema.UndefinedOr(Schema.String),
 		cause: Schema.Unknown,
@@ -291,42 +283,39 @@ function renderErrorNode(input: {
 	readonly positionIndex: number;
 	readonly pattern: string | undefined;
 	readonly error: PageError;
-	readonly positionErrorComponent: EffectUiRuntimeComponent;
-	readonly fallbackErrorComponent: EffectUiRuntimeComponent | undefined;
+	readonly component: EffectUiRuntimeComponent;
+	readonly fallbacks: ReadonlyArray<EffectUiRuntimeComponent>;
 }): View.Child<PositionOutletMsg> {
-	const errorCall =
-		input.positionErrorComponent as unknown as RuntimeComponentCall;
-	const errorKey = `${EFFECT_UI_CONTRACT.keys.positionErrorPrefix}${input.positionIndex}:${input.revision}`;
-	if (input.fallbackErrorComponent === undefined) {
+	const errorCall = input.component as unknown as RuntimeComponentCall;
+	const [next, ...remaining] = input.fallbacks;
+	const errorKey = `${EFFECT_UI_CONTRACT.keys.positionErrorPrefix}${input.positionIndex}:${input.revision}:${input.fallbacks.length}`;
+	if (next === undefined) {
 		return errorCall(input.h, {
 			key: errorKey,
 			props: { error: input.error },
 		});
 	}
-	const fallbackCall =
-		input.fallbackErrorComponent as unknown as RuntimeComponentCall;
-	const fallbackKey = `${EFFECT_UI_CONTRACT.keys.positionFallbackErrorPrefix}${input.positionIndex}:${input.revision}`;
 	return errorCall(input.h, {
 		key: errorKey,
 		props: { error: input.error },
 		onFailure: (failure) => {
-			return PositionOutletMessage.ErrorComponentFailed({
+			return PositionOutletMessage.RenderFailed({
 				revision: input.revision,
 				pattern: input.pattern,
 				cause: Cause.squash(failure.cause),
 			});
 		},
 		fallback: (failure) => {
-			return fallbackCall(input.h, {
-				key: fallbackKey,
-				props: {
-					error: readCachedRenderError({
-						host: input.host,
-						positionIndex: input.positionIndex,
-						pattern: input.pattern,
-						cause: Cause.squash(failure.cause),
-					}),
-				},
+			return renderErrorNode({
+				...input,
+				component: next,
+				fallbacks: remaining,
+				error: readCachedRenderError({
+					host: input.host,
+					positionIndex: input.positionIndex,
+					pattern: input.pattern,
+					cause: Cause.squash(failure.cause),
+				}),
 			});
 		},
 	});
@@ -375,35 +364,7 @@ const VormaPositionOutlet = Html.component({
 				}
 				return $.model;
 			},
-			ChildRenderFailed: ({ revision, pattern, cause }) => {
-				if (adapterCtx === undefined) {
-					return $.model;
-				}
-				if (liveRevision !== revision) {
-					return {
-						kind: "healthy",
-						epoch: $.model.epoch + 1,
-					} satisfies PositionRecoveryState;
-				}
-				const nextModel: PositionRecoveryState =
-					$.model.kind === "view-render-failed" &&
-					$.model.failedAtRevision === revision
-						? $.model
-						: {
-								kind: "view-render-failed",
-								epoch: $.model.epoch,
-								failedAtRevision: revision,
-							};
-				return $.set(nextModel).run(
-					ReportRenderFailureCommand.make({
-						revision,
-						positionIndex: $.props.positionIndex,
-						pattern,
-						cause,
-					}).pipe(Command.map(() => Component.noop)),
-				);
-			},
-			ErrorComponentFailed: ({ revision, pattern, cause }) => {
+			RenderFailed: ({ revision, pattern, cause }) => {
 				if (adapterCtx === undefined) {
 					return $.model;
 				}
@@ -418,7 +379,7 @@ const VormaPositionOutlet = Html.component({
 					$.model.failedAtRevision === revision
 						? $.model
 						: {
-								kind: "error-component-failed",
+								kind: "failed",
 								epoch: $.model.epoch,
 								failedAtRevision: revision,
 							};
@@ -436,29 +397,26 @@ const VormaPositionOutlet = Html.component({
 	view: (h, model): View.Content<PositionOutletMsg> => {
 		const adapterCtx = Option.getOrUndefined(h.reads.adapterCtx);
 		const slot = h.reads.slot;
-		if (
-			adapterCtx === undefined ||
-			slot.positionErrorComponent === undefined
-		) {
+		if (adapterCtx === undefined) {
 			return h.text("");
 		}
 		const { host } = adapterCtx;
 		const positionIndex = h.props.positionIndex;
 		const liveRevision = host.getFrame()?.revision ?? 0;
-		const isViewRenderFailure =
-			model.kind === "view-render-failed" &&
-			model.failedAtRevision === liveRevision;
-
-		if (slot.frameError !== undefined && !isViewRenderFailure) {
+		const frame = slot.failedFrame;
+		if (frame?.error !== undefined) {
 			return renderErrorNode({
 				h,
 				host,
-				revision: slot.errorRevision ?? liveRevision,
+				revision: frame.revision,
 				positionIndex,
-				pattern: slot.entry?.pattern,
-				error: slot.frameError.error,
-				positionErrorComponent: slot.positionErrorComponent,
-				fallbackErrorComponent: slot.fallbackErrorComponent,
+				pattern: frame.error.pattern,
+				error: frame.error.error,
+				...selectErrorComponents({
+					frame,
+					positionIndex,
+					defaultErrorComponent: adapterCtx.defaultErrorComponent,
+				}),
 			});
 		}
 
@@ -483,39 +441,21 @@ const VormaPositionOutlet = Html.component({
 		const slots = checkHasOutletSlot(viewComponent)
 			? { [EFFECT_UI_CONTRACT.slotNames.outlet]: nextOutlet }
 			: undefined;
-		const positionErrorComponent = slot.positionErrorComponent;
-		const fallbackErrorComponent = slot.fallbackErrorComponent;
 
 		return viewCall(h, {
 			key: viewKey,
 			props: viewProps,
 			...(slots === undefined ? {} : { slots }),
 			onFailure: (failure) => {
-				return PositionOutletMessage.ChildRenderFailed({
+				return PositionOutletMessage.RenderFailed({
 					revision: host.getFrame()?.revision ?? liveRevision,
 					pattern: entry.pattern,
 					cause: Cause.squash(failure.cause),
 				});
 			},
-			fallback: (failure) => {
-				const failureRevision =
-					host.getFrame()?.revision ?? liveRevision;
-				return renderErrorNode({
-					h,
-					host,
-					revision: failureRevision,
-					positionIndex,
-					pattern: entry.pattern,
-					error: readCachedRenderError({
-						host,
-						positionIndex,
-						pattern: entry.pattern,
-						cause: Cause.squash(failure.cause),
-					}),
-					positionErrorComponent,
-					fallbackErrorComponent,
-				});
-			},
+			// The error frame owns the fallback. Mounting a second instance
+			// under the failed view would immediately tear it down again.
+			fallback: () => h.text(""),
 		});
 	},
 });
@@ -649,8 +589,9 @@ export function createVormaClient<Services = never, ServicesError = never>(
 		},
 		adapter: {
 			mountRoot: createEffectUiMountRoot({
-				defaultErrorComponent:
-					defaultErrorComponent as unknown as EffectUiRuntimeComponent,
+				defaultErrorComponent: errorComponent(
+					defaultErrorComponent,
+				) as unknown as EffectUiRuntimeComponent,
 				defaultLinkProps,
 				key,
 			}),

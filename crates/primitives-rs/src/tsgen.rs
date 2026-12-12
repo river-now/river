@@ -16,8 +16,12 @@
 //! # Named types and generics
 //!
 //! Derived types register named declarations in each Serde phase. A generic
-//! `Page<T>` registers one `Page<T>` declaration and references it as
-//! `Page<User>` at a concrete use site. Container, field, and enum-variant
+//! `Page<T>` with required arguments registers a `Page<T>` declaration and
+//! references it as `Page<User>` at a concrete use site. Arguments whose fields
+//! Serde accepts as missing select a specialization by one-based position:
+//! `Page<Option<String>>` references `Page_Optional_1<string | null>`. This lets
+//! a field of type `T` be optional in the input while keeping the exact output
+//! and the declaration for required arguments. Container, field, and enum-variant
 //! documentation is retained. Direct and mutual regular recursion use named
 //! references. Const parameters select distinct declarations, such as
 //! `Fixed_N_4<T>`. Generic associated-type projections require `#[tsgen(concrete)]`, a manual
@@ -430,6 +434,8 @@ macro_rules! number_type {
 number_type!(f32, f64);
 
 impl<T: TsGen> TsGen for Option<T> {
+	const DESERIALIZE_FIELD_PRESENCE: FieldPresence = FieldPresence::Optional;
+
 	fn type_ref() -> TypeRef {
 		TypeRef::nullable(T::type_ref())
 	}
@@ -486,6 +492,8 @@ impl<T: TsGen, const N: usize> TsGen for [T; N] {
 }
 
 impl<T: TsGen + ?Sized> TsGen for Box<T> {
+	const DESERIALIZE_FIELD_PRESENCE: FieldPresence = T::DESERIALIZE_FIELD_PRESENCE;
+
 	fn type_ref() -> TypeRef {
 		T::type_ref()
 	}
@@ -504,6 +512,8 @@ impl<T: TsGen + ?Sized> TsGen for Box<T> {
 }
 
 impl<T: TsGen + ?Sized> TsGen for std::sync::Arc<T> {
+	const DESERIALIZE_FIELD_PRESENCE: FieldPresence = T::DESERIALIZE_FIELD_PRESENCE;
+
 	fn type_ref() -> TypeRef {
 		T::type_ref()
 	}
@@ -686,6 +696,8 @@ pub(crate) fn is_ts_identifier_reserved(name: &str) -> bool {
 }
 
 impl<T: TsGen + zeroize::Zeroize> TsGen for zeroize::Zeroizing<T> {
+	const DESERIALIZE_FIELD_PRESENCE: FieldPresence = T::DESERIALIZE_FIELD_PRESENCE;
+
 	fn type_ref() -> TypeRef {
 		T::type_ref()
 	}

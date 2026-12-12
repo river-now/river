@@ -61,6 +61,16 @@ export class PrefetchError extends Data.TaggedError("PrefetchError")<{
 	readonly cause: unknown;
 }> {}
 
+/** Raised when an asset preload fails. */
+export class AssetPreloadError extends Data.TaggedError("AssetPreloadError")<{
+	/** Category of the asset preload failure. */
+	readonly reason: "invalid-target" | "failed";
+	/** Human-readable summary of the asset preload failure. */
+	readonly msg: string;
+	/** Underlying cause of the asset preload failure. */
+	readonly cause: unknown;
+}> {}
+
 /** Raised when page or query revalidation fails. */
 export class RevalidationError extends Data.TaggedError("RevalidationError")<{
 	/** Category of the revalidation failure. */

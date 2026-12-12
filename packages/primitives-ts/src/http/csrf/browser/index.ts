@@ -5,6 +5,8 @@ import { parseRawCookieValue } from "../../cookies/headers/index.ts";
 import type { RawCookieHeaderParseError } from "../../cookies/headers/index.ts";
 import { testUnprefixedCookieName } from "../../cookies/syntax.ts";
 
+export { CSRF_COOKIE_NAME, CSRF_HEADER_NAME } from "../../../contract.ts";
+
 /** Failure returned when reading a browser CSRF cookie value. */
 export type CsrfTokenReadError =
 	| RawCookieHeaderParseError

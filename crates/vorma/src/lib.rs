@@ -29,11 +29,10 @@
 //!
 //! - **Blocking and immediate transitions:** View routes default to
 //!   [`TransitionMode::Blocking`], waiting for server loaders, `clientLoader`s,
-//!   view modules, and managed stylesheets before committing. Call
-//!   [`ViewLoader::immediate`] on interactive routes that should commit at
-//!   `t = 0 ms` with `LayerDataState`, and group web immediate routes under an
-//!   enclosing shell with [`AppBuilder::immediate_pack`] for `t = 0 ms` cold
-//!   first visits without a global browser route manifest.
+//!   view modules, and managed stylesheets before committing. Use
+//!   [`ViewLoader::immediate`] for routes that can render pending loader
+//!   results. [`AppBuilder::immediate_pack`] lets the client resolve a bounded
+//!   set of destinations locally once the shell's pack is ready.
 //! - **Typed URL search parameters:** Top-level search fields use three
 //!   value-disjoint forms: plain single values for non-nullable scalars and
 //!   `Option<Scalar>`, repeated plain keys (`?tag=a&tag=b`) for `Vec<Scalar>`,
@@ -46,12 +45,12 @@
 //!   `<style>` head elements automatically. Extend directives with
 //!   [`AppBuilder::csp_policy`], override per route via response headers, or
 //!   opt out explicitly with [`AppBuilder::dangerous_disable_default_csp`].
-//! - **Opt-in build-time visibility scopes:** Runtime middleware and loaders
-//!   always suppress denied descendant routes in HTTP responses. Attach
-//!   [`TaskMiddleware::visibility_scope`] or [`ViewLoader::visibility_scope`]
-//!   when you also want `vorma-build` to isolate stricter-tier JS and CSS
-//!   chunks, prevent cross-tier view-file sharing, and enforce matching scope
-//!   sets inside [`AppBuilder::immediate_pack`].
+//! - **Asset preloading** is disabled by default. With
+//!   [`AppBuilder::enable_asset_preloading`], the server runs middleware and
+//!   checks strict search keys before returning asset URLs. A preload skips
+//!   server and client loaders, so the response can include assets for a
+//!   view that a server loader would reject. Treat
+//!   browser assets as public and authorize protected operations on the server.
 
 #![deny(missing_docs)]
 #![deny(rustdoc::broken_intra_doc_links)]
@@ -76,13 +75,16 @@ mod result;
 mod search;
 mod service;
 mod static_public_asset;
+mod theme;
 
-pub use app::{App, AppBuilder, LoadedApp, StartupError, StartupErrorKind, is_dev};
+pub use app::{
+	App, AppBuilder, LoadedApp, StartupError, StartupErrorKind, is_dev, server_port_from_env,
+};
 pub use build_output::{CspSources, StaticPublicAssets, TestBuild};
 pub use csp::{CspPolicy, CspPolicyError, DefaultCsp};
 pub use ctx::{
-	ApiEndpointCtx, MatchedApiEndpoint, MatchedPage, NotFoundLoaderCtx, PageRequestMode,
-	PatternMatch, RequestMatch, RequestedBuild, TaskMiddlewareCtx, ViewLoaderCtx,
+	ApiEndpointCtx, MatchedApiEndpoint, MatchedPage, NotFoundLoaderCtx, PageRenderMode,
+	PageRequestMode, PatternMatch, RequestMatch, RequestedBuild, TaskMiddlewareCtx, ViewLoaderCtx,
 };
 pub use declarations::{
 	ApiEndpoint, ApiEndpointInput, ApiEndpointKind, FormInputLimits, ImmediatePackDeclaration,
@@ -109,6 +111,7 @@ pub use service::{
 	AppService, NotFound, NotFoundPageService, StaticPublicAssetsLayer, StaticPublicAssetsService,
 };
 pub use static_public_asset::StaticPublicAssetBody;
+pub use theme::{ThemeConfig, ThemePreference};
 pub use tsgen::TsGen;
 pub use vorma_contract::contract::{
 	DEV_SERVER_PORT_ENV_VAR, DeclarationContract, EXPORT_CONTRACT_ARG, TransitionMode,

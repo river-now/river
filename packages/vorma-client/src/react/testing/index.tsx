@@ -12,8 +12,8 @@ import { useEffect, useMemo } from "react";
 import type { ComponentType, ReactElement, ReactNode } from "react";
 import type {
 	PageError,
-	ViewDeclaredErrorOf,
-	ViewPattern,
+	ErrorViewDeclaredErrorOf,
+	ErrorViewPattern,
 } from "../../engine/public-client.ts";
 import {
 	buildMemoryPageResponse,
@@ -30,6 +30,7 @@ import type {
 	MemoryScrollAndFocusCall,
 	MemoryStylesheetMode,
 	MemoryWireRoute,
+	VormaTestAssetPreloadCall,
 	VormaTestCalls,
 	VormaTestClient,
 	VormaTestClientHandlers,
@@ -63,7 +64,7 @@ export type VormaTestProviderProps = {
 	readonly defaultLinkProps?: DefaultLinkProps;
 	/** Default error component supplied to the React adapter context. */
 	readonly defaultErrorComponent?: ComponentType<{
-		readonly error: PageError<ViewDeclaredErrorOf<ViewPattern>>;
+		readonly error: PageError<ErrorViewDeclaredErrorOf<ErrorViewPattern>>;
 	}>;
 	/** React subtree rendered inside the Vorma React adapter and `AtomRegistry` providers. */
 	readonly children?: ReactNode;
@@ -152,6 +153,7 @@ export {
 	type MemoryScrollAndFocusCall,
 	type MemoryStylesheetMode,
 	type MemoryWireRoute,
+	type VormaTestAssetPreloadCall,
 	type VormaTestCalls,
 	type VormaTestClient,
 	type VormaTestClientHandlers,

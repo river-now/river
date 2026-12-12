@@ -13,8 +13,7 @@ export type ActivitySource = {
 /** A tracker counts Effect work independently of any indicator's lifetime or timing. */
 export type ActivityTracker = ActivitySource & {
 	/**
-	 * Tracks an Effect until it succeeds, fails, or is interrupted, without
-	 * altering its outcome.
+	 * Tracks an Effect until it succeeds, fails, or is interrupted.
 	 */
 	readonly track: <A, E, R>(
 		effect: Effect.Effect<A, E, R>,
@@ -29,7 +28,9 @@ export type ActivityTracker = ActivitySource & {
 /**
  * Creates an idle tracker without timers or global state. Every tracked Effect
  * or scoped lease counts independently. Listener failures are routed to
- * `onListenerErrorFn` synchronously.
+ * `onListenerErrorFn` synchronously. If the reporter throws during registration,
+ * the tracker rolls back the count and notifies subscribers before propagating
+ * the defect.
  */
 export function createActivityTracker(input: {
 	readonly onListenerErrorFn: (cause: unknown) => void;
@@ -40,12 +41,14 @@ export function createActivityTracker(input: {
 		onListenerErrorFn: input.onListenerErrorFn,
 	});
 
+	const decrement = Effect.sync(() => {
+		count.updateValue((value) => value - 1);
+	});
+	// The observable stores the new count before it calls any listeners. If a
+	// reporter throws, acquisition fails before Effect registers the release.
 	const increment = Effect.sync(() => {
 		count.updateValue((value) => value + 1);
-	});
-	const decrement = Effect.sync(() => {
-		count.updateValue((value) => Math.max(0, value - 1));
-	});
+	}).pipe(Effect.onError(() => decrement));
 
 	return {
 		getActiveCount: count.getValue,

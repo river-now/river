@@ -1,8 +1,14 @@
+/** What gives a loading stylesheet's request its priority. */
+export type StylesheetRequestPriority =
+	/** A style preload for the same URL, inserted before the stylesheet link. */
+	| { readonly kind: "style-preload"; readonly preloadLink: HTMLLinkElement }
+	/** The stylesheet link alone, with a low fetch priority, for an asset preload. */
+	| { readonly kind: "background" };
+
 export type PreparationState =
 	| {
 			readonly kind: "loading";
-			/** The style preload that gives the stylesheet's request its priority. */
-			readonly priorityPreload: HTMLLinkElement;
+			readonly priority: StylesheetRequestPriority;
 			/** Removes the stylesheet link's `load` and `error` listeners. */
 			readonly removeListenersFn: () => void;
 	  }
@@ -14,7 +20,12 @@ export type PreparationState =
 	/** The last hold was released before a commit applied the stylesheet. */
 	| { readonly kind: "removed" };
 
-export type StylesheetEvent = "load" | "error" | "release" | "apply";
+export type StylesheetEvent =
+	| "load"
+	| "error"
+	| "release"
+	| "apply"
+	| "deactivate";
 
 export function transitionStylesheet(
 	state: PreparationState,
@@ -29,6 +40,8 @@ export function transitionStylesheet(
 			return state.kind === "loading" || state.kind === "loaded"
 				? { kind: "removed" }
 				: state;
+		case "deactivate":
+			return state.kind === "applied" ? { kind: "loaded" } : state;
 		case "apply":
 			return state.kind === "loaded" ? { kind: "applied" } : state;
 	}

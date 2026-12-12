@@ -1,10 +1,15 @@
 import * as Result from "effect/Result";
 import type {
+	CompiledFlatPattern,
 	CompiledNestedPattern,
 	PatternSegment,
 } from "primitives-ts/path-matcher";
 import type { RedirectStatus } from "./contract.ts";
-import { HTTP_PROTOCOL, TRANSITION_MODE_PROTOCOL } from "./contract.ts";
+import {
+	HTTP_PROTOCOL,
+	IMMEDIATE_PACK_PROTOCOL,
+	TRANSITION_MODE_PROTOCOL,
+} from "./contract.ts";
 import type { TransitionMode } from "./generated-types.ts";
 import type { SearchObjectShape, SearchShape } from "./search.ts";
 import { readClientOnlySearchShape, readSearchShape } from "./search.ts";
@@ -72,8 +77,16 @@ export type ServerFailure =
 	  }
 	| { readonly kind: "undeclared-failure"; readonly status: number };
 
-/** A page's server failure with the position of the first position that did not render. */
+/** An independent error module and the styles of its component. */
+export type ErrorViewAssets = {
+	readonly pattern: string;
+	readonly importUrl: string;
+	readonly cssBundles?: ReadonlyArray<string>;
+};
+
+/** A server failure and the first route position that did not render. */
 export type PageServerFailure = ServerFailure & {
+	readonly errorView?: ErrorViewAssets;
 	readonly positionIndex: number;
 };
 
@@ -83,11 +96,12 @@ export type RouteRecordField =
 	| { readonly kind: "present"; readonly value: unknown };
 
 export type RouteRecord = {
+	readonly errorView?: ErrorViewAssets;
+	/** Static styles in this view's cascade order. */
+	readonly cssBundles?: ReadonlyArray<string>;
 	readonly pattern: string;
 	readonly params: Readonly<Record<string, string>>;
 	readonly splatValues: ReadonlyArray<string>;
-	/** Present only when the route's client view defines a `clientLoader`. */
-	readonly compiledPattern: CompiledNestedPattern | undefined;
 	readonly searchShape: SearchShape | undefined;
 	/** The search that the server parsed for the position's loader; the server writes it for a position with a search shape. */
 	readonly searchInput: RouteRecordField;
@@ -103,11 +117,16 @@ export type RouteRecord = {
 	readonly loaderOutput: RouteRecordField;
 };
 
+type PackResolution = typeof IMMEDIATE_PACK_PROTOCOL.resolution;
 export type ImmediatePackRoute = {
+	readonly errorView?: ErrorViewAssets;
+	/** Static styles in this view's cascade order. */
+	readonly cssBundles?: ReadonlyArray<string>;
+	/** How the client may resolve this route when it matches a destination. */
+	readonly resolution: PackResolution[keyof PackResolution];
 	readonly pattern: string;
 	readonly compiledPattern: CompiledNestedPattern;
 	readonly hasServerLoader: boolean;
-	readonly hasClientLoader: boolean;
 	readonly searchShape: SearchShape | undefined;
 	readonly clientOnlySearchShape: SearchObjectShape | undefined;
 };
@@ -118,11 +137,11 @@ export type ImmediatePack = {
 	readonly importUrl: string;
 	readonly depUrls: ReadonlyArray<string>;
 	readonly cssBundleUrls: ReadonlyArray<string>;
-	readonly routes: ReadonlyArray<ImmediatePackRoute>;
-	readonly shadowPatterns: ReadonlyArray<CompiledNestedPattern>;
 };
 
 export type PagePayload = {
+	readonly guaranteedPrefixLength: number;
+	/** Successful positions only. A failure follows the last record. */
 	readonly routes: ReadonlyArray<RouteRecord>;
 	readonly failure: PageServerFailure | undefined;
 	readonly immediatePacks: ReadonlyArray<ImmediatePack>;
@@ -132,6 +151,14 @@ export type NavPayload = PagePayload & {
 	readonly head: ReadonlyArray<HeadItem>;
 	readonly documentAttrs: DocumentAttrs;
 	readonly modulePreloadUrls: ReadonlyArray<string>;
+	readonly cssBundles: ReadonlyArray<string>;
+};
+
+/** A page's assets that an asset preload request discloses, beyond the client entry's own. */
+export type AssetPreloadPayload = {
+	/** Each disclosed view module and its static dependencies. */
+	readonly moduleUrls: ReadonlyArray<string>;
+	/** The stylesheet bundles of the disclosed views. */
 	readonly cssBundles: ReadonlyArray<string>;
 };
 
@@ -207,6 +234,47 @@ function readOptionalStringArray(
 	return record[name] === undefined
 		? Result.succeed([])
 		: readStringArray(record[name], `${basePath}.${name}`);
+}
+
+function readErrorView(
+	fields: JsonRecord,
+	basePath: string,
+	expectedPattern?: string,
+): Result.Result<{ readonly errorView?: ErrorViewAssets }, PayloadReadError> {
+	const value = fields["errorView"];
+	if (value === undefined) {
+		return Result.succeed({});
+	}
+	const path = `${basePath}.errorView`;
+	const record = readRecord(value, path);
+	if (Result.isFailure(record)) {
+		return Result.fail(record.failure);
+	}
+	const pattern = record.success["pattern"];
+	const importUrl = record.success["importUrl"];
+	if (
+		typeof pattern !== "string" ||
+		pattern === "" ||
+		(expectedPattern !== undefined && pattern !== expectedPattern)
+	) {
+		return failRead({
+			path: `${path}.pattern`,
+			expected: expectedPattern ?? "a nonempty route pattern",
+		});
+	}
+	if (typeof importUrl !== "string" || importUrl === "") {
+		return failRead({
+			path: `${path}.importUrl`,
+			expected: "a nonempty module URL",
+		});
+	}
+	const css = readOptionalStringArray(record.success, "cssBundles", path);
+	if (Result.isFailure(css)) {
+		return Result.fail(css.failure);
+	}
+	return Result.succeed({
+		errorView: { pattern, importUrl, cssBundles: css.success },
+	});
 }
 
 const REDIRECT_STATUSES: ReadonlyMap<string, RedirectStatus> = new Map(
@@ -314,38 +382,6 @@ function readRouteRecord(
 	if (Result.isFailure(splatValues)) {
 		return Result.fail(splatValues.failure);
 	}
-	let compiledPattern: CompiledNestedPattern | undefined;
-	if (fields["compiledPattern"] !== undefined) {
-		const compiled = readRecord(
-			fields["compiledPattern"],
-			`${path}.compiledPattern`,
-		);
-		if (Result.isFailure(compiled)) {
-			return Result.fail(compiled.failure);
-		}
-		const compiledPatternText = compiled.success["pattern"];
-		if (
-			compiledPatternText !== undefined &&
-			typeof compiledPatternText !== "string"
-		) {
-			return failRead({
-				path: `${path}.compiledPattern.pattern`,
-				expected: "a string",
-			});
-		}
-		const segments = readSegments(
-			compiled.success["segments"],
-			`${path}.compiledPattern.segments`,
-		);
-		if (Result.isFailure(segments)) {
-			return Result.fail(segments.failure);
-		}
-		compiledPattern = {
-			kind: "nested",
-			pattern: compiledPatternText ?? pattern,
-			segments: segments.success,
-		};
-	}
 	let searchShape: SearchShape | undefined;
 	if (fields["searchShape"] !== undefined) {
 		const shape = readSearchShape(
@@ -410,11 +446,22 @@ function readRouteRecord(
 		rawHasServerLoader !== undefined
 			? rawHasServerLoader
 			: loaderOutput.kind === "present";
+	const cssBundles = readOptionalStringArray(fields, "cssBundles", path);
+	if (Result.isFailure(cssBundles)) {
+		return Result.fail(cssBundles.failure);
+	}
+	const errorView = readErrorView(fields, path, pattern);
+	if (Result.isFailure(errorView)) {
+		return Result.fail(errorView.failure);
+	}
 	return Result.succeed({
+		...errorView.success,
 		pattern,
+		...(cssBundles.success.length === 0
+			? {}
+			: { cssBundles: cssBundles.success }),
 		params: params.success,
 		splatValues: splatValues.success,
-		compiledPattern,
 		searchShape,
 		searchInput: readRouteRecordField(fields, "searchInput"),
 		clientOnlySearchShape,
@@ -483,7 +530,7 @@ function readFailureFields(
 function readCompiledPattern(
 	value: unknown,
 	path: string,
-	fallbackPattern: string | undefined,
+	fallbackPattern: string,
 ): Result.Result<CompiledNestedPattern, PayloadReadError> {
 	const compiled = readRecord(value, path);
 	if (Result.isFailure(compiled)) {
@@ -500,7 +547,7 @@ function readCompiledPattern(
 		});
 	}
 	const resolvedPattern = compiledPatternText ?? fallbackPattern;
-	if (resolvedPattern === undefined || resolvedPattern === "") {
+	if (resolvedPattern === "") {
 		return failRead({
 			path: `${path}.pattern`,
 			expected: "a nonempty string",
@@ -518,6 +565,67 @@ function readCompiledPattern(
 		pattern: resolvedPattern,
 		segments: segments.success,
 	});
+}
+
+/** Compiled endpoint rules carry no handler or input contract. */
+export function readPackGetEndpoints(
+	value: unknown,
+): Result.Result<ReadonlyArray<CompiledFlatPattern>, PayloadReadError> {
+	if (value === undefined) {
+		return Result.succeed([]);
+	}
+	const path = `$.${IMMEDIATE_PACK_PROTOCOL.getEndpointsExportName}`;
+	if (!Array.isArray(value)) {
+		return failRead({ path, expected: "an array" });
+	}
+	const endpoints: Array<CompiledFlatPattern> = [];
+	const seen = new Set<string>();
+	for (const [index, entry] of value.entries()) {
+		const itemPath = `${path}[${index}]`;
+		const record = readRecord(entry, itemPath);
+		if (Result.isFailure(record)) {
+			return Result.fail(record.failure);
+		}
+		const pattern = record.success["pattern"];
+		const hasTrailingSlash = record.success["hasTrailingSlash"];
+		if (
+			typeof pattern !== "string" ||
+			pattern === "" ||
+			seen.has(pattern)
+		) {
+			return failRead({
+				path: `${itemPath}.pattern`,
+				expected: "a unique nonempty pattern",
+			});
+		}
+		if (typeof hasTrailingSlash !== "boolean") {
+			return failRead({
+				path: `${itemPath}.hasTrailingSlash`,
+				expected: "a boolean",
+			});
+		}
+		const segments = readSegments(
+			record.success["segments"],
+			`${itemPath}.segments`,
+		);
+		if (Result.isFailure(segments)) {
+			return Result.fail(segments.failure);
+		}
+		if (segments.success.at(-1)?.kind === "index") {
+			return failRead({
+				path: itemPath,
+				expected: "a flat pattern without an index segment",
+			});
+		}
+		seen.add(pattern);
+		endpoints.push({
+			kind: "flat",
+			pattern,
+			segments: segments.success,
+			hasTrailingSlash,
+		});
+	}
+	return Result.succeed(endpoints);
 }
 
 function readImmediatePackRoute(
@@ -551,11 +659,16 @@ function readImmediatePackRoute(
 			expected: "a boolean",
 		});
 	}
-	const hasClientLoader = fields["hasClientLoader"];
-	if (hasClientLoader !== undefined && typeof hasClientLoader !== "boolean") {
+	const resolution = fields["resolution"];
+	const modes = IMMEDIATE_PACK_PROTOCOL.resolution;
+	if (
+		resolution !== modes.local &&
+		resolution !== modes.server &&
+		resolution !== modes.strictSearch
+	) {
 		return failRead({
-			path: `${path}.hasClientLoader`,
-			expected: "a boolean",
+			path: `${path}.resolution`,
+			expected: "a pack resolution mode",
 		});
 	}
 	let searchShape: SearchShape | undefined;
@@ -586,11 +699,23 @@ function readImmediatePackRoute(
 		}
 		clientOnlySearchShape = shape.success;
 	}
+	const cssBundles = readOptionalStringArray(fields, "cssBundles", path);
+	if (Result.isFailure(cssBundles)) {
+		return Result.fail(cssBundles.failure);
+	}
+	const errorView = readErrorView(fields, path, pattern);
+	if (Result.isFailure(errorView)) {
+		return Result.fail(errorView.failure);
+	}
 	return Result.succeed({
+		...errorView.success,
 		pattern,
+		...(cssBundles.success.length === 0
+			? {}
+			: { cssBundles: cssBundles.success }),
 		compiledPattern: compiledPattern.success,
 		hasServerLoader: hasServerLoader === true,
-		hasClientLoader: hasClientLoader === true,
+		resolution,
 		searchShape,
 		clientOnlySearchShape,
 	});
@@ -635,7 +760,19 @@ function readImmediatePack(
 	if (Result.isFailure(cssBundleUrls)) {
 		return Result.fail(cssBundleUrls.failure);
 	}
-	const rawRoutes = fields["routes"];
+	return Result.succeed({
+		id,
+		shellPattern,
+		importUrl,
+		depUrls: depUrls.success,
+		cssBundleUrls: cssBundleUrls.success,
+	});
+}
+
+export function readImmediatePackRoutes(
+	rawRoutes: unknown,
+): Result.Result<ReadonlyArray<ImmediatePackRoute>, PayloadReadError> {
+	const path = "$";
 	if (!Array.isArray(rawRoutes)) {
 		return failRead({ path: `${path}.routes`, expected: "an array" });
 	}
@@ -650,36 +787,8 @@ function readImmediatePack(
 		}
 		routes.push(route.success);
 	}
-	const shadowPatterns: Array<CompiledNestedPattern> = [];
-	if (fields["shadowPatterns"] !== undefined) {
-		const rawShadows = fields["shadowPatterns"];
-		if (!Array.isArray(rawShadows)) {
-			return failRead({
-				path: `${path}.shadowPatterns`,
-				expected: "an array",
-			});
-		}
-		for (const [index, rawShadow] of rawShadows.entries()) {
-			const shadow = readCompiledPattern(
-				rawShadow,
-				`${path}.shadowPatterns[${index}]`,
-				undefined,
-			);
-			if (Result.isFailure(shadow)) {
-				return Result.fail(shadow.failure);
-			}
-			shadowPatterns.push(shadow.success);
-		}
-	}
-	return Result.succeed({
-		id,
-		shellPattern,
-		importUrl,
-		depUrls: depUrls.success,
-		cssBundleUrls: cssBundleUrls.success,
-		routes,
-		shadowPatterns,
-	});
+
+	return Result.succeed(routes);
 }
 
 function readImmediatePacks(
@@ -703,6 +812,19 @@ function readImmediatePacks(
 	return Result.succeed(packs);
 }
 
+/** Both wire responses and pre-parsed hosts must supply exactly the successful prefix. */
+export function readFailurePosition(
+	index: unknown,
+	routes: ReadonlyArray<RouteRecord>,
+): Result.Result<number, PayloadReadError> {
+	return index === routes.length
+		? Result.succeed(index)
+		: failRead({
+				path: "$.failure.index",
+				expected: `the number of successful route records (${routes.length})`,
+			});
+}
+
 function readPagePayload(
 	fields: JsonRecord,
 ): Result.Result<PagePayload, PayloadReadError> {
@@ -724,25 +846,40 @@ function readPagePayload(
 		if (Result.isFailure(record)) {
 			return Result.fail(record.failure);
 		}
-		// The failing position follows the positions that rendered, so its
-		// index is at most the number of route records.
-		const index = record.success["index"];
-		if (
-			typeof index !== "number" ||
-			!Number.isInteger(index) ||
-			index < 0 ||
-			index > routes.length
-		) {
-			return failRead({
-				path: "$.failure.index",
-				expected: `an integer from 0 to ${routes.length}`,
-			});
+		const index = readFailurePosition(record.success["index"], routes);
+		if (Result.isFailure(index)) {
+			return Result.fail(index.failure);
 		}
 		const read = readFailureFields(record.success, "$.failure");
 		if (Result.isFailure(read)) {
 			return Result.fail(read.failure);
 		}
-		failure = { ...read.success, positionIndex: index };
+		const errorView = readErrorView(record.success, "$.failure");
+		if (Result.isFailure(errorView)) {
+			return Result.fail(errorView.failure);
+		}
+		failure = {
+			...read.success,
+			...errorView.success,
+			positionIndex: index.success,
+		};
+	}
+	const guaranteedPrefixLength = fields["guaranteedPrefixLength"];
+	if (
+		guaranteedPrefixLength !== undefined &&
+		(typeof guaranteedPrefixLength !== "number" ||
+			!Number.isInteger(guaranteedPrefixLength) ||
+			guaranteedPrefixLength < 1 ||
+			guaranteedPrefixLength > routes.length ||
+			failure !== undefined)
+	) {
+		return failRead({
+			path: "$.guaranteedPrefixLength",
+			expected:
+				failure === undefined
+					? `an integer from 1 to ${routes.length}`
+					: "absent on failure",
+		});
 	}
 	const immediatePacks = readImmediatePacks(fields);
 	if (Result.isFailure(immediatePacks)) {
@@ -750,6 +887,7 @@ function readPagePayload(
 	}
 	return Result.succeed({
 		routes,
+		guaranteedPrefixLength: guaranteedPrefixLength ?? 0,
 		failure,
 		immediatePacks: immediatePacks.success,
 	});
@@ -880,15 +1018,42 @@ export function readNavPayload(
 	if (Result.isFailure(modulePreloadUrls)) {
 		return Result.fail(modulePreloadUrls.failure);
 	}
-	const cssBundles = readOptionalStringArray(record.success, "cssBundles");
-	if (Result.isFailure(cssBundles)) {
-		return Result.fail(cssBundles.failure);
-	}
 	return Result.succeed({
 		...routePayload.success,
 		head: head.success,
 		documentAttrs: documentAttrs.success,
 		modulePreloadUrls: modulePreloadUrls.success,
+		cssBundles: [
+			...new Set(
+				routePayload.success.routes.flatMap(
+					(route) => route.cssBundles ?? [],
+				),
+			),
+		],
+	});
+}
+
+/** Reads an asset preload payload. */
+export function readAssetPreloadPayload(
+	raw: unknown,
+): Result.Result<AssetPreloadPayload, PayloadReadError> {
+	const record = readRecord(raw, "$");
+	if (Result.isFailure(record)) {
+		return Result.fail(record.failure);
+	}
+	const moduleUrls = readStringArray(record.success["modules"], "$.modules");
+	if (Result.isFailure(moduleUrls)) {
+		return Result.fail(moduleUrls.failure);
+	}
+	const cssBundles = readStringArray(
+		record.success["cssBundles"],
+		"$.cssBundles",
+	);
+	if (Result.isFailure(cssBundles)) {
+		return Result.fail(cssBundles.failure);
+	}
+	return Result.succeed({
+		moduleUrls: moduleUrls.success,
 		cssBundles: cssBundles.success,
 	});
 }

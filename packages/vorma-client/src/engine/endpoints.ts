@@ -2,6 +2,7 @@ import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Scope from "effect/Scope";
@@ -10,7 +11,10 @@ import type { FormFields } from "primitives-ts/http/form-data";
 import { createFormData } from "primitives-ts/http/form-data";
 import type { RedirectStatus } from "../protocol/contract.ts";
 import { HTTP_PROTOCOL } from "../protocol/contract.ts";
-import type { RawApiEndpointCall } from "../protocol/generated-types.ts";
+import type {
+	ApiEndpointRequestOptions,
+	RawApiEndpointCall,
+} from "../protocol/generated-types.ts";
 import type { HrefSearch } from "../protocol/href.ts";
 import { buildHref } from "../protocol/href.ts";
 import { readEndpointFailureEnvelope } from "../protocol/wire.ts";
@@ -20,13 +24,7 @@ import {
 	awaitBootMetadata,
 	getBootMetadata,
 } from "./boot-metadata.ts";
-import type {
-	ClientCtx,
-	EndpointInterruption,
-	EndpointRun,
-	NavExit,
-	RevalidationExit,
-} from "./ctx.ts";
+import type { ClientCtx, EndpointInterruption, EndpointRun } from "./ctx.ts";
 import type {
 	ApiEndpointError,
 	NavError,
@@ -50,7 +48,7 @@ import {
 } from "./http-transport.ts";
 import { registerRevalidationDemand } from "./revalidation.ts";
 import { retireAllRouteCache } from "./route-cache.ts";
-import { awaitExitDeferred, checkScopeClosed, closeScope } from "./runtime.ts";
+import { checkScopeClosed, closeScope } from "./runtime.ts";
 import { getCoreState, reportBuildSkew, updateState } from "./state.ts";
 import {
 	checkNavigableOrigin,
@@ -66,16 +64,15 @@ import type {
 } from "./types.ts";
 
 /*
-Endpoint calls. A call has a kind, a method, and a pattern; the generated types
-reject any combination that the server does not declare. A mutation schedules
-automatic revalidation when it succeeds (or redirects within the application),
-unless the call opts out with `skipAutoRevalidate`. Failed, rejected, skewed,
-superseded, or interrupted mutations do not schedule automatic revalidation.
-A call made before the first commit runs as soon as boot has read the
-document's build ID because a client loader that prepares the first page may
-await it and boot reads the build ID before it runs any loader; no revalidation
-demand exists before the first commit, so such a call owes none, and a redirect
-that it returns starts its navigation at the first commit.
+The generated types restrict endpoint calls to declared combinations of kind,
+method, and pattern. After the first commit, a successful mutation or an
+in-app mutation redirect schedules revalidation unless the application sets
+`skipAutoRevalidate`. This applies across builds. If the server refuses the
+call for build skew, the mutation fails.
+
+An initial client loader can await an endpoint call, so calls can start as
+soon as boot reads the document's build ID. Before the first commit, there is
+no page to revalidate. An in-app redirect waits until that commit.
 */
 
 const REQUEST_HEADERS = HTTP_PROTOCOL.requestHeaders;
@@ -106,6 +103,7 @@ function writeFormQuery(input: {
 
 export type BuiltRequest = {
 	readonly request: Request;
+	readonly options: Omit<ApiEndpointRequestOptions, "headers">;
 	readonly href: string;
 	/** A text that identifies the request's body, for sharing; undefined when the body cannot be compared. */
 	readonly bodyKey: string | undefined;
@@ -212,6 +210,7 @@ export function buildEndpointRequest(
 	}
 	return Result.succeed({
 		request: built.success,
+		options: rest,
 		href: url.href,
 		bodyKey,
 	});
@@ -398,14 +397,17 @@ export function callApiEndpointEffect(
 			if (revalidationState.kind === "registered") {
 				return revalidationState.effect;
 			}
-			const completion = Deferred.makeUnsafe<RevalidationExit>();
-			const effect = awaitExitDeferred(completion);
+			const completion = Deferred.makeUnsafe<
+				RevalidationResult,
+				RevalidationError
+			>();
+			const effect = Deferred.await(completion);
 			revalidationState = { kind: "registered", effect };
 			registerRevalidationDemand(ctx, {
 				immediate: true,
 				skipWorkIndicator: call.skipWorkIndicator === true,
 				waiter: (exit) => {
-					Deferred.doneUnsafe(completion, Effect.succeed(exit));
+					Deferred.doneUnsafe(completion, exit);
 				},
 				...(afterSequence === undefined ? {} : { afterSequence }),
 			});
@@ -457,12 +459,7 @@ export function callApiEndpointEffect(
 				callId,
 				exit: settled,
 			});
-			resume(
-				Exit.match(settled, {
-					onSuccess: Effect.succeed,
-					onFailure: Effect.failCause,
-				}),
-			);
+			resume(settled);
 			return settled;
 		}
 
@@ -838,28 +835,15 @@ function startRedirect(
 	const lifecycle = getCoreState(ctx).lifecycle;
 	let nav: Effect.Effect<NavResult, NavError>;
 	if (lifecycle === "pre-boot" || lifecycle === "booting") {
-		const navDeferred = Deferred.makeUnsafe<NavExit>();
-		ctx.runtime.forkInScope(
+		const redirect = ctx.runtime.forkInScope(
 			ctx.scope,
 			Effect.flatMap(awaitBoot(ctx), (committed) => {
 				return committed
-					? Effect.exit(ctx.startRedirectNav(redirectInput))
-					: Effect.succeed<NavExit>(Exit.interrupt());
+					? ctx.startRedirectNav(redirectInput)
+					: Effect.interrupt;
 			}),
-			{
-				onExit: (exit) => {
-					Deferred.doneUnsafe(
-						navDeferred,
-						Effect.succeed(
-							Exit.isSuccess(exit)
-								? exit.value
-								: Exit.failCause(exit.cause),
-						),
-					);
-				},
-			},
 		);
-		nav = awaitExitDeferred(navDeferred);
+		nav = redirect === undefined ? Effect.interrupt : Fiber.join(redirect);
 	} else {
 		nav = ctx.startRedirectNav(redirectInput);
 	}

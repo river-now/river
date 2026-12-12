@@ -61,11 +61,6 @@ export const refreshEpochAtom: Atom.Atom<number> = Atom.readable((get) =>
 	get(writableRefreshEpochAtom),
 );
 
-/** Per-endpoint query-refresh epoch incremented by scoped endpoint invalidation. */
-export const endpointRefreshEpochFamily = Atom.family((_pattern: string) => {
-	return Atom.make(0).pipe(Atom.keepAlive, Atom.setLazy(false));
-});
-
 const pageByFrame = new WeakMap<Frame, PageState>();
 
 function derivePage(frame: Frame): PageState {

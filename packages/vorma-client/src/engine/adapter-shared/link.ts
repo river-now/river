@@ -230,7 +230,10 @@ export function createLinkInteraction(input: {
 				event.preventDefault();
 			}
 			callApplicationHandlerFn();
-			if (checkBrowserHandlesLinkClick(event, host.getBaseHref())) {
+			if (
+				suppress ||
+				checkBrowserHandlesLinkClick(event, host.getBaseHref())
+			) {
 				return;
 			}
 			event.preventDefault();

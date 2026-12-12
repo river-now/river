@@ -5,7 +5,7 @@ import * as Result from "effect/Result";
 import * as Scope from "effect/Scope";
 import { getErrorMsg } from "primitives-ts/error-msgs";
 import type { BootstrapPayload } from "../protocol/wire.ts";
-import { readBootstrapPayload } from "../protocol/wire.ts";
+import { readBootstrapPayload, readFailurePosition } from "../protocol/wire.ts";
 import { recordBootMetadata, settleBoot } from "./boot-metadata.ts";
 import { commitFrame } from "./commit.ts";
 import type { ClientCtx } from "./ctx.ts";
@@ -34,6 +34,7 @@ import {
 import { closeScope, MAX_TIMER_MILLIS } from "./runtime.ts";
 import { getCoreState } from "./state.ts";
 import { readDestination, resolveHttpRedirectUrl } from "./targets.ts";
+import { activeThemeAtom, THEME_ENABLED } from "./theme.ts";
 import { startWorkIndicator } from "./work-indicator.ts";
 
 /*
@@ -109,6 +110,7 @@ export function bootClient(
 				const prepared: PreparedPage = {
 					kind: "prepared",
 					destination: readDestination(failedUrl),
+					cacheWrite: { state: { kind: "retired" } },
 					entries: [],
 					error: {
 						positionIndex: 0,
@@ -121,7 +123,10 @@ export function bootClient(
 					readSequence: ++ctx.lastSequence,
 					generation: ctx.generation,
 					preparedAt: ctx.runtime.monotonicTimeMillis(),
-					historyState: failedEntry?.userState,
+					loaderLocation: {
+						href: failedUrl.href,
+						historyState: failedEntry?.userState,
+					},
 					records: [],
 					serverFailure: undefined,
 					immediatePacks: [],
@@ -173,6 +178,18 @@ export function bootClient(
 		let payload: BootstrapPayload;
 		if (bootstrap.kind === "parsed") {
 			payload = bootstrap.payload;
+			if (payload.failure !== undefined) {
+				const index = readFailurePosition(
+					payload.failure.positionIndex,
+					payload.routes,
+				);
+				if (Result.isFailure(index)) {
+					return yield* failBoot(
+						index.failure,
+						"The bootstrap failure does not follow the successful routes.",
+					);
+				}
+			}
 		} else {
 			const parsed = Result.try(
 				() => JSON.parse(bootstrap.text) as unknown,
@@ -191,6 +208,24 @@ export function bootClient(
 				);
 			}
 			payload = validated.success;
+		}
+		if (THEME_ENABLED && ctx.host.installTheme !== undefined) {
+			// Mounted views can still read the theme while the renderer unmounts.
+			// The document scope closes after unmount or when boot fails.
+			const installed = yield* Scope.provide(
+				Effect.result(
+					ctx.host.installTheme({
+						onChangeFn: (theme) =>
+							ctx.registry.set(activeThemeAtom, theme),
+						onStorageErrorFn: (error) =>
+							reportFailure(ctx, "theme", error),
+					}),
+				),
+				ctx.generation.documentScope,
+			);
+			if (Result.isFailure(installed)) {
+				reportFailure(ctx, "theme", installed.failure);
+			}
 		}
 		recordBootMetadata(ctx, {
 			clientBuildId: payload.clientBuildId,
@@ -255,6 +290,7 @@ export function bootClient(
 				candidateDocumentUpdate = "skip";
 				outcome = yield* prepareBootPage(ctx, {
 					records: payload.routes,
+					guaranteedPrefixLength: payload.guaranteedPrefixLength,
 					serverFailure: payload.failure,
 					immediatePacks: payload.immediatePacks,
 					url: targetUrl,
@@ -450,15 +486,7 @@ export function bootClient(
 			prepared,
 			generation: prepared.generation,
 		});
-		if (
-			prepared.error === undefined &&
-			prepared.immediatePacks.length > 0
-		) {
-			ctx.immediatePacks.registerServerPacks(
-				ctx,
-				prepared.immediatePacks,
-			);
-		}
+		ctx.immediatePacks.registerServerPacks(ctx, prepared);
 		closeScope(preparedScope);
 		yield* Scope.provide(
 			ctx.host.attachListeners({
@@ -487,22 +515,6 @@ export function bootClient(
 					ctx.options.revalidateOnWindowFocus !== undefined,
 			}),
 			ctx.scope,
-		);
-		ctx.runtime.forkInScope(
-			ctx.scope,
-			Effect.tryPromise({
-				try: () => import("./learned-matching.ts"),
-				catch: (cause) => cause,
-			}).pipe(
-				Effect.match({
-					onSuccess: (matching) => {
-						ctx.loaders.installMatching(matching);
-					},
-					onFailure: (cause) => {
-						reportFailure(ctx, "pattern-matching", cause);
-					},
-				}),
-			),
 		);
 		bootstrap.disposeFn?.();
 		settleBoot(ctx, true);

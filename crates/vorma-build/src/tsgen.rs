@@ -9,11 +9,11 @@ use oxc_ast::ast::{Program, Statement};
 use oxc_parser::Parser;
 use oxc_span::SourceType;
 use primitives_rs::fs::WriteMode;
-use primitives_rs::path_matcher::NestedPattern;
+use primitives_rs::path_matcher::NestedMatcher;
+use vorma_contract::compile_view_pattern;
 use vorma_contract::search::{
 	ChainSearchOwner, SearchOwnerKind, SearchShape, find_chain_search_collisions,
 };
-use vorma_contract::{compile_view_pattern, view_ancestor_chains};
 
 use crate::contract::{
 	AMBIENT_TYPES_FILE_SUFFIX, ApiEndpointInputKind, CLIENT_DEFINITION_SERVICES_PROP_NAME,
@@ -104,15 +104,14 @@ pub(crate) fn render_generated_types(
 
 	struct LinkedView<'a> {
 		pattern: String,
-		compiled: NestedPattern,
 		loader: Option<&'a ViewLoaderContract>,
 		transition_mode: TransitionMode,
-		has_server_loader: bool,
 		client_only_search_shape: Option<&'a SearchShape>,
 		client_only_search_type: Option<&'a TypeText>,
 		client_view_file: Option<&'a Path>,
 	}
 
+	let mut registrations = Vec::with_capacity(all_patterns.len());
 	let mut views: Vec<LinkedView<'_>> = Vec::with_capacity(all_patterns.len());
 	for pattern in all_patterns {
 		let compiled = compile_view_pattern(&pattern)
@@ -123,7 +122,6 @@ pub(crate) fn render_generated_types(
 			.map(|l| l.transition_mode)
 			.or_else(|| client_view.map(|v| v.transition_mode))
 			.unwrap_or(TransitionMode::Blocking);
-		let has_server_loader = loader.is_some_and(|l| l.has_server_loader);
 		let client_only_search_shape = loader
 			.and_then(|l| l.client_only_search_shape.as_ref())
 			.or_else(|| client_view.and_then(|v| v.client_only_search_shape.as_ref()));
@@ -133,16 +131,17 @@ pub(crate) fn render_generated_types(
 		views.push(LinkedView {
 			loader,
 			transition_mode,
-			has_server_loader,
 			client_only_search_shape,
 			client_only_search_type,
 			client_view_file: view_files_by_pattern.get(&pattern).map(PathBuf::as_path),
 			pattern,
-			compiled,
 		});
+		registrations.push((compiled, ()));
 	}
 
-	let chains = view_ancestor_chains(views.iter().map(|view| &view.compiled));
+	let chains = NestedMatcher::new(registrations)
+		.map_err(|error| BuildError::TsGen(error.to_string()))?
+		.registration_chains();
 	let chain_owners = views.iter().zip(&chains).map(|(view, chain)| {
 		let mut owners = Vec::new();
 		for &index in chain {
@@ -179,13 +178,6 @@ pub(crate) fn render_generated_types(
 			"search parameter key collision across route chain:\n- {details}"
 		)));
 	}
-	let mut child_patterns = vec![Vec::new(); views.len()];
-	for (index, chain) in chains.iter().enumerate() {
-		if let [.., parent, _] = chain.as_slice() {
-			child_patterns[*parent].push(views[index].pattern.clone());
-		}
-	}
-
 	// Collect unique view module paths in deterministic sorted order.
 	let mut unique_modules: BTreeSet<&Path> = BTreeSet::new();
 	for view in &views {
@@ -396,16 +388,6 @@ pub(crate) fn render_generated_types(
 			None => "{ readonly success: undefined }".to_owned(),
 		};
 		let error_type = render_error_type(view.loader.and_then(|l| l.types.error.as_ref()));
-		let child_patterns_type = if child_patterns[index].is_empty() {
-			"never".to_owned()
-		} else {
-			child_patterns[index]
-				.iter()
-				.map(|p| serde_json::to_string(p).expect("pattern serializes"))
-				.collect::<Vec<_>>()
-				.join(" | ")
-		};
-
 		let transition_mode_lit = match view.transition_mode {
 			TransitionMode::Blocking => {
 				serde_json::to_string(TRANSITION_MODE_BLOCKING).expect("transition mode serializes")
@@ -413,11 +395,7 @@ pub(crate) fn render_generated_types(
 			TransitionMode::Immediate => serde_json::to_string(TRANSITION_MODE_IMMEDIATE)
 				.expect("transition mode serializes"),
 		};
-		let has_server_loader_lit = if view.has_server_loader {
-			"true"
-		} else {
-			"false"
-		};
+		let has_server_loader_lit = view.loader.is_some();
 
 		let key = serde_json::to_string(&view.pattern).expect("pattern serializes");
 		lines.push(format!("\treadonly {key}: {{"));
@@ -428,9 +406,6 @@ pub(crate) fn render_generated_types(
 			"\t\treadonly {VIEW_CLIENT_LOADER_PROP_NAME}: {client_loader_type};"
 		));
 		lines.push(format!("\t\treadonly error: {error_type};"));
-		lines.push(format!(
-			"\t\treadonly childPatterns: {child_patterns_type};"
-		));
 		lines.push(format!(
 			"\t\treadonly transitionMode: {transition_mode_lit};"
 		));
@@ -745,7 +720,7 @@ fn validate_client_entry_default_export(entry_path: &Path) -> Result<(), BuildEr
 
 fn program_has_value_default_export(program: &Program<'_>) -> bool {
 	program.body.iter().any(|stmt| match stmt {
-		Statement::ExportDefaultDeclaration(_) => true,
+		Statement::ExportDefaultDeclaration(decl) => !decl.is_typescript_syntax(),
 		Statement::ExportNamedDeclaration(decl) if !decl.export_kind.is_type() => decl
 			.specifiers
 			.iter()

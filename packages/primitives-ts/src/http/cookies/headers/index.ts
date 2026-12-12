@@ -1,6 +1,6 @@
 import * as Result from "effect/Result";
 import { MAX_COOKIE_HEADER_SIZE } from "../../../contract.ts";
-import { decodeUtf8 } from "../../../encoding/utf8/index.ts";
+import { decodePercentText } from "../../../encoding/percent/index.ts";
 import { COOKIE_NAME_PATTERN, COOKIE_VALUE_PATTERN } from "../syntax.ts";
 
 /** Failure returned while locating and syntax-checking a raw cookie header entry. */
@@ -85,32 +85,17 @@ export function parseCookieValue(
 	if (Result.isFailure(raw) || raw.success === undefined) {
 		return raw;
 	}
-	return options.encoding === "raw" ? raw : decodePercentText(raw.success);
-}
-
-function decodePercentText(
-	text: string,
-): Result.Result<
-	string,
-	{ readonly kind: "invalid-percent-encoding" | "invalid-utf8" }
-> {
-	const bytes: Array<number> = [];
-	for (let index = 0; index < text.length; index++) {
-		if (text[index] === "%") {
-			const hex = text.slice(index + 1, index + 3);
-			if (!/^[0-9A-Fa-f]{2}$/.test(hex)) {
-				return Result.fail({ kind: "invalid-percent-encoding" });
-			}
-			bytes.push(Number.parseInt(hex, 16));
-			index += 2;
-		} else {
-			bytes.push(text.charCodeAt(index));
-		}
+	if (options.encoding === "raw") {
+		return raw;
 	}
-	const decoded = decodeUtf8(Uint8Array.from(bytes), {
-		invalidBytes: "reject",
+	const decoded = decodePercentText(raw.success);
+	if (Result.isSuccess(decoded)) {
+		return Result.succeed(decoded.success);
+	}
+	return Result.fail({
+		kind:
+			decoded.failure.kind === "invalid-percent-encoding"
+				? "invalid-percent-encoding"
+				: "invalid-utf8",
 	});
-	return Result.isSuccess(decoded)
-		? Result.succeed(decoded.success)
-		: Result.fail({ kind: "invalid-utf8" });
 }

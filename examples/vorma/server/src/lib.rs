@@ -138,10 +138,10 @@ pub fn declare_app() -> App<()> {
 			ViewLoader::client_only::<WorkspaceNotesParams>("client/views/workspace-notes.tsx")
 				.immediate(),
 		])
-		.immediate_pack(
+		.immediate_pack(vorma::ImmediatePackDeclaration::new(
 			"workspace",
 			"/workspace",
 			["/workspace/:section", "/workspace/notes"],
-		)
+		))
 		.build()
 }

@@ -1,4 +1,5 @@
 import * as Result from "effect/Result";
+import { decodePercentText } from "primitives-ts/encoding/percent";
 import { findUnpairedSurrogate } from "primitives-ts/encoding/utf8";
 import { PATTERN_PROTOCOL } from "./contract.ts";
 
@@ -188,10 +189,6 @@ export function decodePathSegment(
 			segment,
 		});
 	}
-	const wellFormed = checkWellFormedUnicode(segment);
-	if (Result.isFailure(wellFormed)) {
-		return Result.fail(wellFormed.failure);
-	}
 	const decoded = decodePercentSegment(segment);
 	if (Result.isFailure(decoded)) {
 		return Result.fail(decoded.failure);
@@ -233,32 +230,29 @@ export function checkWellFormedUnicode(
 		: Result.fail({ kind: "malformed-unicode", value, offset });
 }
 
-/** Decodes a segment after the caller checks that the string is well-formed Unicode. */
 function decodePercentSegment(
 	segment: string,
 ): Result.Result<string, PathWireError> {
-	if (!segment.includes("%")) {
-		return Result.succeed(segment);
-	}
-	const decoded = Result.try(() => decodeURIComponent(segment));
+	const decoded = decodePercentText(segment);
 	if (Result.isSuccess(decoded)) {
 		return Result.succeed(decoded.success);
 	}
-	for (let offset = 0; offset < segment.length; offset++) {
-		if (segment[offset] === "%") {
-			const high = toHexValue(segment.charCodeAt(offset + 1));
-			const low = toHexValue(segment.charCodeAt(offset + 2));
-			if (high === null || low === null) {
-				return Result.fail({
-					kind: "malformed-percent-encoding",
-					segment,
-					offset,
-				});
-			}
-			offset += 2;
-		}
+	const error = decoded.failure;
+	switch (error.kind) {
+		case "malformed-unicode":
+			return Result.fail({ ...error, value: segment });
+		case "invalid-percent-encoding":
+			return Result.fail({
+				kind: "malformed-percent-encoding",
+				segment,
+				offset: error.offset,
+			});
+		case "invalid-utf8":
+			return Result.fail({
+				kind: "invalid-percent-encoded-utf8",
+				segment,
+			});
 	}
-	return Result.fail({ kind: "invalid-percent-encoded-utf8", segment });
 }
 
 function encodeWireText(value: string): string {
@@ -267,17 +261,4 @@ function encodeWireText(value: string): string {
 		.replace(/[!'()*]/g, (character) => {
 			return `%${character.charCodeAt(0).toString(16).toUpperCase()}`;
 		});
-}
-
-function toHexValue(unit: number): number | null {
-	if (unit >= 0x30 && unit <= 0x39) {
-		return unit - 0x30;
-	}
-	if (unit >= 0x41 && unit <= 0x46) {
-		return unit - 0x41 + 10;
-	}
-	if (unit >= 0x61 && unit <= 0x66) {
-		return unit - 0x61 + 10;
-	}
-	return null;
 }

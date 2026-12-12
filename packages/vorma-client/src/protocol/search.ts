@@ -1,5 +1,5 @@
 import * as Result from "effect/Result";
-import { HTTP_PROTOCOL } from "./contract.ts";
+import { TRANSPORT_QUERY_KEYS } from "./contract.ts";
 import { checkWellFormedUnicode } from "./path.ts";
 
 /*
@@ -20,11 +20,12 @@ three value-disjoint encoding forms:
    structs, maps, always-object enums), optional objects, and non-scalar arrays.
    Duplicate keys fail.
 
-The name `vorma-json` belongs to Vorma's wire protocol and cannot appear as a
-declared search field or record key.
+Transport query keys cannot appear as declared search fields or record keys.
 */
 
-const MAX_JSON_DEPTH = 128;
+// serde_json accepts 127 nested containers. The server decodes the fields
+// together inside one search object, leaving 126 for each JSON field.
+const MAX_JSON_FIELD_DEPTH = 126;
 
 export type SearchScalarType = "string" | "number" | "boolean";
 
@@ -403,19 +404,28 @@ function parseScalar(
 	}
 }
 
-function checkJsonDepth(value: unknown, depth: number): boolean {
+function checkJsonValue(value: unknown, depth: number): boolean {
+	if (typeof value === "number") {
+		return Number.isFinite(value);
+	}
+	if (typeof value === "string") {
+		return Result.isSuccess(checkWellFormedUnicode(value));
+	}
 	if (typeof value !== "object" || value === null) {
 		return true;
 	}
-	if (depth >= MAX_JSON_DEPTH) {
+	if (depth >= MAX_JSON_FIELD_DEPTH) {
 		return false;
 	}
 	if (Array.isArray(value)) {
-		return value.every((item) => checkJsonDepth(item, depth + 1));
+		return value.every((item) => checkJsonValue(item, depth + 1));
 	}
-	return Object.values(value).every((child) =>
-		checkJsonDepth(child, depth + 1),
-	);
+	return Object.entries(value).every(([key, child]) => {
+		return (
+			Result.isSuccess(checkWellFormedUnicode(key)) &&
+			checkJsonValue(child, depth + 1)
+		);
+	});
 }
 
 function parseFieldValue(
@@ -448,7 +458,7 @@ function parseFieldValue(
 			const decoded = Result.try(() => JSON.parse(entered[0]!));
 			if (
 				Result.isFailure(decoded) ||
-				!checkJsonDepth(decoded.success, 0)
+				!checkJsonValue(decoded.success, 0)
 			) {
 				return failInvalid(path, "valid JSON");
 			}
@@ -458,8 +468,15 @@ function parseFieldValue(
 			) {
 				return failInvalid(path, "a JSON object");
 			}
-			if (shape.value === "array" && !Array.isArray(decoded.success)) {
-				return failInvalid(path, "a JSON array");
+			if (
+				shape.value === "array" &&
+				(!Array.isArray(decoded.success) ||
+					decoded.success.some(checkNonNullScalar))
+			) {
+				return failInvalid(
+					path,
+					"a JSON array of objects, arrays, or null",
+				);
 			}
 			return Result.succeed(decoded.success);
 		}
@@ -502,9 +519,8 @@ export function parseSearch(input: {
 			return Result.succeed(result);
 		}
 		case "record": {
-			const reserved = HTTP_PROTOCOL.queryKeys.viewPayload;
 			for (const [key, entered] of index.entries()) {
-				if (key === reserved) {
+				if (TRANSPORT_QUERY_KEYS.includes(key)) {
 					return failInvalid(
 						key,
 						"a non-reserved search parameter name",
@@ -649,6 +665,13 @@ function formatCanonicalJson(
 			typeof value === "string"
 				? JSON.stringify(text.success)
 				: text.success,
+		);
+	}
+	// The search root is already in the set when formatting a field.
+	if (ancestors.size > MAX_JSON_FIELD_DEPTH) {
+		return failSerialize(
+			path,
+			"JSON nesting exceeds the search depth limit",
 		);
 	}
 	if (Array.isArray(value)) {

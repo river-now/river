@@ -1,23 +1,20 @@
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
-import * as Result from "effect/Result";
 import * as Scope from "effect/Scope";
-import {
-	checkOnlyClientOnlySearchChanged,
-	checkPlainObject,
-} from "../protocol/search.ts";
+import { compareValuesForStructuralEquality } from "primitives-ts/value-comparison";
+import { checkOnlyClientOnlySearchChanged } from "../protocol/search.ts";
 import type { RouteRecord } from "../protocol/wire.ts";
 import { getActiveCandidate } from "./candidate-slot.ts";
 import type { ClientCache } from "./client-cache.ts";
-import { createClientCache } from "./client-cache.ts";
-import type { CommittedFrame, RouteEntry } from "./core-state.ts";
+import { buildCacheKey, createClientCache } from "./client-cache.ts";
+import type { CommittedFrame } from "./core-state.ts";
 import type { ClientCtx } from "./ctx.ts";
 import { PrefetchError } from "./errors.ts";
 import { getFreshnessDemand } from "./freshness.ts";
 import type { LayerResources } from "./layer-resources.ts";
 import { retainLayerResources } from "./layer-resources.ts";
-import type { Preparation, PreparedPage } from "./prepare.ts";
-import { startPreparation } from "./prepare.ts";
+import type { PrefetchWork, Preparation, PreparedPage } from "./prepare.ts";
+import { createPrefetchWork, startPreparation } from "./prepare.ts";
 import type { ClientTimerHandle } from "./runtime.ts";
 import {
 	addSyncFinalizer,
@@ -30,12 +27,9 @@ import { readDestination } from "./targets.ts";
 import type { BuildSkew, LayerDataState, PrefetchResult } from "./types.ts";
 
 /*
-Unified route cache and speculative preparation store.
-Combines destination-level in-flight prefetch coordination, destination-level
-fresh retention (blocking fast-paths), and per-layer freshness and SWR retention
-(`staleTimeMillis` + `retainTimeMillis`) under one explicit state machine
-(`inflight | fresh | stale | ended`) with prompt Effect `Scope` teardown on TTL
-expiry.
+A whole destination is reusable only while every layer is fresh. Individual
+layers can outlive that window for stale-while-revalidate. Lookups check the
+clock directly. Timers release unused resources at the retention deadline.
 */
 
 const MAX_RETAINED_DESTINATIONS = 64;
@@ -129,61 +123,82 @@ export function decideInflightRelease(
 		: "retire";
 }
 
-/** Explicit state machine for a retained destination snapshot. */
-export type RetainedDestinationState =
-	| {
-			readonly kind: "fresh";
-			readonly prepared: PreparedPage;
-			readonly freshUntil: number;
-			readonly retainUntil: number;
-			readonly release: () => void;
-			readonly timer: ClientTimerHandle;
-	  }
-	| {
-			readonly kind: "stale";
-			readonly prepared: PreparedPage;
-			readonly retainUntil: number;
-			readonly release: () => void;
-			readonly timer: ClientTimerHandle;
-	  }
-	| { readonly kind: "ended" };
+type Retention = {
+	readonly release: () => void;
+	readonly timer: ClientTimerHandle;
+};
+
+type RetainedDestination = Retention & {
+	readonly prepared: PreparedPage;
+	readonly freshUntil: number;
+};
 
 /** Cached per-layer data snapshot retained independently of ancestor cache opt-in. */
 export type CachedLayerData = {
-	readonly key: string;
 	readonly pattern: string;
 	readonly destination: string;
-	readonly hasServerLoader: boolean;
+	readonly loaderRecords: ReadonlyArray<RouteRecord> | undefined;
 	readonly rawServerOutput: unknown;
-	readonly hasClientLoader: boolean;
 	readonly rawClientOutput: unknown;
-	readonly historyState: unknown;
+	readonly loaderLocation: PreparedPage["loaderLocation"];
 	readonly layerResources: LayerResources;
 	readonly preparedAt: number;
 	readonly readSequence: number;
-	readonly generation: number;
+	readonly generation: ClientCtx["generation"];
 };
 
-/** Explicit state machine for a per-layer cache entry. */
-export type CachedLayerState =
-	| {
-			readonly kind: "fresh";
-			readonly data: CachedLayerData;
-			readonly freshUntil: number;
-			readonly retainUntil: number;
-			readonly release: () => void;
-			readonly timer: ClientTimerHandle;
-	  }
-	| {
-			readonly kind: "stale";
-			readonly data: CachedLayerData;
-			readonly retainUntil: number;
-			readonly release: () => void;
-			readonly timer: ClientTimerHandle;
-	  }
-	| { readonly kind: "ended" };
+/** A client loader can read any matched server output. Compare each shared response once per navigation. */
+export function createLoaderInputCheck(records: ReadonlyArray<RouteRecord>) {
+	const comparisons = new Map<ReadonlyArray<RouteRecord>, boolean>();
+	return (previous: ReadonlyArray<RouteRecord> | undefined): boolean => {
+		if (previous === undefined) {
+			return false;
+		}
+		const known = comparisons.get(previous);
+		if (known !== undefined) {
+			return known;
+		}
+		const equal =
+			previous.length === records.length &&
+			previous.every((record, index) => {
+				const next = records[index]!;
+				return (
+					record === next ||
+					(record.pattern === next.pattern &&
+						compareValuesForStructuralEquality({
+							left: record.params,
+							right: next.params,
+						}) &&
+						compareValuesForStructuralEquality({
+							left: record.splatValues,
+							right: next.splatValues,
+						}) &&
+						compareValuesForStructuralEquality({
+							left: record.searchInput,
+							right: next.searchInput,
+						}) &&
+						compareValuesForStructuralEquality({
+							left: record.clientOnlySearchShape,
+							right: next.clientOnlySearchShape,
+						}) &&
+						compareValuesForStructuralEquality({
+							left: record.loaderOutput,
+							right: next.loaderOutput,
+						}))
+				);
+			});
+		comparisons.set(previous, equal);
+		return equal;
+	};
+}
 
-/** Result of looking up a cached layer entry by `(pattern, params, splat, search)`. */
+type RetainedLayer = Retention & {
+	readonly data: CachedLayerData;
+	readonly freshUntil: number;
+	readonly retainUntil: number;
+};
+
+/** Result of looking up a cached layer entry for one destination and route position. */
 export type LayerCacheLookup =
 	| {
 			readonly kind: "fresh";
@@ -195,22 +210,31 @@ export type LayerCacheLookup =
 	  };
 
 export type InflightDestinationEntry = {
+	readonly work: PrefetchWork;
 	readonly destination: string;
 	readonly href: string;
 	state: InflightPrefetchState;
-	routes:
-		| { readonly kind: "pending"; readonly excluded: Set<string> }
+};
+
+export type RouteCacheWrite = {
+	state:
+		| {
+				readonly kind: "pending";
+				readonly excluded: Map<string, "discard" | "skip-cache">;
+		  }
 		| {
 				readonly kind: "received";
 				readonly records: ReadonlyArray<RouteRecord>;
-		  };
+		  }
+		| { readonly kind: "retired" };
 };
 
 /** Unified route cache store owned by `ClientCtx`. */
 export type RouteCacheStore = {
 	readonly inflight: Map<string, InflightDestinationEntry>;
-	readonly destinations: ClientCache<RetainedDestinationState>;
-	readonly layers: ClientCache<CachedLayerState>;
+	readonly writes: Map<RouteCacheWrite, string>;
+	readonly destinations: ClientCache<RetainedDestination>;
+	readonly layers: ClientCache<RetainedLayer>;
 };
 
 export type PageSelection = {
@@ -218,41 +242,113 @@ export type PageSelection = {
 	readonly patterns: ReadonlySet<string>;
 };
 
-/** Creates a fresh `RouteCacheStore` whose timers and retained scopes close when `owner` closes. */
+function releaseRetention(entry: Retention): void {
+	entry.timer.cancel();
+	entry.release();
+}
+
+/** Closing the owner cancels timers and releases retained layers. */
 export function createRouteCacheStore(owner: Scope.Closeable): RouteCacheStore {
 	return {
 		inflight: new Map(),
-		destinations: createClientCache<RetainedDestinationState>({
+		writes: new Map(),
+		destinations: createClientCache<RetainedDestination>({
 			owner,
 			capacity: MAX_RETAINED_DESTINATIONS,
-			onEvictFn: (entry) => {
-				if (entry.kind === "ended") {
-					return;
-				}
-				entry.timer.cancel();
-				entry.release();
-			},
+			onEvictFn: releaseRetention,
 		}),
-		layers: createClientCache<CachedLayerState>({
+		layers: createClientCache<RetainedLayer>({
 			owner,
 			capacity: MAX_RETAINED_LAYERS,
-			onEvictFn: (entry) => {
-				if (entry.kind === "ended") {
-					return;
-				}
-				entry.timer.cancel();
-				entry.release();
-			},
+			onEvictFn: releaseRetention,
 		}),
 	};
+}
+
+export function createRouteCacheWrite(): RouteCacheWrite {
+	return { state: { kind: "pending", excluded: new Map() } };
+}
+
+/** A speculative read that lost eligibility before adoption must restart.
+ * A navigation can finish after eviction without repopulating the cache.
+ */
+export function acceptRouteRecords(
+	write: RouteCacheWrite,
+	records: ReadonlyArray<RouteRecord>,
+): boolean {
+	const { state } = write;
+	if (state.kind !== "pending") {
+		return true;
+	}
+	write.state = { kind: "received", records };
+	for (const record of records) {
+		const action = state.excluded.get(record.pattern);
+		if (action !== undefined) {
+			write.state = { kind: "retired" };
+			if (action === "discard") {
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
+/** Track reads only until their owner closes. The committed frame can keep writing during immediate reconciliation. */
+export function trackRouteCacheWrite(
+	ctx: ClientCtx,
+	input: {
+		readonly scope: Scope.Closeable;
+		readonly destination: string;
+		readonly cacheWrite: RouteCacheWrite;
+	},
+): void {
+	ctx.routeCache.writes.set(input.cacheWrite, input.destination);
+	addSyncFinalizer(input.scope, () => {
+		ctx.routeCache.writes.delete(input.cacheWrite);
+	});
+}
+
+function retireWrites(ctx: ClientCtx, selection?: PageSelection): void {
+	const frame = getCoreState(ctx).frame;
+	if (
+		frame !== undefined &&
+		(selection === undefined || checkSelectedPage(selection, frame))
+	) {
+		frame.cacheWrite.state = { kind: "retired" };
+	}
+	for (const [write, destination] of ctx.routeCache.writes) {
+		const { state } = write;
+		if (
+			selection === undefined ||
+			selection.destinations.has(destination) ||
+			(state.kind === "received" &&
+				state.records.some((record) =>
+					selection.patterns.has(record.pattern),
+				))
+		) {
+			write.state = { kind: "retired" };
+		} else if (state.kind === "pending") {
+			const speculative =
+				ctx.routeCache.inflight.get(destination)?.work.cacheWrite ===
+				write;
+			for (const pattern of selection.patterns) {
+				if (!state.excluded.has(pattern)) {
+					state.excluded.set(
+						pattern,
+						speculative ? "discard" : "skip-cache",
+					);
+				}
+			}
+		}
+	}
 }
 
 /** Evaluates a retention deadline against the current monotonic clock and generation. */
 export function readRetentionWindow(input: {
 	readonly expiresAt: number;
 	readonly now: number;
-	readonly generation: number;
-	readonly readGeneration: number;
+	readonly generation: ClientCtx["generation"];
+	readonly readGeneration: ClientCtx["generation"];
 }):
 	| { readonly kind: "stale" }
 	| { readonly kind: "fresh"; readonly delayMillis: number } {
@@ -267,8 +363,8 @@ export function evaluateDualRetentionWindow(input: {
 	readonly freshUntil: number;
 	readonly retainUntil: number;
 	readonly now: number;
-	readonly generation: number;
-	readonly readGeneration: number;
+	readonly generation: ClientCtx["generation"];
+	readonly readGeneration: ClientCtx["generation"];
 }):
 	| { readonly kind: "fresh"; readonly delayMillis: number }
 	| { readonly kind: "stale"; readonly delayMillis: number }
@@ -293,90 +389,6 @@ export function evaluateDualRetentionWindow(input: {
 	return { kind: "ended" };
 }
 
-function canonicalizeKeyValue(
-	value: unknown,
-	seen: WeakSet<object>,
-): Result.Result<unknown, undefined> {
-	if (
-		value === null ||
-		typeof value === "string" ||
-		typeof value === "number" ||
-		typeof value === "boolean" ||
-		value === undefined
-	) {
-		return Result.succeed(value);
-	}
-	if (typeof value !== "object" || seen.has(value)) {
-		return Result.fail(undefined);
-	}
-	seen.add(value);
-	if (Array.isArray(value)) {
-		const items: Array<unknown> = [];
-		for (const item of value) {
-			const normalized = canonicalizeKeyValue(item, seen);
-			if (Result.isFailure(normalized)) {
-				seen.delete(value);
-				return normalized;
-			}
-			items.push(normalized.success);
-		}
-		seen.delete(value);
-		return Result.succeed(items);
-	}
-	if (!checkPlainObject(value)) {
-		seen.delete(value);
-		return Result.fail(undefined);
-	}
-	const sorted = Object.create(null) as Record<string, unknown>;
-	for (const key of Object.keys(value).sort()) {
-		const entry = (value as Record<string, unknown>)[key];
-		if (entry !== undefined) {
-			const normalized = canonicalizeKeyValue(entry, seen);
-			if (Result.isFailure(normalized)) {
-				seen.delete(value);
-				return normalized;
-			}
-			Object.defineProperty(sorted, key, {
-				value: normalized.success,
-				enumerable: true,
-				writable: true,
-				configurable: true,
-			});
-		}
-	}
-	seen.delete(value);
-	return Result.succeed(sorted);
-}
-
-/** Builds a canonical per-layer cache key for `(pattern, params, splatValues, input)`. */
-export function buildLayerCacheKey(input: {
-	readonly pattern: string;
-	readonly params: Readonly<Record<string, string>>;
-	readonly splatValues: ReadonlyArray<string>;
-	readonly searchInput: unknown;
-}): string | undefined {
-	const normalizedParams = canonicalizeKeyValue(input.params, new WeakSet());
-	if (Result.isFailure(normalizedParams)) {
-		return undefined;
-	}
-	const normalizedSearch = canonicalizeKeyValue(
-		input.searchInput,
-		new WeakSet(),
-	);
-	if (Result.isFailure(normalizedSearch)) {
-		return undefined;
-	}
-	const encoded = Result.try(() => {
-		return JSON.stringify([
-			input.pattern,
-			normalizedParams.success,
-			input.splatValues,
-			normalizedSearch.success,
-		]);
-	});
-	return Result.isSuccess(encoded) ? encoded.success : undefined;
-}
-
 /** Extracts raw data from a `LayerDataState` when ready, or passes raw blocking data through. */
 function unwrapLayerOutput(input: {
 	readonly value: unknown;
@@ -396,48 +408,82 @@ function unwrapLayerOutput(input: {
 	return { ready: false, raw: undefined };
 }
 
-/**
- * Resolves the destination-level fresh retention window for a matched route
- * chain. Because skipping the server request reuses every matched position's
- * outputs, every position in `entries` must declare `staleTimeMillis` (using
- * the minimum duration across the chain).
- */
-export function resolvePageStaleTimeMillis(
-	entries: ReadonlyArray<RouteEntry>,
-): number | undefined {
-	if (entries.length === 0) {
+/** Every layer must still be fresh for the browser to skip a server request. */
+function resolvePageFreshUntil(prepared: PreparedPage): number | undefined {
+	if (prepared.entries.length === 0) {
 		return undefined;
 	}
-	let minMillis: number | undefined;
-	for (const entry of entries) {
+	let deadline = Infinity;
+	for (const [index, entry] of prepared.entries.entries()) {
 		const millis = entry.view?.staleTimeMillis;
 		if (millis === undefined) {
 			return undefined;
 		}
-		minMillis =
-			minMillis === undefined ? millis : Math.min(minMillis, millis);
+		const preparedAt =
+			prepared.reusedLayerPreparedAt?.get(index) ?? prepared.preparedAt;
+		deadline = Math.min(deadline, preparedAt + millis);
 	}
-	return minMillis;
+	return deadline;
+}
+
+function scheduleEviction(
+	ctx: ClientCtx,
+	input: {
+		readonly expiresAt: number;
+		readonly readGeneration: ClientCtx["generation"];
+		readonly evictFn: () => void;
+	},
+): ClientTimerHandle | undefined {
+	function remaining() {
+		return readRetentionWindow({
+			expiresAt: input.expiresAt,
+			readGeneration: input.readGeneration,
+			now: ctx.runtime.monotonicTimeMillis(),
+			generation: ctx.generation,
+		});
+	}
+	const initial = remaining();
+	if (initial.kind === "stale") {
+		input.evictFn();
+		return undefined;
+	}
+	const timer = ctx.runtime.createTimerHandle();
+	function expire(): void {
+		const next = remaining();
+		if (next.kind === "stale") {
+			input.evictFn();
+		} else {
+			timer.schedule(next.delayMillis, expire);
+		}
+	}
+	timer.schedule(initial.delayMillis, expire);
+	return timer;
 }
 
 /** Retains one individual route layer according to its `staleTimeMillis` and `retainTimeMillis`. */
 export function retainLayerEntry(
 	ctx: ClientCtx,
-	input: {
-		readonly entry: RouteEntry;
-		readonly record: RouteRecord | undefined;
-		readonly destination: string;
-		readonly historyState: unknown;
-		readonly preparedAt: number;
-		readonly readSequence: number;
-		readonly generation: number;
-	},
+	input: PreparedPage,
+	index: number,
 ): void {
-	const { entry, record } = input;
+	if (
+		input.reusedLayerPreparedAt?.has(index) === true ||
+		input.generation !== ctx.generation
+	) {
+		return;
+	}
+	const entry = input.entries[index];
+	if (entry === undefined) {
+		return;
+	}
+	const record = input.records[index];
 	const staleTimeMillis = entry.view?.staleTimeMillis ?? 0;
 	const retainTimeMillis = entry.view?.retainTimeMillis ?? 0;
 	const effectiveRetainMillis = Math.max(staleTimeMillis, retainTimeMillis);
-	if (effectiveRetainMillis <= 0) {
+	if (
+		effectiveRetainMillis <= 0 ||
+		input.cacheWrite.state.kind === "retired"
+	) {
 		return;
 	}
 	const demand = getFreshnessDemand(ctx.freshness);
@@ -461,7 +507,8 @@ export function retainLayerEntry(
 	if (!serverUnwrapped.ready || !clientUnwrapped.ready) {
 		return;
 	}
-	const key = buildLayerCacheKey({
+	const key = buildCacheKey({
+		destination: input.destination,
 		pattern: entry.match.pattern,
 		params: entry.match.params,
 		splatValues: entry.match.splatValues,
@@ -473,118 +520,68 @@ export function retainLayerEntry(
 	const existing = ctx.routeCache.layers.get(key);
 	if (
 		existing !== undefined &&
-		existing.kind !== "ended" &&
-		existing.data.readSequence === input.readSequence
+		existing.data.readSequence >= input.readSequence
 	) {
 		return;
 	}
 	const freshUntil = input.preparedAt + staleTimeMillis;
 	const retainUntil = input.preparedAt + effectiveRetainMillis;
-	const initial = evaluateDualRetentionWindow({
-		freshUntil,
-		retainUntil,
-		now: ctx.runtime.monotonicTimeMillis(),
-		generation: ctx.generation,
+	const timer = scheduleEviction(ctx, {
+		expiresAt: retainUntil,
 		readGeneration: input.generation,
+		evictFn: () => ctx.routeCache.layers.remove(key),
 	});
-	if (initial.kind === "ended") {
-		ctx.routeCache.layers.remove(key);
+	if (timer === undefined) {
 		return;
 	}
 	const release = entry.layerResources.retain();
 	if (release === undefined) {
+		timer.cancel();
 		return;
 	}
-	const timer = ctx.runtime.createTimerHandle();
 	const data: CachedLayerData = {
-		key,
 		pattern: entry.match.pattern,
 		destination: input.destination,
-		hasServerLoader,
+		loaderRecords: hasClientLoader ? input.records : undefined,
 		rawServerOutput: serverUnwrapped.raw,
-		hasClientLoader,
 		rawClientOutput: clientUnwrapped.raw,
-		historyState: input.historyState,
+		loaderLocation: input.loaderLocation,
 		layerResources: entry.layerResources,
 		preparedAt: input.preparedAt,
 		readSequence: input.readSequence,
 		generation: input.generation,
 	};
 
-	function stepExpiry(): void {
-		const next = evaluateDualRetentionWindow({
-			freshUntil,
-			retainUntil,
-			now: ctx.runtime.monotonicTimeMillis(),
-			generation: ctx.generation,
-			readGeneration: input.generation,
-		});
-		if (next.kind === "ended") {
-			ctx.routeCache.layers.remove(key!);
-			return;
-		}
-		if (next.kind === "fresh") {
-			timer.schedule(next.delayMillis, stepExpiry);
-			return;
-		}
-		// Transition fresh -> stale while keeping the layer's Effect Scope alive until retainUntil.
-		const current = ctx.routeCache.layers.get(key!);
-		if (current !== undefined && current.kind === "fresh") {
-			const staleState: CachedLayerState = {
-				kind: "stale",
-				data: current.data,
-				retainUntil: current.retainUntil,
-				release: current.release,
-				timer: current.timer,
-			};
-			// Update in place without triggering onEvictFn.
-			ctx.routeCache.layers.replaceInPlace(key!, staleState);
-		}
-		timer.schedule(next.delayMillis, stepExpiry);
-	}
-
-	const initialState: CachedLayerState =
-		initial.kind === "fresh"
-			? {
-					kind: "fresh",
-					data,
-					freshUntil,
-					retainUntil,
-					release,
-					timer,
-				}
-			: {
-					kind: "stale",
-					data,
-					retainUntil,
-					release,
-					timer,
-				};
-	timer.schedule(initial.delayMillis, stepExpiry);
-	ctx.routeCache.layers.put(key, initialState);
+	ctx.routeCache.layers.put(key, {
+		data,
+		freshUntil,
+		retainUntil,
+		release,
+		timer,
+	});
 }
 
 /** Looks up a per-layer cache entry, advancing expiry state synchronously if a deadline has passed. */
 export function findCachedLayer(
 	ctx: ClientCtx,
 	input: {
+		readonly destination: string;
 		readonly pattern: string;
 		readonly params: Readonly<Record<string, string>>;
 		readonly splatValues: ReadonlyArray<string>;
 		readonly searchInput: unknown;
 	},
 ): LayerCacheLookup | undefined {
-	const key = buildLayerCacheKey(input);
+	const key = buildCacheKey(input);
 	if (key === undefined) {
 		return undefined;
 	}
 	const entry = ctx.routeCache.layers.get(key);
-	if (entry === undefined || entry.kind === "ended") {
+	if (entry === undefined) {
 		return undefined;
 	}
-	const freshUntil = entry.kind === "fresh" ? entry.freshUntil : 0;
 	const retentionWindow = evaluateDualRetentionWindow({
-		freshUntil,
+		freshUntil: entry.freshUntil,
 		retainUntil: entry.retainUntil,
 		now: ctx.runtime.monotonicTimeMillis(),
 		generation: ctx.generation,
@@ -593,16 +590,6 @@ export function findCachedLayer(
 	if (retentionWindow.kind === "ended") {
 		ctx.routeCache.layers.remove(key);
 		return undefined;
-	}
-	if (retentionWindow.kind === "stale" && entry.kind === "fresh") {
-		ctx.routeCache.layers.replaceInPlace(key, {
-			kind: "stale",
-			data: entry.data,
-			retainUntil: entry.retainUntil,
-			release: entry.release,
-			timer: entry.timer,
-		});
-		return { kind: "stale", data: entry.data };
 	}
 	return { kind: retentionWindow.kind, data: entry.data };
 }
@@ -614,6 +601,7 @@ export function retainPreparedOutputs(
 ): void {
 	const { prepared } = input;
 	if (
+		prepared.cacheWrite.state.kind === "retired" ||
 		prepared.error !== undefined ||
 		getCoreState(ctx).lifecycle !== "ready" ||
 		prepared.generation !== ctx.generation
@@ -628,71 +616,34 @@ export function retainPreparedOutputs(
 	// Retain each individual layer independently (without requiring ancestors to declare staleTimeMillis),
 	// preserving the original TTL for any position reused from a fresh cache entry.
 	for (let index = 0; index < prepared.entries.length; index += 1) {
-		if (prepared.reusedLayerIndices?.has(index) === true) {
-			continue;
-		}
-		retainLayerEntry(ctx, {
-			entry: prepared.entries[index]!,
-			record: prepared.records[index],
-			destination: prepared.destination,
-			historyState: prepared.historyState,
-			preparedAt: prepared.preparedAt,
-			readSequence: prepared.readSequence,
-			generation: prepared.generation,
-		});
+		retainLayerEntry(ctx, prepared, index);
 	}
 
-	const pageStaleMillis = resolvePageStaleTimeMillis(prepared.entries);
-	if (pageStaleMillis === undefined) {
+	const freshUntil = resolvePageFreshUntil(prepared);
+	if (freshUntil === undefined) {
 		return;
 	}
-	const freshUntil = prepared.preparedAt + pageStaleMillis;
-	const retainUntil = freshUntil;
 	const key = prepared.destination;
-	const initial = evaluateDualRetentionWindow({
-		freshUntil,
-		retainUntil,
-		now: ctx.runtime.monotonicTimeMillis(),
-		generation: ctx.generation,
-		readGeneration: prepared.generation,
-	});
-	if (initial.kind === "ended") {
-		ctx.routeCache.destinations.remove(key);
-		return;
-	}
 	const existing = ctx.routeCache.destinations.get(key);
 	if (
 		existing !== undefined &&
-		existing.kind !== "ended" &&
-		existing.prepared.readSequence === prepared.readSequence
+		existing.prepared.readSequence >= prepared.readSequence
 	) {
 		return;
 	}
-	const release = retainLayerResources(prepared.entries);
-	const timer = ctx.runtime.createTimerHandle();
-	function expire(): void {
-		const next = evaluateDualRetentionWindow({
-			freshUntil,
-			retainUntil,
-			now: ctx.runtime.monotonicTimeMillis(),
-			generation: ctx.generation,
-			readGeneration: prepared.generation,
-		});
-		if (next.kind === "fresh") {
-			timer.schedule(next.delayMillis, expire);
-		} else {
-			ctx.routeCache.destinations.remove(key);
-		}
-	}
-	timer.schedule(initial.delayMillis, expire);
-	ctx.routeCache.destinations.put(key, {
-		kind: "fresh",
-		prepared,
-		freshUntil,
-		retainUntil,
-		release,
-		timer,
+	const timer = scheduleEviction(ctx, {
+		expiresAt: freshUntil,
+		readGeneration: prepared.generation,
+		evictFn: () => ctx.routeCache.destinations.remove(key),
 	});
+	if (timer !== undefined) {
+		ctx.routeCache.destinations.put(key, {
+			prepared,
+			freshUntil,
+			release: retainLayerResources(prepared.entries),
+			timer,
+		});
+	}
 }
 
 /** Retains a committed frame (both destination fast-path and per-layer entries). */
@@ -701,7 +652,7 @@ export function retainCommittedFrameOutputs(
 	input: {
 		readonly frame: CommittedFrame;
 		readonly prepared?: PreparedPage | undefined;
-		readonly generation: number;
+		readonly generation: ClientCtx["generation"];
 	},
 ): void {
 	const current = getCoreState(ctx);
@@ -723,7 +674,7 @@ export function findFreshDestinationOutputs(
 	destination: string,
 ): PreparedPage | undefined {
 	const retained = ctx.routeCache.destinations.get(destination);
-	if (retained === undefined || retained.kind !== "fresh") {
+	if (retained === undefined) {
 		return undefined;
 	}
 	if (
@@ -815,6 +766,7 @@ function endInflightEntry(
 
 /** Retires all in-flight preparations, retained destinations, and cached per-layer entries. */
 export function retireAllRouteCache(ctx: ClientCtx): void {
+	retireWrites(ctx);
 	ctx.routeCache.destinations.clear();
 	ctx.routeCache.layers.clear();
 	const entries = [...ctx.routeCache.inflight.values()];
@@ -823,14 +775,14 @@ export function retireAllRouteCache(ctx: ClientCtx): void {
 	}
 }
 
-/** Records a page build-skew response, retires all route caches, and clears authorized immediate packs. */
+/** Records a page build-skew response, retires all route caches, and clears server-provided immediate packs. */
 export function recordBuildSkewAndRetire(
 	ctx: ClientCtx,
 	skew: BuildSkew,
 ): void {
-	reportBuildSkew(ctx, skew);
-	retireAllRouteCache(ctx);
 	ctx.immediatePacks.clear();
+	retireAllRouteCache(ctx);
+	reportBuildSkew(ctx, skew);
 }
 
 /** Evicts matching in-flight prefetches, retained destinations, and per-layer cache entries. */
@@ -838,37 +790,24 @@ export function evictRouteCacheSelection(
 	ctx: ClientCtx,
 	selection: PageSelection,
 ): void {
+	retireWrites(ctx, selection);
 	for (const entry of Array.from(ctx.routeCache.inflight.values())) {
-		if (
-			selection.destinations.has(entry.destination) ||
-			(entry.routes.kind === "received" &&
-				entry.routes.records.some((record) =>
-					selection.patterns.has(record.pattern),
-				))
-		) {
+		if (entry.work.cacheWrite.state.kind === "retired") {
 			endInflightEntry(ctx, entry, Exit.succeed({ kind: "superseded" }));
-		} else if (entry.routes.kind === "pending") {
-			for (const pattern of selection.patterns) {
-				entry.routes.excluded.add(pattern);
-			}
 		}
 	}
 	for (const [
 		destination,
 		retained,
 	] of ctx.routeCache.destinations.entries()) {
-		if (
-			retained.kind !== "ended" &&
-			checkSelectedPage(selection, retained.prepared)
-		) {
+		if (checkSelectedPage(selection, retained.prepared)) {
 			ctx.routeCache.destinations.remove(destination);
 		}
 	}
 	for (const [layerKey, cached] of ctx.routeCache.layers.entries()) {
 		if (
-			cached.kind !== "ended" &&
-			(selection.destinations.has(cached.data.destination) ||
-				selection.patterns.has(cached.data.pattern))
+			selection.destinations.has(cached.data.destination) ||
+			selection.patterns.has(cached.data.pattern)
 		) {
 			ctx.routeCache.layers.remove(layerKey);
 		}
@@ -907,37 +846,18 @@ function openInflightEntry(
 		observers: new Set(),
 	};
 	const entry: InflightDestinationEntry = {
+		work: createPrefetchWork(),
 		destination: readDestination(url),
 		href: url.href,
 		state: starting,
-		routes: { kind: "pending", excluded: new Set() },
 	};
 	ctx.routeCache.inflight.set(entry.destination, entry);
-	retireUnheldEntries(ctx, entry);
-	if (entry.state.kind === "ended") {
-		return entry;
-	}
 	const preparation = startPreparation(ctx, {
 		url,
 		requestKind: "prefetch",
+		prefetch: entry.work,
 		historyState: undefined,
 		mayPrestartLoaders: true,
-		acceptRoutes: (records) => {
-			const pending = entry.routes;
-			entry.routes = { kind: "received", records };
-			if (
-				pending.kind === "pending" &&
-				records.some((record) => pending.excluded.has(record.pattern))
-			) {
-				endInflightEntry(
-					ctx,
-					entry,
-					Exit.succeed({ kind: "superseded" }),
-				);
-				return false;
-			}
-			return true;
-		},
 	});
 	if (entry.state !== starting || checkScopeClosed(starting.scope)) {
 		closeScope(preparation.scope);
@@ -950,6 +870,7 @@ function openInflightEntry(
 		kind: "start",
 		preparation,
 	});
+	retireUnheldEntries(ctx, entry);
 	updatePrefetchState(ctx);
 	ctx.runtime.forkInScope(
 		starting.scope,
@@ -980,7 +901,8 @@ function openInflightEntry(
 			endInflightEntry(
 				ctx,
 				entry,
-				outcome.kind === "aborted"
+				outcome.kind === "aborted" ||
+					outcome.kind === "invalidated-prefetch"
 					? Exit.succeed({ kind: "superseded" })
 					: Exit.fail(
 							new PrefetchError({
@@ -1036,7 +958,7 @@ function checkDestinationActiveOrCommitted(ctx: ClientCtx, url: URL): boolean {
 	const destination = readDestination(url);
 	const frame = getCoreState(ctx).frame;
 	if (
-		frame !== undefined &&
+		frame?.generation === ctx.generation &&
 		(destination === frame.destination ||
 			checkOnlyClientOnlySearchChanged({
 				currentUrl: new URL(frame.href),
@@ -1048,7 +970,7 @@ function checkDestinationActiveOrCommitted(ctx: ClientCtx, url: URL): boolean {
 	}
 	const candidate = getActiveCandidate(ctx);
 	return (
-		candidate !== undefined &&
+		candidate?.generation === ctx.generation &&
 		destination === readDestination(new URL(candidate.intent.href))
 	);
 }
@@ -1218,9 +1140,20 @@ export function holdExistingPrefetch(
 export function takePrefetchForNav(
 	ctx: ClientCtx,
 	destination: string,
-): { readonly preparation: Preparation } | undefined {
+	forceServerPreparation: boolean,
+):
+	| {
+			readonly preparation: Preparation;
+			readonly work: PrefetchWork;
+			readonly href: string;
+	  }
+	| undefined {
 	const entry = ctx.routeCache.inflight.get(destination);
 	if (entry === undefined) {
+		return undefined;
+	}
+	if (forceServerPreparation) {
+		endInflightEntry(ctx, entry, Exit.succeed({ kind: "superseded" }));
 		return undefined;
 	}
 	const preparation = endInflightEntry(
@@ -1228,5 +1161,7 @@ export function takePrefetchForNav(
 		entry,
 		Exit.succeed({ kind: "taken-by-nav" }),
 	);
-	return preparation === undefined ? undefined : { preparation };
+	return preparation === undefined
+		? undefined
+		: { preparation, work: entry.work, href: entry.href };
 }

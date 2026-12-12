@@ -1,4 +1,5 @@
 import * as Result from "effect/Result";
+import { DOCUMENT_PROTOCOL } from "../protocol/contract.ts";
 import type { DocumentAttrs } from "../protocol/wire.ts";
 
 /*
@@ -6,18 +7,34 @@ Vorma manages the attributes of `html`, `head`, and `body` that the server
 resolves for the current page. A commit sets the destination's attributes and
 removes those that the previous page set and the destination does not, so
 attributes that other code sets stay untouched.
+
+Vorma manages `class` by class name for the same reason: code such as a theme
+script commonly adds class names to `html`. A commit adds the destination's
+class names and removes the previous page's class names that the destination
+does not have, so class names that other code adds stay in place.
 */
+
+const CLASS_ATTR = DOCUMENT_PROTOCOL.attrs.class;
 
 type ElementAttrPlan = {
 	readonly element: Element;
 	readonly removals: ReadonlyArray<string>;
 	readonly updates: ReadonlyArray<readonly [string, string]>;
+	readonly classRemovals: ReadonlyArray<string>;
+	readonly classAdditions: ReadonlyArray<string>;
 };
 
 /** Pre-validated document attribute diff that has not yet mutated the DOM. */
 export type DocumentAttrsPlan = {
 	readonly operations: ReadonlyArray<ElementAttrPlan>;
 };
+
+/** Splits a `class` value into its class names, as `DOMTokenList` does. */
+function readClassNames(value: string | undefined): ReadonlyArray<string> {
+	return value === undefined
+		? []
+		: value.split(/[\t\n\f\r ]+/u).filter((name) => name !== "");
+}
 
 /**
  * Validates destination attribute names on a detached element and computes the
@@ -40,18 +57,34 @@ export function planDocumentAttrs(input: {
 			const next = input.next[section];
 			const removals: Array<string> = [];
 			for (const name of Object.keys(previous)) {
-				if (!Object.hasOwn(next, name)) {
+				if (name !== CLASS_ATTR && !Object.hasOwn(next, name)) {
 					removals.push(name);
 				}
 			}
 			const updates: Array<readonly [string, string]> = [];
 			for (const [name, value] of Object.entries(next)) {
-				if (element.getAttribute(name) !== value) {
+				if (
+					name !== CLASS_ATTR &&
+					element.getAttribute(name) !== value
+				) {
 					validator.setAttribute(name, "");
 					updates.push([name, value]);
 				}
 			}
-			operations.push({ element, removals, updates });
+			const nextClassNames = readClassNames(next[CLASS_ATTR]);
+			const classRemovals = readClassNames(previous[CLASS_ATTR]).filter(
+				(name) => !nextClassNames.includes(name),
+			);
+			const classAdditions = nextClassNames.filter(
+				(name) => !element.classList.contains(name),
+			);
+			operations.push({
+				element,
+				removals,
+				updates,
+				classRemovals,
+				classAdditions,
+			});
 		}
 		return { operations };
 	});
@@ -63,11 +96,17 @@ export function applyDocumentAttrsPlan(
 ): Result.Result<void, unknown> {
 	return Result.try(() => {
 		for (const operation of plan.operations) {
+			const { element } = operation;
 			for (const name of operation.removals) {
-				operation.element.removeAttribute(name);
+				element.removeAttribute(name);
 			}
 			for (const [name, value] of operation.updates) {
-				operation.element.setAttribute(name, value);
+				element.setAttribute(name, value);
+			}
+			element.classList.remove(...operation.classRemovals);
+			element.classList.add(...operation.classAdditions);
+			if (element.getAttribute(CLASS_ATTR) === "") {
+				element.removeAttribute(CLASS_ATTR);
 			}
 		}
 	});

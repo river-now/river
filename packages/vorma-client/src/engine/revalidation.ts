@@ -33,7 +33,7 @@ import type { HostUnsettledTraversal } from "./host.ts";
 import { cancelActiveImmediateReconciliation } from "./immediate-reconciliation.ts";
 import { previewPage, runPageCommit } from "./page-commit.ts";
 import { startPreparation } from "./prepare.ts";
-import { bumpQueryRefreshEpochs } from "./queries.ts";
+import { refreshActiveQueries } from "./queries.ts";
 import {
 	recordBuildSkewAndRetire,
 	retainCommittedFrameOutputs,
@@ -180,24 +180,6 @@ export function awaitFreshReads(
 		Effect.as<RevalidationExit>(Exit.succeed({ kind: "revalidated" })),
 		Effect.catch((earlyExit) => Effect.succeed(earlyExit)),
 	);
-}
-
-export function refreshActiveQueries(
-	ctx: ClientCtx,
-	endpoints?: ReadonlySet<string>,
-): Array<Effect.Effect<RevalidationExit>> {
-	bumpQueryRefreshEpochs(ctx, endpoints);
-	const reads: Array<Effect.Effect<RevalidationExit>> = [];
-	for (const query of Array.from(ctx.activeQueries)) {
-		const pattern = query.getPattern();
-		if (
-			pattern !== undefined &&
-			(endpoints === undefined || endpoints.has(pattern))
-		) {
-			reads.push(query.refresh());
-		}
-	}
-	return reads;
 }
 
 /**
@@ -662,15 +644,10 @@ function executeRevalidationAttempt(
 								prepared: outcome,
 								generation: run.generation,
 							});
-							if (
-								outcome.error === undefined &&
-								outcome.immediatePacks.length > 0
-							) {
-								ctx.immediatePacks.registerServerPacks(
-									ctx,
-									outcome.immediatePacks,
-								);
-							}
+							ctx.immediatePacks.registerServerPacks(
+								ctx,
+								outcome,
+							);
 							return;
 						}
 						if (checkScopeClosed(run.scope)) {

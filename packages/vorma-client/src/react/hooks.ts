@@ -5,7 +5,7 @@ import type * as Fiber from "effect/Fiber";
 import * as Queue from "effect/Queue";
 import * as Result from "effect/Result";
 import * as Stream from "effect/Stream";
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useMemo } from "react";
 import {
 	linkSnapshotAtomFamily,
 	makeLinkAtomKey,
@@ -22,6 +22,8 @@ import type {
 	ViewPattern,
 	VormaClientService,
 } from "../engine/public-client.ts";
+import { activeThemeAtom } from "../engine/theme.ts";
+import type { ThemePreference } from "../engine/theme.ts";
 import type { RawTarget } from "../protocol/generated-types.ts";
 import { useAdapterCtx } from "./runtime.tsx";
 
@@ -44,6 +46,24 @@ export type UseUrlSyncOptions<Pattern extends ViewPattern = ViewPattern> =
 /** Returns the mounted `VormaClientService` for calling Effect commands or passing to `Effect.runFork`. */
 export function useVormaClient(): VormaClientService {
 	return useAdapterCtx().host.client;
+}
+
+/**
+ * Returns the active theme or `undefined` if the theme is disabled or failed to initialize.
+ * The setter returns a Result. A failed write still updates this document.
+ */
+export function useTheme() {
+	const theme = useAtomValue(activeThemeAtom);
+	return useMemo(() => {
+		if (theme === undefined) {
+			return undefined;
+		}
+		return {
+			...theme.state,
+			setPreference: (preference: ThemePreference) =>
+				Effect.runSync(Effect.result(theme.setPreference(preference))),
+		};
+	}, [theme]);
 }
 
 /** Subscribes to a single link's active and pending state via `linkSnapshotAtomFamily`. */

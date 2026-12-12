@@ -7,3 +7,4 @@ pub mod decimal;
 pub(crate) mod english_words;
 #[cfg(feature = "mnemonic")]
 pub mod mnemonic;
+pub mod percent;

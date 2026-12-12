@@ -5,6 +5,10 @@ names for `@vorma/client/effect-ui`.
 
 import { DOCUMENT_PROTOCOL } from "../protocol/contract.ts";
 
+// Separating optional names lets the bundler omit them with the theme atoms.
+export const THEME_STATE_NAME = "VormaTheme";
+export const SET_THEME_PREFERENCE_NAME = "VormaSetThemePreference";
+
 /** Service identifiers, component names, and runtime keys owned by `@vorma/client/effect-ui`. */
 export const EFFECT_UI_CONTRACT = {
 	serviceIds: {
@@ -12,6 +16,7 @@ export const EFFECT_UI_CONTRACT = {
 			navigate: "@vorma/client/effect-ui/Navigate",
 			go: "@vorma/client/effect-ui/Go",
 			prefetch: "@vorma/client/effect-ui/Prefetch",
+			preloadAssets: "@vorma/client/effect-ui/PreloadAssets",
 			revalidate: "@vorma/client/effect-ui/Revalidate",
 			invalidateClientData:
 				"@vorma/client/effect-ui/InvalidateClientData",
@@ -19,10 +24,10 @@ export const EFFECT_UI_CONTRACT = {
 		},
 	},
 	componentNames: {
+		readOnlyView: "VormaReadOnlyView",
 		frameOutlet: "VormaFrameOutlet",
 		positionOutlet: "VormaPositionOutlet",
 		link: "VormaLink",
-		testError: "VormaTestError",
 	},
 	sharedKeyNames: {
 		adapterCtx: "VormaAdapterCtx",
@@ -58,7 +63,6 @@ export const EFFECT_UI_CONTRACT = {
 		positionOutletPrefix: "vorma-pos:",
 		positionViewPrefix: "vorma-view:",
 		positionErrorPrefix: "vorma-error:",
-		positionFallbackErrorPrefix: "vorma-fallback-error:",
 	},
 	attrs: {
 		outlet: "data-vorma-outlet",

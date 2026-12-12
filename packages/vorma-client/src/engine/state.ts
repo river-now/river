@@ -43,18 +43,18 @@ export function updateState(
 	writeCoreState(ctx, updateFn(current));
 }
 
-/**
- * Records build skew in the state. The loaded build ID never changes. A skew
- * with the same request kind, requested href, and server build ID as the last
- * recorded skew is not recorded again; a skew that equals an earlier one but
- * not the last one is recorded again.
- */
+/** Record the latest mismatch. An endpoint response can come from another
+ * build without invalidating the mounted layout or its local routes. */
 export function reportBuildSkew(ctx: ClientCtx, skew: BuildSkew): void {
-	ctx.immediatePacks.clear();
-	const key = `${skew.requestKind} ${skew.requestedHref} ${skew.serverBuildId ?? ""}`;
-	if (ctx.lastSkewKey === key) {
+	const previous = getCoreState(ctx).buildSkew;
+	if (
+		previous !== undefined &&
+		previous.requestKind === skew.requestKind &&
+		previous.requestedHref === skew.requestedHref &&
+		previous.serverBuildId === skew.serverBuildId &&
+		previous.status === skew.status
+	) {
 		return;
 	}
-	ctx.lastSkewKey = key;
 	patchState(ctx, { buildSkew: skew });
 }

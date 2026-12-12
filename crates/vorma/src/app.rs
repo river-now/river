@@ -1,6 +1,7 @@
 //! The Vorma app: everything that the application gives Vorma.
 
 use std::error::Error as StdError;
+use std::ffi::OsStr;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -25,11 +26,33 @@ use crate::document::{HeadDedupeRule, HeadRules};
 use crate::href::PageHrefs;
 use crate::plan::{CurrentPlan, Declarations, Plan, PlanError, UnavailableBuildError};
 use crate::service::{AppService, AppServiceInner, NotFoundPageService, StaticPublicAssetsLayer};
-use vorma_contract::contract::{DEV_BUILD_DIR_NAME, DEV_DIST_DIR_ENV_VAR, PROD_BUILD_DIR_NAME};
+use vorma_contract::contract::{
+	DEV_BUILD_DIR_NAME, DEV_DIST_DIR_ENV_VAR, DEV_SERVER_PORT_ENV_VAR, EXPORT_CONTRACT_ARG,
+	PROD_BUILD_DIR_NAME,
+};
 
 /// Whether `vorma dev` started this process.
 pub fn is_dev() -> bool {
 	std::env::var_os(DEV_DIST_DIR_ENV_VAR).is_some()
+}
+
+/// Reads the optional TCP port from the environment variable that the development
+/// runner sets. Applications choose the bind address and how to handle an absent
+/// port. A present value must be a valid `u16`, including zero for an ephemeral port.
+pub fn server_port_from_env() -> Result<Option<u16>, StartupError> {
+	match std::env::var(DEV_SERVER_PORT_ENV_VAR) {
+		Ok(raw) => raw.parse().map(Some).map_err(|error| {
+			StartupError::from_message(
+				StartupErrorKind::Config,
+				format!("invalid TCP port in {DEV_SERVER_PORT_ENV_VAR}: {error}"),
+			)
+		}),
+		Err(std::env::VarError::NotPresent) => Ok(None),
+		Err(error) => Err(StartupError::from_message(
+			StartupErrorKind::Config,
+			format!("invalid {DEV_SERVER_PORT_ENV_VAR}: {error}"),
+		)),
+	}
 }
 
 /// The Vorma app: the application's declarations and its dist directory in
@@ -57,6 +80,12 @@ pub struct App<State> {
 	pub not_found_view: Option<NotFoundView<State>>,
 	/// Authorized, layout-scoped immediate transition packs.
 	pub immediate_packs: Vec<ImmediatePackDeclaration>,
+	/// Whether the server returns asset URLs for asset-only page requests.
+	/// The server disables this feature by default.
+	/// See [`AppBuilder::enable_asset_preloading`] for the access implications.
+	pub asset_preloading: bool,
+	/// Optional document theme management. See [`AppBuilder::theme`].
+	pub theme: Option<crate::ThemeConfig>,
 	/// API endpoints.
 	pub api_endpoints: Vec<ApiEndpoint<State>>,
 	/// Application head identities evaluated before the built-in identities.
@@ -127,6 +156,8 @@ impl<State> App<State> {
 				view_loaders: Vec::new(),
 				not_found_view: None,
 				immediate_packs: Vec::new(),
+				asset_preloading: false,
+				theme: None,
 				api_endpoints: Vec::new(),
 				head_dedupe_rules: Vec::new(),
 				max_request_body_size: DEFAULT_MAX_REQUEST_BODY_SIZE,
@@ -158,36 +189,57 @@ impl<State> AppBuilder<State> {
 		self
 	}
 
-	/// Declares a layout-scoped immediate transition pack so that browser
-	/// navigations inside `shell_pattern` can transition to routes in
-	/// `route_patterns` at `t = 0 ms` even on unprepared cold first visits.
+	/// Declares an immediate transition pack for a layout. Once the pack and its
+	/// stylesheets are ready, the client can commit a locally resolved destination
+	/// on its first visit before server or client loaders finish.
 	///
-	/// Use immediate packs for bounded sets of interactive screens that belong
-	/// to one workspace shell and share one access tier (balancing initial pack
-	/// size against cold-visit latency). The server attaches this pack's
-	/// metadata and modulepreload hints only to responses where `shell_pattern`
-	/// matches, succeeds, and commits. Non-pack sibling routes that overlap a
-	/// dynamic or splat route in this pack are recorded as `shadowPatterns` so
-	/// that they continue to fall back to blocking server resolution.
+	/// A pack makes its views available to everyone who loads the shell,
+	/// including when a child fails or the shell hosts the not-found view.
+	/// The browser can render those views before server checks finish. A
+	/// client-only transition can skip the request entirely. Use blocking
+	/// navigation when the server must approve a destination before display.
+	/// Enforce access to protected operations on the server.
 	///
-	/// Every route in `route_patterns` must be registered equal to or below
-	/// `shell_pattern`, opt into [`crate::TransitionMode::Immediate`], and
-	/// match the exact resolved `.visibility_scope(...)` set of `shell_pattern`
-	/// (including every intermediate view between `shell_pattern` and that
-	/// route). If you want Vorma to reject accidentally packing a stricter-tier
-	/// route under a broader shell, attach `.visibility_scope(...)` to the
-	/// stricter tier's middleware or layout loader.
-	pub fn immediate_pack(
-		mut self,
-		id: impl Into<String>,
-		shell_pattern: impl Into<String>,
-		route_patterns: impl IntoIterator<Item = impl Into<String>>,
-	) -> Self {
-		self.app.immediate_packs.push(ImmediatePackDeclaration {
-			id: id.into(),
-			shell_pattern: shell_pattern.into(),
-			route_patterns: route_patterns.into_iter().map(Into::into).collect(),
-		});
+	/// An immediate transition keeps the mounted shell and its ancestors as
+	/// a unit, including both server and client outputs. A server response
+	/// updates the views below the shell. Rejections and redirects still apply
+	/// to the whole page. A local sibling change can keep a settled layout's
+	/// server output within the pack when its parameters and server search
+	/// inputs are unchanged. Put destination-specific data on the destination
+	/// itself or request a full page preparation with `forceServerPreparation`.
+	///
+	/// Include each view between the shell and a listed destination. Each
+	/// member must opt into [`crate::TransitionMode::Immediate`]. The build
+	/// rejects local resolution if an unlisted outside view or GET endpoint
+	/// can take precedence. Declare those exceptions with
+	/// [`ImmediatePackDeclaration::server_views`] and
+	/// [`ImmediatePackDeclaration::server_get_endpoints`] to keep other paths
+	/// local. For example, a pack for `/area/:tab` can list `/area/admin` as
+	/// an exception so that `/area/settings` still resolves locally.
+	///
+	/// To delegate a whole member to the server, use
+	/// [`ImmediatePackDeclaration::resolve_on_server`]. Strict routes also
+	/// require the server when the browser encounters an unknown query key.
+	pub fn immediate_pack(mut self, pack: ImmediatePackDeclaration) -> Self {
+		self.app.immediate_packs.push(pack);
+		self
+	}
+
+	/// Enables asset-only preloading for every page, including the not-found
+	/// view. The browser's `preloadAssets` request can then discover matching
+	/// view modules, dependencies, and stylesheets without running server or
+	/// client loaders.
+	///
+	/// Enable this only when task middleware and the page's search policy
+	/// suffice to authorize disclosure of those URLs. A server loader that denies
+	/// access during navigation cannot prevent a preload from naming the
+	/// matching views. Protect sensitive data and operations on the server.
+	///
+	/// By default, page requests with the reserved `vorma-assets` key receive
+	/// a uniform 404 before middleware, search validation, or build-skew checks.
+	/// This setting does not affect API endpoints or normal page navigation.
+	pub fn enable_asset_preloading(mut self) -> Self {
+		self.app.asset_preloading = true;
 		self
 	}
 
@@ -251,6 +303,22 @@ impl<State> AppBuilder<State> {
 	/// Sets [`App::cross_origin_scheme_policy`].
 	pub fn cross_origin_scheme_policy(mut self, policy: OriginSchemePolicy) -> Self {
 		self.app.cross_origin_scheme_policy = policy;
+		self
+	}
+
+	/// Enables light, dark, and system themes. Vorma sets the root class before
+	/// stylesheets load, follows system and cross-tab changes, and saves the
+	/// preference under `vorma.theme` in local storage. The default is system.
+	/// The application supplies CSS and controls. Reserve the `light`, `dark`,
+	/// and `system` root classes for Vorma. In system mode Vorma also sets the
+	/// resolved light or dark class. Vorma includes its script hash in [`CspSources`].
+	pub fn theme(self) -> Self {
+		self.theme_with(crate::ThemeConfig::default())
+	}
+
+	/// Enables theme management with an explicit storage key or default preference.
+	pub fn theme_with(mut self, config: crate::ThemeConfig) -> Self {
+		self.app.theme = Some(config);
 		self
 	}
 
@@ -387,6 +455,16 @@ impl StartupError {
 }
 
 impl<State: Send + Sync + 'static> App<State> {
+	fn describe_declarations(&self) -> Result<DeclarationDescription, ContractError> {
+		describe(
+			&self.view_loaders,
+			self.not_found_view.as_ref(),
+			&self.api_endpoints,
+			&self.immediate_packs,
+			self.theme.is_some(),
+		)
+	}
+
 	fn take_declarations(&mut self) -> Declarations<State> {
 		Declarations {
 			task_middlewares: std::mem::take(&mut self.task_middlewares),
@@ -402,15 +480,9 @@ impl<State: Send + Sync + 'static> App<State> {
 	/// `vorma-build` writes this hash into the build directory's metadata file,
 	/// and [`App::load`] verifies that the build directory matches this hash.
 	pub fn declarations_hash(&self) -> Result<String, StartupError> {
-		describe(
-			&self.task_middlewares,
-			&self.view_loaders,
-			self.not_found_view.as_ref(),
-			&self.api_endpoints,
-			&self.immediate_packs,
-		)
-		.map(DeclarationDescription::into_declarations_hash)
-		.map_err(|error| StartupError::from_error(StartupErrorKind::Declarations, error))
+		self.describe_declarations()
+			.map(DeclarationDescription::into_declarations_hash)
+			.map_err(|error| StartupError::from_error(StartupErrorKind::Declarations, error))
 	}
 
 	/// Builds the app's typed declaration contract synchronously without
@@ -420,15 +492,9 @@ impl<State: Send + Sync + 'static> App<State> {
 	/// `vorma-build` Rust entrypoint can pass this value directly to
 	/// `vorma_build::ContractSource::Inline`.
 	pub fn export_contract(&self) -> Result<crate::DeclarationContract, StartupError> {
-		describe(
-			&self.task_middlewares,
-			&self.view_loaders,
-			self.not_found_view.as_ref(),
-			&self.api_endpoints,
-			&self.immediate_packs,
-		)
-		.map(DeclarationDescription::into_build_contract)
-		.map_err(|error| StartupError::from_error(StartupErrorKind::Declarations, error))
+		self.describe_declarations()
+			.map(DeclarationDescription::into_build_contract)
+			.map_err(|error| StartupError::from_error(StartupErrorKind::Declarations, error))
 	}
 
 	/// Serializes the app's declaration contract JSON synchronously without
@@ -437,15 +503,9 @@ impl<State: Send + Sync + 'static> App<State> {
 	/// Prefer [`App::export_contract`] when calling `vorma-build` in-process so
 	/// that declarations transfer directly without a JSON round-trip.
 	pub fn export_contract_json(&self) -> Result<String, StartupError> {
-		describe(
-			&self.task_middlewares,
-			&self.view_loaders,
-			self.not_found_view.as_ref(),
-			&self.api_endpoints,
-			&self.immediate_packs,
-		)
-		.map(|description| description.to_json_string())
-		.map_err(|error| StartupError::from_error(StartupErrorKind::Declarations, error))
+		self.describe_declarations()
+			.map(|description| description.to_json_string())
+			.map_err(|error| StartupError::from_error(StartupErrorKind::Declarations, error))
 	}
 
 	/// Atomically writes the app's declaration contract JSON to `path` without
@@ -456,17 +516,36 @@ impl<State: Send + Sync + 'static> App<State> {
 			.map_err(|message| StartupError::from_message(StartupErrorKind::Config, message))
 	}
 
+	/// Handles the development runner's standard contract export request. Pass
+	/// application arguments excluding the executable name. Returns `true` after
+	/// writing the contract, so the caller can return from `main` before starting
+	/// its server. Other first arguments return `false` for the application's CLI.
+	pub fn export_contract_if_requested(
+		&self,
+		args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+	) -> Result<bool, StartupError> {
+		let mut args = args.into_iter();
+		if !args
+			.next()
+			.is_some_and(|arg| arg.as_ref() == EXPORT_CONTRACT_ARG)
+		{
+			return Ok(false);
+		}
+		let (Some(path), None) = (args.next(), args.next()) else {
+			return Err(StartupError::from_message(
+				StartupErrorKind::Config,
+				format!("{EXPORT_CONTRACT_ARG} requires one output path"),
+			));
+		};
+		self.export_contract_to_file(Path::new(path.as_ref()))?;
+		Ok(true)
+	}
+
 	/// Verifies a staged build directory against this app's declarations and
 	/// request plan without starting a server or ending the process.
 	pub async fn verify_build_dir(mut self, build_dir: &Path) -> Result<(), StartupError> {
+		let description = self.describe_declarations();
 		let declarations = self.take_declarations();
-		let description = describe(
-			&declarations.task_middlewares,
-			&declarations.view_loaders,
-			declarations.not_found_view.as_ref(),
-			&declarations.api_endpoints,
-			&declarations.immediate_packs,
-		);
 		self.load_from_explicit_build_dir(build_dir, declarations, description, None)
 			.await?;
 		Ok(())
@@ -513,14 +592,8 @@ impl<State: Send + Sync + 'static> App<State> {
 	/// [`App::export_contract_json`], or [`App::verify_build_dir`] without
 	/// starting the server.
 	pub async fn load(mut self) -> Result<LoadedApp<State>, StartupError> {
+		let description = self.describe_declarations();
 		let declarations = self.take_declarations();
-		let description = describe(
-			&declarations.task_middlewares,
-			&declarations.view_loaders,
-			declarations.not_found_view.as_ref(),
-			&declarations.api_endpoints,
-			&declarations.immediate_packs,
-		);
 		let (build_dir, mode) = match self.build_dir_to_read() {
 			Ok(dir) => dir,
 			Err(config_err) => {
@@ -549,7 +622,7 @@ impl<State: Send + Sync + 'static> App<State> {
 		let description = match description {
 			Ok(description) => description,
 			Err(error) => {
-				let snapshot = BuildOutput::load(build_dir)
+				let snapshot = BuildOutput::load(build_dir, self.theme.as_ref())
 					.await
 					.ok()
 					.map(|(_, snapshot)| snapshot);
@@ -565,7 +638,7 @@ impl<State: Send + Sync + 'static> App<State> {
 				));
 			}
 		};
-		let (build, snapshot) = BuildOutput::load(build_dir)
+		let (build, snapshot) = BuildOutput::load(build_dir, self.theme.as_ref())
 			.await
 			.map_err(|error| StartupError::from_error(StartupErrorKind::BuildOutput, error))?;
 		match (snapshot.metadata.runtime_mode, expected_mode) {
@@ -629,6 +702,7 @@ impl<State: Send + Sync + 'static> App<State> {
 					format!("the test build is invalid: {problem}"),
 				)
 			})?;
+		let description = self.describe_declarations();
 		let declarations = self.take_declarations();
 		let client_view_patterns = || {
 			declarations
@@ -642,13 +716,7 @@ impl<State: Send + Sync + 'static> App<State> {
 			.as_ref()
 			.and_then(NotFoundView::client_view_file)
 			.is_some();
-		let description = match describe(
-			&declarations.task_middlewares,
-			&declarations.view_loaders,
-			declarations.not_found_view.as_ref(),
-			&declarations.api_endpoints,
-			&declarations.immediate_packs,
-		) {
+		let description = match description {
 			Ok(description) => description,
 			Err(error) => {
 				let client_views = TestBuild::client_views(client_view_patterns());
@@ -661,6 +729,13 @@ impl<State: Send + Sync + 'static> App<State> {
 				));
 			}
 		};
+		let error_views = description
+			.contract_file
+			.contract
+			.error_views
+			.keys()
+			.cloned()
+			.collect::<Vec<_>>();
 		let immediate_packs = TestBuild::immediate_packs(&description.contract_file.contract);
 		let declarations_hash = DeclarationsHash::parse(description.into_declarations_hash())
 			.map_err(|problem| {
@@ -669,13 +744,20 @@ impl<State: Send + Sync + 'static> App<State> {
 					format!("the test build is invalid: {problem}"),
 				)
 			})?;
-		let snapshot = Arc::new(BuildSnapshot::new(build.into_metadata(
-			client_build_id,
-			declarations_hash,
-			client_view_patterns(),
-			has_not_found_client_view,
-			immediate_packs,
-		)));
+		let snapshot = Arc::new(BuildSnapshot::new(
+			build.into_metadata(
+				client_build_id,
+				declarations_hash,
+				client_view_patterns(),
+				has_not_found_client_view,
+				error_views,
+				immediate_packs,
+			),
+			self.theme
+				.as_ref()
+				.map(crate::theme::ThemeScript::new)
+				.map(Arc::new),
+		));
 		let build = BuildOutput::from_snapshot(Arc::clone(&snapshot));
 		self.finish_load(declarations, build, snapshot)
 	}
@@ -701,6 +783,7 @@ impl<State: Send + Sync + 'static> App<State> {
 		Ok(LoadedApp {
 			contract_version,
 			has_not_found_view,
+			asset_preloading: self.asset_preloading,
 			head_rules: Arc::new(HeadRules::new(&self.head_dedupe_rules)),
 			build: Arc::new(build),
 			plan: Arc::new(CurrentPlan::new(Arc::new(plan), declarations)),
@@ -752,6 +835,7 @@ fn report_description_error<State: Send + Sync + 'static>(
 pub struct LoadedApp<State> {
 	contract_version: String,
 	has_not_found_view: bool,
+	asset_preloading: bool,
 	head_rules: Arc<HeadRules>,
 	build: Arc<BuildOutput>,
 	plan: Arc<CurrentPlan<State>>,
@@ -770,6 +854,7 @@ impl<State: Send + Sync + 'static> LoadedApp<State> {
 	fn service_inner(&self, task_runtime: TaskRuntime<State>) -> AppServiceInner<State> {
 		AppServiceInner {
 			has_not_found_view: self.has_not_found_view,
+			asset_preloading: self.asset_preloading,
 			head_rules: Arc::clone(&self.head_rules),
 			build: Arc::clone(&self.build),
 			plan: Arc::clone(&self.plan),

@@ -18,6 +18,7 @@ import type { ClientCtx } from "./ctx.ts";
 import { ClientUnavailableError } from "./errors.ts";
 import type {
 	ApiEndpointError,
+	AssetPreloadError,
 	InvalidTargetError,
 	NavError,
 	PrefetchError,
@@ -115,13 +116,31 @@ export function forward(): Effect.Effect<void, NavError, VormaClient> {
 	});
 }
 
-/** Prefetches a route destination; fiber interruption cancels the in-flight prefetch. */
+/** Prefetches a destination and can run server and client loaders.
+ * Interrupt the fiber to cancel the prefetch. */
 export function prefetch(
 	target: NavTarget,
 ): Effect.Effect<PrefetchResult, PrefetchError, VormaClient> {
 	return Effect.gen(function* () {
 		const client = yield* VormaClient;
 		return yield* client.prefetch(target);
+	});
+}
+
+/**
+ * Starts low-priority downloads without running server or client loaders.
+ * The server must opt in with `AppBuilder::enable_asset_preloading()`.
+ * Otherwise the request completes without starting downloads.
+ * Middleware and strict search checks still apply when enabled. A server loader can
+ * later reject a view even if the browser has downloaded its assets.
+ * Interrupt the fiber to cancel the server request.
+ */
+export function preloadAssets(
+	target: NavTarget,
+): Effect.Effect<void, AssetPreloadError, VormaClient> {
+	return Effect.gen(function* () {
+		const client = yield* VormaClient;
+		return yield* client.preloadAssets(target);
 	});
 }
 

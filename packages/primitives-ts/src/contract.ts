@@ -6,21 +6,7 @@
 /** Maximum safe 32-bit signed timer delay accepted by standard JS timers. */
 export const MAX_TIMER_MILLIS = 2_147_483_647;
 
-export const THEME_PREFERENCE_LIGHT = "light";
-
-export const THEME_PREFERENCE_DARK = "dark";
-
-export const THEME_PREFERENCE_SYSTEM = "system";
-
-export const THEME_DARK_MEDIA_QUERY = "(prefers-color-scheme: dark)";
-
-export const DOM_EVENT_CHANGE = "change";
-
 export const DOM_EVENT_FOCUS = "focus";
-
-export const DOM_EVENT_PAGESHOW = "pageshow";
-
-export const DOM_EVENT_STORAGE = "storage";
 
 export const DOM_EVENT_VISIBILITY_CHANGE = "visibilitychange";
 
@@ -31,6 +17,12 @@ export const COOKIE_PREFIX_HOST = "__Host-";
 export const COOKIE_PREFIX_DEV = "__Dev-";
 
 export const COOKIE_PREFIX_SECURE = "__Secure-";
+
+/** The standard CSRF token cookie name before the transport prefix. */
+export const CSRF_COOKIE_NAME = "csrf_token";
+
+/** The standard header for submitting a CSRF token. */
+export const CSRF_HEADER_NAME = "x-csrf-token";
 
 /** Maximum accepted serialized browser cookie length in UTF-16 code units. */
 export const MAX_COOKIE_SIZE = 4096;

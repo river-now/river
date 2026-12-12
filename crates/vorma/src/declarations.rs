@@ -118,7 +118,10 @@ fn collect_client_only_search_type<Search: TsGen>(
 }
 
 fn is_search_input_valid<Input: DeserializeOwned + TsGen>(value: serde_json::Value) -> bool {
-	if let Some(objects) = JsonObjectPositions::of::<Input>() {
+	let Ok(positions) = JsonObjectPositions::of::<Input>() else {
+		return false;
+	};
+	if let Some(objects) = positions {
 		let Ok(bytes) = serde_json::to_vec(&value) else {
 			return false;
 		};
@@ -219,19 +222,78 @@ impl<State> Clone for ViewLoaderKind<State> {
 
 /// Explicit declaration of a layout-scoped immediate transition pack.
 ///
-/// Register packs through [`crate::AppBuilder::immediate_pack`] so that
-/// entering `shell_pattern` delivers the co-bundled JS, CSS, and closed local
-/// matcher for `route_patterns`, enabling `t = 0 ms` cold first visits on the
-/// web without a global browser route manifest.
+/// See [`crate::AppBuilder::immediate_pack`] for disclosure and matching rules.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImmediatePackDeclaration {
-	/// Unique pack identifier used to name the co-bundled pack chunk.
+	/// Unique pack identifier used to name the pack module.
 	pub id: String,
 	/// Registered shell layout pattern that must match, succeed, and commit
 	/// before the server attaches this pack to a response.
 	pub shell_pattern: String,
 	/// Registered immediate route patterns bundled into this pack.
 	pub route_patterns: Vec<String>,
+	/// Members for which the server selects the destination.
+	pub server_resolved_members: Vec<String>,
+	/// Outside view patterns that the pack must resolve on the server.
+	pub server_views: Vec<String>,
+	/// Competing GET endpoint patterns that the pack must resolve on the server.
+	pub server_get_endpoints: Vec<String>,
+}
+
+impl ImmediatePackDeclaration {
+	/// Groups immediate views under one layout. Each member defaults to local
+	/// resolution. Declare any competing outside routes or explicitly delegate
+	/// the member to the server.
+	pub fn new(
+		id: impl Into<String>,
+		shell_pattern: impl Into<String>,
+		route_patterns: impl IntoIterator<Item = impl Into<String>>,
+	) -> Self {
+		Self {
+			id: id.into(),
+			shell_pattern: shell_pattern.into(),
+			route_patterns: route_patterns.into_iter().map(Into::into).collect(),
+			server_resolved_members: Vec::new(),
+			server_views: Vec::new(),
+			server_get_endpoints: Vec::new(),
+		}
+	}
+
+	/// Let the server choose the destination whenever one of these pack
+	/// members wins the pack match. Each pattern must name a member listed
+	/// in [`Self::new`]. Its view stays in the pack so that it can still
+	/// render as a layout for locally resolved children.
+	///
+	/// Use this for a broad pattern when the browser should not receive
+	/// matching rules for all of its competitors.
+	pub fn resolve_on_server(
+		mut self,
+		patterns: impl IntoIterator<Item = impl Into<String>>,
+	) -> Self {
+		self.server_resolved_members
+			.extend(patterns.into_iter().map(Into::into));
+		self
+	}
+
+	/// Include matching rules for outside views that can outrank a locally
+	/// resolved member. The pack omits their modules, styles, and server
+	/// loader metadata.
+	pub fn server_views(mut self, patterns: impl IntoIterator<Item = impl Into<String>>) -> Self {
+		self.server_views
+			.extend(patterns.into_iter().map(Into::into));
+		self
+	}
+
+	/// Include matching rules for GET endpoints that can outrank a member.
+	/// The browser checks endpoint precedence before it starts local work.
+	pub fn server_get_endpoints(
+		mut self,
+		patterns: impl IntoIterator<Item = impl Into<String>>,
+	) -> Self {
+		self.server_get_endpoints
+			.extend(patterns.into_iter().map(Into::into));
+		self
+	}
 }
 
 /// A view declaration: a server loader, a client-only view, or both together.
@@ -239,8 +301,7 @@ pub struct ImmediatePackDeclaration {
 /// A view that defines no explicit component is a pass-through view: the
 /// client renders its child in its place. A view with a loader and no client
 /// definition is one, and so is a view with a `createView` definition that has no
-/// `component`; its client loader still runs and its `childErrorComponent`
-/// still renders a failed child.
+/// `component`. Its client loader still runs.
 ///
 /// The handler runs in its own Tokio task, so a `tokio::task_local!` value that
 /// the host sets is not visible to it. Per-request values that the host
@@ -253,7 +314,7 @@ pub struct ViewLoader<State> {
 	pub(crate) client_only_search: Option<ClientOnlySearchSpec>,
 	pub(crate) reject_unknown_search_params: bool,
 	pub(crate) transition_mode: TransitionMode,
-	pub(crate) visibility_scopes: Vec<String>,
+	pub(crate) error_view_file: Option<PathBuf>,
 	pub(crate) kind: ViewLoaderKind<State>,
 }
 
@@ -265,7 +326,7 @@ impl<State> Clone for ViewLoader<State> {
 			client_only_search: self.client_only_search,
 			reject_unknown_search_params: self.reject_unknown_search_params,
 			transition_mode: self.transition_mode,
-			visibility_scopes: self.visibility_scopes.clone(),
+			error_view_file: self.error_view_file.clone(),
 			kind: self.kind.clone(),
 		}
 	}
@@ -292,21 +353,15 @@ impl<State: Send + Sync + 'static> ViewLoader<State> {
 	/// other loader at or above the same page can read search keys, and
 	/// loading the app fails when one does. A map in a named field of a struct
 	/// reads only its own single JSON query parameter, so it has no such limit.
-	/// The contract cannot declare a top-level field named `vorma-json`, which
-	/// belongs to Vorma's wire protocol, and loading the app fails when it
-	/// does.
+	/// Vorma rejects top-level fields named `vorma-json` or `vorma-assets` at startup.
 	/// Its output is the view's data: `()` means none. Its declared
 	/// errors are the public errors that the browser's error components
 	/// receive.
 	///
-	/// View patterns that share a dynamic segment position must give it one
-	/// parameter name, as `/users/:user_id` and `/users/:user_id/posts` do;
-	/// loading the app fails otherwise. Vorma and its build find the views at
-	/// and above a view pattern, which contribute their search input and
-	/// render the parent views, by comparing the patterns' segments with their
-	/// parameter names, while request matching ignores parameter names, so a
-	/// second name at a shared position would make the two disagree about a
-	/// page's parent views.
+	/// A view must use its parent layout's parameter names, as in
+	/// `/users/:user_id` and `/users/:user_id/posts`. Immediate transitions
+	/// compare these parameters by name before reusing a mounted layout.
+	/// Siblings can name a parameter independently if no ancestor binds it.
 	///
 	/// When a `GET` request's path matches both a view pattern and the pattern
 	/// of a `GET` [`ApiEndpoint`], the more specific pattern handles the
@@ -344,8 +399,7 @@ impl<State: Send + Sync + 'static> ViewLoader<State> {
 	/// scalar/object enums, and top-level tuples); wrap any of those inside a
 	/// nested struct field to encode them as Form 3 JSON. Every top-level query
 	/// key across a matched route chain (server loaders and client-only search
-	/// declarations) must have exactly one owner, and the reserved key
-	/// `vorma-json` is forbidden. Unrecognized query keys are ignored by default
+	/// declarations) must have exactly one owner. Vorma ignores unrecognized keys
 	/// unless [`Self::reject_unknown_search_params`] is enabled.
 	#[track_caller]
 	pub fn new<Params, Input, Output, DeclaredError, HandlerFn, Fut>(handler: HandlerFn) -> Self
@@ -361,10 +415,8 @@ impl<State: Send + Sync + 'static> ViewLoader<State> {
 	{
 		let pattern = Params::PATTERN;
 		let handler = Arc::new(handler);
-		let json_objects = (!is_unit::<Input>())
-			.then(JsonObjectPositions::of::<Input>)
-			.flatten()
-			.map(Arc::new);
+		let json_objects =
+			JsonObjectPositions::of::<Input>().map(|positions| positions.map(Arc::new));
 		let invoke_handler =
 			move |invocation: Invocation<State, ParsedSearch>| -> BoxFuture<'static, Outcome> {
 				let handler = Arc::clone(&handler);
@@ -373,6 +425,12 @@ impl<State: Send + Sync + 'static> ViewLoader<State> {
 				// execution captures a panic, including one before the first await.
 				async move {
 					let label = invocation.label;
+					let json_objects = match json_objects {
+						Ok(positions) => positions,
+						Err(error) => {
+							return invalid_server_result_outcome(&label, &error.to_string());
+						}
+					};
 					let params = match map_param_decode_error(
 						Params::from_decoded_match(invocation.decoded_match),
 						&label,
@@ -421,7 +479,7 @@ impl<State: Send + Sync + 'static> ViewLoader<State> {
 			client_only_search: None,
 			reject_unknown_search_params: false,
 			transition_mode: TransitionMode::Blocking,
-			visibility_scopes: Vec::new(),
+			error_view_file: None,
 			kind: ViewLoaderKind::ServerLoader {
 				client_view_file: None,
 				server: ServerViewLoader {
@@ -451,6 +509,14 @@ impl<State: Send + Sync + 'static> ViewLoader<State> {
 		Self::new::<Params, Params::Search, Output, DeclaredError, HandlerFn, Fut>(handler)
 	}
 
+	/// Declares the error component for failures at this position. The module
+	/// exports a matching `createErrorView` definition or an array of definitions.
+	/// The browser can load it without evaluating the successful view.
+	pub fn set_error_view(mut self, file: impl Into<PathBuf>) -> Self {
+		self.error_view_file = Some(file.into());
+		self
+	}
+
 	/// Associates a browser client view module file with this route declaration.
 	///
 	/// The builder resolves relative paths against its configured project root
@@ -474,7 +540,7 @@ impl<State: Send + Sync + 'static> ViewLoader<State> {
 	/// this view and any descendant view rendered under it, flow into generated
 	/// TypeScript `input` and `search` types, work with [`crate::PageTarget`]
 	/// and [`crate::PageHrefs`], must not name Vorma's reserved transport
-	/// parameter (`vorma-json`), and must not collide with any server loader
+	/// parameters (`vorma-json` and `vorma-assets`), and must not collide with any server loader
 	/// search parameter or other client-only search parameter on a route chain
 	/// that contains this view.
 	pub fn set_client_only_search<Search>(mut self) -> Self
@@ -492,7 +558,7 @@ impl<State: Send + Sync + 'static> ViewLoader<State> {
 	/// Rejects requests matching this view (including descendant views under it)
 	/// with HTTP 400 when the URL query contains any parameter key not owned by
 	/// a view loader or client-only search declaration on the matched route
-	/// chain (excluding Vorma's transport parameter `vorma-json`).
+	/// chain (excluding Vorma's transport parameters `vorma-json` and `vorma-assets`).
 	///
 	/// By default, unrecognized query keys (such as UTM or OAuth parameters)
 	/// are ignored during typed search decoding.
@@ -507,8 +573,8 @@ impl<State: Send + Sync + 'static> ViewLoader<State> {
 	/// loaders, `clientLoader`s, view modules, and managed stylesheets before
 	/// committing and passes ready `serverOutput` and `clientOutput` props to
 	/// the view. Passing [`TransitionMode::Immediate`] (equivalent to
-	/// [`Self::immediate`]) opts the route into synchronous `t = 0 ms` commits
-	/// with typed `LayerDataState` props when the view module is resident.
+	/// [`Self::immediate`]) allows synchronous commits with typed
+	/// `LayerDataState` props when the client can resolve and render the route locally.
 	pub fn transition_mode(mut self, mode: TransitionMode) -> Self {
 		self.transition_mode = mode;
 		self
@@ -524,16 +590,11 @@ impl<State: Send + Sync + 'static> ViewLoader<State> {
 	///   `revalidating`, or `error` with `retryFn`). When the view defines a
 	///   `clientLoader`, `props.clientOutput` also uses `LayerDataState`. When
 	///   the route is declared with [`Self::client_only`], `props.serverOutput`
-	///   is `undefined` and committing a resident view sends zero server
-	///   requests (working offline).
-	/// - **Cold first visits versus revisits on the web:** To transition at
-	///   `t = 0 ms` on unprepared cold first visits without a global browser
-	///   route manifest, bundle this route into an enclosing layout pack with
-	///   [`crate::AppBuilder::immediate_pack`]. Without a pack, the first visit
-	///   fetches the route from the server, while revisits that hit the client
-	///   route cache (`staleTimeMillis` or `retainTimeMillis`) commit at
-	///   `t = 0 ms`. Installed desktop or mobile hosts can supply bundled views
-	///   through `NavigationHost.residentImmediatePacks`.
+	///   is `undefined`.
+	/// - **First visits:** Use [`crate::AppBuilder::immediate_pack`] to load
+	///   routes with their shell. Once the pack is ready, the client can commit
+	///   locally resolved destinations without waiting for loader results.
+	///   Installed hosts can supply packs through `NavigationHost.residentImmediatePacks`.
 	/// - **Caching and SWR:** Set `staleTimeMillis` and `retainTimeMillis` on
 	///   the TypeScript `createView` definition to control per-layer freshness
 	///   and stale-while-revalidate revisits independently of ancestor routes.
@@ -542,38 +603,13 @@ impl<State: Send + Sync + 'static> ViewLoader<State> {
 		self
 	}
 
-	/// Declares an opt-in build-time visibility scope label on this view loader
-	/// and all descendant views in its route chain.
-	///
-	/// Visibility scopes are a defense-in-depth build boundary, not runtime
-	/// authorization: your middleware and loaders still enforce access control on
-	/// every request, and built client assets remain publicly served. When you
-	/// assign distinct scope labels to stricter tiers (for example `"member"` or
-	/// `"admin"`), `vorma-build` keeps chunks and CSS imported only by those
-	/// routes out of broader-scope shared bundles, rejects sharing one view
-	/// source file across different scope sets, and rejects `immediate_pack`
-	/// definitions that mix routes from different scope sets. Routes without any
-	/// declared scope stay in the default empty scope `{}` (runtime suppression
-	/// of rejected responses still applies). This check tracks route view files
-	/// and modules reachable only from stricter routes; it does not prevent a
-	/// broader-scope view from directly importing a barrel file that re-exports
-	/// untagged helper components unless the bundler tree-shakes them out.
-	///
-	/// Scope names must be non-empty printable identifiers (ASCII alphanumeric,
-	/// `_`, `-`, `.`, or `:`).
-	pub fn visibility_scope(mut self, name: impl Into<String>) -> Self {
-		self.visibility_scopes.push(name.into());
-		self
-	}
-
 	/// Declares a client-only view route with no Rust server loader.
 	///
 	/// The `vorma-build` crate bundles `file` for `Params::PATTERN`, and Vorma
 	/// serves the route as a client-only view position without executing a
-	/// server loader handler. Combining this method with [`Self::immediate`]
-	/// and an enclosing [`crate::AppBuilder::immediate_pack`] (or host-bundled
-	/// views) creates an offline-capable immediate route that commits at
-	/// `t = 0 ms` with zero server requests.
+	/// server loader handler. With [`Self::immediate`] and a resident pack, the client
+	/// can navigate offline when it can resolve the route locally and no other
+	/// position in the chain needs the server.
 	#[track_caller]
 	pub fn client_only<Params: ViewPatternParams>(file: impl Into<PathBuf>) -> Self {
 		Self {
@@ -582,7 +618,7 @@ impl<State: Send + Sync + 'static> ViewLoader<State> {
 			client_only_search: None,
 			reject_unknown_search_params: false,
 			transition_mode: TransitionMode::Blocking,
-			visibility_scopes: Vec::new(),
+			error_view_file: None,
 			kind: ViewLoaderKind::ClientOnly(file.into()),
 		}
 	}
@@ -638,6 +674,7 @@ impl<State> Clone for NotFoundViewKind<State> {
 /// layout.
 pub struct NotFoundView<State> {
 	pub(crate) location: &'static Location<'static>,
+	pub(crate) error_view_file: Option<PathBuf>,
 	pub(crate) kind: NotFoundViewKind<State>,
 }
 
@@ -645,6 +682,7 @@ impl<State> Clone for NotFoundView<State> {
 	fn clone(&self) -> Self {
 		Self {
 			location: self.location,
+			error_view_file: self.error_view_file.clone(),
 			kind: self.kind.clone(),
 		}
 	}
@@ -703,6 +741,7 @@ impl<State: Send + Sync + 'static> NotFoundView<State> {
 			};
 		Self {
 			location: Location::caller(),
+			error_view_file: None,
 			kind: NotFoundViewKind::ServerLoader {
 				client_view_file: None,
 				server: ServerNotFoundLoader {
@@ -711,6 +750,14 @@ impl<State: Send + Sync + 'static> NotFoundView<State> {
 				},
 			},
 		}
+	}
+
+	/// Declares the error component for failures at this position. The module
+	/// exports a matching `createErrorView` definition or an array of definitions.
+	/// The browser can load it without evaluating the successful view.
+	pub fn set_error_view(mut self, file: impl Into<PathBuf>) -> Self {
+		self.error_view_file = Some(file.into());
+		self
 	}
 
 	/// Associates a browser client view module file with this not-found view declaration.
@@ -729,6 +776,7 @@ impl<State: Send + Sync + 'static> NotFoundView<State> {
 	pub fn client_only(file: impl Into<PathBuf>) -> Self {
 		Self {
 			location: Location::caller(),
+			error_view_file: None,
 			kind: NotFoundViewKind::ClientOnly(file.into()),
 		}
 	}
@@ -933,8 +981,7 @@ fn is_length_limit_error(error: &(dyn std::error::Error + 'static)) -> bool {
 /// endpoint opts out with [`ApiEndpoint::allow_cross_origin`]. A mutation
 /// endpoint cannot use `GET`.
 ///
-/// A `GET` endpoint's search fields must leave `vorma-json` free. The app
-/// checks this when it loads.
+/// Vorma reserves `vorma-json` and `vorma-assets` in `GET` endpoint search fields.
 pub trait ApiEndpointInput: TsGen + Sized + Send + 'static {
 	/// Where this input arrives for an endpoint with this method.
 	#[doc(hidden)]
@@ -1127,19 +1174,24 @@ impl<State: Send + Sync + 'static> ApiEndpoint<State> {
 		});
 		let pattern = Params::PATTERN;
 		let handler = Arc::new(handler);
-		let json_objects = matches!(
+		let json_objects = if matches!(
 			Input::__input_kind(&method),
 			Ok(ApiEndpointInputKind::Json | ApiEndpointInputKind::Search)
-		)
-		.then(JsonObjectPositions::of::<Input>)
-		.flatten()
-		.map(Arc::new);
+		) {
+			JsonObjectPositions::of::<Input>().map(|positions| positions.map(Arc::new))
+		} else {
+			Ok(None)
+		};
 		let invoke_handler = move |invocation: Invocation<State, ApiEndpointInputSource>| -> BoxFuture<'static, Outcome> {
 			let redirecting = Arc::clone(&redirecting);
 			let handler = Arc::clone(&handler);
 			let json_objects = json_objects.clone();
 			async move {
 				let label = invocation.label;
+				let json_objects = match json_objects {
+					Ok(positions) => positions,
+					Err(error) => return invalid_server_result_outcome(&label, &error.to_string()),
+				};
 				let params = match map_param_decode_error(
 					Params::from_decoded_match(invocation.decoded_match),
 					&label,
@@ -1347,7 +1399,7 @@ impl<State: Send + Sync + 'static> ApiEndpoint<State> {
 
 	/// Rejects requests to this `GET` endpoint with HTTP 400 when the URL query
 	/// contains any parameter key not owned by the endpoint's search input
-	/// (excluding Vorma's transport parameter `vorma-json`).
+	/// (excluding Vorma's transport parameters `vorma-json` and `vorma-assets`).
 	///
 	/// By default, unrecognized query keys are ignored during typed search
 	/// decoding. Calling this on a non-`GET` endpoint fails when loading the app.
@@ -1414,8 +1466,6 @@ pub struct TaskMiddleware<State> {
 	/// When `true`, skips the startup error for patterns or methods that match
 	/// zero registered routes.
 	pub(crate) allow_unused: bool,
-	/// Visibility scopes enforced by this middleware on matching routes.
-	pub(crate) visibility_scopes: Vec<String>,
 	pub(crate) invoke_handler_fn: HandlerInvoker<Invocation<State, ()>>,
 }
 
@@ -1435,7 +1485,6 @@ impl<State> Clone for TaskMiddleware<State> {
 			patterns: self.patterns.clone(),
 			methods: self.methods.clone(),
 			allow_unused: self.allow_unused,
-			visibility_scopes: self.visibility_scopes.clone(),
 			invoke_handler_fn: Arc::clone(&self.invoke_handler_fn),
 		}
 	}
@@ -1448,7 +1497,6 @@ impl<State> fmt::Debug for TaskMiddleware<State> {
 			.field("patterns", &self.patterns)
 			.field("methods", &self.methods)
 			.field("allow_unused", &self.allow_unused)
-			.field("visibility_scopes", &self.visibility_scopes)
 			.finish()
 	}
 }
@@ -1492,7 +1540,6 @@ impl<State: Send + Sync + 'static> TaskMiddleware<State> {
 			patterns: None,
 			methods: None,
 			allow_unused: false,
-			visibility_scopes: Vec::new(),
 			invoke_handler_fn: Arc::new(invoke_handler),
 		}
 	}
@@ -1553,27 +1600,6 @@ impl<State: Send + Sync + 'static> TaskMiddleware<State> {
 	/// method that Vorma does not handle is a startup error. An empty list selects no request.
 	pub fn set_methods(mut self, methods: impl IntoIterator<Item = Method>) -> Self {
 		self.methods = Some(methods.into_iter().collect());
-		self
-	}
-
-	/// Declares an opt-in build-time visibility scope label on routes matched
-	/// by this middleware.
-	///
-	/// Visibility scopes are a defense-in-depth build boundary, not runtime
-	/// authorization: this middleware's handler still enforces access control at
-	/// runtime, and built client assets remain publicly served. When you assign
-	/// distinct scope labels to stricter tiers, `vorma-build` keeps chunks and
-	/// CSS imported only by those routes out of broader-scope shared bundles,
-	/// rejects sharing one view source file across different scope sets, and
-	/// rejects `immediate_pack` definitions that mix routes from different scope
-	/// sets. Omitting `.visibility_scope(...)` leaves matched routes in the
-	/// default empty scope `{}` while runtime suppression of rejected responses
-	/// still applies.
-	///
-	/// Scope names must be non-empty printable identifiers (ASCII alphanumeric,
-	/// `_`, `-`, `.`, or `:`).
-	pub fn visibility_scope(mut self, name: impl Into<String>) -> Self {
-		self.visibility_scopes.push(name.into());
 		self
 	}
 }

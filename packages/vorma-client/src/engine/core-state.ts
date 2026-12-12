@@ -3,7 +3,11 @@ import * as Option from "effect/Option";
 import type { AnyPatternMatch } from "../protocol/generated-types.ts";
 import type { SearchObjectShape } from "../protocol/search.ts";
 import type { NavError } from "./errors.ts";
-import type { HostHistoryPosition, HostScrollTarget } from "./host.ts";
+import type {
+	HostStylesheetSet,
+	HostHistoryPosition,
+	HostScrollTarget,
+} from "./host.ts";
 import type { LayerResources } from "./layer-resources.ts";
 import type { PreparedPage } from "./prepare.ts";
 import type {
@@ -36,6 +40,11 @@ export type RouteEntry = {
 
 /** A page's failure and the position of the first position that cannot render. */
 export type FrameError = {
+	/** The route's loaded component and styles. An absent presentation selects the application fallback. */
+	readonly presentation?: {
+		readonly component: unknown;
+		readonly stylesheets: HostStylesheetSet;
+	};
 	/** Zero-based index of the first route position that failed. */
 	readonly positionIndex: number;
 	/** Route pattern at `positionIndex`, or `undefined` when unavailable (such as a boot failure). */
@@ -47,7 +56,6 @@ export type FrameError = {
 /** The committed page: what the screen shows and what the public page state describes. */
 export type Frame = Pick<
 	PreparedPage,
-	| "historyState"
 	| "entries"
 	| "error"
 	| "head"
@@ -61,6 +69,7 @@ export type Frame = Pick<
 	/** Advances with each frame, so that a late render failure can be matched to the frame that failed. */
 	readonly revision: number;
 	readonly href: string;
+	readonly historyState: unknown;
 	/** The history entry's key; undefined when the entry predates the client. */
 	readonly entryKey: string | undefined;
 	/** The history entry's position; undefined when Vorma did not write the entry. */

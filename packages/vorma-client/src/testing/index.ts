@@ -29,10 +29,17 @@ import type {
 } from "../engine/core-state.ts";
 import type { ClientCtx } from "../engine/ctx.ts";
 import type { ApiEndpointError } from "../engine/errors.ts";
-import { NavError, PrefetchError } from "../engine/errors.ts";
+import {
+	AssetPreloadError,
+	NavError,
+	PrefetchError,
+} from "../engine/errors.ts";
 import { publishEvent, registerNavFailureReporter } from "../engine/events.ts";
 import { EMPTY_HOST_STYLESHEETS } from "../engine/host.ts";
-import { createLayerResources } from "../engine/layer-resources.ts";
+import {
+	createLayerResources,
+	retainLayerResources,
+} from "../engine/layer-resources.ts";
 import { createLinkIntent } from "../engine/link-intent.ts";
 import { startNav } from "../engine/nav.ts";
 import { holdPrefetch } from "../engine/route-cache.ts";
@@ -122,7 +129,7 @@ export type VormaTestStateSeed = {
 	readonly historyEntryKey?: string | undefined;
 	/** History state attached to the committed page entry. */
 	readonly historyState?: unknown;
-	/** Ordered matched route positions from root layout to leaf view; defaults to `[]`. */
+	/** Successful positions in order. A page error follows the last successful position. */
 	readonly matches?: ReadonlyArray<VormaTestPageMatch>;
 	/** Active page error on the committed frame, if any. */
 	readonly error?: PageError;
@@ -152,6 +159,8 @@ export type VormaTestClientHandlers = {
 	readonly goFn?: VormaClientService["go"];
 	/** Overrides `client.prefetch`; when omitted, the real engine prefetches via `memoryHost`. */
 	readonly prefetchFn?: VormaClientService["prefetch"];
+	/** Overrides `client.preloadAssets`; when omitted, the real engine preloads assets via `memoryHost`. */
+	readonly preloadAssetsFn?: VormaClientService["preloadAssets"];
 	/** Overrides `client.callApiEndpoint`; when omitted, the real engine calls `memoryHost.fetch`. */
 	readonly callApiEndpointFn?: (
 		call: AnyApiEndpointCall,
@@ -204,6 +213,14 @@ export type VormaTestPrefetchCall = {
 	readonly href: string;
 };
 
+/** Recorded `client.preloadAssets` invocation. */
+export type VormaTestAssetPreloadCall = {
+	/** Raw navigation target passed to `client.preloadAssets`. */
+	readonly target: NavTarget;
+	/** Encoded href resolved from `target`. */
+	readonly href: string;
+};
+
 /** Recorded renderer failure reported to the test adapter host. */
 export type VormaTestRenderFailure = {
 	/** Frame revision that failed to render. */
@@ -224,6 +241,8 @@ export type VormaTestCalls = {
 	readonly historyTraversals: ReadonlyArray<number>;
 	/** Recorded `client.prefetch` invocations with their resolved hrefs. */
 	readonly prefetches: ReadonlyArray<VormaTestPrefetchCall>;
+	/** Recorded `client.preloadAssets` invocations with their resolved hrefs. */
+	readonly assetPreloads: ReadonlyArray<VormaTestAssetPreloadCall>;
 	/** Recorded `client.callApiEndpoint` calls. */
 	readonly apiEndpointCalls: ReadonlyArray<AnyApiEndpointCall>;
 	/** Recorded `client.revalidate` option payloads. */
@@ -299,7 +318,6 @@ function toBootstrapRoutes(
 			pattern: entry.pattern,
 			params: entry.params ?? {},
 			splatValues: entry.splatValues ?? [],
-			compiledPattern: undefined,
 			searchShape: undefined,
 			searchInput:
 				entry.input === undefined
@@ -333,8 +351,7 @@ function toRouteEntries(
 			} as AnyPatternMatch,
 			view: undefined,
 			layerResources: createLayerResources({
-				documentScope: ctx.outputResourceScope,
-				retainedResources: ctx.retainedResources,
+				owner: ctx.generation,
 				onCleanupErrorFn: () => undefined,
 			}),
 		};
@@ -387,6 +404,7 @@ function applySeedToCtx(input: {
 	readonly memoryHost: MemoryHost<unknown>;
 	readonly seed: VormaTestStateSeed;
 	readonly advanceRevision: boolean;
+	readonly previousSeed?: VormaTestStateSeed;
 }): void {
 	const { ctx, memoryHost, seed } = input;
 	const origin = resolveTestOrigin(seed);
@@ -401,23 +419,36 @@ function applySeedToCtx(input: {
 	const entry = Result.getOrUndefined(memoryHost.readHistoryEntry());
 	const previous = getCoreState(ctx);
 	const previousFrame = previous.frame;
-	const entries = toRouteEntries(ctx, seed.matches ?? []);
+	const entries =
+		previousFrame !== undefined &&
+		input.previousSeed !== undefined &&
+		seed.matches === input.previousSeed.matches
+			? previousFrame.entries
+			: toRouteEntries(ctx, seed.matches ?? []);
 	const revision = input.advanceRevision
 		? ++ctx.frameRevision
 		: (previousFrame?.revision ?? ++ctx.frameRevision);
 	const nextFrame: CommittedFrame = {
 		kind: "prepared",
+		cacheWrite: { state: { kind: "retired" } },
 		revision,
 		href: resolvedUrl.href,
 		destination: readDestination(resolvedUrl),
+		loaderLocation: {
+			href: resolvedUrl.href,
+			historyState: seed.historyState,
+		},
 		historyState: seed.historyState,
 		entries,
 		error:
 			seed.error === undefined
 				? undefined
 				: {
-						positionIndex: 0,
-						pattern: entries[0]?.match.pattern,
+						positionIndex: entries.length,
+						pattern:
+							"pattern" in seed.error
+								? seed.error.pattern
+								: undefined,
 						error: seed.error,
 					},
 		head: previousFrame?.head ?? [],
@@ -448,7 +479,10 @@ function applySeedToCtx(input: {
 		workIndicatorVisible: seed.workIndicatorVisible ?? false,
 		buildSkew: seed.buildSkew,
 	};
+	const releasePrevious = ctx.releaseFrameOutputs;
+	ctx.releaseFrameOutputs = retainLayerResources(entries);
 	writeCoreState(ctx, nextState);
+	releasePrevious();
 }
 
 /**
@@ -473,6 +507,7 @@ export function createVormaTestClient(
 
 	const initialBootstrap: BootstrapPayload = {
 		routes: toBootstrapRoutes(initialSeed.matches ?? []),
+		guaranteedPrefixLength: 0,
 		failure: undefined,
 		immediatePacks: [],
 		clientBuildId: "vorma-test",
@@ -509,6 +544,7 @@ export function createVormaTestClient(
 	const navigations: Array<VormaTestNavCall> = [];
 	const historyTraversals: Array<number> = [];
 	const prefetches: Array<VormaTestPrefetchCall> = [];
+	const assetPreloads: Array<VormaTestAssetPreloadCall> = [];
 	const apiEndpointCalls: Array<AnyApiEndpointCall> = [];
 	const revalidations: Array<
 		{ readonly skipWorkIndicator?: boolean } | undefined
@@ -522,6 +558,7 @@ export function createVormaTestClient(
 		navigations,
 		historyTraversals,
 		prefetches,
+		assetPreloads,
 		apiEndpointCalls,
 		revalidations,
 		invalidations,
@@ -635,6 +672,28 @@ export function createVormaTestClient(
 					return handlers.prefetchFn(target);
 				}
 				return managed.client.prefetch(target);
+			});
+		},
+		preloadAssets: (target) => {
+			return Effect.suspend(() => {
+				const resolved = resolveTargetHref(
+					target as RawTarget,
+					memoryHost.getCurrentHref(),
+				);
+				if (Result.isFailure(resolved)) {
+					return Effect.fail(
+						new AssetPreloadError({
+							reason: "invalid-target",
+							msg: resolved.failure,
+							cause: new Error(resolved.failure),
+						}),
+					);
+				}
+				assetPreloads.push({ target, href: resolved.success });
+				if (handlers.preloadAssetsFn !== undefined) {
+					return handlers.preloadAssetsFn(target);
+				}
+				return managed.client.preloadAssets(target);
 			});
 		},
 		callApiEndpoint: (call) => {
@@ -770,6 +829,7 @@ export function createVormaTestClient(
 				ctx,
 				memoryHost,
 				seed: updateFn(current),
+				previousSeed: current,
 				advanceRevision: true,
 			});
 		},
@@ -780,6 +840,7 @@ export function createVormaTestClient(
 			navigations.length = 0;
 			historyTraversals.length = 0;
 			prefetches.length = 0;
+			assetPreloads.length = 0;
 			apiEndpointCalls.length = 0;
 			revalidations.length = 0;
 			invalidations.length = 0;

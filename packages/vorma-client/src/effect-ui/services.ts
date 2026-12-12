@@ -1,14 +1,11 @@
+import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Atom from "effect/reactivity/Atom";
 import * as Result from "effect/Result";
 import * as UiAtom from "effect/ui/UiAtom";
-import {
-	committedFrameAtom,
-	makeLinkAtomKey,
-	selectErrorComponents,
-} from "../adapter/index.ts";
+import { committedFrameAtom, makeLinkAtomKey } from "../adapter/index.ts";
 import type {
-	FrameError,
+	Frame,
 	LinkAtomKey,
 	RouteEntry,
 	VormaAdapterHost,
@@ -34,8 +31,18 @@ import type {
 	LinkStateRules,
 	NavTarget,
 } from "../engine/public-client.ts";
+import {
+	activeThemeAtom,
+	themeAtom,
+	ThemeUnavailableError,
+} from "../engine/theme.ts";
+import type { ThemePreference } from "../engine/theme.ts";
 import type { RawTarget } from "../protocol/generated-types.ts";
-import { EFFECT_UI_CONTRACT } from "./contract.ts";
+import {
+	EFFECT_UI_CONTRACT,
+	THEME_STATE_NAME,
+	SET_THEME_PREFERENCE_NAME,
+} from "./contract.ts";
 import type { DefaultLinkProps, EffectUiRuntimeComponent } from "./schemas.ts";
 
 /** Internal adapter configuration shared by the Effect UI mount tree via its scoped `AtomRegistry`. */
@@ -82,19 +89,13 @@ export type PositionSlotSnapshot = {
 	*/
 	readonly revision: number;
 	readonly entry: RouteEntry | undefined;
-	readonly frameError: FrameError | undefined;
-	readonly errorRevision: number | undefined;
-	readonly positionErrorComponent: EffectUiRuntimeComponent | undefined;
-	readonly fallbackErrorComponent: EffectUiRuntimeComponent | undefined;
+	readonly failedFrame: Frame | undefined;
 };
 
 const EMPTY_POSITION_SLOT: PositionSlotSnapshot = {
 	revision: -1,
 	entry: undefined,
-	frameError: undefined,
-	errorRevision: undefined,
-	positionErrorComponent: undefined,
-	fallbackErrorComponent: undefined,
+	failedFrame: undefined,
 };
 
 function equalsPositionSlot(
@@ -105,10 +106,7 @@ function equalsPositionSlot(
 	return (
 		(!trackRevision || left.revision === right.revision) &&
 		Object.is(left.entry, right.entry) &&
-		Object.is(left.frameError, right.frameError) &&
-		left.errorRevision === right.errorRevision &&
-		Object.is(left.positionErrorComponent, right.positionErrorComponent) &&
-		Object.is(left.fallbackErrorComponent, right.fallbackErrorComponent)
+		Object.is(left.failedFrame, right.failedFrame)
 	);
 }
 
@@ -123,32 +121,16 @@ const positionSlotAtomFamily = Atom.family((key: PositionSlotKey) => {
 	return Atom.withEquality(
 		Atom.readable((get): PositionSlotSnapshot => {
 			const frame = get(committedFrameAtom);
-			const adapterCtx = Option.getOrUndefined(
-				get(effectUiAdapterCtxAtom),
-			);
-			if (frame === undefined || adapterCtx === undefined) {
+			if (frame === undefined) {
 				return EMPTY_POSITION_SLOT;
 			}
-			const entry = frame.entries[positionIndex];
-			const frameError =
-				frame.error !== undefined &&
-				frame.error.positionIndex === positionIndex
-					? frame.error
-					: undefined;
-			const { positionErrorComponent, fallbackErrorComponent } =
-				selectErrorComponents<EffectUiRuntimeComponent>({
-					frame,
-					defaultErrorComponent: adapterCtx.defaultErrorComponent,
-					positionIndex,
-				});
 			return {
 				revision: frame.revision,
-				entry,
-				frameError,
-				errorRevision:
-					frameError === undefined ? undefined : frame.revision,
-				positionErrorComponent,
-				fallbackErrorComponent,
+				entry: frame.entries[positionIndex],
+				failedFrame:
+					frame.error?.positionIndex === positionIndex
+						? frame
+						: undefined,
 			};
 		}),
 		(left, right) => equalsPositionSlot(left, right, trackRevision),
@@ -271,4 +253,20 @@ export const VormaLinkState: UiAtom.Family<
 	{
 		name: EFFECT_UI_CONTRACT.sharedKeyNames.linkState,
 	},
+);
+
+/** The active theme or `undefined` if the theme is disabled or failed to initialize. */
+export const VormaTheme = /* @__PURE__ */ UiAtom.share(themeAtom, {
+	name: THEME_STATE_NAME,
+});
+
+/** Updates the theme. Read the mutation result to observe a storage failure. */
+export const VormaSetThemePreference = /* @__PURE__ */ UiAtom.share(
+	/* @__PURE__ */ Atom.fn((preference: ThemePreference, get) => {
+		const theme = get(activeThemeAtom);
+		return theme === undefined
+			? Effect.fail(new ThemeUnavailableError())
+			: theme.setPreference(preference);
+	}),
+	{ name: SET_THEME_PREFERENCE_NAME },
 );

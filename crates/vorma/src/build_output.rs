@@ -21,15 +21,13 @@ use serde::Deserialize;
 use tokio::sync::Mutex;
 use vorma_contract::contract::{
 	BUILD_METADATA_FILE_NAME, BUILD_METADATA_FORMAT_VERSION, BUILD_PUBLIC_DIR_NAME,
-	BuildMetadataDocument, CSP_SOURCE_SELF, CompiledPatternMetadata, DEFAULT_ASSET_URL_PREFIX,
-	DeclarationContractBody, ImmediatePackMetadata, ImmediatePackRouteMetadata,
-	UNNAMED_BUILD_QUERY_VALUE, VIEW_PAYLOAD_QUERY_KEY, is_valid_immediate_pack_id,
-	is_valid_published_file_name, is_valid_visibility_scope,
+	BuildMetadataDocument, CSP_SOURCE_SELF, DEFAULT_ASSET_URL_PREFIX, DeclarationContractBody,
+	ImmediatePackMetadata, UNNAMED_BUILD_QUERY_VALUE, VIEW_PAYLOAD_QUERY_KEY,
+	is_valid_asset_path_prefix, is_valid_immediate_pack_id, is_valid_published_file_name,
 };
 pub(crate) use vorma_contract::contract::{
 	ClientModuleMetadata as ClientModule, DevCspMetadata as DevCsp, RuntimeMode,
 };
-use vorma_contract::{compile_view_pattern, compute_immediate_pack_shadow_patterns};
 
 use crate::csp::{CspPolicy, CspPolicyError};
 
@@ -146,6 +144,7 @@ pub(crate) struct BuildMetadata {
 	pub(crate) client_entry: ClientModule,
 	/// Each view's module, by the pattern that the view states.
 	pub(crate) client_views: BTreeMap<String, ClientModule>,
+	pub(crate) error_views: BTreeMap<String, ClientModule>,
 	/// Optional module for the declared not-found view.
 	pub(crate) not_found_view: Option<ClientModule>,
 	/// Bundled immediate transition packs keyed by pack identifier.
@@ -239,50 +238,12 @@ impl TestBuild {
 	) -> BTreeMap<String, ImmediatePackMetadata> {
 		let mut packs = BTreeMap::new();
 		for pack in &contract.immediate_packs {
-			let mut routes = Vec::with_capacity(pack.route_patterns.len());
-			for pattern in &pack.route_patterns {
-				let Ok(compiled) = compile_view_pattern(pattern) else {
-					continue;
-				};
-				let registered = compiled.as_pattern().as_str();
-				let compiled_pattern = CompiledPatternMetadata {
-					pattern: (registered != pattern).then(|| registered.to_owned()),
-					segments: compiled.as_pattern().segments().to_vec(),
-				};
-				let loader = contract
-					.view_loaders
-					.iter()
-					.find(|view| view.pattern == *pattern);
-				let client_view = contract
-					.client_views
-					.iter()
-					.find(|view| view.pattern == *pattern);
-				routes.push(ImmediatePackRouteMetadata {
-					pattern: pattern.clone(),
-					compiled_pattern,
-					has_server_loader: loader.is_some(),
-					has_client_loader: false,
-					search_shape: loader.and_then(|view| view.search_shape.clone()),
-					client_only_search_shape: loader
-						.and_then(|view| view.client_only_search_shape.clone())
-						.or_else(|| {
-							client_view.and_then(|view| view.client_only_search_shape.clone())
-						}),
-				});
-			}
-			let shadow_patterns =
-				compute_immediate_pack_shadow_patterns(contract, pack).unwrap_or_default();
 			packs.insert(
 				pack.id.clone(),
 				ImmediatePackMetadata {
-					id: pack.id.clone(),
-					shell_pattern: pack.shell_pattern.clone(),
 					import_url: format!("{DEFAULT_ASSET_URL_PREFIX}vorma-test-pack-{}.js", pack.id),
 					dep_urls: Vec::new(),
 					css_bundle_urls: Vec::new(),
-					visibility_scopes: pack.visibility_scopes.clone(),
-					routes,
-					shadow_patterns,
 				},
 			);
 		}
@@ -297,6 +258,7 @@ impl TestBuild {
 		declarations_hash: DeclarationsHash,
 		client_view_patterns: impl Iterator<Item = &'static str>,
 		has_not_found_client_view: bool,
+		error_patterns: Vec<String>,
 		immediate_packs: BTreeMap<String, ImmediatePackMetadata>,
 	) -> BuildMetadata {
 		BuildMetadata {
@@ -314,6 +276,18 @@ impl TestBuild {
 				"{DEFAULT_ASSET_URL_PREFIX}vorma-test-build-client-entry.js"
 			)),
 			client_views: Self::client_views(client_view_patterns),
+			error_views: error_patterns
+				.into_iter()
+				.enumerate()
+				.map(|(index, pattern)| {
+					(
+						pattern,
+						test_module(format!(
+							"{DEFAULT_ASSET_URL_PREFIX}vorma-test-error-{index}.js"
+						)),
+					)
+				})
+				.collect(),
 			not_found_view: Self::not_found_view(has_not_found_client_view),
 			immediate_packs,
 		}
@@ -325,7 +299,6 @@ fn test_module(import_url: String) -> ClientModule {
 		import_url,
 		dep_urls: Vec::new(),
 		css_bundle_urls: Vec::new(),
-		has_client_loader: false,
 	}
 }
 
@@ -339,7 +312,7 @@ fn test_module(import_url: String) -> ClientModule {
 /// development session:
 ///
 /// - `script_src` contains `'self'`, for the browser modules that pages load,
-///   plus any external origins (`scheme://authority` or scheme-relative
+///   the optional theme script hash, and any external origins (`scheme://authority` or scheme-relative
 ///   `authority`) of built script URLs. Development and production share
 ///   identical `script_src` values because development browser controls load
 ///   from an external same-origin module.
@@ -379,6 +352,7 @@ pub struct CspSources {
 /// uses.
 #[derive(Debug)]
 pub(crate) struct BuildSnapshot {
+	pub(crate) theme: Option<Arc<crate::theme::ThemeScript>>,
 	pub(crate) metadata: BuildMetadata,
 	/// The sources that a page response needs for Vorma's own content.
 	pub(crate) page_csp_sources: Arc<CspSources>,
@@ -401,11 +375,19 @@ fn quote_csp_source(source: &str) -> String {
 impl BuildSnapshot {
 	/// HTML serialization and the page CSP hash both use the same escaped style text.
 	/// The development stylesheet response uses the original CSS bytes.
-	pub(crate) fn new(metadata: BuildMetadata) -> Self {
-		let page_csp_sources = Arc::new(read_csp_sources(&metadata));
+	pub(crate) fn new(
+		metadata: BuildMetadata,
+		theme: Option<Arc<crate::theme::ThemeScript>>,
+	) -> Self {
+		let mut sources = read_csp_sources(&metadata);
+		if let Some(script) = &theme {
+			push_unique_csp_source(&mut sources.script_src, script.hash.clone());
+		}
+		let page_csp_sources = Arc::new(sources);
 		let default_strict_csp_header =
 			HeaderValue::try_from(CspPolicy::strict_defaults(&page_csp_sources));
 		Self {
+			theme,
 			page_csp_sources,
 			default_strict_csp_header,
 			metadata,
@@ -437,6 +419,7 @@ fn read_csp_sources(metadata: &BuildMetadata) -> CspSources {
 	}
 	for module in std::iter::once(&metadata.client_entry)
 		.chain(metadata.client_views.values())
+		.chain(metadata.error_views.values())
 		.chain(metadata.not_found_view.iter())
 	{
 		for script_url in std::iter::once(&module.import_url).chain(module.dep_urls.iter()) {
@@ -604,6 +587,7 @@ impl BuildOutput {
 	/// Reads the build output that the build directory holds.
 	pub(crate) async fn load(
 		build_dir: &Path,
+		theme: Option<&crate::ThemeConfig>,
 	) -> Result<(Self, Arc<BuildSnapshot>), BuildOutputError> {
 		let metadata_path = build_dir.join(BUILD_METADATA_FILE_NAME);
 		let bytes = read_metadata_bytes(&metadata_path)
@@ -624,7 +608,10 @@ impl BuildOutput {
 				},
 			})?;
 		let metadata = parse_metadata(&metadata_path, &bytes)?;
-		let snapshot = Arc::new(BuildSnapshot::new(metadata));
+		let snapshot = Arc::new(BuildSnapshot::new(
+			metadata,
+			theme.map(crate::theme::ThemeScript::new).map(Arc::new),
+		));
 		let public_dir = build_dir.join(BUILD_PUBLIC_DIR_NAME);
 		let source = match snapshot.metadata.runtime_mode {
 			RuntimeMode::Prod => BuildSource::Prod {
@@ -769,7 +756,10 @@ async fn read_dev_snapshot(
 	});
 	match metadata {
 		Ok(metadata) => {
-			let snapshot = Arc::new(BuildSnapshot::new(metadata));
+			let snapshot = Arc::new(BuildSnapshot::new(
+				metadata,
+				state.current().snapshot.theme.clone(),
+			));
 			*state = DevBuild::Ready {
 				current: Arc::new(ParsedBuild {
 					bytes,
@@ -846,6 +836,16 @@ fn parse_metadata(path: &Path, bytes: &[u8]) -> Result<BuildMetadata, BuildOutpu
 			message: format!("{} is invalid: {problem}", path.display()),
 			source: None,
 		})?;
+	if !is_valid_asset_path_prefix(&doc.static_public_assets_serve_url_path_prefix) {
+		return Err(BuildOutputError {
+			message: format!(
+				"{} has an invalid local asset path prefix {:?}",
+				path.display(),
+				doc.static_public_assets_serve_url_path_prefix
+			),
+			source: None,
+		});
+	}
 	for file_name in &doc.static_public_asset_file_names {
 		if !is_valid_published_file_name(file_name) {
 			return Err(BuildOutputError {
@@ -868,27 +868,15 @@ fn parse_metadata(path: &Path, bytes: &[u8]) -> Result<BuildMetadata, BuildOutpu
 			source: None,
 		});
 	}
-	for (key, pack) in &doc.immediate_packs {
-		if key != &pack.id || !is_valid_immediate_pack_id(&pack.id) {
+	for id in doc.immediate_packs.keys() {
+		if !is_valid_immediate_pack_id(id) {
 			return Err(BuildOutputError {
 				message: format!(
-					"{} is invalid: immediatePacks entry {key:?} has invalid or mismatched id {:?}",
-					path.display(),
-					pack.id
+					"{} is invalid: invalid immediate pack ID {id:?}",
+					path.display()
 				),
 				source: None,
 			});
-		}
-		for scope in &pack.visibility_scopes {
-			if !is_valid_visibility_scope(scope) {
-				return Err(BuildOutputError {
-					message: format!(
-						"{} is invalid: immediatePacks entry {key:?} contains invalid visibility scope {scope:?}",
-						path.display()
-					),
-					source: None,
-				});
-			}
 		}
 	}
 	Ok(BuildMetadata {
@@ -904,6 +892,7 @@ fn parse_metadata(path: &Path, bytes: &[u8]) -> Result<BuildMetadata, BuildOutpu
 		dev_csp: doc.dev_csp,
 		client_entry: doc.client_entry,
 		client_views: doc.client_views,
+		error_views: doc.error_views,
 		not_found_view: doc.not_found_view,
 		immediate_packs: doc.immediate_packs,
 	})

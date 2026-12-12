@@ -164,12 +164,13 @@ export function createLinkIntent(input: {
 			}
 			sources.add(source);
 			attachTouchLeakGuard();
-			if (state.kind !== "idle") {
+			// A touch can first produce pointerenter and arm the hover delay.
+			if (state.kind === "delayed") {
+				timer.cancel();
+			} else if (state.kind !== "idle") {
 				return;
 			}
-			const pending: IntentState = { kind: "idle" };
-			state = pending;
-			startHold(pending);
+			startHold(state);
 		},
 		end: (source) => {
 			if (source === "pointer" && ctx.pointerModality === "touch") {

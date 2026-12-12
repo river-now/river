@@ -26,13 +26,10 @@ impl Phase {
 	}
 }
 
-/// The TypeScript expression of one phase of a shape, the pre-definition
-/// validation checks, and the statements that collect the definitions of the
-/// Rust types that the expression refers to.
+/// The TypeScript expression of one phase of a shape and its validation checks.
 pub(crate) struct PhaseTokens {
 	pub(crate) type_ref: TokenStream,
 	pub(crate) checks: Vec<TokenStream>,
-	pub(crate) collect: Vec<TokenStream>,
 }
 
 pub(crate) struct MergedContentMessages<'a> {
@@ -120,6 +117,27 @@ fn expand_ts_gen_input(
 		.collect();
 
 	let mut shape = Shape::parse(input.data, &ident, &container)?;
+	// Traverse concrete dependencies before substituting symbolic parameters.
+	// A recursive edge must revisit exactly the original Rust instantiation,
+	// never a marker wrapped in another marker.
+	let dependencies = |phase| {
+		shape
+			.rendered_types(Some(phase))
+			.into_iter()
+			.map(|ty| collect_type_defs_tokens(ty, phase))
+			.collect::<Vec<_>>()
+	};
+	let serialize_collect = dependencies(Phase::Serialize);
+	let deserialize_collect = dependencies(Phase::Deserialize);
+	// Transparent deserialization forwards even Serde's missing-field
+	// deserializer to the concrete inner type. Ordinary newtypes do not.
+	let field_presence = match &shape {
+		Shape::Inner(ty) if container.transparent.is_some() => quote! {
+			const DESERIALIZE_FIELD_PRESENCE: __ts_gen::FieldPresence =
+				<#ty as __ts_gen::TsGen>::DESERIALIZE_FIELD_PRESENCE;
+		},
+		_ => quote! {},
+	};
 	if !container.concrete {
 		shape.check_generic_projections(&type_params)?;
 		let mut concrete_self: Type = if self_type_args.is_empty() {
@@ -141,7 +159,7 @@ fn expand_ts_gen_input(
 			params: &type_params,
 			types: Vec::new(),
 		};
-		for ty in shape.rendered_types() {
+		for ty in shape.rendered_types(None) {
 			bounds.visit_type(ty);
 		}
 		for ty in bounds.types {
@@ -168,12 +186,10 @@ fn expand_ts_gen_input(
 	let PhaseTokens {
 		type_ref: serialize_type_ref,
 		checks: serialize_checks,
-		collect: serialize_collect,
 	} = serialize;
 	let PhaseTokens {
 		type_ref: deserialize_type_ref,
 		checks: deserialize_checks,
-		collect: deserialize_collect,
 	} = deserialize;
 	let type_name_lit = syn::LitStr::new(&type_name, ident.span());
 	let const_values = quote! { ::std::vec![#(::std::format!("{:?}", #const_params)),*].join(",") };
@@ -190,14 +206,6 @@ fn expand_ts_gen_input(
 			)
 		}
 	};
-	let phase_key_expr = |phase_expr: TokenStream| {
-		quote! {
-			__ts_gen::declarations::__internal::phase_registry_key(&#base_key_expr, #phase_expr)
-		}
-	};
-	let serialize_key = phase_key_expr(serialize_phase.clone());
-	let deserialize_key = phase_key_expr(deserialize_phase.clone());
-	let dynamic_key = phase_key_expr(quote! { phase });
 	let type_name_expr = if const_params.is_empty() {
 		quote! { #type_name_lit }
 	} else {
@@ -221,14 +229,22 @@ fn expand_ts_gen_input(
 		.iter()
 		.map(|param| param.unraw().to_string())
 		.collect();
+	let identity = quote! {
+		let (key, name) = __ts_gen::declarations::__internal::phase_identity(
+			__ts_gen::TypeIdentity { registry_key: &#base_key_expr, export_name: &#type_name_expr },
+			phase,
+			&[#(<#exported_params as __ts_gen::TsGen>::DESERIALIZE_FIELD_PRESENCE),*],
+		);
+		let identity = __ts_gen::TypeIdentity { registry_key: &key, export_name: &name };
+	};
 	let set_docs = container_docs
 		.as_deref()
 		.map(|docs| quote! { .set_docs(#docs) });
 	let type_ref_for = quote! {
 		fn type_ref_for(phase: __ts_gen::TypePhase) -> __ts_gen::TypeRef {
-			let key = #dynamic_key;
+			#identity
 			__ts_gen::TypeRef::generic(
-				__ts_gen::TypeIdentity { registry_key: &key, export_name: &#type_name_expr },
+				identity,
 				::std::vec![#(<#exported_params as __ts_gen::TsGen>::type_ref_for(phase)),*],
 			)
 		}
@@ -236,25 +252,16 @@ fn expand_ts_gen_input(
 	let collect_type_defs_for = quote! {
 		fn collect_type_defs_for(phase: __ts_gen::TypePhase, registry: &mut __ts_gen::TypeRegistry) -> __ts_gen::Result<()> {
 			registry.collect_type::<Self>(phase, |registry| {
+				#identity
 				match phase {
 					#serialize_phase => {
 						#(#serialize_checks)*
-						let key = #serialize_key;
-						let identity = __ts_gen::TypeIdentity {
-							registry_key: &key,
-							export_name: &#type_name_expr,
-						};
 						registry.try_define(__ts_gen::TypeDef::new(identity, #serialize_type_ref)
 							.set_type_params(::std::vec![#(::std::string::String::from(#param_names)),*]) #set_docs)?;
 						#(#serialize_collect)*
 					}
 					#deserialize_phase => {
 						#(#deserialize_checks)*
-						let key = #deserialize_key;
-						let identity = __ts_gen::TypeIdentity {
-							registry_key: &key,
-							export_name: &#type_name_expr,
-						};
 						registry.try_define(__ts_gen::TypeDef::new(identity, #deserialize_type_ref)
 							.set_type_params(::std::vec![#(::std::string::String::from(#param_names)),*]) #set_docs)?;
 						#(#deserialize_collect)*
@@ -281,15 +288,19 @@ fn expand_ts_gen_input(
 						::core::clone::Clone,
 						::core::marker::Copy,
 						::core::fmt::Debug,
-						::core::default::Default,
 						::core::cmp::Eq,
 						::core::cmp::PartialEq,
 						::core::cmp::Ord,
 						::core::cmp::PartialOrd,
 						::core::hash::Hash,
 					)]
-					pub struct #symbolic_params;
-					impl __ts_gen::TsGen for #symbolic_params {
+					pub struct #symbolic_params<F>(::core::marker::PhantomData<F>);
+					impl<F> ::core::default::Default for #symbolic_params<F> {
+						fn default() -> Self { Self(::core::marker::PhantomData) }
+					}
+					impl<T: __ts_gen::TsGen + ?Sized> __ts_gen::TsGen for #symbolic_params<fn(&T)> {
+						const DESERIALIZE_FIELD_PRESENCE: __ts_gen::FieldPresence =
+							T::DESERIALIZE_FIELD_PRESENCE;
 						fn type_ref() -> __ts_gen::TypeRef { __ts_gen::TypeRef::Parameter(::std::string::String::from(#marker_names)) }
 					}
 				)*
@@ -303,6 +314,8 @@ fn expand_ts_gen_input(
 		#markers
 
 		impl #impl_generics __ts_gen::TsGen for #self_type #where_clause {
+			#field_presence
+
 			fn type_ref() -> __ts_gen::TypeRef {
 				Self::type_ref_for(#serialize_phase)
 			}
@@ -352,10 +365,6 @@ pub(crate) fn tuple_tokens(tys: &[Type], phase: Phase) -> PhaseTokens {
 	PhaseTokens {
 		type_ref: quote! { __ts_gen::TypeRef::Tuple(::std::vec![#(#items),*]) },
 		checks: Vec::new(),
-		collect: tys
-			.iter()
-			.map(|ty| collect_type_defs_tokens(ty, phase))
-			.collect(),
 	}
 }
 

@@ -1,3 +1,17 @@
+export {
+	themeAtom,
+	setThemePreference,
+	ThemeStorageError,
+	ThemeUnavailableError,
+	THEME_PREFERENCES,
+	THEME_PREFERENCE_DARK,
+	THEME_PREFERENCE_LIGHT,
+	THEME_PREFERENCE_SYSTEM,
+	checkThemePreference,
+	getNextThemePreference,
+	type ThemePreference,
+	type ThemeState,
+} from "./theme.ts";
 export type { RedirectStatus } from "../protocol/contract.ts";
 export type {
 	AnyApiEndpointCall,
@@ -25,7 +39,8 @@ export type {
 	RejectUndeclaredOptions,
 	StaticPublicAssetName,
 	TransitionMode,
-	ViewChildDeclaredErrorOf,
+	ErrorViewPattern,
+	ErrorViewDeclaredErrorOf,
 	ViewClientOutputOf,
 	ViewClientOutputPropOf,
 	ViewContracts,
@@ -62,6 +77,7 @@ export {
 	navigate,
 	observeClientEvents,
 	prefetch,
+	preloadAssets,
 	revalidate,
 	syncUrl,
 	toHref,
@@ -69,6 +85,7 @@ export {
 	VormaClient,
 } from "./coordinator.ts";
 export {
+	AssetPreloadError,
 	BuildSkewError,
 	ClientBootError,
 	ClientUnavailableError,
@@ -133,6 +150,7 @@ export type {
 	PageError,
 	PageState,
 	PatternMatchSummary,
+	PreparedRoute,
 	PendingNav,
 	PrefetchResult,
 	PrepareRequestCtx,
@@ -151,12 +169,18 @@ export type {
 	WorkState,
 } from "./types.ts";
 export {
+	defineResource,
+	type Resource,
+	type RetainResourceFn,
+} from "./resources.ts";
+export {
 	CancelPageCommit,
 	type BeforeLeaveCtx,
 	type BeforeLeaveFn,
 	type BeforePageCommitCtx,
 	type BeforePageCommitFn,
 	type ChildErrorProps,
+	type ErrorViewProps,
 	type ClientLoaderCtx,
 	type ClientLoaderFn,
 	type NotFoundClientLoaderCtx,
@@ -164,7 +188,6 @@ export {
 	type NotFoundViewDef,
 	type NotFoundViewOptions,
 	type NotFoundViewProps,
-	type RetainResourceFn,
 	type ViewDef,
 	type ViewOptions,
 	type ViewProps,

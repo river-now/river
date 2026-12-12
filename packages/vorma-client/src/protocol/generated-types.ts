@@ -12,7 +12,7 @@ ESM modules declared in the generated ambient declaration file. A project with
 strict options runs the build before its typecheck.
 
 `views` maps a pattern to `{ input; output; search; clientLoader: { success };
-error; childPatterns }`. `apiEndpoints` maps `"METHOD /pattern"` to
+error }`. `apiEndpoints` maps `"METHOD /pattern"` to
 `{ kind; input; output; error }`. `assets` is the union of static public asset names.
 */
 
@@ -30,10 +30,9 @@ export type NotFoundViewPattern = (typeof PATTERN_PROTOCOL)["notFoundPattern"];
  * - `"blocking"`: waits for server loaders, `clientLoader`s, view modules, and
  *   managed stylesheets before committing, passing ready `serverOutput` and
  *   `clientOutput` values directly to views.
- * - `"immediate"`: commits synchronously at `t = 0 ms` when the view module is
- *   resident (via an enclosing `immediate_pack` on the web, a cached revisit,
- *   or host-bundled views on desktop or mobile) and passes `LayerDataState`
- *   props that reconcile in place while loaders run asynchronously.
+ * - `"immediate"`: can commit synchronously when the client can resolve the
+ *   route locally and the view modules and stylesheets are ready. Views receive
+ *   `LayerDataState` props that update as loaders finish.
  */
 export type TransitionMode =
 	(typeof TRANSITION_MODE_PROTOCOL)[keyof typeof TRANSITION_MODE_PROTOCOL];
@@ -120,7 +119,7 @@ export type PageError<DeclaredError = unknown> =
  * (for `props.serverOutput` when the route has a server loader and for
  * `props.clientOutput` when the view defines a `clientLoader`).
  *
- * - `pending`: the view committed at `t = 0 ms` with no cached data yet, and
+ * - `pending`: the view committed without cached data, and
  *   the initial load is in progress.
  * - `ready`: data is available to render. When `revalidating` is `true`, Vorma
  *   committed retained cached data immediately (stale-while-revalidate) or is
@@ -128,10 +127,8 @@ export type PageError<DeclaredError = unknown> =
  *   optional subtle refresh indicator.
  * - `error`: background loading failed in place (such as a transport/offline
  *   error or `clientLoader` failure) without unmounting the view; call
- *   `retryFn()` to re-run reconciliation in place. Server declared errors,
- *   rejections, and not-found responses transition into the nearest
- *   hierarchical `childErrorComponent` or `defaultErrorComponent` boundary
- *   instead of staying inside `LayerDataState`.
+ *   `retryFn()` to re-run reconciliation in place. If a server loader fails, Vorma renders that route's error component
+ *   or the application fallback at the failed position.
  */
 export type LayerDataState<Value, Error = PageError> =
 	/** No data is available yet because the initial load is still in progress. */
@@ -163,7 +160,6 @@ type UntypedView = {
 	readonly search: any;
 	readonly clientLoader: { readonly success: any };
 	readonly error: any;
-	readonly childPatterns: string;
 	readonly transitionMode: "blocking";
 	readonly hasServerLoader: boolean;
 };
@@ -457,51 +453,16 @@ export type NotFoundPatternMatch = [NotFoundViewContract] extends [never]
 			readonly clientOutput: OrUndefined<NotFoundViewClientOutput>;
 		};
 
-type ViewDeclaredErrorInMap<
-	Views,
-	Pattern extends Extract<keyof Views, string>,
-> = {
-	[Each in Pattern]: Views[Each] extends {
-		readonly error: infer DeclaredError;
-	}
-		? DeclaredError
-		: never;
-}[Pattern];
+/** Route patterns that can declare an independent error component. */
+export type ErrorViewPattern = AnyPatternMatch["pattern"];
 
-type NotFoundDeclaredErrorInGenerated<Generated> = Generated extends {
-	readonly notFoundView: { readonly error: infer DeclaredError };
-}
-	? DeclaredError
-	: never;
-
-type ViewChildDeclaredErrorInMap<
-	Views,
-	NotFoundError,
-	Pattern extends Extract<keyof Views, string>,
-> = {
-	[Each in Pattern]:
-		| (Views[Each] extends {
-				readonly childPatterns: infer Children extends Extract<
-					keyof Views,
-					string
-				>;
-		  }
-				? ViewDeclaredErrorInMap<Views, Children>
-				: never)
-		| (Each extends "/" ? NotFoundError : never);
-}[Pattern];
-
-/** The declared errors of a page's immediate children's loaders. */
-export type ViewChildDeclaredErrorOf<Pattern extends ViewPattern> =
-	VormaGeneratedTypes extends { readonly views: infer Views }
-		? Pattern extends Extract<keyof Views, string>
-			? ViewChildDeclaredErrorInMap<
-					Views,
-					NotFoundDeclaredErrorInGenerated<VormaGeneratedTypes>,
-					Pattern
-				>
-			: never
-		: any;
+/** The declared server errors that a route can pass to its error component. */
+export type ErrorViewDeclaredErrorOf<Pattern extends ErrorViewPattern> =
+	Pattern extends NotFoundViewPattern
+		? NotFoundViewDeclaredError
+		: Pattern extends ViewPattern
+			? ViewDeclaredErrorOf<Pattern>
+			: never;
 
 /** One page's facts as a view or the state reads them. */
 export type PatternMatch<Pattern extends ViewPattern = ViewPattern> = {

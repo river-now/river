@@ -1,3 +1,5 @@
+mod prefix;
+
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
@@ -6,7 +8,10 @@ use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use super::language::is_javascript_whitespace;
-use super::pattern::{FlatPattern, NestedPattern, Pattern, Segment};
+use super::pattern::{
+	FlatPattern, NestedPattern, Pattern, PatternComparison, Segment, compare_matching_patterns,
+	path_forms, patterns_can_match_one_path,
+};
 
 /// One flat match with its registered value and its borrowed params and splat values.
 #[derive(Debug)]
@@ -63,6 +68,17 @@ impl<Value> FlatMatcher<Value> {
 		Ok(Self { tree })
 	}
 
+	/// Returns whether a registration can match a path that also matches
+	/// `target` and satisfies `predicate`. The predicate receives the registered
+	/// pattern and value. The order of visits is unspecified.
+	pub fn any_overlapping(
+		&self,
+		target: &Pattern,
+		predicate: impl FnMut(&Pattern, &Value) -> bool,
+	) -> bool {
+		self.tree.any_overlapping(target, predicate)
+	}
+
 	/// Finds the most specific match after path normalization. The matcher
 	/// compares and returns segments as raw text, as the module documentation
 	/// describes.
@@ -109,6 +125,110 @@ impl<Value> NestedMatcher<Value> {
 				.map(|(pattern, value)| (pattern.into_pattern(), value)),
 		)?;
 		Ok(Self { tree })
+	}
+
+	/// Returns whether any registration satisfying `predicate` would win
+	/// against `target` on some shared path if only those two patterns were
+	/// registered. Accounts for index and root splat priority within a nested
+	/// matcher. A registration at the target's own position never wins.
+	pub fn any_preceding(
+		&self,
+		target: &NestedPattern,
+		mut predicate: impl FnMut(&Value) -> bool,
+	) -> bool {
+		let target = target.as_pattern();
+		self.tree.any_overlapping(target, |candidate, value| {
+			let precedes = match (candidate.segments(), target.segments()) {
+				([Segment::Splat], []) => true,
+				([], [Segment::Splat]) => false,
+				_ => match compare_matching_patterns(PatternComparison {
+					left: candidate,
+					right: target,
+				}) {
+					std::cmp::Ordering::Less => true,
+					std::cmp::Ordering::Equal => {
+						matches!(candidate.segments().last(), Some(Segment::Index))
+							&& !matches!(target.segments().last(), Some(Segment::Index))
+					}
+					std::cmp::Ordering::Greater => false,
+				},
+			};
+			precedes && predicate(value)
+		})
+	}
+
+	/// Returns whether this matcher can select `target` as the leaf on a path
+	/// that also matches `other`. Unlike a pairwise overlap check, this accounts
+	/// for higher priority registrations in the matcher. The target must have
+	/// the same segments, including parameter names, as a registered pattern.
+	pub fn can_select_on_overlap(&self, target: &NestedPattern, other: &Pattern) -> bool {
+		let target = target.as_pattern();
+		let others = path_forms(other);
+		for left in path_forms(target) {
+			for right in &others {
+				if !left.overlaps(right) {
+					continue;
+				}
+				// Keep required literals. An empty segment cannot be a registered
+				// literal, so it represents a free choice that avoids every static
+				// branch. Choosing a literal there can only add competitors.
+				let mut segments = Vec::new();
+				for i in 0..left.prefix.len().max(right.prefix.len()) {
+					segments.push(match (left.prefix.get(i), right.prefix.get(i)) {
+						(Some(Segment::Static { value }), _)
+						| (_, Some(Segment::Static { value })) => value.as_str(),
+						_ => "",
+					});
+				}
+				let open = left.open && right.open;
+				loop {
+					if open {
+						segments.push("");
+					}
+					let Some(found) = self.tree.find(&segments, Mode::Nested) else {
+						break;
+					};
+					let winner = self.tree.entries[found.leaf].pattern.segments();
+					if winner == target.segments() {
+						return true;
+					}
+					// A winning splat still wins against the target at every
+					// greater length. A fixed-length winner blocks only this length.
+					if !open || matches!(winner.last(), Some(Segment::Splat)) {
+						break;
+					}
+				}
+			}
+		}
+		false
+	}
+
+	/// Returns the registration indexes from the outermost ancestor through
+	/// each registration, in input order. A dynamic edge is independent of
+	/// its parameter name. Index and splat registrations are always leaves.
+	pub fn registration_chains(&self) -> Vec<Vec<usize>> {
+		let mut chains = vec![Vec::new(); self.tree.entries.len()];
+		let mut pending = vec![(0, None::<usize>)];
+		while let Some((index, parent)) = pending.pop() {
+			let node = &self.tree.nodes[index];
+			let mut ancestor = parent;
+			for entry in [node.plain, node.index, node.splat].into_iter().flatten() {
+				let mut chain = ancestor.map(|i| chains[i].clone()).unwrap_or_default();
+				chain.push(entry);
+				chains[entry] = chain;
+				if Some(entry) == node.plain {
+					ancestor = Some(entry);
+				}
+			}
+			pending.extend(
+				node.static_children
+					.values()
+					.copied()
+					.chain(node.dynamic_child)
+					.map(|child| (child, ancestor)),
+			);
+		}
+		chains
 	}
 
 	/// Finds an outermost-to-innermost chain after path normalization. The
@@ -309,6 +429,55 @@ impl<Value> Tree<Value> {
 			value,
 		});
 		Ok(())
+	}
+
+	// Eliminate incompatible branches before testing the terminal rules.
+	// A splat on either side can include the rest of the opposite path.
+	fn any_overlapping(
+		&self,
+		target: &Pattern,
+		mut predicate: impl FnMut(&Pattern, &Value) -> bool,
+	) -> bool {
+		let mut pending: SmallVec<[(usize, usize); 8]> = smallvec::smallvec![(0, 0)];
+		while let Some((index, depth)) = pending.pop() {
+			let node = &self.nodes[index];
+			let segment = target.segments().get(depth);
+			let terminal = matches!(segment, None | Some(Segment::Index | Segment::Splat));
+			for entry in [
+				node.splat,
+				node.plain.filter(|_| terminal),
+				node.index.filter(|_| terminal),
+				node.trailing_slash.filter(|_| terminal),
+			]
+			.into_iter()
+			.flatten()
+			{
+				let entry = &self.entries[entry];
+				if patterns_can_match_one_path(PatternComparison {
+					left: &entry.pattern,
+					right: target,
+				}) && predicate(&entry.pattern, &entry.value)
+				{
+					return true;
+				}
+			}
+			let next = match segment {
+				None | Some(Segment::Index) => continue,
+				Some(Segment::Splat) => depth,
+				_ => depth + 1,
+			};
+			if let Some(Segment::Static { value }) = segment {
+				if let Some(&child) = node.static_children.get(value) {
+					pending.push((child, next));
+				}
+			} else {
+				pending.extend(node.static_children.values().map(|&child| (child, next)));
+			}
+			if let Some(child) = node.dynamic_child {
+				pending.push((child, next));
+			}
+		}
+		false
 	}
 
 	fn find(&self, segments: &[&str], mode: Mode) -> Option<TreeMatch> {

@@ -13,11 +13,12 @@ import type { RunningLoader } from "./client-loaders.ts";
 import {
 	createConfirmation,
 	startClientLoader,
-	toKnownMatch,
+	summarizeMatches,
 } from "./client-loaders.ts";
 import { commitFrame } from "./commit.ts";
 import type { CommittedFrame, FrameError, RouteEntry } from "./core-state.ts";
 import type { ClientCtx } from "./ctx.ts";
+import { prepareErrorView } from "./error-view.ts";
 import { RevalidationError } from "./errors.ts";
 import { reportFailure } from "./events.ts";
 import {
@@ -37,8 +38,8 @@ import { prepareBootPage } from "./prepare.ts";
 import { readPage } from "./read-page.ts";
 import { applyFreshness } from "./revalidation.ts";
 import {
+	createLoaderInputCheck,
 	recordBuildSkewAndRetire,
-	retainCommittedFrameOutputs,
 	retainLayerEntry,
 	takePrefetchForNav,
 } from "./route-cache.ts";
@@ -56,20 +57,9 @@ Background reconciliation for committed immediate transitions.
 Runs concurrent `clientLoader`s and optional server `readPage` reconciliation
 inside a cancellable Effect `Scope`, updating the live committed frame in place
 without unmounting mounted layouts or views, handling redirects by replacing
-the optimistic history entry, surfacing domain errors into hierarchical error
-boundaries, reloading on build skew, and offering in-place `retryFn` recovery
+the optimistic history entry, rendering domain errors at the failed route, reloading on build skew, and offering in-place `retryFn` recovery
 on transport or offline errors.
 */
-
-/** Active background reconciliation owned by the currently committed immediate frame. */
-export type ActiveImmediateReconciliation = {
-	readonly scope: Scope.Closeable;
-	readonly destination: string;
-	readonly href: string;
-	readonly generation: number;
-	readonly readSequence: number;
-	readonly cancel: () => void;
-};
 
 /** Interrupts any active immediate reconciliation and clears it from `ctx`. */
 export function cancelActiveImmediateReconciliation(ctx: ClientCtx): void {
@@ -110,6 +100,8 @@ function commitInPlaceUpdate(
 	const prepared: PreparedPage = {
 		kind: "prepared",
 		destination: input.baseFrame.destination,
+		cacheWrite: input.baseFrame.cacheWrite,
+		reusedLayerPreparedAt: input.baseFrame.reusedLayerPreparedAt,
 		entries: input.entries,
 		error: input.error,
 		head: input.head,
@@ -118,7 +110,7 @@ function commitInPlaceUpdate(
 		readSequence: input.readSequence,
 		generation: input.baseFrame.generation,
 		preparedAt: input.preparedAt,
-		historyState: input.baseFrame.historyState,
+		loaderLocation: input.baseFrame.loaderLocation,
 		records: input.records,
 		serverFailure: input.serverFailure,
 		immediatePacks: [],
@@ -157,19 +149,27 @@ export function startImmediateReconciliation(
 		readonly committedFrame: CommittedFrame;
 	},
 ): void {
-	cancelActiveImmediateReconciliation(ctx);
-
 	const { url, plan, committedFrame } = input;
+	// A synchronous subscriber may already have committed a newer navigation.
+	if (
+		getCoreState(ctx).frame?.readSequence !== committedFrame.readSequence ||
+		ctx.generation !== committedFrame.generation
+	) {
+		return;
+	}
 	const destination = readDestination(url);
 	const generation = committedFrame.generation;
 
-	// Zero-request path: ClientOnly immediate routes without clientLoaders or
-	// fully fresh per-layer cache hits complete synchronously at t = 0 ms.
+	const prefetch = takePrefetchForNav(ctx, destination, false);
 	if (!plan.needsServerReconciliation && !plan.needsClientLoaders) {
-		retainCommittedFrameOutputs(ctx, {
-			frame: committedFrame,
-			generation,
-		});
+		if (prefetch !== undefined) {
+			closeScope(prefetch.preparation.scope);
+		}
+		// A local transition keeps the mounted shell. Its outputs belong
+		// to the original page, so only cache layers from this pack.
+		for (const layer of plan.layers) {
+			retainLayerEntry(ctx, committedFrame, layer.positionIndex);
+		}
 		applyFreshness(
 			ctx,
 			satisfyDemand(ctx.freshness, {
@@ -179,153 +179,233 @@ export function startImmediateReconciliation(
 		return;
 	}
 
+	// A server failure still truncates the chain. Within the surviving prefix
+	// the shell keeps both outputs and the resources that produced them.
+	function withMountedShell(records: ReadonlyArray<RouteRecord>) {
+		return records.map((record, index) => {
+			const mounted = plan.prepared.records[index];
+			return index < plan.mountedPrefixLength &&
+				mounted?.pattern === record.pattern
+				? { ...record, loaderOutput: mounted.loaderOutput }
+				: record;
+		});
+	}
+
+	// A completed prefetch can have exposed a different shell to its client
+	// loaders. Reuse its server read independently of those client results.
+	const resolved = prefetch?.work.confirmation.resolved;
+	const sameAnswer =
+		resolved === undefined ||
+		(plan.needsServerReconciliation
+			? createLoaderInputCheck(withMountedShell(resolved.records))(
+					resolved.records,
+				)
+			: resolved.route.kind === "complete" &&
+				createLoaderInputCheck(plan.prepared.records)(
+					resolved.records,
+				));
+	const adopted =
+		plan.needsServerReconciliation || sameAnswer ? prefetch : undefined;
+	if (prefetch !== undefined && adopted === undefined) {
+		closeScope(prefetch.preparation.scope);
+	}
+
 	const scope = Scope.forkUnsafe(ctx.scope, "sequential");
-	const reconciliation: ActiveImmediateReconciliation = {
-		scope,
-		destination,
-		href: url.href,
-		generation,
-		readSequence: committedFrame.readSequence,
-		cancel: () => {
-			if (ctx.activeImmediateReconciliation === reconciliation) {
-				ctx.activeImmediateReconciliation = undefined;
-			}
-			closeScope(scope);
-		},
-	};
-	ctx.activeImmediateReconciliation = reconciliation;
+	// Local query and history updates retain the committed scope. A replacement
+	// commit retires it before any subscribers can start work for the next page.
+	ctx.activeImmediateReconciliation = { scope, releaseHiddenWork };
+	function cancel(): void {
+		if (ctx.activeImmediateReconciliation?.scope === scope) {
+			cancelActiveImmediateReconciliation(ctx);
+		}
+	}
 
 	function checkStillActive(): boolean {
 		const core = getCoreState(ctx);
 		return (
 			!checkScopeClosed(scope) &&
-			ctx.activeImmediateReconciliation === reconciliation &&
+			ctx.activeImmediateReconciliation?.scope === scope &&
 			core.lifecycle === "ready" &&
 			core.frame !== undefined &&
-			core.frame.destination === destination &&
 			ctx.generation === generation
 		);
 	}
 
-	const confirmation = createConfirmation();
-	const runningLoaders = new Map<number, RunningLoader>();
-	let serverSettled = !plan.needsServerReconciliation;
-	let serverFailed = false;
-	const pendingClientPositions = new Set<number>();
-	const failedClientPositions = new Set<number>();
-	let activeServerScope: Scope.Closeable | undefined;
-	let usedPrefetchAdoption = false;
+	// A prefetch has no history state. The server read belongs to the destination,
+	// but a client loader also receives the complete href and the history state.
+	const transferred = new Map<number, RunningLoader>();
+	if (adopted !== undefined) {
+		adopted.work.owner = "immediate";
+		addSyncFinalizer(scope, () => closeScope(adopted.preparation.scope));
+		for (const [index, loader] of adopted.work.loaders) {
+			const layer = plan.layers.find(
+				(item) => item.positionIndex === index,
+			);
+			if (
+				sameAnswer &&
+				input.historyState === undefined &&
+				adopted.href === url.href &&
+				layer?.needsClientLoader &&
+				loader.pattern === layer.route.pattern &&
+				!checkScopeClosed(loader.scope)
+			) {
+				transferred.set(index, loader);
+			} else {
+				closeScope(loader.scope);
+			}
+		}
+	}
+	const confirmation =
+		sameAnswer && adopted !== undefined
+			? adopted.work.confirmation
+			: createConfirmation();
+	type ClientWork =
+		| { readonly kind: "scheduled" }
+		| { readonly kind: "running"; readonly loader: RunningLoader }
+		| { readonly kind: "failed"; readonly retryFn: () => void };
+	const clientWork = new Map<number, ClientWork>();
+	for (const layer of plan.layers) {
+		if (
+			layer.needsClientLoader &&
+			(adopted === undefined ||
+				resolved === undefined ||
+				resolved.records[layer.positionIndex]?.pattern ===
+					layer.route.pattern)
+		) {
+			clientWork.set(layer.positionIndex, { kind: "scheduled" });
+		}
+	}
+	type ServerWork =
+		| { readonly kind: "scheduled" }
+		| { readonly kind: "running"; readonly scope: Scope.Closeable }
+		| {
+				readonly kind: "failed";
+				readonly scope: Scope.Closeable;
+				readonly retryFn: () => void;
+		  }
+		| { readonly kind: "settled" };
+	let serverWork: ServerWork = plan.needsServerReconciliation
+		? { kind: "scheduled" }
+		: { kind: "settled" };
+
+	function stopClientWork(index: number): void {
+		const work = clientWork.get(index);
+		clientWork.delete(index);
+		if (work?.kind === "running") {
+			closeScope(work.loader.scope);
+		}
+		const pending = transferred.get(index);
+		if (pending !== undefined) {
+			transferred.delete(index);
+			closeScope(pending.scope);
+		}
+	}
+
+	function releaseHiddenWork(frame: CommittedFrame): void {
+		if (frame.error === undefined) {
+			return;
+		}
+		for (const index of clientWork.keys()) {
+			if (index >= frame.error.positionIndex) {
+				stopClientWork(index);
+			}
+		}
+		checkAndFinalizeIfDone();
+	}
 
 	function retainSettledLayer(positionIndex: number): void {
 		const frame = getCoreState(ctx).frame;
 		if (frame === undefined || frame.error !== undefined) {
 			return;
 		}
-		const entry = frame.entries[positionIndex];
-		const record = frame.records[positionIndex];
-		if (entry === undefined) {
-			return;
+		if (serverWork.kind === "settled") {
+			retainLayerEntry(ctx, frame, positionIndex);
 		}
-		retainLayerEntry(ctx, {
-			entry,
-			record,
-			destination: frame.destination,
-			historyState: frame.historyState,
-			preparedAt: frame.preparedAt,
-			readSequence: frame.readSequence,
-			generation: frame.generation,
-		});
 	}
 
 	function checkAndFinalizeIfDone(): void {
 		if (!checkStillActive()) {
 			return;
 		}
-		if (
-			serverSettled &&
-			!serverFailed &&
-			pendingClientPositions.size === 0 &&
-			failedClientPositions.size === 0
-		) {
-			const frame = getCoreState(ctx).frame;
-			if (frame !== undefined && frame.error === undefined) {
-				retainCommittedFrameOutputs(ctx, {
-					frame,
-					generation,
-				});
+		if (serverWork.kind === "settled" && clientWork.size === 0) {
+			for (const layer of plan.layers) {
+				retainSettledLayer(layer.positionIndex);
 			}
-			if (ctx.activeImmediateReconciliation === reconciliation) {
-				ctx.activeImmediateReconciliation = undefined;
-			}
-			closeScope(scope);
+			cancel();
 		}
 	}
 
-	const knownSummaries = plan.prepared.records.map((record) =>
-		toKnownMatch(record, url.searchParams),
-	);
+	const matches = summarizeMatches(plan.prepared.records, url.searchParams);
+	if (!plan.needsServerReconciliation) {
+		confirmation.confirm({
+			records: plan.prepared.records,
+			matches,
+			failure: undefined,
+		});
+	}
 
 	function launchLayerClientLoader(
 		layerPlan: ImmediateLayerPlan,
 		isRetry: boolean,
 	): void {
-		if (layerPlan.view?.clientLoader === undefined || !checkStillActive()) {
+		if (
+			layerPlan.view?.clientLoader === undefined ||
+			!checkStillActive() ||
+			clientWork.get(layerPlan.positionIndex)?.kind !== "scheduled"
+		) {
 			return;
 		}
-		const previousLoader = runningLoaders.get(layerPlan.positionIndex);
-		if (previousLoader !== undefined) {
-			closeScope(previousLoader.scope);
-			runningLoaders.delete(layerPlan.positionIndex);
+		const index = layerPlan.positionIndex;
+		const reuseMountedScope = !isRetry && !layerPlan.refreshingClientOutput;
+		const loader =
+			transferred.get(index) ??
+			startClientLoader({
+				runtime: ctx.runtime,
+				view: layerPlan.view,
+				positionIndex: layerPlan.positionIndex,
+				href: url.href,
+				historyState: input.historyState,
+				matches,
+				confirmation,
+				parentScope: scope,
+				generation,
+				layerResources: reuseMountedScope
+					? committedFrame.entries[index]?.layerResources
+					: undefined,
+				onCleanupErrorFn: (cause) => {
+					reportFailure(ctx, "client-output-cleanup", cause);
+				},
+			});
+		transferred.delete(index);
+		// Application code can change the frame before startClientLoader returns.
+		if (clientWork.get(index)?.kind !== "scheduled") {
+			closeScope(loader.scope);
+			return;
 		}
-		failedClientPositions.delete(layerPlan.positionIndex);
-		pendingClientPositions.add(layerPlan.positionIndex);
-
-		const reuseMountedScope = !isRetry && !layerPlan.seededFromStaleCache;
-		const loader = startClientLoader({
-			runtime: ctx.runtime,
-			view: layerPlan.view,
-			positionIndex: layerPlan.positionIndex,
-			href: url.href,
-			params: url.searchParams,
-			historyState: input.historyState,
-			match: toKnownMatch(layerPlan.record, url.searchParams),
-			known: knownSummaries,
-			confirmation,
-			parentScope: scope,
-			outputParentScope: ctx.outputResourceScope,
-			retainedResources: ctx.retainedResources,
-			layerResources: reuseMountedScope
-				? layerPlan.entry.layerResources
-				: undefined,
-			onCleanupErrorFn: (cause) => {
-				reportFailure(ctx, "client-output-cleanup", cause);
-			},
-		});
-		runningLoaders.set(layerPlan.positionIndex, loader);
+		const work: ClientWork = { kind: "running", loader };
+		clientWork.set(index, work);
 
 		ctx.runtime.forkInScope(
 			scope,
 			Effect.map(loader.outcome, (outcome) => {
-				if (
-					!checkStillActive() ||
-					runningLoaders.get(layerPlan.positionIndex) !== loader
-				) {
+				if (!checkStillActive() || clientWork.get(index) !== work) {
 					return;
 				}
-				runningLoaders.delete(layerPlan.positionIndex);
-				pendingClientPositions.delete(layerPlan.positionIndex);
+				clientWork.delete(index);
 				const liveFrame = getCoreState(ctx).frame;
-				if (liveFrame === undefined || liveFrame.error !== undefined) {
-					return;
-				}
-				const currentEntry = liveFrame.entries[layerPlan.positionIndex];
 				if (
-					currentEntry === undefined ||
-					currentEntry.match.pattern !== layerPlan.route.pattern
+					liveFrame === undefined ||
+					liveFrame.entries[index]?.match.pattern !==
+						layerPlan.route.pattern ||
+					(liveFrame.error !== undefined &&
+						liveFrame.error.positionIndex <= index)
 				) {
+					closeScope(loader.scope);
+					checkAndFinalizeIfDone();
 					return;
 				}
 				if (outcome.kind === "no-result") {
+					checkAndFinalizeIfDone();
 					return;
 				}
 				if (outcome.kind === "success") {
@@ -351,7 +431,7 @@ export function startImmediateReconciliation(
 						baseFrame: liveFrame,
 						entries: nextEntries,
 						records: liveFrame.records,
-						error: undefined,
+						error: liveFrame.error,
 						head: liveFrame.head,
 						documentAttrs: liveFrame.documentAttrs,
 						stylesheets: liveFrame.stylesheets,
@@ -360,6 +440,9 @@ export function startImmediateReconciliation(
 						preparedAt: ctx.runtime.monotonicTimeMillis(),
 						serverFailure: liveFrame.serverFailure,
 					});
+					// The frame now owns this output. A pending server request
+					// must not retain it after the view unmounts.
+					closeScope(loader.scope);
 					if (updated !== undefined) {
 						retainSettledLayer(layerPlan.positionIndex);
 					}
@@ -368,7 +451,10 @@ export function startImmediateReconciliation(
 				}
 
 				// Client loader failed on an immediate route: update clientOutput in place with retryFn.
-				failedClientPositions.add(layerPlan.positionIndex);
+				clientWork.set(index, {
+					kind: "failed",
+					retryFn: retryClientFn,
+				});
 				reportFailure(ctx, "client-loader", outcome.cause);
 				const errorObj = toBrowserPageError({
 					kind: "client-loader-failure",
@@ -376,13 +462,19 @@ export function startImmediateReconciliation(
 					cause: outcome.cause,
 				});
 				function retryClientFn(): void {
-					if (!checkStillActive()) {
+					const failed = clientWork.get(index);
+					if (
+						!checkStillActive() ||
+						failed?.kind !== "failed" ||
+						failed.retryFn !== retryClientFn
+					) {
 						return;
 					}
 					const frameNow = getCoreState(ctx).frame;
 					if (frameNow === undefined) {
 						return;
 					}
+					clientWork.set(index, { kind: "scheduled" });
 					const resetEntries = frameNow.entries.map((entry, idx) => {
 						if (idx !== layerPlan.positionIndex) {
 							return entry;
@@ -399,7 +491,7 @@ export function startImmediateReconciliation(
 						baseFrame: frameNow,
 						entries: resetEntries,
 						records: frameNow.records,
-						error: undefined,
+						error: frameNow.error,
 						head: frameNow.head,
 						documentAttrs: frameNow.documentAttrs,
 						stylesheets: frameNow.stylesheets,
@@ -431,7 +523,7 @@ export function startImmediateReconciliation(
 					baseFrame: liveFrame,
 					entries: nextEntries,
 					records: liveFrame.records,
-					error: undefined,
+					error: liveFrame.error,
 					head: liveFrame.head,
 					documentAttrs: liveFrame.documentAttrs,
 					stylesheets: liveFrame.stylesheets,
@@ -453,7 +545,21 @@ export function startImmediateReconciliation(
 			if (!checkStillActive()) {
 				return;
 			}
-			confirmation.confirm(payload.routes);
+			// Excluded client loaders must stop before their ancestors receive the answer.
+			for (const index of clientWork.keys()) {
+				if (
+					plan.prepared.records[index]?.pattern !==
+					payload.routes[index]?.pattern
+				) {
+					stopClientWork(index);
+				}
+			}
+			const records = withMountedShell(payload.routes);
+			confirmation.confirm({
+				records,
+				matches: summarizeMatches(records, url.searchParams),
+				failure: payload.failure,
+			});
 			const isNotFoundView =
 				payload.failure === undefined &&
 				payload.routes.at(-1)?.pattern ===
@@ -477,6 +583,7 @@ export function startImmediateReconciliation(
 				}
 				const preparedNotFound = yield* prepareBootPage(ctx, {
 					records: payload.routes,
+					guaranteedPrefixLength: payload.guaranteedPrefixLength,
 					serverFailure: undefined,
 					immediatePacks: payload.immediatePacks,
 					url,
@@ -507,124 +614,47 @@ export function startImmediateReconciliation(
 				});
 				if (Result.isFailure(committed)) {
 					reportFailure(ctx, "nav", committed.failure.cause);
-				}
-				reconciliation.cancel();
-				return;
-			}
-
-			// Declared domain error, rejection, or undeclared server failure: transition
-			// the failing layer cleanly into its hierarchical error boundary.
-			if (payload.failure !== undefined) {
-				const failurePos = payload.failure.positionIndex;
-				for (const [pos, loader] of runningLoaders) {
-					if (pos >= failurePos) {
-						closeScope(loader.scope);
-						runningLoaders.delete(pos);
-						pendingClientPositions.delete(pos);
-					}
-				}
-				const liveFrame = getCoreState(ctx).frame;
-				if (liveFrame === undefined) {
-					return;
-				}
-				const survivingEntries = payload.routes.map((record, index) => {
-					const existing = liveFrame.entries[index];
-					if (
-						existing !== undefined &&
-						existing.match.pattern === record.pattern
-					) {
-						return existing;
-					}
-					const rawServerValue =
-						record.loaderOutput.kind === "present"
-							? record.loaderOutput.value
-							: undefined;
-					const isImmediate =
-						record.transitionMode ===
-						TRANSITION_MODE_PROTOCOL.immediate;
-					return {
-						match: {
-							pattern: record.pattern,
-							params: record.params,
-							splatValues: record.splatValues,
-							input: mergeSearchInput({
-								serverInput: record.searchInput,
-								clientOnlySearchShape:
-									record.clientOnlySearchShape,
-								params: url.searchParams,
-							}),
-							serverOutput: isImmediate
-								? record.hasServerLoader
-									? {
-											kind: "ready",
-											data: rawServerValue,
-											revalidating: false,
-										}
-									: undefined
-								: rawServerValue,
-							clientOutput: undefined,
-						} as AnyPatternMatch,
-						view: existing?.view,
-						layerResources:
-							existing?.layerResources ??
-							createLayerResources({
-								documentScope: ctx.outputResourceScope,
-								retainedResources: ctx.retainedResources,
-								onCleanupErrorFn: (cause) => {
-									reportFailure(
-										ctx,
-										"client-output-cleanup",
-										cause,
-									);
-								},
-							}),
-					};
-				});
-				const frameError: FrameError = {
-					positionIndex: failurePos,
-					pattern: liveFrame.entries[failurePos]?.match.pattern,
-					error: toServerPageError(payload.failure),
-				};
-				commitInPlaceUpdate(ctx, {
-					baseFrame: liveFrame,
-					entries: survivingEntries,
-					records: payload.routes,
-					error: frameError,
-					head: payload.head,
-					documentAttrs: payload.documentAttrs,
-					stylesheets: preparedCss.stylesheets,
-					documentUpdate: "apply",
-					readSequence,
-					preparedAt: ctx.runtime.monotonicTimeMillis(),
-					serverFailure: payload.failure,
-				});
-				if (getFreshnessAttempt(ctx.freshness).phase === "running") {
-					applyFreshness(
+				} else {
+					ctx.immediatePacks.registerServerPacks(
 						ctx,
-						failAttempt(
-							ctx.freshness,
-							Exit.fail(
-								new RevalidationError({
-									reason: "page",
-									cause: frameError.error,
-								}),
-							),
-						),
+						preparedNotFound,
 					);
 				}
-				reconciliation.cancel();
+				cancel();
 				return;
 			}
 
-			// Ok: reconcile server outputs, head, document attributes, and stylesheets
-			// in place without unmounting the mounted views.
+			const serverError = yield* prepareErrorView(
+				ctx,
+				payload.failure === undefined
+					? undefined
+					: {
+							positionIndex: payload.failure.positionIndex,
+							pattern: payload.failure.errorView?.pattern,
+							error: toServerPageError(payload.failure),
+						},
+				payload.failure?.errorView,
+			).pipe(Scope.provide(attemptScope));
+			if (!checkStillActive()) {
+				return;
+			}
 			const liveFrame = getCoreState(ctx).frame;
 			if (liveFrame === undefined) {
 				return;
 			}
+			// A server reply can settle a surviving layout, but cannot
+			// remount a view that already failed during this navigation.
+			const frameError =
+				liveFrame.error !== undefined &&
+				(serverError === undefined ||
+					liveFrame.error.positionIndex < serverError.positionIndex)
+					? liveFrame.error
+					: serverError;
+			const liveUrl = new URL(liveFrame.href);
 			const nextEntries: Array<RouteEntry> = [];
-			for (let index = 0; index < payload.routes.length; index += 1) {
-				const record = payload.routes[index]!;
+			const end = frameError?.positionIndex ?? payload.routes.length;
+			for (let index = 0; index < end; index += 1) {
+				const record = records[index]!;
 				const existing = liveFrame.entries[index];
 				const isImmediate =
 					record.transitionMode ===
@@ -645,7 +675,7 @@ export function startImmediateReconciliation(
 				const mergedInput = mergeSearchInput({
 					serverInput: record.searchInput,
 					clientOnlySearchShape: record.clientOnlySearchShape,
-					params: url.searchParams,
+					params: liveUrl.searchParams,
 				});
 				if (
 					existing !== undefined &&
@@ -683,8 +713,7 @@ export function startImmediateReconciliation(
 						} as AnyPatternMatch,
 						view: fallbackView,
 						layerResources: createLayerResources({
-							documentScope: ctx.outputResourceScope,
-							retainedResources: ctx.retainedResources,
+							owner: generation,
 							onCleanupErrorFn: (cause) => {
 								reportFailure(
 									ctx,
@@ -700,22 +729,44 @@ export function startImmediateReconciliation(
 			const updatedFrame = commitInPlaceUpdate(ctx, {
 				baseFrame: liveFrame,
 				entries: nextEntries,
-				records: payload.routes,
-				error: undefined,
+				records,
+				error: frameError,
 				head: payload.head,
 				documentAttrs: payload.documentAttrs,
 				stylesheets: preparedCss.stylesheets,
 				documentUpdate: "apply",
 				readSequence,
 				preparedAt: ctx.runtime.monotonicTimeMillis(),
-				serverFailure: undefined,
+				serverFailure: payload.failure,
 			});
-			if (updatedFrame !== undefined) {
-				ctx.immediatePacks.registerServerPacks(
-					ctx,
-					payload.immediatePacks,
-				);
+			if (updatedFrame !== undefined && checkStillActive()) {
+				serverWork = { kind: "settled" };
+				ctx.immediatePacks.registerServerPacks(ctx, {
+					generation,
+					immediatePacks: payload.immediatePacks,
+				});
+				if (frameError !== undefined) {
+					if (
+						getFreshnessAttempt(ctx.freshness).phase === "running"
+					) {
+						applyFreshness(
+							ctx,
+							failAttempt(
+								ctx.freshness,
+								Exit.fail(
+									new RevalidationError({
+										reason: "page",
+										cause: frameError.error,
+									}),
+								),
+							),
+						);
+					}
+					checkAndFinalizeIfDone();
+					return;
+				}
 				ctx.loaders.recordConfirmedChain({
+					guaranteedPrefixLength: payload.guaranteedPrefixLength,
 					url,
 					positions: payload.routes.map((record, index) => {
 						return {
@@ -724,8 +775,6 @@ export function startImmediateReconciliation(
 						};
 					}),
 				});
-				serverSettled = true;
-				serverFailed = false;
 				for (const layerPlan of plan.layers) {
 					retainSettledLayer(layerPlan.positionIndex);
 				}
@@ -742,23 +791,33 @@ export function startImmediateReconciliation(
 		if (!checkStillActive()) {
 			return;
 		}
-		serverFailed = true;
-		serverSettled = false;
+		if (serverWork.kind !== "running") {
+			return;
+		}
+		serverWork = {
+			kind: "failed",
+			scope: serverWork.scope,
+			retryFn: retryServerFn,
+		};
 		reportFailure(ctx, "nav", cause);
 		const liveFrame = getCoreState(ctx).frame;
 		if (liveFrame === undefined) {
 			return;
 		}
 		function retryServerFn(): void {
-			if (!checkStillActive()) {
+			if (
+				!checkStillActive() ||
+				serverWork.kind !== "failed" ||
+				serverWork.retryFn !== retryServerFn
+			) {
 				return;
 			}
 			const frameNow = getCoreState(ctx).frame;
 			if (frameNow === undefined) {
 				return;
 			}
-			serverFailed = false;
-			serverSettled = false;
+			closeScope(serverWork.scope);
+			serverWork = { kind: "scheduled" };
 			const pendingEntries = frameNow.entries.map((entry, idx) => {
 				const layerPlan = plan.layers.find(
 					(candidate) => candidate.positionIndex === idx,
@@ -782,7 +841,7 @@ export function startImmediateReconciliation(
 				baseFrame: frameNow,
 				entries: pendingEntries,
 				records: frameNow.records,
-				error: undefined,
+				error: frameNow.error,
 				head: frameNow.head,
 				documentAttrs: frameNow.documentAttrs,
 				stylesheets: frameNow.stylesheets,
@@ -825,7 +884,7 @@ export function startImmediateReconciliation(
 			baseFrame: liveFrame,
 			entries: nextEntries,
 			records: liveFrame.records,
-			error: undefined,
+			error: liveFrame.error,
 			head: liveFrame.head,
 			documentAttrs: liveFrame.documentAttrs,
 			stylesheets: liveFrame.stylesheets,
@@ -836,128 +895,31 @@ export function startImmediateReconciliation(
 		});
 	}
 
-	function launchServerReconciliation(): void {
+	function launchServerReconciliation(serverPrefetch?: typeof adopted): void {
 		if (!checkStillActive()) {
 			return;
 		}
-		if (activeServerScope !== undefined) {
-			closeScope(activeServerScope);
-		}
 		const attemptScope = Scope.forkUnsafe(scope, "sequential");
-		activeServerScope = attemptScope;
-
-		// On the first attempt, adopt an already-running destination prefetch if one exists.
-		const adopted = !usedPrefetchAdoption
-			? takePrefetchForNav(ctx, destination)
-			: undefined;
-		usedPrefetchAdoption = true;
-
-		if (adopted !== undefined) {
-			addSyncFinalizer(attemptScope, () => {
-				closeScope(adopted.preparation.scope);
-			});
-			ctx.runtime.forkInScope(
-				attemptScope,
-				Effect.gen(function* () {
-					const outcome = yield* adopted.preparation.outcome;
-					if (!checkStillActive()) {
-						return;
-					}
-					switch (outcome.kind) {
-						case "prepared": {
-							const payload: NavPayload = {
-								routes: outcome.records,
-								failure: outcome.serverFailure,
-								immediatePacks: outcome.immediatePacks,
-								head: outcome.head,
-								documentAttrs: outcome.documentAttrs,
-								modulePreloadUrls: [],
-								cssBundles: outcome.stylesheets.bundles,
-							};
-							yield* handleServerPayload(
-								payload,
-								outcome.readSequence,
-								attemptScope,
-							);
-							return;
-						}
-						case "redirect": {
-							reconciliation.cancel();
-							const target = resolveHttpRedirectUrl({
-								location: outcome.location,
-								baseUrl: outcome.baseUrl,
-								fragmentSourceHref: url.href,
-							});
-							if (Result.isFailure(target)) {
-								reportFailure(ctx, "nav", target.failure);
-								return;
-							}
-							if (
-								!checkNavigableOrigin(
-									target.success,
-									ctx.host.getCurrentHref(),
-								)
-							) {
-								ctx.host.leaveDocument({
-									load: {
-										kind: "replace",
-										href: target.success.href,
-									},
-								});
-								return;
-							}
-							ctx.runtime.forkInScope(
-								ctx.scope,
-								ctx
-									.startRedirectNav({
-										href: target.success.href,
-										skipWorkIndicator:
-											input.skipWorkIndicator,
-										read: "own",
-									})
-									.pipe(Effect.ignore),
-							);
-							return;
-						}
-						case "build-skew":
-							reconciliation.cancel();
-							recordBuildSkewAndRetire(ctx, outcome.skew);
-							ctx.host.leaveDocument({
-								load: { kind: "replace", href: url.href },
-							});
-							return;
-						case "document":
-							reconciliation.cancel();
-							ctx.host.leaveDocument({
-								load: { kind: "replace", href: url.href },
-							});
-							return;
-						case "failure":
-							handleServerTransportFailure(outcome.cause);
-							return;
-						case "invalidated-prefetch":
-							launchServerReconciliation();
-							return;
-						case "aborted":
-							return;
-					}
-				}),
-			);
-			return;
-		}
-
+		serverWork = { kind: "running", scope: attemptScope };
 		ctx.runtime.forkInScope(
 			attemptScope,
 			Effect.gen(function* () {
-				const readSequence = ++ctx.lastSequence;
-				const result = yield* readPage(ctx, {
-					url,
-					requestKind: "nav",
-				});
+				const readSequence =
+					serverPrefetch?.preparation.readSequence ??
+					++ctx.lastSequence;
+				const result = yield* serverPrefetch === undefined
+					? readPage(ctx, {
+							url,
+							requestKind: "nav",
+						})
+					: serverPrefetch.preparation.read;
 				if (!checkStillActive()) {
 					return;
 				}
 				switch (result.kind) {
+					case "invalidated-prefetch":
+						launchServerReconciliation();
+						return;
 					case "payload":
 						yield* handleServerPayload(
 							result.payload,
@@ -966,7 +928,7 @@ export function startImmediateReconciliation(
 						);
 						return;
 					case "redirect": {
-						reconciliation.cancel();
+						cancel();
 						const target = resolveHttpRedirectUrl({
 							location: result.location,
 							baseUrl: result.baseUrl,
@@ -1004,14 +966,14 @@ export function startImmediateReconciliation(
 						return;
 					}
 					case "build-skew":
-						reconciliation.cancel();
+						cancel();
 						recordBuildSkewAndRetire(ctx, result.skew);
 						ctx.host.leaveDocument({
 							load: { kind: "replace", href: url.href },
 						});
 						return;
 					case "document":
-						reconciliation.cancel();
+						cancel();
 						ctx.host.leaveDocument({
 							load: { kind: "replace", href: url.href },
 						});
@@ -1024,18 +986,15 @@ export function startImmediateReconciliation(
 		);
 	}
 
-	// Start clientLoaders at t = 0 ms inside each entering layer's Scope.
+	// A synchronous renderer can report a failure during the initial commit.
+	releaseHiddenWork(getCoreState(ctx).frame!);
 	for (const layerPlan of plan.layers) {
-		if (layerPlan.needsClientLoader) {
+		if (clientWork.has(layerPlan.positionIndex)) {
 			launchLayerClientLoader(layerPlan, false);
 		}
 	}
 
 	if (plan.needsServerReconciliation) {
-		launchServerReconciliation();
-	} else {
-		// ClientOnly immediate route: confirm local records immediately so clientLoaders
-		// reading `ctx.serverOutput` or `ctx.serverConfirmedPatternMatches` never hang.
-		confirmation.confirm(plan.prepared.records);
+		launchServerReconciliation(adopted);
 	}
 }

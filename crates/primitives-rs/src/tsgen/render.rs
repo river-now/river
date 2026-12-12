@@ -153,7 +153,7 @@ fn write_type_ref(
 	depth: usize,
 	source: &mut String,
 ) -> Result<(), TsContractError> {
-	match type_ref {
+	match transparent_inner(type_ref) {
 		TypeRef::Undefined => source.push_str("undefined"),
 		TypeRef::Null => source.push_str("null"),
 		TypeRef::Unknown => source.push_str("unknown"),
@@ -189,17 +189,13 @@ fn write_type_ref(
 			source.push_str(name);
 		}
 		TypeRef::Documented { docs, type_ref } => {
-			if docs.trim().is_empty() {
-				write_type_ref(type_ref, depth, source)?;
-			} else {
-				source.push_str("(\n");
-				render_jsdoc(Some(docs), depth + 1, source);
-				push_indent(depth + 1, source);
-				write_type_ref(type_ref, depth + 1, source)?;
-				source.push('\n');
-				push_indent(depth, source);
-				source.push(')');
-			}
+			source.push_str("(\n");
+			render_jsdoc(Some(docs), depth + 1, source);
+			push_indent(depth + 1, source);
+			write_type_ref(type_ref, depth + 1, source)?;
+			source.push('\n');
+			push_indent(depth, source);
+			source.push(')');
 		}
 		TypeRef::Array(element) => {
 			source.push_str("Array<");
@@ -216,48 +212,29 @@ fn write_type_ref(
 		TypeRef::FormData => source.push_str(FORM_DATA_TYPE_NAME),
 		TypeRef::Blob => source.push_str(BLOB_TYPE_NAME),
 		TypeRef::Nullable(inner) => {
-			write_operand(
-				inner,
-				matches!(inner.as_ref(), TypeRef::Raw(_)),
-				depth,
-				source,
-			)?;
+			write_operand(inner, Operator::Union, depth, source)?;
 			source.push_str(" | null");
 		}
 		TypeRef::Union(members) => {
 			if members.is_empty() {
 				source.push_str("never");
 			}
-			let multi = members.len() > 1;
 			for (index, member) in members.iter().enumerate() {
 				if index > 0 {
 					source.push_str(" | ");
 				}
-				write_operand(
-					member,
-					multi && matches!(member, TypeRef::Raw(_)),
-					depth,
-					source,
-				)?;
+				write_operand(member, Operator::Union, depth, source)?;
 			}
 		}
 		TypeRef::Intersection(members) => {
 			if members.is_empty() {
 				source.push_str("unknown");
 			}
-			let multi = members.len() > 1;
 			for (index, member) in members.iter().enumerate() {
 				if index > 0 {
 					source.push_str(" & ");
 				}
-				// `&` binds more tightly than `|`, and raw text can contain
-				// either operator.
-				write_operand(
-					member,
-					multi && needs_intersection_parens(member),
-					depth,
-					source,
-				)?;
+				write_operand(member, Operator::Intersection, depth, source)?;
 			}
 		}
 		TypeRef::Object(fields) => write_object(fields, depth, source)?,
@@ -284,13 +261,38 @@ fn write_type_ref(
 	Ok(())
 }
 
+/// Only wrappers that emit syntax can affect the precedence of an expression.
+fn transparent_inner(mut expr: &TypeRef) -> &TypeRef {
+	loop {
+		expr = match expr {
+			TypeRef::Union(parts) | TypeRef::Intersection(parts) if parts.len() == 1 => &parts[0],
+			TypeRef::Documented { docs, type_ref } if docs.trim().is_empty() => type_ref,
+			_ => return expr,
+		};
+	}
+}
+
+enum Operator {
+	Union,
+	Intersection,
+}
+
 /// Groups expressions when an enclosing operator could change their meaning.
 fn write_operand(
 	type_ref: &TypeRef,
-	parenthesize: bool,
+	operator: Operator,
 	depth: usize,
 	source: &mut String,
 ) -> Result<(), TsContractError> {
+	let type_ref = transparent_inner(type_ref);
+	// An intersection binds more tightly than a union. Raw text may contain
+	// even lower-precedence syntax such as a function return type.
+	let parenthesize = match type_ref {
+		TypeRef::Raw(_) => true,
+		TypeRef::Nullable(_) => matches!(operator, Operator::Intersection),
+		TypeRef::Union(parts) => !parts.is_empty() && matches!(operator, Operator::Intersection),
+		_ => false,
+	};
 	if parenthesize {
 		source.push('(');
 	}
@@ -299,19 +301,6 @@ fn write_operand(
 		source.push(')');
 	}
 	Ok(())
-}
-
-fn needs_intersection_parens(member: &TypeRef) -> bool {
-	match member {
-		TypeRef::Nullable(_) | TypeRef::Raw(_) => true,
-		TypeRef::Union(members) => {
-			members.len() > 1 || members.first().is_some_and(needs_intersection_parens)
-		}
-		TypeRef::Documented { docs, type_ref } if docs.trim().is_empty() => {
-			needs_intersection_parens(type_ref)
-		}
-		_ => false,
-	}
 }
 
 fn write_object(

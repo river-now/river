@@ -177,9 +177,10 @@ impl PublicUrlRewriter<'_> {
 	fn rewrite_public_ref(&mut self, raw: &str) -> Result<Option<String>, String> {
 		if let Some(rest) = raw.strip_prefix(PUBLIC_ASSET_SPECIFIER_PREFIX) {
 			let (encoded_key, suffix) = split_url_suffix(rest);
-			let decoded_key = vorma_contract::decode_percent_str(encoded_key).map_err(|err| {
-				format!("invalid percent-encoding in @public URL {encoded_key:?}: {err}")
-			})?;
+			let decoded_key = primitives_rs::encoding::percent::decode_percent_text(encoded_key)
+				.map_err(|err| {
+					format!("invalid percent-encoding in @public URL {encoded_key:?}: {err}")
+				})?;
 			let published = self.urls_by_key.get(decoded_key.as_ref()).ok_or_else(|| {
 				format!("unknown @public asset referenced in CSS: {decoded_key:?}")
 			})?;
@@ -944,87 +945,21 @@ fn css_artifact(
 /// both named exports and a `default` mapping of local names to compiled class lists.
 fn render_css_module_js(exports: &BTreeMap<String, String>) -> anyhow::Result<String> {
 	let mut js = String::new();
-	let mut alias_index = 0usize;
-	for (local, compiled) in exports {
-		let value_json = serde_json::to_string(compiled)?;
-		if is_valid_js_named_export_ident(local) {
-			js.push_str(&format!("export const {local} = {value_json};\n"));
-		} else if local != "default" {
-			let alias = format!("__vormaCssExport{alias_index}");
-			alias_index += 1;
-			let key_json = serde_json::to_string(local)?;
-			js.push_str(&format!(
-				"const {alias} = {value_json};\nexport {{ {alias} as {key_json} }};\n"
-			));
+	let mut properties = String::new();
+	for (index, (local, compiled)) in exports.iter().enumerate() {
+		// Class names can be reserved words or collide with generated identifiers.
+		// Only use them as export names and computed keys (including "__proto__").
+		let binding = format!("__vormaCssExport{index}");
+		let key = serde_json::to_string(local)?;
+		let value = serde_json::to_string(compiled)?;
+		js.push_str(&format!("const {binding} = {value};\n"));
+		if local != "default" {
+			js.push_str(&format!("export {{ {binding} as {key} }};\n"));
 		}
+		properties.push_str(&format!("[{key}]: {binding},\n"));
 	}
-	js.push_str(&format!(
-		"export default {};\n",
-		serde_json::to_string(exports)?
-	));
+	js.push_str(&format!("export default {{\n{properties}}};\n"));
 	Ok(js)
-}
-
-fn is_valid_js_named_export_ident(name: &str) -> bool {
-	let mut chars = name.chars();
-	let Some(first) = chars.next() else {
-		return false;
-	};
-	if !(first.is_ascii_alphabetic() || first == '_' || first == '$') {
-		return false;
-	}
-	if !chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '$') {
-		return false;
-	}
-	!matches!(
-		name,
-		"await"
-			| "break"
-			| "case"
-			| "catch"
-			| "class"
-			| "const"
-			| "continue"
-			| "debugger"
-			| "default"
-			| "delete"
-			| "do"
-			| "else"
-			| "enum"
-			| "export"
-			| "extends"
-			| "false"
-			| "finally"
-			| "for"
-			| "function"
-			| "if"
-			| "implements"
-			| "import"
-			| "in"
-			| "instanceof"
-			| "interface"
-			| "let"
-			| "new"
-			| "null"
-			| "package"
-			| "private"
-			| "protected"
-			| "public"
-			| "return"
-			| "static"
-			| "super"
-			| "switch"
-			| "this"
-			| "throw"
-			| "true"
-			| "try"
-			| "typeof"
-			| "var"
-			| "void"
-			| "while"
-			| "with"
-			| "yield"
-	)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

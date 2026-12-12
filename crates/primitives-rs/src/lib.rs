@@ -37,7 +37,6 @@
 //! | `html` | HTML construction, context-specific escaping, and name syntax | `html` |
 //! | `path_matcher` | Flat and nested path matching | `path-matcher` |
 //! | `tsgen` | Serde-aware TypeScript declarations | `tsgen` |
-//! | `browser::theme` | Cookie-free pre-paint theme initialization | `browser-theme` |
 //!
 //! The `crypto-json` feature enables both `crypto` and `json-secret`.
 //! Features enable only their documented dependency closure. Native Rust UTF-8,
@@ -104,9 +103,6 @@ pub mod text;
 
 #[cfg(feature = "rate-limit")]
 pub mod rate_limit;
-
-#[cfg(feature = "browser-theme")]
-pub mod browser;
 
 pub mod bytes;
 pub mod encoding;

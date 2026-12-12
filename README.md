@@ -8,14 +8,14 @@ The open source home (osh) for Vorma, Paranoid, and more.
 
 | Package                                             | Version       | Documentation                                              |
 | --------------------------------------------------- | ------------- | ---------------------------------------------------------- |
-| [vorma](https://crates.io/crates/vorma)             | 0.86.0-pre.14 | [docs.rs](https://docs.rs/crate/vorma/0.86.0-pre.14)       |
-| [vorma-build](https://crates.io/crates/vorma-build) | 0.86.0-pre.14 | [docs.rs](https://docs.rs/crate/vorma-build/0.86.0-pre.14) |
+| [vorma](https://crates.io/crates/vorma)             | 0.86.0-pre.15 | [docs.rs](https://docs.rs/crate/vorma/0.86.0-pre.15)       |
+| [vorma-build](https://crates.io/crates/vorma-build) | 0.86.0-pre.15 | [docs.rs](https://docs.rs/crate/vorma-build/0.86.0-pre.15) |
 
 ### npm
 
 | Package                                                 | Version       | Documentation                                                           |
 | ------------------------------------------------------- | ------------- | ----------------------------------------------------------------------- |
-| [@vorma/client](https://npmx.dev/package/@vorma/client) | 0.86.0-pre.14 | [npmx.dev](https://npmx.dev/package-docs/@vorma/client/v/0.86.0-pre.14) |
+| [@vorma/client](https://npmx.dev/package/@vorma/client) | 0.86.0-pre.15 | [npmx.dev](https://npmx.dev/package-docs/@vorma/client/v/0.86.0-pre.15) |
 
 ## Paranoid
 
@@ -32,13 +32,13 @@ The open source home (osh) for Vorma, Paranoid, and more.
 
 | Package                                                 | Version      | Documentation                                               |
 | ------------------------------------------------------- | ------------ | ----------------------------------------------------------- |
-| [primitives-rs](https://crates.io/crates/primitives-rs) | 0.0.1-pre.15 | [docs.rs](https://docs.rs/crate/primitives-rs/0.0.1-pre.15) |
+| [primitives-rs](https://crates.io/crates/primitives-rs) | 0.0.1-pre.16 | [docs.rs](https://docs.rs/crate/primitives-rs/0.0.1-pre.16) |
 
 ### npm
 
 | Package                                                 | Version      | Documentation                                                          |
 | ------------------------------------------------------- | ------------ | ---------------------------------------------------------------------- |
-| [primitives-ts](https://npmx.dev/package/primitives-ts) | 0.0.1-pre.15 | [npmx.dev](https://npmx.dev/package-docs/primitives-ts/v/0.0.1-pre.15) |
+| [primitives-ts](https://npmx.dev/package/primitives-ts) | 0.0.1-pre.16 | [npmx.dev](https://npmx.dev/package-docs/primitives-ts/v/0.0.1-pre.16) |
 
 ## Labs
 

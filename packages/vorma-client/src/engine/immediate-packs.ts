@@ -1,12 +1,11 @@
 import * as Effect from "effect/Effect";
 import * as Result from "effect/Result";
 import * as Scope from "effect/Scope";
-import type {
-	CompiledNestedPattern,
-	NestedValueMatcher,
-	PatternSegment,
-} from "primitives-ts/path-matcher";
+import type { CompiledFlatPattern } from "primitives-ts/path-matcher";
 import {
+	compareMatchingPatterns,
+	createFlatMatcher,
+	findBestPattern,
 	createNestedValueMatcher,
 	findNestedValueMatches,
 } from "primitives-ts/path-matcher";
@@ -17,39 +16,33 @@ import {
 } from "../protocol/contract.ts";
 import type { AnyPatternMatch } from "../protocol/generated-types.ts";
 import { canonicalizeRequestPath, decodeMatch } from "../protocol/path.ts";
-import { mergeSearchInput, parseSearch } from "../protocol/search.ts";
 import type {
 	ImmediatePack,
 	ImmediatePackRoute,
 	RouteRecord,
-	RouteRecordField,
 } from "../protocol/wire.ts";
+import {
+	readImmediatePackRoutes,
+	readPackGetEndpoints,
+} from "../protocol/wire.ts";
+import type { EligibleMatch, LoaderInput } from "./client-loaders.ts";
+import { parseLoaderInput } from "./client-loaders.ts";
 import type { CommittedFrame, RouteEntry } from "./core-state.ts";
 import type { ClientCtx } from "./ctx.ts";
 import { reportFailure } from "./events.ts";
+import { getFreshnessDemand } from "./freshness.ts";
 import type { HostResidentImmediatePack, HostStylesheetSet } from "./host.ts";
 import { EMPTY_HOST_STYLESHEETS } from "./host.ts";
 import { createLayerResources } from "./layer-resources.ts";
 import { validateViewTimingOptions } from "./modules.ts";
 import type { PreparedPage } from "./prepare.ts";
-import { findCachedLayer } from "./route-cache.ts";
+import { createLoaderInputCheck, findCachedLayer } from "./route-cache.ts";
 import { checkScopeClosed, closeScope } from "./runtime.ts";
+import { getCoreState } from "./state.ts";
 import { readDestination } from "./targets.ts";
-import type { LayerDataState, PatternMatchSummary } from "./types.ts";
+import type { LayerDataState } from "./types.ts";
 import type { RendererNeutralViewDef } from "./views.ts";
 import { checkRendererNeutralView } from "./views.ts";
-
-/*
-Host-neutral registry of authorized immediate transition packs and bundled host
-view registries. Compiles a closed local matcher per pack from `routes` and
-`shadowPatterns` so non-pack sibling routes and GET API endpoints never
-mis-match dynamic or splat pack routes and cleanly fall through to blocking
-server navigation.
-*/
-
-type MatcherPayload =
-	| { readonly kind: "pack-route"; readonly route: ImmediatePackRoute }
-	| { readonly kind: "shadow"; readonly pattern: string };
 
 type DecodedPackRouteMatch = {
 	readonly route: ImmediatePackRoute;
@@ -69,7 +62,6 @@ type PackEntryState =
 			readonly source: "server" | "host";
 			readonly pack: ImmediatePack;
 			readonly scope: Scope.Closeable;
-			readonly matcher: PackMatcher;
 	  }
 	| {
 			readonly kind: "resident";
@@ -96,32 +88,26 @@ export type ImmediateLayerPlan = {
 	readonly record: RouteRecord;
 	readonly needsServerReconciliation: boolean;
 	readonly needsClientLoader: boolean;
-	/** True when this layer was seeded from a stale SWR cache entry. */
-	readonly seededFromStaleCache: boolean;
+	/** The renderer still holds the previous output while a new loader runs. */
+	readonly refreshingClientOutput: boolean;
 };
 
 /** Complete synchronous plan for committing an immediate transition at `t = 0 ms`. */
 export type ImmediateTransitionPlan = {
 	readonly packId: string;
+	/** The positions through the mounted shell retain their entire snapshot. */
+	readonly mountedPrefixLength: number;
 	readonly prepared: PreparedPage;
 	readonly layers: ReadonlyArray<ImmediateLayerPlan>;
-	readonly hasPackStylesheets: boolean;
 	readonly needsServerReconciliation: boolean;
 	readonly needsClientLoaders: boolean;
 };
 
-/** Client loader match discovered from a resident pack for `t = 0 ms` cold pre-start. */
-export type ResidentEligibleMatch = {
-	readonly positionIndex: number;
-	readonly match: PatternMatchSummary;
-	readonly view: RendererNeutralViewDef | undefined;
-};
-
 export type ImmediatePackRegistry = {
-	/** Registers server-authorized packs emitted on a committed bootstrap or navigation payload. */
+	/** Registers server-provided packs emitted on a committed bootstrap or navigation payload. */
 	readonly registerServerPacks: (
 		ctx: ClientCtx,
-		packs: ReadonlyArray<ImmediatePack>,
+		source: Pick<PreparedPage, "generation" | "immediatePacks">,
 	) => void;
 	/** Registers host-supplied resident packs (for bundled mobile/desktop/in-memory hosts). */
 	readonly registerHostPacks: (
@@ -138,122 +124,80 @@ export type ImmediatePackRegistry = {
 			readonly forceServerPreparation: boolean;
 		},
 	) => ImmediateTransitionPlan | undefined;
-	/** Discovers eligible `clientLoader` matches in resident packs for pre-starting on cold first visits. */
-	readonly findEligibleClientLoaderMatches: (
+	/** Extend the learned prefix through the positions that a resident pack can match. */
+	readonly extendEligibleMatches: (
 		frame: CommittedFrame | undefined,
 		url: URL,
-	) => ReadonlyArray<ResidentEligibleMatch>;
-	/** Looks up a resident view already loaded inside an authorized pack, if any. */
+		learned: ReadonlyArray<EligibleMatch>,
+	) => ReadonlyArray<EligibleMatch>;
+	/** Looks up a resident view already loaded inside a pack, if any. */
 	readonly resolveResidentPackView: (
 		pattern: string,
 	) => RendererNeutralViewDef | undefined;
-	/** Closes and clears all server-authorized packs (called on session invalidation and build skew). */
+	/** Releases server packs when their layouts leave the page. */
+	readonly releaseUnmounted: (frame: CommittedFrame) => void;
+	/** Closes and clears all server-provided packs (called on session invalidation and build skew). */
 	readonly clear: () => void;
 };
 
-function segmentSignature(segments: ReadonlyArray<PatternSegment>): string {
-	return segments
-		.map((segment) => {
-			switch (segment.kind) {
-				case "static":
-					return `s:${segment.value}`;
-				case "dynamic":
-					return "d";
-				case "splat":
-					return "*";
-				case "index":
-					return "_index";
-			}
-		})
-		.join("/");
-}
-
 function compilePackMatcher(
-	pack: ImmediatePack,
+	routes: ReadonlyArray<ImmediatePackRoute>,
+	getEndpoints: ReadonlyArray<CompiledFlatPattern> | undefined,
 ): Result.Result<PackMatcher, unknown> {
-	const routeSignatures = new Set(
-		pack.routes.map((route) =>
-			segmentSignature(route.compiledPattern.segments),
-		),
+	const gets = getEndpoints?.length
+		? createFlatMatcher(getEndpoints)
+		: undefined;
+	if (gets !== undefined && Result.isFailure(gets)) {
+		return Result.fail(gets.failure);
+	}
+	const compiled = createNestedValueMatcher(
+		routes.map((route) => {
+			return {
+				pattern: route.compiledPattern,
+				value: route,
+			};
+		}),
 	);
-	const exactShadowPatterns: Array<{
-		readonly pattern: CompiledNestedPattern;
-		readonly value: string;
-	}> = [];
-	const combinedRegistrations: Array<{
-		readonly pattern: CompiledNestedPattern;
-		readonly value: MatcherPayload;
-	}> = [];
-	const seenShadowSignatures = new Set<string>();
-
-	for (const route of pack.routes) {
-		combinedRegistrations.push({
-			pattern: route.compiledPattern,
-			value: { kind: "pack-route", route },
-		});
+	if (Result.isFailure(compiled)) {
+		return Result.fail(compiled.failure);
 	}
-	for (const shadow of pack.shadowPatterns) {
-		const sig = segmentSignature(shadow.segments);
-		if (seenShadowSignatures.has(sig)) {
-			continue;
-		}
-		seenShadowSignatures.add(sig);
-		if (routeSignatures.has(sig)) {
-			// Shadow occupies the exact matching position of a pack route (for example,
-			// a GET API endpoint or an outside index route) and always takes precedence.
-			exactShadowPatterns.push({
-				pattern: shadow,
-				value: shadow.pattern,
-			});
-		} else {
-			combinedRegistrations.push({
-				pattern: shadow,
-				value: { kind: "shadow", pattern: shadow.pattern },
-			});
-		}
-	}
-
-	const combined = createNestedValueMatcher(combinedRegistrations);
-	if (Result.isFailure(combined)) {
-		return Result.fail(combined.failure);
-	}
-	let exactShadowMatcher: NestedValueMatcher<string> | undefined;
-	if (exactShadowPatterns.length > 0) {
-		const createdShadow = createNestedValueMatcher(exactShadowPatterns);
-		if (Result.isFailure(createdShadow)) {
-			return Result.fail(createdShadow.failure);
-		}
-		exactShadowMatcher = createdShadow.success;
-	}
-
-	const combinedMatcher = combined.success;
 	return Result.succeed({
 		matchPath: (canonicalPath) => {
+			const matches = findNestedValueMatches(
+				compiled.success,
+				canonicalPath,
+			);
+			const leaf = matches?.at(-1)?.value;
+			const resolution = leaf?.resolution;
 			if (
-				exactShadowMatcher !== undefined &&
-				findNestedValueMatches(exactShadowMatcher, canonicalPath) !==
-					undefined
+				matches === undefined ||
+				leaf === undefined ||
+				(resolution !== IMMEDIATE_PACK_PROTOCOL.resolution.local &&
+					resolution !==
+						IMMEDIATE_PACK_PROTOCOL.resolution.strictSearch)
 			) {
 				return null;
 			}
-			const matches = findNestedValueMatches(
-				combinedMatcher,
-				canonicalPath,
-			);
-			if (matches === undefined || matches.length === 0) {
-				return null;
+			if (gets !== undefined) {
+				const endpoint = findBestPattern(gets.success, canonicalPath);
+				if (
+					endpoint !== undefined &&
+					compareMatchingPatterns({
+						left: endpoint,
+						right: leaf.compiledPattern,
+					}) <= 0
+				) {
+					return null;
+				}
 			}
 			const decoded: Array<DecodedPackRouteMatch> = [];
 			for (const match of matches) {
-				if (match.value.kind === "shadow") {
-					return null;
-				}
 				const decodedMatch = decodeMatch(match);
 				if (Result.isFailure(decodedMatch)) {
 					return null;
 				}
 				decoded.push({
-					route: match.value.route,
+					route: match.value,
 					params: decodedMatch.success.params,
 					splatValues: decodedMatch.success.splatValues,
 				});
@@ -263,18 +207,58 @@ function compilePackMatcher(
 	});
 }
 
-function readPackViewsFromModule(input: {
+function ownsSearchKey(
+	route: Pick<ImmediatePackRoute, "clientOnlySearchShape" | "searchShape">,
+	key: string,
+): boolean {
+	if (
+		route.clientOnlySearchShape !== undefined &&
+		Object.hasOwn(route.clientOnlySearchShape.fields, key)
+	) {
+		return true;
+	}
+	const shape = route.searchShape;
+	if (shape === undefined) {
+		return false;
+	}
+	return shape.kind === "object"
+		? Object.hasOwn(shape.fields, key)
+		: shape.key.values === undefined || shape.key.values.includes(key);
+}
+
+function readPackModule(input: {
 	readonly pack: ImmediatePack;
 	readonly imported: unknown;
-}): Result.Result<ReadonlyMap<string, RendererNeutralViewDef>, string> {
+}): Result.Result<
+	{
+		readonly views: ReadonlyMap<string, RendererNeutralViewDef>;
+		readonly matcher: PackMatcher;
+	},
+	unknown
+> {
 	if (typeof input.imported !== "object" || input.imported === null) {
 		return Result.fail(
 			`Immediate pack ${JSON.stringify(input.pack.id)} did not export a module namespace.`,
 		);
 	}
 	const ns = input.imported as Readonly<Record<string, unknown>>;
-	const exportedViews =
-		ns[IMMEDIATE_PACK_PROTOCOL.viewsExportName] ?? ns["default"];
+	const exportedViews = ns[IMMEDIATE_PACK_PROTOCOL.viewsExportName];
+	const routes = readImmediatePackRoutes(
+		ns[IMMEDIATE_PACK_PROTOCOL.routesExportName],
+	);
+	if (Result.isFailure(routes)) {
+		return Result.fail(routes.failure);
+	}
+	const gets = readPackGetEndpoints(
+		ns[IMMEDIATE_PACK_PROTOCOL.getEndpointsExportName],
+	);
+	if (Result.isFailure(gets)) {
+		return Result.fail(gets.failure);
+	}
+	const matcher = compilePackMatcher(routes.success, gets.success);
+	if (Result.isFailure(matcher)) {
+		return Result.fail(matcher.failure);
+	}
 	if (typeof exportedViews !== "object" || exportedViews === null) {
 		return Result.fail(
 			`Immediate pack ${JSON.stringify(input.pack.id)} did not export a ${IMMEDIATE_PACK_PROTOCOL.viewsExportName} map.`,
@@ -297,100 +281,80 @@ function readPackViewsFromModule(input: {
 		}
 		validated.set(pattern, timing.success);
 	}
-	return Result.succeed(validated);
+	return Result.succeed({ views: validated, matcher: matcher.success });
 }
 
-function checkAncestorsCompatible(input: {
-	readonly frame: CommittedFrame;
-	readonly shellIndex: number;
-	readonly leafParams: Readonly<Record<string, string>>;
-	readonly url: URL;
-}): {
-	readonly ok: boolean;
-	readonly updatedPrefixEntries: ReadonlyArray<RouteEntry>;
-	readonly prefixRecords: ReadonlyArray<RouteRecord>;
-} {
-	const updatedPrefixEntries: Array<RouteEntry> = [];
-	const prefixRecords: Array<RouteRecord> = [];
+function checkSettledOutput(output: unknown): boolean {
+	const state = output as LayerDataState<unknown> | undefined;
+	return state?.kind === "ready" && !state.revalidating;
+}
 
-	for (let index = 0; index <= input.shellIndex; index += 1) {
-		const entry = input.frame.entries[index];
-		const record = input.frame.records[index];
-		if (entry === undefined || record === undefined) {
-			return { ok: false, updatedPrefixEntries: [], prefixRecords: [] };
-		}
-		// Every dynamic parameter bound on an ancestor (including dynamic shell
-		// parameters such as `/orgs/:org_id`) must remain identical so immediate
-		// navigation never crosses an unauthorized entity scope.
-		for (const [paramName, paramValue] of Object.entries(
-			entry.match.params,
-		)) {
-			if (input.leafParams[paramName] !== paramValue) {
-				return {
-					ok: false,
-					updatedPrefixEntries: [],
-					prefixRecords: [],
-				};
-			}
-		}
-		let nextServerSearchInput: RouteRecordField = record.searchInput;
-		if (record.searchShape !== undefined) {
-			const parsed = parseSearch({
-				shape: record.searchShape,
-				params: input.url.searchParams,
-			});
-			if (Result.isFailure(parsed)) {
-				return {
-					ok: false,
-					updatedPrefixEntries: [],
-					prefixRecords: [],
-				};
-			}
-			const serverSearchChanged =
-				record.searchInput.kind !== "present" ||
-				!compareValuesForStructuralEquality({
-					left: record.searchInput.value,
-					right: parsed.success,
-				});
-			if (serverSearchChanged) {
-				// Ancestor server-owned search params changed; fall back to blocking
-				// so the server re-runs the ancestor loader with the new input.
-				return {
-					ok: false,
-					updatedPrefixEntries: [],
-					prefixRecords: [],
-				};
-			}
-			nextServerSearchInput = { kind: "present", value: parsed.success };
-		}
-		if (record.clientOnlySearchShape !== undefined) {
-			const nextInput = mergeSearchInput({
-				serverInput: nextServerSearchInput,
-				clientOnlySearchShape: record.clientOnlySearchShape,
-				params: input.url.searchParams,
-			});
-			const inputUnchanged = compareValuesForStructuralEquality({
-				left: entry.match.input,
-				right: nextInput,
-			});
-			updatedPrefixEntries.push(
-				inputUnchanged
-					? entry
-					: {
-							...entry,
-							match: {
-								...entry.match,
-								input: nextInput,
-							} as AnyPatternMatch,
-						},
-			);
-		} else {
-			updatedPrefixEntries.push(entry);
-		}
-		prefixRecords.push(record);
+/** Pending work and retry callbacks belong to the previous reconciliation. */
+function checkSettledLayer(entry: RouteEntry, record: RouteRecord): boolean {
+	if (record.transitionMode !== TRANSITION_MODE_PROTOCOL.immediate) {
+		return true;
 	}
+	return (
+		(!record.hasServerLoader ||
+			checkSettledOutput(entry.match.serverOutput)) &&
+		(entry.view?.clientLoader === undefined ||
+			checkSettledOutput(entry.match.clientOutput))
+	);
+}
 
-	return { ok: true, updatedPrefixEntries, prefixRecords };
+type MountedPosition = LoaderInput & {
+	readonly entry: RouteEntry;
+	readonly record: RouteRecord;
+};
+
+type PackDestination = {
+	readonly kind: "complete" | "prefix";
+	readonly ancestors: ReadonlyArray<MountedPosition>;
+	readonly entering: ReadonlyArray<DecodedPackRouteMatch & LoaderInput>;
+};
+
+/** Committing locally also requires settled ancestors with unchanged server inputs. */
+function prepareAncestors(
+	ancestors: ReadonlyArray<MountedPosition>,
+): Array<RouteEntry> | undefined {
+	const entries: Array<RouteEntry> = [];
+	for (const { entry, record, serverInput, mergedInput } of ancestors) {
+		if (
+			!checkSettledLayer(entry, record) ||
+			!compareValuesForStructuralEquality({
+				left: record.searchInput,
+				right: serverInput,
+			})
+		) {
+			return undefined;
+		}
+		entries.push(
+			compareValuesForStructuralEquality({
+				left: entry.match.input,
+				right: mergedInput,
+			})
+				? entry
+				: {
+						...entry,
+						match: {
+							...entry.match,
+							input: mergedInput,
+						} as AnyPatternMatch,
+					},
+		);
+	}
+	return entries;
+}
+
+/** Failed positions and their descendants can have records even after their views unmount. */
+function mountedShellIndex(frame: CommittedFrame, pack: ImmediatePack): number {
+	const end = frame.error?.positionIndex ?? frame.entries.length;
+	for (let index = 0; index < end; index++) {
+		if (frame.entries[index]?.match.pattern === pack.shellPattern) {
+			return index;
+		}
+	}
+	return -1;
 }
 
 /** Creates a per-client `ImmediatePackRegistry`. */
@@ -421,44 +385,93 @@ export function createImmediatePackRegistry(): ImmediatePackRegistry {
 		readonly state: Extract<PackEntryState, { readonly kind: "resident" }>;
 		readonly frame: CommittedFrame | undefined;
 		readonly canonicalPath: string;
-	}):
-		| {
-				readonly shellIndex: number;
-				readonly matchedPackChain: ReadonlyArray<DecodedPackRouteMatch>;
-		  }
-		| undefined {
+		readonly params: URLSearchParams;
+	}): PackDestination | undefined {
 		const { state, frame, canonicalPath } = input;
 		const matchedPackChain = state.matcher.matchPath(canonicalPath);
 		if (matchedPackChain === null || matchedPackChain.length === 0) {
 			return undefined;
 		}
 		const shellIndex =
-			frame === undefined
-				? -1
-				: frame.entries.findIndex(
-						(entry) =>
-							entry.match.pattern === state.pack.shellPattern,
-					);
-		if (shellIndex === -1) {
-			// Server-authorized packs require their enclosing shell to remain mounted.
-			// Host-supplied bundled packs may enter directly if the pack includes the shell itself.
-			if (
-				state.source === "host" &&
-				matchedPackChain[0]?.route.pattern === state.pack.shellPattern
-			) {
-				return { shellIndex: -1, matchedPackChain };
+			frame === undefined ? -1 : mountedShellIndex(frame, state.pack);
+		if (
+			matchedPackChain.at(-1)?.route.resolution ===
+			IMMEDIATE_PACK_PROTOCOL.resolution.strictSearch
+		) {
+			for (const key of input.params.keys()) {
+				if (
+					!matchedPackChain.some((match) =>
+						ownsSearchKey(match.route, key),
+					) &&
+					!frame?.records.some(
+						(record, index) =>
+							index <= shellIndex && ownsSearchKey(record, key),
+					)
+				) {
+					return undefined;
+				}
 			}
+		}
+		const includesShell =
+			matchedPackChain[0]?.route.pattern === state.pack.shellPattern;
+		// Only a host pack that includes its shell can enter without a mounted shell.
+		if (shellIndex < 0 && (state.source !== "host" || !includesShell)) {
 			return undefined;
 		}
-		return { shellIndex, matchedPackChain };
+		const start = shellIndex >= 0 && includesShell ? 1 : 0;
+		const ancestors: Array<MountedPosition> = [];
+		const leaf = matchedPackChain.at(-1)!;
+		for (let index = 0; index <= shellIndex; index++) {
+			const record = frame?.records[index];
+			const entry = frame?.entries[index];
+			if (
+				record === undefined ||
+				entry === undefined ||
+				Object.entries(record.params).some(
+					([name, value]) => leaf.params[name] !== value,
+				) ||
+				// A splat can itself be the destination, never an ancestor.
+				(record.pattern === leaf.route.pattern &&
+					!compareValuesForStructuralEquality({
+						left: record.splatValues,
+						right: leaf.splatValues,
+					}))
+			) {
+				return undefined;
+			}
+			const parsed = parseLoaderInput(record, input.params);
+			if (Result.isFailure(parsed)) {
+				return undefined;
+			}
+			ancestors.push({ entry, record, ...parsed.success });
+		}
+		const entering: Array<DecodedPackRouteMatch & LoaderInput> = [];
+		for (let index = start; index < matchedPackChain.length; index++) {
+			const item = matchedPackChain[index]!;
+			const parsed = parseLoaderInput(item.route, input.params);
+			if (Result.isFailure(parsed)) {
+				return { kind: "prefix", ancestors, entering };
+			}
+			entering.push({ ...item, ...parsed.success });
+		}
+		return { kind: "complete", ancestors, entering };
 	}
 
 	return {
-		registerServerPacks: (ctx, packs) => {
+		registerServerPacks: (ctx, { generation, immediatePacks: packs }) => {
 			if (packs.length === 0 || checkScopeClosed(ctx.scope)) {
 				return;
 			}
 			for (const pack of packs) {
+				// A subscriber can navigate again during frame publication.
+				const frame = getCoreState(ctx).frame;
+				if (
+					ctx.generation !== generation ||
+					frame?.generation !== generation ||
+					mountedShellIndex(frame, pack) < 0
+				) {
+					continue;
+				}
 				const existing = serverPacks.get(pack.id);
 				if (
 					existing !== undefined &&
@@ -475,28 +488,12 @@ export function createImmediatePackRegistry(): ImmediatePackRegistry {
 				) {
 					closeScope(existing.scope);
 				}
-				const matcherResult = compilePackMatcher(pack);
-				if (Result.isFailure(matcherResult)) {
-					serverPacks.set(pack.id, {
-						kind: "failed",
-						source: "server",
-						pack,
-						cause: matcherResult.failure,
-					});
-					reportFailure(
-						ctx,
-						"pattern-matching",
-						matcherResult.failure,
-					);
-					continue;
-				}
 				const packScope = Scope.forkUnsafe(ctx.scope, "sequential");
 				const loadingState: PackEntryState = {
 					kind: "loading",
 					source: "server",
 					pack,
 					scope: packScope,
-					matcher: matcherResult.success,
 				};
 				serverPacks.set(pack.id, loadingState);
 
@@ -504,7 +501,7 @@ export function createImmediatePackRegistry(): ImmediatePackRegistry {
 					ctx.host.preloadModules(pack.depUrls);
 				}
 
-				// Load the authorized pack module and prepare its CSS in the background
+				// Load the pack module and prepare its CSS in the background
 				// without triggering the global work indicator.
 				const loadModule =
 					ctx.options.loadModuleFn ?? ctx.host.loadModule;
@@ -540,27 +537,19 @@ export function createImmediatePackRegistry(): ImmediatePackRegistry {
 						) {
 							return;
 						}
-						const views = readPackViewsFromModule({
+						const moduleResult = readPackModule({
 							pack,
 							imported,
 						});
-						if (Result.isFailure(views)) {
-							serverPacks.set(pack.id, {
-								kind: "failed",
-								source: "server",
-								pack,
-								cause: new Error(views.failure),
-							});
-							closeScope(packScope);
-							return;
+						if (Result.isFailure(moduleResult)) {
+							return yield* Effect.fail(moduleResult.failure);
 						}
 						serverPacks.set(pack.id, {
 							kind: "resident",
 							source: "server",
 							pack,
 							scope: packScope,
-							matcher: matcherResult.success,
-							views: views.success,
+							...moduleResult.success,
 							stylesheets: preparedCss.stylesheets,
 						});
 					}).pipe(
@@ -600,11 +589,18 @@ export function createImmediatePackRegistry(): ImmediatePackRegistry {
 					shellPattern: hostPack.shellPattern,
 					importUrl: `host://immediate-pack/${hostPack.id}`,
 					depUrls: [],
-					cssBundleUrls: hostPack.cssBundleUrls ?? [],
-					routes: hostPack.routes,
-					shadowPatterns: hostPack.shadowPatterns ?? [],
+					cssBundleUrls: [
+						...new Set(
+							hostPack.routes.flatMap(
+								(route) => route.cssBundles ?? [],
+							),
+						),
+					],
 				};
-				const matcherResult = compilePackMatcher(pack);
+				const matcherResult = compilePackMatcher(
+					hostPack.routes,
+					hostPack.getEndpoints,
+				);
 				if (Result.isFailure(matcherResult)) {
 					hostPacks.set(pack.id, {
 						kind: "failed",
@@ -656,7 +652,6 @@ export function createImmediatePackRegistry(): ImmediatePackRegistry {
 					source: "host",
 					pack,
 					scope: packScope,
-					matcher: matcherResult.success,
 				};
 				hostPacks.set(pack.id, loadingState);
 				ctx.runtime.forkInScope(
@@ -690,6 +685,14 @@ export function createImmediatePackRegistry(): ImmediatePackRegistry {
 		},
 
 		matchImmediateTransition: (ctx, input) => {
+			// Refreshing the entire page requires preparing the shell as well.
+			if (
+				input.frame.generation !== ctx.generation ||
+				input.forceServerPreparation ||
+				getFreshnessDemand(ctx.freshness)?.page.kind === "awaiting"
+			) {
+				return undefined;
+			}
 			const canonical = canonicalizeRequestPath(input.url.pathname);
 			if (Result.isFailure(canonical)) {
 				return undefined;
@@ -700,115 +703,63 @@ export function createImmediatePackRegistry(): ImmediatePackRegistry {
 					state,
 					frame: input.frame,
 					canonicalPath,
+					params: input.url.searchParams,
 				});
-				if (matched === undefined) {
+				if (matched?.kind !== "complete") {
 					continue;
 				}
-				const { shellIndex, matchedPackChain } = matched;
-				const leafMatch = matchedPackChain.at(-1)!;
-
-				let prefixEntries: ReadonlyArray<RouteEntry> = [];
-				let prefixRecords: ReadonlyArray<RouteRecord> = [];
-				let packChainStartIndex = 0;
-
-				if (shellIndex >= 0) {
-					const ancestorCheck = checkAncestorsCompatible({
-						frame: input.frame,
-						shellIndex,
-						leafParams: leafMatch.params,
-						url: input.url,
-					});
-					if (!ancestorCheck.ok) {
-						continue;
-					}
-					prefixEntries = ancestorCheck.updatedPrefixEntries;
-					prefixRecords = ancestorCheck.prefixRecords;
-					if (
-						matchedPackChain[0]?.route.pattern ===
-						state.pack.shellPattern
-					) {
-						packChainStartIndex = 1;
-					}
-				}
-
-				const enteringSlice =
-					matchedPackChain.slice(packChainStartIndex);
-				if (enteringSlice.length === 0 && shellIndex >= 0) {
-					// Target matched only the already-mounted shell itself.
-					continue;
-				}
-
-				// Parse every matched pack route's search input locally; fall back to
-				// blocking server navigation on malformed search query parameters.
-				const parsedInputs: Array<{
-					readonly serverInput: RouteRecordField;
-					readonly mergedInput: unknown;
-				}> = [];
-				let searchInvalid = false;
-				for (const item of enteringSlice) {
-					let serverInput: RouteRecordField = { kind: "absent" };
-					if (item.route.searchShape !== undefined) {
-						const parsed = parseSearch({
-							shape: item.route.searchShape,
-							params: input.url.searchParams,
-						});
-						if (Result.isFailure(parsed)) {
-							searchInvalid = true;
-							break;
-						}
-						serverInput = {
-							kind: "present",
-							value: parsed.success,
-						};
-					}
-					const mergedInput = mergeSearchInput({
-						serverInput,
-						clientOnlySearchShape: item.route.clientOnlySearchShape,
-						params: input.url.searchParams,
-					});
-					parsedInputs.push({ serverInput, mergedInput });
-				}
-				if (searchInvalid) {
-					continue;
-				}
-
-				// Verify the leaf view is resident in this pack.
-				const leafPattern = leafMatch.route.pattern;
-				if (!state.views.has(leafPattern)) {
-					continue;
-				}
-
-				const entries: Array<RouteEntry> = [...prefixEntries];
-				const records: Array<RouteRecord> = [...prefixRecords];
-				const layers: Array<ImmediateLayerPlan> = [];
-				const reusedLayerIndices = new Set<number>();
-				let needsServerReconciliation = false;
-				let needsClientLoaders = false;
-
-				for (
-					let offset = 0;
-					offset < enteringSlice.length;
-					offset += 1
+				const enteringSlice = matched.entering;
+				// An explicit local shell can itself win the match. Returning
+				// from its child then retains only the settled mounted prefix.
+				const enteringLeaf = enteringSlice.at(-1);
+				if (
+					enteringLeaf !== undefined &&
+					!state.views.has(enteringLeaf.route.pattern)
 				) {
-					const positionIndex = prefixEntries.length + offset;
-					const item = enteringSlice[offset]!;
-					const { serverInput, mergedInput } = parsedInputs[offset]!;
+					continue;
+				}
+				const entries = prepareAncestors(matched.ancestors);
+				if (entries === undefined) {
+					continue;
+				}
+				const records = matched.ancestors.map(({ record }) => record);
+				const destination = readDestination(input.url);
+				const loaderLocation = {
+					href: input.url.href,
+					historyState: input.historyState,
+				};
+				const reusedLayerPreparedAt = new Map<number, number>();
+				// Determine the whole chain before reusing a client output. Any
+				// server read can change the inputs of every entering loader.
+				const candidates = enteringSlice.map((item, offset) => {
+					const positionIndex = matched.ancestors.length + offset;
+
+					const { serverInput, mergedInput } = item;
 					const isLeaf = offset === enteringSlice.length - 1;
 					const view = state.views.get(item.route.pattern);
 					const hasServerLoader = item.route.hasServerLoader;
-					const hasClientLoader = view?.clientLoader !== undefined;
-
-					// Preserve an already-mounted intermediate pack layout when its
-					// identity, params, and server search input are unchanged.
+					const cached = findCachedLayer(ctx, {
+						destination,
+						pattern: item.route.pattern,
+						params: item.params,
+						splatValues: item.splatValues,
+						searchInput: mergedInput,
+					});
+					// A sibling can keep the mounted server snapshot even if the
+					// layout's client loader must read the new destination. Prefer
+					// a fresh response for that destination when one exists.
 					const existingEntry = input.frame.entries[positionIndex];
 					const existingRecord = input.frame.records[positionIndex];
-					const canReuseMountedLayout =
+					const keepMountedServer =
+						hasServerLoader &&
+						cached?.kind !== "fresh" &&
 						!isLeaf &&
-						!input.forceServerPreparation &&
-						input.frame.error === undefined &&
+						positionIndex <
+							(input.frame.error?.positionIndex ?? Infinity) &&
 						existingEntry !== undefined &&
-						existingRecord !== undefined &&
+						existingRecord?.loaderOutput.kind === "present" &&
 						existingEntry.match.pattern === item.route.pattern &&
+						checkSettledOutput(existingEntry.match.serverOutput) &&
 						compareValuesForStructuralEquality({
 							left: existingEntry.match.params,
 							right: item.params,
@@ -822,153 +773,133 @@ export function createImmediatePackRegistry(): ImmediatePackRegistry {
 							right: serverInput,
 						});
 
-					if (canReuseMountedLayout) {
-						const updatedEntry: RouteEntry =
-							compareValuesForStructuralEquality({
-								left: existingEntry.match.input,
-								right: mergedInput,
-							})
-								? existingEntry
-								: {
-										...existingEntry,
-										match: {
-											...existingEntry.match,
-											input: mergedInput,
-										} as AnyPatternMatch,
-									};
-						entries.push(updatedEntry);
-						records.push(existingRecord);
-						layers.push({
-							positionIndex,
-							route: item.route,
-							view: updatedEntry.view,
-							entry: updatedEntry,
-							record: existingRecord,
-							needsServerReconciliation: false,
-							needsClientLoader: false,
-							seededFromStaleCache: false,
-						});
-						continue;
-					}
-
-					const cached = input.forceServerPreparation
-						? undefined
-						: findCachedLayer(ctx, {
-								pattern: item.route.pattern,
-								params: item.params,
-								splatValues: item.splatValues,
-								searchInput: mergedInput,
-							});
-					const historyMatchesCached =
-						cached !== undefined &&
-						(!hasClientLoader ||
-							compareValuesForStructuralEquality({
-								left: cached.data.historyState,
-								right: input.historyState,
-							}));
-
-					let serverOutputState: LayerDataState<unknown> | undefined;
-					let clientOutputState: LayerDataState<unknown> | undefined;
-					let layerResources = createLayerResources({
-						documentScope: ctx.outputResourceScope,
-						retainedResources: ctx.retainedResources,
-						onCleanupErrorFn: (cause) => {
-							reportFailure(ctx, "client-output-cleanup", cause);
-						},
-					});
-					let layerNeedsServer = hasServerLoader;
-					let layerNeedsClient = hasClientLoader;
-					let seededFromStaleCache = false;
-					let loaderOutputField: RouteRecordField = {
-						kind: "absent",
-					};
-
-					if (cached?.kind === "fresh" && historyMatchesCached) {
-						reusedLayerIndices.add(positionIndex);
-						serverOutputState = hasServerLoader
-							? {
-									kind: "ready",
-									data: cached.data.rawServerOutput,
-									revalidating: false,
-								}
-							: undefined;
-						clientOutputState = hasClientLoader
-							? {
-									kind: "ready",
-									data: cached.data.rawClientOutput,
-									revalidating: false,
-								}
-							: undefined;
-						layerResources = cached.data.layerResources;
-						layerNeedsServer = false;
-						layerNeedsClient = false;
-						if (hasServerLoader) {
-							loaderOutputField = {
-								kind: "present",
-								value: cached.data.rawServerOutput,
-							};
-						}
-					} else if (cached !== undefined) {
-						// SWR revisit: seed cached data immediately with `revalidating: true`
-						// while reconciling in the background.
-						seededFromStaleCache = true;
-						serverOutputState = hasServerLoader
-							? {
-									kind: "ready",
-									data: cached.data.rawServerOutput,
-									revalidating: true,
-								}
-							: undefined;
-						clientOutputState = hasClientLoader
-							? historyMatchesCached
-								? {
-										kind: "ready",
-										data: cached.data.rawClientOutput,
-										revalidating: true,
-									}
-								: { kind: "pending" }
-							: undefined;
-						if (
-							historyMatchesCached &&
-							cached.data.hasClientLoader
-						) {
-							// Keep stale clientOutput's scope alive while displayed until refreshed output commits.
-							layerResources = cached.data.layerResources;
-						}
-						if (hasServerLoader) {
-							loaderOutputField = {
-								kind: "present",
-								value: cached.data.rawServerOutput,
-							};
-						}
-					} else {
-						// Cold first visit: commit immediately in `pending` state.
-						serverOutputState = hasServerLoader
-							? { kind: "pending" }
-							: undefined;
-						clientOutputState = hasClientLoader
-							? { kind: "pending" }
-							: undefined;
-					}
-
 					const record: RouteRecord = {
 						pattern: item.route.pattern,
 						params: item.params,
 						splatValues: item.splatValues,
-						compiledPattern: item.route.compiledPattern,
 						searchShape: item.route.searchShape,
 						searchInput: serverInput,
 						clientOnlySearchShape: item.route.clientOnlySearchShape,
+						cssBundles: item.route.cssBundles ?? [],
+						...(item.route.errorView === undefined
+							? {}
+							: { errorView: item.route.errorView }),
 						moduleUrl: state.pack.importUrl,
 						transitionMode: TRANSITION_MODE_PROTOCOL.immediate,
 						hasServerLoader,
-						loaderOutput: loaderOutputField,
+						loaderOutput: keepMountedServer
+							? existingRecord.loaderOutput
+							: hasServerLoader && cached !== undefined
+								? {
+										kind: "present",
+										value: cached.data.rawServerOutput,
+									}
+								: { kind: "absent" },
 					};
+
+					records.push(record);
+					return {
+						positionIndex,
+						keepMountedServer,
+						route: item.route,
+						view,
+						cached,
+						record,
+						mergedInput,
+						needsServerReconciliation:
+							hasServerLoader &&
+							!keepMountedServer &&
+							cached?.kind !== "fresh",
+					} as const;
+				});
+				const needsServerReconciliation = candidates.some(
+					(layer) => layer.needsServerReconciliation,
+				);
+				const sameServerAnswer = createLoaderInputCheck(records);
+				const layers: Array<ImmediateLayerPlan> = [];
+				for (const candidate of candidates) {
+					const {
+						positionIndex,
+						route,
+						record,
+						needsServerReconciliation: layerNeedsServer,
+					} = candidate;
+					const { view, cached, mergedInput, keepMountedServer } =
+						candidate;
+					const hasClientLoader = view?.clientLoader !== undefined;
+					const displayCachedClient =
+						hasClientLoader &&
+						cached?.data.loaderRecords !== undefined &&
+						sameServerAnswer(cached.data.loaderRecords) &&
+						compareValuesForStructuralEquality({
+							left: cached.data.loaderLocation,
+							right: loaderLocation,
+						});
+					const layerNeedsClient =
+						hasClientLoader &&
+						(!displayCachedClient ||
+							cached?.kind !== "fresh" ||
+							needsServerReconciliation);
+					const serverOutputState:
+						| LayerDataState<unknown>
+						| undefined = !route.hasServerLoader
+						? undefined
+						: record.loaderOutput.kind === "absent"
+							? { kind: "pending" }
+							: {
+									kind: "ready",
+									data: record.loaderOutput.value,
+									revalidating: layerNeedsServer,
+								};
+					const clientOutputState:
+						| LayerDataState<unknown>
+						| undefined = !hasClientLoader
+						? undefined
+						: displayCachedClient
+							? {
+									kind: "ready",
+									data: cached.data.rawClientOutput,
+									revalidating: layerNeedsClient,
+								}
+							: { kind: "pending" };
+					const reuseFresh =
+						cached?.kind === "fresh" && !layerNeedsClient;
+					if (keepMountedServer && !needsServerReconciliation) {
+						reusedLayerPreparedAt.set(
+							positionIndex,
+							input.frame.reusedLayerPreparedAt?.get(
+								positionIndex,
+							) ?? input.frame.preparedAt,
+						);
+					} else if (
+						reuseFresh ||
+						(cached?.kind === "fresh" &&
+							route.hasServerLoader &&
+							!needsServerReconciliation)
+					) {
+						reusedLayerPreparedAt.set(
+							positionIndex,
+							cached.data.preparedAt,
+						);
+					}
+					const layerResources =
+						reuseFresh || displayCachedClient
+							? cached.data.layerResources
+							: createLayerResources({
+									owner: ctx.generation,
+									onCleanupErrorFn: (cause) => {
+										reportFailure(
+											ctx,
+											"client-output-cleanup",
+											cause,
+										);
+									},
+								});
 					const entry: RouteEntry = {
 						match: {
-							pattern: item.route.pattern,
-							params: item.params,
-							splatValues: item.splatValues,
+							pattern: route.pattern,
+							params: record.params,
+							splatValues: record.splatValues,
 							input: mergedInput,
 							serverOutput: serverOutputState,
 							clientOutput: clientOutputState,
@@ -977,150 +908,124 @@ export function createImmediatePackRegistry(): ImmediatePackRegistry {
 						layerResources,
 					};
 					entries.push(entry);
-					records.push(record);
+
 					layers.push({
 						positionIndex,
-						route: item.route,
+						route,
 						view,
 						entry,
 						record,
 						needsServerReconciliation: layerNeedsServer,
 						needsClientLoader: layerNeedsClient,
-						seededFromStaleCache,
+						refreshingClientOutput:
+							displayCachedClient && layerNeedsClient,
 					});
-					if (layerNeedsServer) {
-						needsServerReconciliation = true;
-					}
-					if (layerNeedsClient) {
-						needsClientLoaders = true;
-					}
 				}
 
-				const hasPackStylesheets = state.stylesheets.bundles.length > 0;
 				const prepared: PreparedPage = {
 					kind: "prepared",
-					destination: readDestination(input.url),
+					cacheWrite: { state: { kind: "received", records } },
+					destination,
 					entries,
 					error: undefined,
 					head: input.frame.head,
 					documentAttrs: input.frame.documentAttrs,
-					stylesheets: hasPackStylesheets
-						? state.stylesheets
-						: input.frame.stylesheets,
+					stylesheets: [
+						...state.stylesheets,
+						...input.frame.stylesheets,
+					],
 					readSequence: ++ctx.lastSequence,
 					generation: ctx.generation,
 					preparedAt: ctx.runtime.monotonicTimeMillis(),
-					historyState: input.historyState,
+					loaderLocation,
 					records,
 					serverFailure: undefined,
 					immediatePacks: [],
-					reusedLayerIndices:
-						reusedLayerIndices.size > 0
-							? reusedLayerIndices
+					reusedLayerPreparedAt:
+						reusedLayerPreparedAt.size > 0
+							? reusedLayerPreparedAt
 							: undefined,
 				};
 
 				return {
 					packId: state.pack.id,
+					mountedPrefixLength: matched.ancestors.length,
 					prepared,
 					layers,
-					hasPackStylesheets,
 					needsServerReconciliation,
-					needsClientLoaders,
+					needsClientLoaders: layers.some(
+						(layer) => layer.needsClientLoader,
+					),
 				};
 			}
 			return undefined;
 		},
 
-		findEligibleClientLoaderMatches: (frame, url) => {
+		extendEligibleMatches: (frame, url, learned) => {
 			const canonical = canonicalizeRequestPath(url.pathname);
 			if (Result.isFailure(canonical)) {
-				return [];
+				return learned;
 			}
-			const canonicalPath = canonical.success;
 			for (const state of listResidentPacks()) {
 				const matched = matchPackAgainstFrame({
 					state,
 					frame,
-					canonicalPath,
+					canonicalPath: canonical.success,
+					params: url.searchParams,
 				});
 				if (matched === undefined) {
 					continue;
 				}
-				const { shellIndex, matchedPackChain } = matched;
-				const leafMatch = matchedPackChain.at(-1)!;
-				if (frame !== undefined && shellIndex >= 0) {
-					let ancestorParamsOk = true;
-					for (let index = 0; index <= shellIndex; index += 1) {
-						const entry = frame.entries[index];
-						if (entry === undefined) {
-							ancestorParamsOk = false;
-							break;
-						}
-						for (const [paramName, paramValue] of Object.entries(
-							entry.match.params,
-						)) {
-							if (leafMatch.params[paramName] !== paramValue) {
-								ancestorParamsOk = false;
-								break;
-							}
-						}
-						if (!ancestorParamsOk) {
-							break;
-						}
-					}
-					if (!ancestorParamsOk) {
-						continue;
-					}
+				const { ancestors, entering } = matched;
+				if (learned.length >= ancestors.length + entering.length) {
+					return learned;
 				}
-				const startOffset =
-					shellIndex >= 0 &&
-					matchedPackChain[0]?.route.pattern ===
-						state.pack.shellPattern
-						? 1
-						: 0;
-				const basePosition = shellIndex >= 0 ? shellIndex + 1 : 0;
-				const eligible: Array<ResidentEligibleMatch> = [];
-				for (
-					let idx = startOffset;
-					idx < matchedPackChain.length;
-					idx += 1
+				// Never splice two different route chains together.
+				if (
+					learned.some(({ match }, index) => {
+						const route =
+							index < ancestors.length
+								? ancestors[index]!.record
+								: entering[index - ancestors.length]!.route;
+						return match.pattern !== route.pattern;
+					})
 				) {
-					const item = matchedPackChain[idx]!;
-					let serverInput: RouteRecordField = { kind: "absent" };
-					if (item.route.searchShape !== undefined) {
-						const parsed = parseSearch({
-							shape: item.route.searchShape,
-							params: url.searchParams,
-						});
-						if (Result.isFailure(parsed)) {
-							break;
-						}
-						serverInput = {
-							kind: "present",
-							value: parsed.success,
-						};
-					}
-					const input = mergeSearchInput({
-						serverInput,
-						clientOnlySearchShape: item.route.clientOnlySearchShape,
-						params: url.searchParams,
-					});
-					const view = state.views.get(item.route.pattern);
+					continue;
+				}
+				// Include the mounted prefix in the match without starting extra shell loaders.
+				const eligible = learned.slice();
+				for (const { record, mergedInput } of ancestors.slice(
+					eligible.length,
+				)) {
 					eligible.push({
-						positionIndex: basePosition + (idx - startOffset),
 						match: {
-							pattern: item.route.pattern,
-							params: item.params,
-							splatValues: item.splatValues,
-							input,
+							pattern: record.pattern,
+							params: record.params,
+							splatValues: record.splatValues,
+							input: mergedInput,
 						},
-						view,
+						view: undefined,
+					});
+				}
+				for (const {
+					route,
+					params,
+					splatValues,
+					mergedInput,
+				} of entering.slice(eligible.length - ancestors.length)) {
+					eligible.push({
+						match: {
+							pattern: route.pattern,
+							params,
+							splatValues,
+							input: mergedInput,
+						},
+						view: state.views.get(route.pattern),
 					});
 				}
 				return eligible;
 			}
-			return [];
+			return learned;
 		},
 
 		resolveResidentPackView: (pattern) => {
@@ -1133,13 +1038,26 @@ export function createImmediatePackRegistry(): ImmediatePackRegistry {
 			return undefined;
 		},
 
-		clear: () => {
-			for (const state of serverPacks.values()) {
-				if (state.kind === "loading" || state.kind === "resident") {
+		releaseUnmounted: (frame) => {
+			for (const [id, state] of serverPacks) {
+				if (mountedShellIndex(frame, state.pack) >= 0) {
+					continue;
+				}
+				serverPacks.delete(id);
+				if (state.kind !== "failed") {
 					closeScope(state.scope);
 				}
 			}
+		},
+
+		clear: () => {
+			const previous = Array.from(serverPacks.values());
 			serverPacks.clear();
+			for (const state of previous) {
+				if (state.kind !== "failed") {
+					closeScope(state.scope);
+				}
+			}
 		},
 	};
 }

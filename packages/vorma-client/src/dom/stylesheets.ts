@@ -6,7 +6,11 @@ import {
 	DOCUMENT_PROTOCOL,
 	STYLESHEET_LINK_SYMBOLS,
 } from "../protocol/contract.ts";
-import type { PreparationState, StylesheetEvent } from "./stylesheet-state.ts";
+import type {
+	PreparationState,
+	StylesheetEvent,
+	StylesheetRequestPriority,
+} from "./stylesheet-state.ts";
 import { transitionStylesheet } from "./stylesheet-state.ts";
 
 /*
@@ -41,12 +45,15 @@ preparation, and therefore the navigation, pending until a newer navigation
 supersedes it, as a browser's own document navigation waits for its
 stylesheets. A new stylesheet link takes the place that the destination's
 bundle order gives it among the managed stylesheets that the document has when
-the preparation inserts it. Vorma never moves a managed link, because a moved
-stylesheet link loads again. The stylesheets of pages that the user left remain
-in the document.
+the preparation inserts it. A commit corrects conflicting
+orders with a state-preserving DOM move. Removing and reinserting a link would
+load the stylesheet again. The commit removes departing styles or
+disables them while another preparation holds them. Entry styles and dynamic
+imports remain active for the document.
 */
 
 const BUNDLE_ATTR = DOCUMENT_PROTOCOL.attrs.cssBundle;
+const PERSISTENT_ATTR = DOCUMENT_PROTOCOL.attrs.cssPersistent;
 const PRELOAD_ATTR = DOCUMENT_PROTOCOL.attrs.cssPreload;
 const UNAPPLIED_MEDIA = DOCUMENT_PROTOCOL.unappliedMedia;
 
@@ -75,8 +82,9 @@ function attachApplyPreparedStylesheet(
 }
 
 type StylesheetPreparation = {
-	readonly path: string;
-	readonly link: HTMLLinkElement;
+	/** A development CSS update replaces the link and its URL together. */
+	path: string;
+	link: HTMLLinkElement;
 	/** Completes when the stylesheet loads, fails, or loses its last hold. */
 	readonly settled: Deferred.Deferred<void>;
 	/** Promise counterpart for non-Effect callers (lazy stylesheet imports). */
@@ -84,12 +92,13 @@ type StylesheetPreparation = {
 	readonly resolveSettledFn: () => void;
 	/** Active holds keeping this prepared stylesheet in the document while loading or loaded. */
 	holdCount: number;
+	/** Whether an asset preload holds this stylesheet; it holds at most one hold, which the next commit releases. */
+	hasBackgroundHold: boolean;
 	state: PreparationState;
 };
 
 /** One stylesheet of a page: one that the document has applied, one that a preparation loads, or one requested under a closed scope. */
 type PageStylesheet =
-	| { readonly kind: "document"; readonly path: string }
 	| {
 			readonly kind: "dynamic-import";
 			readonly path: string;
@@ -137,25 +146,37 @@ function indexManagedLinks(): ManagedLinkIndex {
 	return { applied, preloaded };
 }
 
-function findAppliedLink(path: string): HTMLLinkElement | null {
-	for (const link of document.head.querySelectorAll<HTMLLinkElement>(
-		"link",
-	)) {
-		if (link.getAttribute(BUNDLE_ATTR) === path) {
-			return link;
-		}
-	}
-	return null;
-}
-
 /** Reads the stylesheet bundles that the initial document applied. */
 export function readDocumentStylesheets(): PageStylesheets {
 	return [...document.head.querySelectorAll<HTMLLinkElement>("link")].flatMap(
 		(link): PageStylesheets => {
 			const bundle = link.getAttribute(BUNDLE_ATTR);
-			return bundle === null ? [] : [{ kind: "document", path: bundle }];
+			return bundle === null
+				? []
+				: [
+						{
+							kind: "prepared",
+							preparation: adoptAppliedLink(link, bundle),
+						},
+					];
 		},
 	);
+}
+
+/** Preserve outstanding stylesheet handles across a successful development CSS swap. */
+export function replaceDevStylesheet(input: {
+	readonly previous: HTMLLinkElement;
+	readonly next: HTMLLinkElement;
+}): void {
+	const preparation = preparations.get(input.previous);
+	const path = input.next.getAttribute(BUNDLE_ATTR);
+	if (preparation?.state.kind !== "applied" || path === null) {
+		return;
+	}
+	preparations.delete(input.previous);
+	preparation.link = input.next;
+	preparation.path = path;
+	preparations.set(input.next, preparation);
 }
 
 /** The bundles of a page's stylesheets, in the page's order. */
@@ -171,10 +192,7 @@ export function listStylesheetBundles(
 
 function tryAcquireHold(preparation: StylesheetPreparation): boolean {
 	const { state } = preparation;
-	if (
-		(state.kind !== "loading" && state.kind !== "loaded") ||
-		preparation.holdCount <= 0
-	) {
+	if (state.kind === "removed" || state.kind === "failed") {
 		return false;
 	}
 	preparation.holdCount += 1;
@@ -182,15 +200,11 @@ function tryAcquireHold(preparation: StylesheetPreparation): boolean {
 }
 
 function releaseStylesheetHold(preparation: StylesheetPreparation): void {
-	const { state } = preparation;
-	if (state.kind !== "loading" && state.kind !== "loaded") {
-		return;
-	}
 	if (preparation.holdCount <= 0) {
 		return;
 	}
 	preparation.holdCount -= 1;
-	if (preparation.holdCount === 0) {
+	if (preparation.holdCount === 0 && preparation.state.kind !== "applied") {
 		updateStylesheet(preparation, "release");
 	}
 }
@@ -215,6 +229,31 @@ function acquireAdditionalHold(
 		);
 		return holdState.acquired && !holdState.released;
 	});
+}
+
+/** An initial document link can also serve a pending navigation or a resident pack. */
+function adoptAppliedLink(
+	link: HTMLLinkElement,
+	path: string,
+): StylesheetPreparation {
+	const known = preparations.get(link);
+	if (known !== undefined) {
+		return known;
+	}
+	const settled = Deferred.makeUnsafe<void>();
+	Deferred.doneUnsafe(settled, Effect.void);
+	const preparation: StylesheetPreparation = {
+		link,
+		path,
+		settled,
+		settledPromise: Promise.resolve(),
+		resolveSettledFn: () => {},
+		holdCount: 0,
+		hasBackgroundHold: false,
+		state: { kind: "applied" },
+	};
+	preparations.set(link, preparation);
+	return preparation;
 }
 
 /**
@@ -242,8 +281,15 @@ export function prepareStylesheets(
 		const stylesheets: Array<PageStylesheet> = [];
 		const waits: Array<Effect.Effect<void>> = [];
 		for (const [index, path] of order.entries()) {
-			if (linkIndex.applied.has(path)) {
-				stylesheets.push({ kind: "document", path });
+			const applied = linkIndex.applied.get(path);
+			if (applied !== undefined) {
+				const preparation = adoptAppliedLink(applied, path);
+				const held = yield* acquireAdditionalHold(preparation);
+				stylesheets.push(
+					held
+						? { kind: "prepared", preparation }
+						: { kind: "released", path },
+				);
 				continue;
 			}
 			if (scope.state._tag === "Closed") {
@@ -348,16 +394,8 @@ function acquireStylesheet(input: {
 	readonly linkIndex: ManagedLinkIndex;
 }): Effect.Effect<StylesheetPreparation, never, Scope.Scope> {
 	return Effect.gen(function* () {
-		const { path, linkIndex } = input;
-		const existing = linkIndex.preloaded.get(path);
-		const previous =
-			existing === undefined ? undefined : preparations.get(existing);
-		const previousState = previous?.state;
-		if (
-			previous !== undefined &&
-			(previousState?.kind === "loading" ||
-				previousState?.kind === "loaded")
-		) {
+		const previous = findHoldablePreparation(input);
+		if (previous !== undefined) {
 			const held = yield* acquireAdditionalHold(previous);
 			if (held) {
 				return previous;
@@ -365,76 +403,14 @@ function acquireStylesheet(input: {
 		}
 		return yield* Effect.acquireRelease(
 			Effect.sync(() => {
-				existing?.remove();
-				linkIndex.preloaded.delete(path);
-				const place = findInsertionPoint(input);
-				const priorityPreload = document.createElement("link");
-				priorityPreload.rel = "preload";
-				priorityPreload.as = "style";
-				priorityPreload.href = path;
-				const link = document.createElement("link");
-				link.rel = "stylesheet";
-				link.media = UNAPPLIED_MEDIA;
-				link.href = path;
-				link.setAttribute(PRELOAD_ATTR, path);
-				const settled = Deferred.makeUnsafe<void>();
-				const settledResolvers = Promise.withResolvers<void>();
-				function handleLoad(): void {
-					updateStylesheet(preparation, "load");
-				}
-				function handleError(): void {
-					updateStylesheet(preparation, "error");
-				}
-				function removeListeners(): void {
-					link.removeEventListener("load", handleLoad);
-					link.removeEventListener("error", handleError);
-				}
-				const preparation: StylesheetPreparation = {
-					path,
-					link,
-					settled,
-					settledPromise: settledResolvers.promise,
-					resolveSettledFn: settledResolvers.resolve,
-					holdCount: 1,
-					state: {
-						kind: "loading",
-						priorityPreload,
-						removeListenersFn: removeListeners,
-					},
-				};
-				attachApplyPreparedStylesheet(link, async () => {
-					const state = preparation.state;
-					if (state.kind !== "loading" && state.kind !== "loaded") {
-						return state.kind === "applied";
-					}
-					if (!tryAcquireHold(preparation)) {
-						return false;
-					}
-					try {
-						await preparation.settledPromise;
-						updateStylesheet(preparation, "apply");
-						return preparation.state.kind === "applied";
-					} finally {
-						releaseStylesheetHold(preparation);
-					}
+				const created = insertPreparation({
+					...input,
+					priority: "style-preload",
 				});
-				preparations.set(link, preparation);
-				link.addEventListener("load", handleLoad);
-				link.addEventListener("error", handleError);
-				// The preload starts the request before the stylesheet link asks for the
-				// same URL, so the stylesheet link uses the preload's response.
-				place.parent.insertBefore(priorityPreload, place.before);
-				const inserted = Result.try(() => {
-					place.parent.insertBefore(link, place.before);
-				});
-				if (Result.isFailure(inserted)) {
-					removeListeners();
-					priorityPreload.remove();
-					preparations.delete(link);
-					throw inserted.failure;
+				if (Result.isFailure(created)) {
+					throw created.failure;
 				}
-				linkIndex.preloaded.set(path, link);
-				return preparation;
+				return created.success;
 			}),
 			(preparation) => {
 				return Effect.sync(() => {
@@ -443,6 +419,162 @@ function acquireStylesheet(input: {
 			},
 		);
 	});
+}
+
+/** The preparation of `path` that the document has and that is loading or loaded. */
+function findHoldablePreparation(input: {
+	readonly path: string;
+	readonly linkIndex: ManagedLinkIndex;
+}): StylesheetPreparation | undefined {
+	const existing = input.linkIndex.preloaded.get(input.path);
+	const previous =
+		existing === undefined ? undefined : preparations.get(existing);
+	const state = previous?.state;
+	return state?.kind === "loading" || state?.kind === "loaded"
+		? previous
+		: undefined;
+}
+
+/**
+ * Inserts a stylesheet link for `path` that loads without applying, at the
+ * place that the destination's bundle order gives it, with one hold. A
+ * `style-preload` preparation inserts a style preload for the same URL before
+ * the link, which gives the request the priority of a style preload. A
+ * `background` preparation gives the link alone a low fetch priority.
+ */
+function insertPreparation(input: {
+	readonly order: ReadonlyArray<string>;
+	readonly index: number;
+	readonly path: string;
+	readonly linkIndex: ManagedLinkIndex;
+	readonly priority: StylesheetRequestPriority["kind"];
+}): Result.Result<StylesheetPreparation, unknown> {
+	const { path, linkIndex } = input;
+	linkIndex.preloaded.get(path)?.remove();
+	linkIndex.preloaded.delete(path);
+	const place = findInsertionPoint(input);
+	const link = document.createElement("link");
+	link.rel = "stylesheet";
+	link.media = UNAPPLIED_MEDIA;
+	link.href = path;
+	link.setAttribute(PRELOAD_ATTR, path);
+	let priority: StylesheetRequestPriority;
+	if (input.priority === "style-preload") {
+		const preloadLink = document.createElement("link");
+		preloadLink.rel = "preload";
+		preloadLink.as = "style";
+		preloadLink.href = path;
+		priority = { kind: "style-preload", preloadLink };
+	} else {
+		link.fetchPriority = "low";
+		priority = { kind: "background" };
+	}
+	const settled = Deferred.makeUnsafe<void>();
+	const settledResolvers = Promise.withResolvers<void>();
+	function handleLoad(): void {
+		updateStylesheet(preparation, "load");
+	}
+	function handleError(): void {
+		updateStylesheet(preparation, "error");
+	}
+	function removeListeners(): void {
+		link.removeEventListener("load", handleLoad);
+		link.removeEventListener("error", handleError);
+	}
+	const preparation: StylesheetPreparation = {
+		path,
+		link,
+		settled,
+		settledPromise: settledResolvers.promise,
+		resolveSettledFn: settledResolvers.resolve,
+		holdCount: 1,
+		hasBackgroundHold: input.priority === "background",
+		state: {
+			kind: "loading",
+			priority,
+			removeListenersFn: removeListeners,
+		},
+	};
+	attachApplyPreparedStylesheet(link, async () => {
+		const state = preparation.state;
+		if (state.kind !== "loading" && state.kind !== "loaded") {
+			return state.kind === "applied";
+		}
+		if (!tryAcquireHold(preparation)) {
+			return false;
+		}
+		try {
+			await preparation.settledPromise;
+			updateStylesheet(preparation, "apply");
+			return preparation.state.kind === "applied";
+		} finally {
+			releaseStylesheetHold(preparation);
+		}
+	});
+	preparations.set(link, preparation);
+	link.addEventListener("load", handleLoad);
+	link.addEventListener("error", handleError);
+	const inserted = Result.try(() => {
+		if (priority.kind === "style-preload") {
+			// The preload starts the request before the stylesheet link asks for the
+			// same URL, so the stylesheet link uses the preload's response.
+			place.parent.insertBefore(priority.preloadLink, place.before);
+		}
+		place.parent.insertBefore(link, place.before);
+	});
+	if (Result.isFailure(inserted)) {
+		removeListeners();
+		if (priority.kind === "style-preload") {
+			priority.preloadLink.remove();
+		}
+		preparations.delete(link);
+		return Result.fail(inserted.failure);
+	}
+	linkIndex.preloaded.set(path, link);
+	return Result.succeed(preparation);
+}
+
+/**
+ * Starts a low-priority load of each bundle that the document has neither
+ * applied nor is loading, without applying it, for an asset preload.
+ * `bundles` is the destination's bundle order, which places each new
+ * stylesheet as a navigation's preparation would. The asset preload keeps one
+ * hold on each stylesheet of `bundles` that is loading or loaded, which no
+ * scope releases, so that the stylesheet stays in the document, parsed and
+ * unapplied, until the next commit or a load failure. A later
+ * navigation's preparation of the bundle takes another hold on it instead of
+ * loading the bundle again.
+ */
+export function preloadStylesheets(bundles: ReadonlyArray<string>): void {
+	const order = [...new Set(bundles)];
+	const linkIndex = indexManagedLinks();
+	for (const [index, path] of order.entries()) {
+		if (linkIndex.applied.has(path)) {
+			continue;
+		}
+		const loading = linkIndex.preloaded.get(path);
+		if (
+			loading !== undefined &&
+			(lazyStylesheetLoads.has(path) ||
+				readLazyStylesheetPromise(loading) !== undefined)
+		) {
+			continue;
+		}
+		const previous = findHoldablePreparation({ path, linkIndex });
+		if (previous !== undefined) {
+			if (!previous.hasBackgroundHold && tryAcquireHold(previous)) {
+				previous.hasBackgroundHold = true;
+			}
+			continue;
+		}
+		insertPreparation({
+			order,
+			index,
+			path,
+			linkIndex,
+			priority: "background",
+		});
+	}
 }
 
 function updateStylesheet(
@@ -457,10 +589,16 @@ function updateStylesheet(
 	preparation.state = next;
 	if (previous.kind === "loading") {
 		previous.removeListenersFn();
-		previous.priorityPreload.remove();
+		if (previous.priority.kind === "style-preload") {
+			previous.priority.preloadLink.remove();
+		}
 	}
 	if (next.kind === "removed" || next.kind === "failed") {
 		preparation.link.remove();
+	} else if (previous.kind === "applied" && next.kind === "loaded") {
+		preparation.link.media = UNAPPLIED_MEDIA;
+		preparation.link.removeAttribute(BUNDLE_ATTR);
+		preparation.link.setAttribute(PRELOAD_ATTR, preparation.path);
 	} else if (next.kind === "applied") {
 		preparation.link.removeAttribute(PRELOAD_ATTR);
 		preparation.link.setAttribute(BUNDLE_ATTR, preparation.path);
@@ -483,9 +621,6 @@ function checkSettledStylesheet(stylesheet: PageStylesheet): boolean {
 			!document.head.contains(stylesheet.link)
 		);
 	}
-	if (stylesheet.kind === "document") {
-		return findAppliedLink(stylesheet.path) !== null;
-	}
 	const { state } = stylesheet.preparation;
 	return (
 		state.kind === "failed" ||
@@ -496,6 +631,9 @@ function checkSettledStylesheet(stylesheet: PageStylesheet): boolean {
 
 /** Pre-validated stylesheet activation plan that has not yet mutated `<link>` elements. */
 export type StylesheetsPlan = {
+	readonly links: ReadonlyArray<HTMLLinkElement>;
+	readonly departing: ReadonlyArray<HTMLLinkElement>;
+	readonly background: ReadonlyArray<StylesheetPreparation>;
 	readonly stylesheets: PageStylesheets;
 };
 
@@ -506,8 +644,20 @@ export type StylesheetsPlan = {
 export function planStylesheets(
 	stylesheets: PageStylesheets,
 ): Result.Result<StylesheetsPlan, UnpreparedStylesheetsError> {
+	const index = indexManagedLinks();
+	const links: Array<HTMLLinkElement> = [];
 	const unprepared = stylesheets.flatMap((stylesheet) => {
 		if (checkSettledStylesheet(stylesheet)) {
+			const link =
+				stylesheet.kind === "prepared"
+					? stylesheet.preparation.link
+					: index.applied.get(stylesheet.path);
+			if (
+				link?.parentNode === document.head &&
+				!link.hasAttribute(PERSISTENT_ATTR)
+			) {
+				links.push(link);
+			}
 			return [];
 		}
 		return [
@@ -522,36 +672,79 @@ export function planStylesheets(
 			bundles: unprepared,
 		});
 	}
-	return Result.succeed({ stylesheets });
+	const selected = new Set(links);
+	const departing = [...index.applied.values()].filter(
+		(link) => !selected.has(link) && !link.hasAttribute(PERSISTENT_ATTR),
+	);
+	const background = [...index.preloaded.values()].flatMap((link) => {
+		const preparation = preparations.get(link);
+		return preparation?.hasBackgroundHold ? [preparation] : [];
+	});
+	return Result.succeed({ stylesheets, links, departing, background });
 }
 
 /** Activates every prepared stylesheet in a previously validated plan. */
-export function applyStylesheetsPlan(plan: StylesheetsPlan): void {
-	for (const stylesheet of plan.stylesheets) {
-		if (stylesheet.kind === "prepared") {
-			updateStylesheet(stylesheet.preparation, "apply");
+export function applyStylesheetsPlan(
+	plan: StylesheetsPlan,
+): Result.Result<void, unknown> {
+	return Result.try(() => {
+		// Walk backwards so each link has an ordered suffix to precede. A
+		// speculative load may have inserted these links in any order.
+		let next: HTMLLinkElement | undefined;
+		for (const link of [...plan.links].reverse()) {
+			if (
+				next !== undefined &&
+				(link.compareDocumentPosition(next) &
+					Node.DOCUMENT_POSITION_PRECEDING) !==
+					0
+			) {
+				document.head.moveBefore(link, next);
+			}
+			next = link;
 		}
-	}
+		for (const stylesheet of plan.stylesheets) {
+			if (stylesheet.kind === "prepared") {
+				updateStylesheet(stylesheet.preparation, "apply");
+			}
+		}
+		for (const link of plan.departing) {
+			if (link.hasAttribute(PERSISTENT_ATTR)) {
+				continue;
+			}
+			const preparation = preparations.get(link);
+			if (preparation === undefined) {
+				link.remove();
+				continue;
+			}
+			updateStylesheet(preparation, "deactivate");
+			if (preparation.holdCount === 0) {
+				updateStylesheet(preparation, "release");
+			}
+		}
+		for (const preparation of plan.background) {
+			if (preparation.hasBackgroundHold) {
+				preparation.hasBackgroundHold = false;
+				releaseStylesheetHold(preparation);
+			}
+		}
+	});
 }
 
 /**
  * Applies a page's prepared stylesheets in the commit's synchronous section,
  * so that each stylesheet, which the browser has already parsed, applies in
- * the same task as the destination's DOM change. Each stylesheet keeps the
- * place where its preparation inserted it, and a stylesheet that failed to
- * load applies nothing. A stylesheet that is still loading, or one that left
- * the document before the commit, is an error, which names those bundles, and
- * then nothing changes.
+ * the same task as the destination's DOM change. The destination determines
+ * the cascade order. A failed stylesheet contributes no styles. If a required
+ * link is missing or still loading, validation fails before any changes.
  */
 export function applyStylesheets(
 	stylesheets: PageStylesheets,
-): Result.Result<void, UnpreparedStylesheetsError> {
+): Result.Result<void, unknown> {
 	const planned = planStylesheets(stylesheets);
 	if (Result.isFailure(planned)) {
 		return Result.fail(planned.failure);
 	}
-	applyStylesheetsPlan(planned.success);
-	return Result.succeed(undefined);
+	return applyStylesheetsPlan(planned.success);
 }
 
 /**
@@ -578,7 +771,9 @@ export function loadStyledModule<Module>(
 	const ready: Array<Promise<boolean>> = [];
 
 	for (const [index, path] of order.entries()) {
-		if (linkIndex.applied.has(path)) {
+		const applied = linkIndex.applied.get(path);
+		if (applied !== undefined) {
+			applied.setAttribute(PERSISTENT_ATTR, "");
 			continue;
 		}
 		const activeLazy = lazyStylesheetLoads.get(path);
@@ -588,6 +783,7 @@ export function loadStyledModule<Module>(
 		}
 		const existingPreloaded = linkIndex.preloaded.get(path);
 		if (existingPreloaded !== undefined) {
+			existingPreloaded.setAttribute(PERSISTENT_ATTR, "");
 			const fallbackLazy = readLazyStylesheetPromise(existingPreloaded);
 			if (fallbackLazy !== undefined) {
 				ready.push(fallbackLazy);
@@ -625,6 +821,7 @@ export function loadStyledModule<Module>(
 		link.rel = "stylesheet";
 		link.href = path;
 		link.setAttribute(PRELOAD_ATTR, path);
+		link.setAttribute(PERSISTENT_ATTR, "");
 		const loaded = new Promise<boolean>((resolve) => {
 			link.addEventListener(
 				"load",

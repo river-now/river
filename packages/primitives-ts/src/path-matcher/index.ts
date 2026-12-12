@@ -3,6 +3,7 @@ import type {
 	CompiledFlatPattern,
 	CompiledNestedPattern,
 	CompiledPattern,
+	PatternSegment,
 } from "./compiled-pattern.ts";
 
 export type {
@@ -34,8 +35,8 @@ segment text, dynamic segments in the same places, and the same final marker,
 if any: a trailing slash or a splat for a flat pattern, and an index segment
 or a splat for a nested pattern. Such patterns match the same paths, even
 when their parameter names differ, so a matcher could select only one of
-them. Every constructor returns a `DuplicatePositionError` for them, as the
-constructors of the Rust `primitives_rs::path_matcher` matchers do.
+them. Batch constructors report every duplicate in a `DuplicatePositionError`.
+Incremental registration reports each duplicate as it occurs.
 
 Selection prefers a static child over a dynamic child over a splat at every
 depth, and backtracks to the alternatives that it passed when the preferred
@@ -44,6 +45,37 @@ trailing-slash route when the path has one, then the plain route, then a
 splat that may consume nothing (at the root, or after a trailing slash); a
 nested matcher prefers the index, then the root splat, then the plain route.
 */
+
+/**
+ * Compare two patterns that match the same path, including winners of
+ * separate flat and nested matchers. A negative value ranks the left
+ * pattern first. Index markers and trailing slashes do not affect this order.
+ */
+export function compareMatchingPatterns(input: {
+	readonly left: CompiledPattern;
+	readonly right: CompiledPattern;
+}): number {
+	function rank(segment: PatternSegment | undefined): number {
+		switch (segment?.kind) {
+			case "static":
+				return 1;
+			case "dynamic":
+				return 2;
+			case "splat":
+				return 3;
+			case "index":
+			case undefined:
+				return 0;
+		}
+	}
+	for (let i = 0; ; i++) {
+		const left = rank(input.left.segments[i]);
+		const right = rank(input.right.segments[i]);
+		if (left !== right || left === 0) {
+			return left - right;
+		}
+	}
+}
 
 type DynamicParams = Readonly<Record<string, string>>;
 
@@ -78,7 +110,7 @@ type TerminalKind = "route" | "trailing-route" | "splat" | "index";
 /** Stores a compiled pattern in the segment tree with its parameters resolved to segment indexes. */
 type TreePattern<Payload extends object> = {
 	readonly payload: Payload;
-	/** The pattern's index among the registrations that the constructor received. */
+	/** The pattern's registration index. */
 	readonly registrationIndex: number;
 	readonly pattern: string;
 	readonly paramIndexes: ReadonlyArray<number>;
@@ -107,7 +139,7 @@ const flatTree: unique symbol = Symbol("primitives-ts/path-matcher/flat");
 const nestedTree: unique symbol = Symbol("primitives-ts/path-matcher/nested");
 
 /** Immutable flat route matcher created by `createFlatMatcher`. */
-export type FlatMatcher = { readonly [flatTree]: Tree<object> };
+export type FlatMatcher = { readonly [flatTree]: Tree<CompiledFlatPattern> };
 /** Immutable nested route matcher created by `createNestedMatcher`. */
 export type NestedMatcher = { readonly [nestedTree]: Tree<object> };
 /** Immutable nested route matcher retaining a value per pattern, created by `createNestedValueMatcher`. */
@@ -123,10 +155,6 @@ type AncestorLink<Payload extends object> = {
 type NormalizedInputPath = {
 	readonly hasTrailingSlash: boolean;
 	readonly segments: ReadonlyArray<string>;
-};
-
-type NormalizedFlatPath = NormalizedInputPath & {
-	readonly path: string;
 };
 
 type SearchAlternative<Payload extends object> =
@@ -153,11 +181,11 @@ const EMPTY_STRING_ARRAY: ReadonlyArray<string> = Object.freeze([]);
 export type DuplicatePosition<Pattern extends CompiledPattern> = {
 	/** The pattern that was registered first at the position. */
 	readonly earlierPattern: Pattern;
-	/** The earlier pattern's index among the registrations that the constructor received, counted from zero. */
+	/** The earlier pattern's registration index, counted from zero. */
 	readonly earlierIndex: number;
 	/** The pattern that was registered later at the same position. */
 	readonly laterPattern: Pattern;
-	/** The later pattern's index among the registrations that the constructor received, counted from zero. */
+	/** The later pattern's registration index, counted from zero. */
 	readonly laterIndex: number;
 };
 
@@ -191,7 +219,7 @@ export function createFlatMatcher(
 		"flat",
 		patterns,
 		(pattern) => pattern,
-		() => EMPTY_FIELDS,
+		(pattern) => pattern,
 	);
 	return Result.map(tree, (value) => {
 		return { [flatTree]: value };
@@ -257,7 +285,128 @@ export function findBestMatch(
 	matcher: FlatMatcher,
 	inputPath: string,
 ): FlatMatch | undefined {
-	return matchFlat(matcher[flatTree], inputPath);
+	const found = matchFlat(matcher[flatTree], inputPath);
+	if (found === undefined) {
+		return undefined;
+	}
+	const { pattern, segments, splatStart, hasTrailingSlash } = found;
+	return {
+		pattern: pattern.pattern,
+		dynamicParams: readDynamicParams(pattern, segments),
+		splatValues: readSplatValues(pattern, segments, splatStart),
+		hasTrailingSlash,
+	};
+}
+
+/** Select the winning flat pattern without extracting parameters or splat values. */
+export function findBestPattern(
+	matcher: FlatMatcher,
+	inputPath: string,
+): CompiledFlatPattern | undefined {
+	return matchFlat(matcher[flatTree], inputPath)?.pattern.payload;
+}
+
+/** A nested matcher that accepts additional registrations between lookups. */
+export type IncrementalNestedValueMatcher<Value> = {
+	/** Register a pattern and return a function that removes just this registration. Repeated removal is safe. */
+	readonly register: (entry: {
+		readonly pattern: CompiledNestedPattern;
+		readonly value: Value;
+	}) => Result.Result<() => void, DuplicatePosition<CompiledNestedPattern>>;
+	/** Find the complete chain under the same rules as findNestedValueMatches. */
+	readonly matchPath: (
+		path: string,
+	) => ReadonlyArray<NestedMatch & { readonly value: Value }> | undefined;
+};
+
+/**
+ * Registers nested patterns one at a time. Each match uses all active
+ * registrations, including ancestors registered after their descendants.
+ * A duplicate leaves the matcher unchanged. Diagnostic indexes count all
+ * registration attempts from zero. The same input rules apply as for
+ * createNestedMatcher.
+ */
+export function createIncrementalNestedValueMatcher<
+	Value,
+>(): IncrementalNestedValueMatcher<Value> {
+	const root = createSegmentNode<{ readonly value: Value }>(0);
+	const tree = { kind: "nested" as const, root, staticPatterns: new Map() };
+	const patterns = new Map<number, CompiledNestedPattern>();
+	let nextIndex = 0;
+	return {
+		register: ({ pattern, value }) => {
+			const registrationIndex = nextIndex++;
+			const earlier = insertPattern(
+				root,
+				pattern,
+				toTreePattern({
+					compiled: pattern,
+					registrationIndex,
+					payload: { value },
+				}),
+			);
+			if (earlier !== null) {
+				return Result.fail({
+					earlierIndex: earlier.registrationIndex,
+					earlierPattern: patterns.get(earlier.registrationIndex)!,
+					laterIndex: registrationIndex,
+					laterPattern: pattern,
+				});
+			}
+			patterns.set(registrationIndex, pattern);
+			return Result.succeed(() => {
+				if (patterns.delete(registrationIndex)) {
+					removeNestedPattern(root, pattern);
+				}
+			});
+		},
+		matchPath: (path) => matchNested(tree, path),
+	};
+}
+
+/** Remove the terminal and prune every branch that no remaining pattern uses. */
+function removeNestedPattern<Payload extends object>(
+	root: SegmentNode<Payload>,
+	pattern: CompiledNestedPattern,
+): void {
+	const ancestors: Array<SegmentNode<Payload>> = [];
+	let node = root;
+	for (const segment of pattern.segments) {
+		if (segment.kind === "index" || segment.kind === "splat") {
+			break;
+		}
+		ancestors.push(node);
+		node =
+			segment.kind === "static"
+				? node.staticChildren.get(segment.value)!
+				: node.dynamicChild!;
+	}
+	switch (pattern.segments.at(-1)?.kind) {
+		case "index":
+			node.indexPattern = null;
+			break;
+		case "splat":
+			node.splatPattern = null;
+			break;
+		default:
+			node.routePattern = null;
+	}
+	while (
+		ancestors.length > 0 &&
+		node.staticChildren.size === 0 &&
+		node.dynamicChild === null &&
+		node.routePattern === null &&
+		node.indexPattern === null &&
+		node.splatPattern === null
+	) {
+		node = ancestors.pop()!;
+		const segment = pattern.segments[ancestors.length]!;
+		if (segment.kind === "static") {
+			node.staticChildren.delete(segment.value);
+		} else {
+			node.dynamicChild = null;
+		}
+	}
 }
 
 /**
@@ -282,21 +431,27 @@ export function findNestedValueMatches<Value>(
 	return matchNested(matcher[nestedTree], inputPath);
 }
 
-function matchFlat<Payload extends object>(
-	tree: Tree<Payload>,
-	inputPath: string,
-): (FlatMatch & Payload) | undefined {
-	const exact = findExactStaticMatch(tree, inputPath);
-	if (exact !== null) {
-		return exact;
+function matchFlat(tree: Tree<CompiledFlatPattern>, inputPath: string) {
+	const exact = findExactStaticPattern(tree, inputPath);
+	if (exact !== undefined) {
+		return {
+			pattern: exact,
+			segments: EMPTY_STRING_ARRAY,
+			splatStart: 0,
+			hasTrailingSlash: inputPath.length > 1 && inputPath.endsWith("/"),
+		};
 	}
-	const normalized = normalizeFlatPath(inputPath);
-	const normalizedExact = findExactStaticMatch(tree, normalized.path);
-	if (normalizedExact !== null) {
-		return normalizedExact;
-	}
+	const normalized = splitInputSegments(inputPath);
 	const found = findTreeMatch(tree, normalized);
-	return found === null ? undefined : buildFlatMatch(found, normalized);
+	if (found === null) {
+		return undefined;
+	}
+	return {
+		pattern: found.pattern,
+		segments: normalized.segments,
+		splatStart: found.splatStart,
+		hasTrailingSlash: normalized.hasTrailingSlash,
+	};
 }
 
 function matchNested<Payload extends object>(
@@ -306,6 +461,48 @@ function matchNested<Payload extends object>(
 	const segments = splitInputSegments(inputPath).segments;
 	const found = findTreeMatch(tree, { hasTrailingSlash: false, segments });
 	return found === null ? undefined : buildNestedMatches(found, segments);
+}
+
+function insertPattern<Payload extends object>(
+	root: SegmentNode<Payload>,
+	compiled: CompiledPattern,
+	pattern: TreePattern<Payload>,
+): TreePattern<Payload> | null {
+	let node = root;
+
+	for (const segment of compiled.segments) {
+		if (segment.kind === "static") {
+			let child = node.staticChildren.get(segment.value);
+			if (child === undefined) {
+				child = createSegmentNode(node.depth + 1);
+				node.staticChildren.set(segment.value, child);
+			}
+			node = child;
+		} else if (segment.kind === "dynamic") {
+			if (node.dynamicChild === null) {
+				node.dynamicChild = createSegmentNode(node.depth + 1);
+			}
+			node = node.dynamicChild;
+		}
+	}
+	const earlier = readTerminalPattern(node, pattern.terminalKind);
+	if (earlier !== null) {
+		return earlier;
+	}
+	switch (pattern.terminalKind) {
+		case "route":
+			node.routePattern = pattern;
+			break;
+		case "trailing-route":
+			node.trailingRoutePattern = pattern;
+			break;
+		case "splat":
+			node.splatPattern = pattern;
+			break;
+		case "index":
+			node.indexPattern = pattern;
+	}
+	return null;
 }
 
 function createTree<
@@ -328,25 +525,7 @@ function createTree<
 			payload: getPayloadFn(registration),
 			registrationIndex,
 		});
-		let node = root;
-		let isStatic = true;
-		for (const segment of compiled.segments) {
-			if (segment.kind === "static") {
-				let child = node.staticChildren.get(segment.value);
-				if (child === undefined) {
-					child = createSegmentNode(node.depth + 1);
-					node.staticChildren.set(segment.value, child);
-				}
-				node = child;
-			} else if (segment.kind === "dynamic") {
-				isStatic = false;
-				if (node.dynamicChild === null) {
-					node.dynamicChild = createSegmentNode(node.depth + 1);
-				}
-				node = node.dynamicChild;
-			}
-		}
-		const earlier = readTerminalPattern(node, pattern.terminalKind);
+		const earlier = insertPattern(root, compiled, pattern);
 		if (earlier !== null) {
 			duplicates.push({
 				earlierPattern: getPatternFn(
@@ -358,20 +537,11 @@ function createTree<
 			});
 			continue;
 		}
-		switch (pattern.terminalKind) {
-			case "route":
-				node.routePattern = pattern;
-				break;
-			case "trailing-route":
-				node.trailingRoutePattern = pattern;
-				break;
-			case "splat":
-				node.splatPattern = pattern;
-				break;
-			case "index":
-				node.indexPattern = pattern;
-		}
-		if (kind === "flat" && isStatic && pattern.terminalKind !== "splat") {
+		if (
+			kind === "flat" &&
+			pattern.paramIndexes.length === 0 &&
+			pattern.terminalKind !== "splat"
+		) {
 			staticPatterns.set(pattern.pattern, pattern);
 		}
 	}
@@ -450,33 +620,18 @@ function createSegmentNode<Payload extends object>(
 }
 
 /** A flat path spelled exactly like a static pattern, or like one plus a trailing slash. */
-function findExactStaticMatch<Payload extends object>(
-	tree: Tree<Payload>,
+function findExactStaticPattern(
+	tree: Tree<CompiledFlatPattern>,
 	path: string,
-): (FlatMatch & Payload) | null {
+): TreePattern<CompiledFlatPattern> | undefined {
 	const exact = tree.staticPatterns.get(path);
 	if (exact !== undefined) {
-		return {
-			...exact.payload,
-			pattern: exact.pattern,
-			dynamicParams: Object.create(null),
-			splatValues: EMPTY_STRING_ARRAY,
-			hasTrailingSlash: path.length > 1 && path.endsWith("/"),
-		};
+		return exact;
 	}
 	if (path.length > 1 && path.endsWith("/") && !path.includes("//")) {
-		const withoutSlash = tree.staticPatterns.get(path.slice(0, -1));
-		if (withoutSlash !== undefined) {
-			return {
-				...withoutSlash.payload,
-				pattern: withoutSlash.pattern,
-				dynamicParams: Object.create(null),
-				splatValues: EMPTY_STRING_ARRAY,
-				hasTrailingSlash: true,
-			};
-		}
+		return tree.staticPatterns.get(path.slice(0, -1));
 	}
-	return null;
+	return undefined;
 }
 
 type TreeMatch<Payload extends object> = {
@@ -651,26 +806,6 @@ function extendAncestorChain<Payload extends object>(input: {
 	return { pattern: input.node.routePattern, previous: input.ancestors };
 }
 
-function buildFlatMatch<Payload extends object>(
-	match: TreeMatch<Payload>,
-	normalizedInput: NormalizedInputPath,
-): FlatMatch & Payload {
-	return {
-		...match.pattern.payload,
-		pattern: match.pattern.pattern,
-		dynamicParams: readDynamicParams(
-			match.pattern,
-			normalizedInput.segments,
-		),
-		splatValues: readSplatValues(
-			match.pattern,
-			normalizedInput.segments,
-			match.splatStart,
-		),
-		hasTrailingSlash: normalizedInput.hasTrailingSlash,
-	};
-}
-
 function buildNestedMatches<Payload extends object>(
 	match: TreeMatch<Payload>,
 	segments: ReadonlyArray<string>,
@@ -723,24 +858,16 @@ function readSplatValues<Payload extends object>(
 		: EMPTY_STRING_ARRAY;
 }
 
-function splitInputSegments(inputPath: string): {
-	readonly trimmed: string;
-	readonly hasRepeatedSlash: boolean;
-	readonly hasTrailingSlash: boolean;
-	readonly segments: ReadonlyArray<string>;
-} {
+function splitInputSegments(inputPath: string): NormalizedInputPath {
 	const trimmed = inputPath.trim();
 	const start = trimmed.startsWith("/") ? 1 : 0;
 	const segments: Array<string> = [];
 	let segmentStart = start;
-	let hasRepeatedSlash = false;
 	for (let index = start; index < trimmed.length; index++) {
 		if (trimmed[index] !== "/") {
 			continue;
 		}
-		if (index === segmentStart) {
-			hasRepeatedSlash = true;
-		} else {
+		if (index !== segmentStart) {
 			segments.push(trimmed.slice(segmentStart, index));
 		}
 		segmentStart = index + 1;
@@ -749,21 +876,5 @@ function splitInputSegments(inputPath: string): {
 		segments.push(trimmed.slice(segmentStart));
 	}
 	const hasTrailingSlash = segments.length > 0 && trimmed.endsWith("/");
-	return { trimmed, hasRepeatedSlash, hasTrailingSlash, segments };
-}
-
-function normalizeFlatPath(inputPath: string): NormalizedFlatPath {
-	const { trimmed, hasRepeatedSlash, hasTrailingSlash, segments } =
-		splitInputSegments(inputPath);
-	const path =
-		segments.length === 0
-			? "/"
-			: !hasRepeatedSlash && trimmed.startsWith("/")
-				? trimmed
-				: `/${segments.join("/")}${hasTrailingSlash ? "/" : ""}`;
-	return {
-		hasTrailingSlash,
-		path,
-		segments,
-	};
+	return { hasTrailingSlash, segments };
 }

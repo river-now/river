@@ -126,11 +126,13 @@ export function Link(props: LinkProps): ReactElement {
 		});
 	}, [host]);
 
-	useEffect(() => {
+	// The intent belongs to this target and prefetch policy. A mounted link
+	// can change either while the pointer stays over it.
+	useLayoutEffect(() => {
 		return () => {
 			interaction.reset();
 		};
-	}, [interaction]);
+	}, [interaction, href, prefetch]);
 
 	const lastReportedInvalidRef = useRef<string | undefined>(undefined);
 	useEffect(() => {

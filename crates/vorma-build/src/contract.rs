@@ -2,6 +2,14 @@
 
 pub use vorma_contract::contract::*;
 
+/// Rolldown replaces this expression with the server's theme opt-in.
+pub(crate) const THEME_DEFINE: &str = "import.meta.vormaTheme";
+
+/// In these metadata formats, the production asset inventory identifies every
+/// public file that the builder may replace or remove. Review file ownership
+/// separately from runtime compatibility when adding a format.
+pub(crate) const ASSET_INVENTORY_FORMATS: std::ops::RangeInclusive<u32> = 1..=3;
+
 /// CLI subcommand that generates `vorma.gen.ts` and `vorma.gen.ambient.d.ts`.
 pub const CLI_GEN_SUBCOMMAND: &str = "gen";
 
@@ -77,29 +85,14 @@ pub const VIRTUAL_CSS_FROM_QUERY: &str = "?from=";
 /// Virtual module ID prefix for `@public/<key>` static asset imports.
 pub const VIRTUAL_PUBLIC_PREFIX: &str = "\0vorma-public:";
 
-/// Virtual module ID prefix for synthesized immediate transition pack entries.
-pub const VIRTUAL_PACK_PREFIX: &str = "\0vorma-pack:";
-
-/// Rolldown entry chunk name prefix for immediate transition pack entries.
+/// File name prefix for immediate transition pack modules.
 pub const PACK_CHUNK_NAME_PREFIX: &str = "pack-";
-
-/// Shared chunk group name prefix for visibility-scope-partitioned shared chunks.
-pub const SCOPE_CHUNK_NAME_PREFIX: &str = "scope-";
-
-/// Shared chunk group suffix for public (unscoped) shared chunks.
-pub const PUBLIC_SCOPE_CHUNK_NAME: &str = "public";
 
 /// Rolldown plugin name for Vorma's CSS compiler plugin.
 pub const CSS_PLUGIN_NAME: &str = "vorma-css";
 
 /// Rolldown plugin name for Vorma's static public asset resolver plugin.
 pub const PUBLIC_ASSETS_PLUGIN_NAME: &str = "vorma-public-assets";
-
-/// Rolldown plugin name for Vorma's immediate transition pack virtual entry plugin.
-pub const PACK_PLUGIN_NAME: &str = "vorma-immediate-packs";
-
-/// Rolldown plugin name for Vorma's view loader AST analyzer plugin.
-pub const VIEW_LOADERS_PLUGIN_NAME: &str = "vorma-view-loaders";
 
 /// Rolldown plugin name for Vorma's sourcemap chunk-hash plugin.
 pub const SOURCEMAP_HASH_PLUGIN_NAME: &str = "vorma-sourcemap-hash";
@@ -116,9 +109,6 @@ pub const RESOLVE_CONDITION_PRODUCTION: &str = "production";
 /// Package export and import condition enabled during development browser builds.
 pub const RESOLVE_CONDITION_DEVELOPMENT: &str = "development";
 
-/// Named factory function imported from Vorma renderer adapters to declare views.
-pub const VIEW_FACTORY_EXPORT_NAME: &str = "createView";
-
 /// Named factory function imported from Vorma renderer adapters to create a client definition.
 pub const CLIENT_FACTORY_EXPORT_NAME: &str = "createVormaClient";
 
@@ -134,10 +124,10 @@ pub const DEFAULT_EXPORT_NAME: &str = "default";
 /// Module specifier imported in generated TypeScript types to infer Effect client loader outputs.
 pub const EFFECT_MODULE_SPECIFIER: &str = "effect/Effect";
 
-/// Property name identifying a view's route pattern in static view objects.
+/// Property name identifying a view's route pattern in view definitions.
 pub const VIEW_PATTERN_PROP_NAME: &str = "pattern";
 
-/// Property name identifying a view's client loader in static view objects.
+/// Property name identifying a view's client loader in generated types.
 pub const VIEW_CLIENT_LOADER_PROP_NAME: &str = "clientLoader";
 
 /// Directory names excluded from development file watching.

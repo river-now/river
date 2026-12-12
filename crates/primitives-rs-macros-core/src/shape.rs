@@ -14,15 +14,13 @@ use crate::attrs::{
 	collect_doc_comment,
 };
 use crate::codegen::{
-	MergedContentMessages, Phase, PhaseTokens, collect_type_defs_tokens, flattened_type_ref_tokens,
+	MergedContentMessages, Phase, PhaseTokens, flattened_type_ref_tokens,
 	merged_content_check_tokens, object_tokens, required_field_tokens, tuple_tokens,
 	type_ref_tokens,
 };
 use crate::contract::ATTR_SERDE;
 use crate::rename::RenameRule;
-use crate::type_analysis::{
-	GenericProjectionFinder, SymbolicTypeRewriter, is_option_type, option_inner_type,
-};
+use crate::type_analysis::{GenericProjectionFinder, SymbolicTypeRewriter};
 
 /// The `serde` shape of a derived type.
 pub(crate) enum Shape {
@@ -217,17 +215,20 @@ impl Shape {
 		}
 	}
 
-	pub(crate) fn rendered_types(&self) -> Vec<&Type> {
+	pub(crate) fn rendered_types(&self, phase: Option<Phase>) -> Vec<&Type> {
 		let mut types = Vec::new();
 		match self {
-			Self::Record(fields) => types.extend(fields.rendered_types()),
+			Self::Record(fields) => types.extend(fields.rendered_types(phase)),
 			Self::Enum { variants, .. } => {
 				for variant in variants {
+					if phase.is_some_and(|phase| !variant.attrs.skips.retains(phase)) {
+						continue;
+					}
 					match &variant.fields {
 						VariantFields::Unit => {}
 						VariantFields::Newtype { ty, .. } => types.push(ty),
 						VariantFields::Tuple(tys) => types.extend(tys),
-						VariantFields::Named(fields) => types.extend(fields.rendered_types()),
+						VariantFields::Named(fields) => types.extend(fields.rendered_types(phase)),
 					}
 				}
 			}
@@ -240,7 +241,7 @@ impl Shape {
 
 	/// Rejects associated projections that cannot be expressed by a TS parameter.
 	pub(crate) fn check_generic_projections(&self, params: &[syn::Ident]) -> syn::Result<()> {
-		for ty in self.rendered_types() {
+		for ty in self.rendered_types(None) {
 			let mut finder = GenericProjectionFinder {
 				params,
 				found: false,
@@ -263,12 +264,10 @@ impl Shape {
 			Self::Inner(ty) => PhaseTokens {
 				type_ref: type_ref_tokens(ty, phase),
 				checks: Vec::new(),
-				collect: vec![collect_type_defs_tokens(ty, phase)],
 			},
 			Self::Unit => PhaseTokens {
 				type_ref: quote! { __ts_gen::TypeRef::Null },
 				checks: Vec::new(),
-				collect: Vec::new(),
 			},
 			Self::Enum {
 				representation,
@@ -277,7 +276,6 @@ impl Shape {
 			} => {
 				let mut members = Vec::new();
 				let mut checks = Vec::new();
-				let mut collect = Vec::new();
 				for variant in variants {
 					if let Some(tokens) =
 						variant.phase_tokens(phase, representation, *rename_all, type_name)
@@ -290,7 +288,6 @@ impl Shape {
 							None => type_ref,
 						});
 						checks.extend(tokens.checks);
-						collect.extend(tokens.collect);
 					}
 				}
 				PhaseTokens {
@@ -298,7 +295,6 @@ impl Shape {
 						__ts_gen::TypeRef::Union(::std::vec![#(#members),*])
 					},
 					checks,
-					collect,
 				}
 			}
 		}
@@ -379,7 +375,6 @@ impl Variant {
 		let content = match &self.fields {
 			VariantFields::Unit => None,
 			VariantFields::Newtype { ty, concrete_ty } => {
-				let collect = vec![collect_type_defs_tokens(ty, phase)];
 				let mut checks = Vec::new();
 				// `serde` writes the tag into the object that the content
 				// writes.
@@ -412,7 +407,6 @@ impl Variant {
 				Some(PhaseTokens {
 					type_ref: type_ref_tokens(ty, phase),
 					checks,
-					collect,
 				})
 			}
 			VariantFields::Tuple(tys) => Some(tuple_tokens(tys, phase)),
@@ -430,13 +424,9 @@ impl Variant {
 				Some(fields.phase_tokens(phase, Vec::new(), &description))
 			}
 		};
-		let (content_type_ref, checks, collect) = match content {
-			Some(PhaseTokens {
-				type_ref,
-				checks,
-				collect,
-			}) => (Some(type_ref), checks, collect),
-			None => (None, Vec::new(), Vec::new()),
+		let (content_type_ref, checks) = match content {
+			Some(PhaseTokens { type_ref, checks }) => (Some(type_ref), checks),
+			None => (None, Vec::new()),
 		};
 		let type_ref = match (representation, content_type_ref) {
 			(EnumRepresentation::External, None) => tag_value,
@@ -470,11 +460,7 @@ impl Variant {
 			}
 			(EnumRepresentation::Untagged, Some(content)) => content,
 		};
-		Some(PhaseTokens {
-			type_ref,
-			checks,
-			collect,
-		})
+		Some(PhaseTokens { type_ref, checks })
 	}
 }
 
@@ -556,13 +542,16 @@ impl NamedFields {
 		}
 	}
 
-	/// The types of the fields that at least one phase renders.
-	fn rendered_types(&self) -> impl Iterator<Item = &Type> {
+	/// Without a phase, include every field rendered by at least one phase.
+	fn rendered_types(&self, phase: Option<Phase>) -> impl Iterator<Item = &Type> {
 		self.fields
 			.iter()
-			.filter(|field| {
-				field.attrs.skips.retains(Phase::Serialize)
-					|| field.attrs.skips.retains(Phase::Deserialize)
+			.filter(move |field| match phase {
+				Some(phase) => field.attrs.skips.retains(phase),
+				None => {
+					field.attrs.skips.retains(Phase::Serialize)
+						|| field.attrs.skips.retains(Phase::Deserialize)
+				}
 			})
 			.map(|field| &field.ty)
 	}
@@ -579,12 +568,10 @@ impl NamedFields {
 		let mut object_fields = leading_fields;
 		let mut flattened = Vec::new();
 		let mut checks = Vec::new();
-		let mut collect = Vec::new();
 		for field in &self.fields {
 			if !field.attrs.skips.retains(phase) {
 				continue;
 			}
-			collect.push(collect_type_defs_tokens(&field.ty, phase));
 			if field.attrs.flatten {
 				flattened.push(flattened_type_ref_tokens(&field.ty, phase));
 				checks.push(merged_content_check_tokens(
@@ -616,28 +603,26 @@ impl NamedFields {
 				self.rename_all.for_phase(phase),
 				RenameRule::apply_to_field,
 			);
-			let optional = match phase {
-				Phase::Serialize => field.attrs.skip_serializing_if != SkipSerializingIf::Never,
-				Phase::Deserialize => {
-					self.default || field.attrs.default || is_option_type(&field.ty)
+			let ty = &field.ty;
+			let presence = match phase {
+				Phase::Serialize if field.attrs.skip_serializing_if == SkipSerializingIf::Never => {
+					quote! { __ts_gen::FieldPresence::Required }
 				}
-			};
-			let presence = if optional {
-				quote! { __ts_gen::FieldPresence::Optional }
-			} else {
-				quote! { __ts_gen::FieldPresence::Required }
-			};
-			let type_ref = match (
-				phase,
-				field.attrs.skip_serializing_if,
-				option_inner_type(&field.ty),
-			) {
-				// With this predicate, `serde` writes the field only for `Some(value)`, so
-				// the written value has the type inside the `Option`.
-				(Phase::Serialize, SkipSerializingIf::OptionIsNone, Some(inner)) => {
-					type_ref_tokens(inner, phase)
+				Phase::Deserialize if !self.default && !field.attrs.default => {
+					quote! { <#ty as __ts_gen::TsGen>::DESERIALIZE_FIELD_PRESENCE }
 				}
-				_ => type_ref_tokens(&field.ty, phase),
+				_ => quote! { __ts_gen::FieldPresence::Optional },
+			};
+			let type_ref = type_ref_tokens(ty, phase);
+			let type_ref = match (phase, field.attrs.skip_serializing_if) {
+				// Let Rust resolve aliases before removing the outer Option.
+				(Phase::Serialize, SkipSerializingIf::OptionIsNone) => quote! {
+					match #type_ref {
+						__ts_gen::TypeRef::Nullable(inner) => *inner,
+						other => other,
+					}
+				},
+				_ => type_ref,
 			};
 			let set_docs = field.docs.as_deref().map(|docs| {
 				let docs = syn::LitStr::new(docs, Span::call_site());
@@ -663,11 +648,7 @@ impl NamedFields {
 				}
 			}
 		};
-		PhaseTokens {
-			type_ref,
-			checks,
-			collect,
-		}
+		PhaseTokens { type_ref, checks }
 	}
 }
 

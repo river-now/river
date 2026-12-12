@@ -21,6 +21,7 @@ import type { PendingNav, TransitionMode } from "../engine/types.ts";
 import type { RendererNeutralViewDef } from "../engine/views.ts";
 import { HTTP_PROTOCOL } from "../protocol/contract.ts";
 import type {
+	AssetPreloadPayload,
 	BootstrapPayload,
 	DocumentAttrs,
 	HeadItem,
@@ -50,12 +51,16 @@ export type MemoryWireRoute = {
 	readonly splatValues?: ReadonlyArray<string>;
 	/** View module import URL, or `null` when this position has no client view module. */
 	readonly importUrl?: string | null;
+	/** Static styles in this view’s cascade order. */
+	readonly cssBundles?: ReadonlyArray<string>;
 	/** Server loader output serialized into the wire route record. */
 	readonly loaderOutput?: unknown;
 	/** Forces `loaderOutput` to be serialized as present even when its value is `undefined`. */
 	readonly hasLoaderOutput?: boolean;
 	/** Server-parsed search input serialized into the wire route record. */
 	readonly searchInput?: unknown;
+	/** The browser parses these fields from the live URL during reconciliation. */
+	readonly clientOnlySearchShape?: RouteRecord["clientOnlySearchShape"];
 	/** Forces `searchInput` to be serialized as present even when its value is `undefined`. */
 	readonly hasSearchInput?: boolean;
 	/** Route transition mode; defaults to `"blocking"`. */
@@ -68,7 +73,7 @@ export type MemoryWireRoute = {
 export type MemoryRoutePayload = {
 	/** Ordered matched route records from outermost layout to leaf view. */
 	readonly routes: ReadonlyArray<MemoryWireRoute>;
-	/** Authorized immediate transition packs returned with this navigation payload. */
+	/** Layout-scoped immediate transition packs returned with this navigation payload. */
 	readonly immediatePacks?: ReadonlyArray<ImmediatePack>;
 	/** Managed head items for the page. */
 	readonly head?: ReadonlyArray<HeadItem>;
@@ -76,8 +81,6 @@ export type MemoryRoutePayload = {
 	readonly documentAttrs?: Partial<DocumentAttrs>;
 	/** Static JavaScript module dependency URLs to preload. */
 	readonly deps?: ReadonlyArray<string>;
-	/** Managed CSS bundle URLs required by the page. */
-	readonly cssBundles?: ReadonlyArray<string>;
 	/** Optional server failure envelope at a failing route position. */
 	readonly failure?:
 		| {
@@ -234,6 +237,8 @@ export type MemoryHost<MountTarget = unknown> = NavigationHost<MountTarget> & {
 	) => void;
 	/** Module URLs requested via `preloadModules`. */
 	readonly getPreloadedModules: () => ReadonlyArray<string>;
+	/** Assets that asset preloads started downloading, in call order. */
+	readonly getAssetPreloads: () => ReadonlyArray<AssetPreloadPayload>;
 	/** Full document loads requested via `leaveDocument` or `reloadDocument`. */
 	readonly getDocumentLoads: () => ReadonlyArray<HostDocumentLoad>;
 	/** Recorded `applyScrollAndFocus` calls in chronological order. */
@@ -328,11 +333,17 @@ function serializeWireRoute(route: MemoryWireRoute): Record<string, unknown> {
 	if (route.hasSearchInput === true || route.searchInput !== undefined) {
 		encoded["searchInput"] = route.searchInput;
 	}
+	if (route.clientOnlySearchShape !== undefined) {
+		encoded["clientOnlySearchShape"] = route.clientOnlySearchShape;
+	}
 	if (route.transitionMode !== undefined) {
 		encoded["transitionMode"] = route.transitionMode;
 	}
 	if (route.hasServerLoader !== undefined) {
 		encoded["hasServerLoader"] = route.hasServerLoader;
+	}
+	if (route.cssBundles?.length) {
+		encoded["cssBundles"] = route.cssBundles;
 	}
 	return encoded;
 }
@@ -357,7 +368,6 @@ export function buildMemoryPageResponse(
 		head: payload.head ?? [],
 		documentAttrs: mergeDocumentAttrs(payload.documentAttrs),
 		deps: payload.deps ?? [],
-		cssBundles: payload.cssBundles ?? [],
 	};
 	if (payload.failure !== undefined) {
 		body["failure"] = payload.failure;
@@ -414,6 +424,7 @@ function buildDefaultBootstrap(input: {
 }): BootstrapPayload {
 	return {
 		routes: input.routes ?? [],
+		guaranteedPrefixLength: 0,
 		failure: input.failure,
 		immediatePacks: [],
 		clientBuildId: input.clientBuildId,
@@ -477,6 +488,7 @@ export function createMemoryHost<MountTarget = unknown>(
 	];
 	const failedStylesheets: Array<string> = [];
 	const preloadedModules: Array<string> = [];
+	const assetPreloads: Array<AssetPreloadPayload> = [];
 	const documentLoads: Array<HostDocumentLoad> = [];
 	const scrollAndFocusCalls: Array<MemoryScrollAndFocusCall> = [];
 	const savedScrolls = new Map<string, HostScrollPosition>();
@@ -501,7 +513,11 @@ export function createMemoryHost<MountTarget = unknown>(
 		| undefined;
 	const touchCancelGuards = new Set<() => void>();
 
-	const pendingStylesheets = new Map<string, Set<Deferred.Deferred<void>>>();
+	const pendingStylesheets = new Map<
+		string,
+		Map<HostStylesheetSet[number], Deferred.Deferred<void>>
+	>();
+	const failedHandles = new WeakSet<HostStylesheetSet[number]>();
 	const viewsByPattern = new Map<string, RendererNeutralViewDef>();
 	for (const view of options?.views ?? []) {
 		viewsByPattern.set(view.pattern, view);
@@ -530,6 +546,9 @@ export function createMemoryHost<MountTarget = unknown>(
 
 	function defaultFetch(request: Request): Promise<Response> {
 		const url = new URL(request.url);
+		if (url.searchParams.has(HTTP_PROTOCOL.queryKeys.assetPreload)) {
+			return answerAssetPreload(url, request);
+		}
 		if (url.searchParams.has(HTTP_PROTOCOL.queryKeys.viewPayload)) {
 			const cleanUrl = new URL(url.href);
 			cleanUrl.searchParams.delete(HTTP_PROTOCOL.queryKeys.viewPayload);
@@ -571,6 +590,61 @@ export function createMemoryHost<MountTarget = unknown>(
 				: endpointHandler;
 		return Promise.resolve(produced).then((value) => {
 			return buildMemoryEndpointResponse(value, clientBuildId);
+		});
+	}
+
+	/**
+	 * Answers an asset preload request with the assets of the page that the
+	 * route handler answers for its destination: each route's module, the
+	 * page's static dependencies, and its stylesheets. A handler that answers
+	 * with a `Response` answers the asset preload request with it too.
+	 */
+	function answerAssetPreload(url: URL, request: Request): Promise<Response> {
+		const cleanUrl = new URL(url.href);
+		cleanUrl.searchParams.delete(HTTP_PROTOCOL.queryKeys.assetPreload);
+		const destination = readDestination(cleanUrl);
+		const routeHandler =
+			options?.routes?.[destination] ??
+			options?.routes?.[cleanUrl.pathname] ??
+			options?.routes?.["*"];
+		const produced =
+			routeHandler === undefined
+				? { routes: [] }
+				: typeof routeHandler === "function"
+					? routeHandler(cleanUrl, request)
+					: routeHandler;
+		return Promise.resolve(produced).then((value) => {
+			if (value instanceof Response) {
+				return value;
+			}
+			const moduleUrls = [
+				...value.routes.flatMap((route) => {
+					return typeof route.importUrl === "string"
+						? [route.importUrl]
+						: [];
+				}),
+				...(value.deps ?? []),
+			];
+			return new Response(
+				JSON.stringify({
+					modules: [...new Set(moduleUrls)],
+					cssBundles: [
+						...new Set(
+							value.routes.flatMap(
+								(route) => route.cssBundles ?? [],
+							),
+						),
+					],
+				}),
+				{
+					headers: {
+						[HTTP_PROTOCOL.responseHeaders.contentType]:
+							HTTP_PROTOCOL.mediaTypes.json,
+						[HTTP_PROTOCOL.responseHeaders.clientBuildId]:
+							clientBuildId,
+					},
+				},
+			);
 		});
 	}
 
@@ -781,31 +855,38 @@ export function createMemoryHost<MountTarget = unknown>(
 		readInitialHead: () => Result.succeed(head),
 
 		readInitialStylesheets: () => {
-			return { bundles: [...activeStylesheets] };
+			return activeStylesheets.map((bundle) => {
+				return { bundle };
+			});
 		},
 
 		prepareStylesheets: (bundles) => {
 			const unique = [...new Set(bundles)];
 			return Effect.gen(function* () {
 				const waiters: Array<Effect.Effect<void>> = [];
-				for (const bundle of unique) {
+				const stylesheets: HostStylesheetSet = unique.map((bundle) => {
+					return { bundle };
+				});
+				for (const sheet of stylesheets) {
+					const { bundle } = sheet;
 					const mode = resolveStylesheetMode(bundle);
 					if (mode === "failure") {
+						failedHandles.add(sheet);
 						failedStylesheets.push(bundle);
 					} else if (mode === "manual") {
 						const deferred = Deferred.makeUnsafe<void>();
 						let bucket = pendingStylesheets.get(bundle);
 						if (bucket === undefined) {
-							bucket = new Set();
+							bucket = new Map();
 							pendingStylesheets.set(bundle, bucket);
 						}
-						bucket.add(deferred);
+						bucket.set(sheet, deferred);
 						yield* Effect.addFinalizer(() => {
 							return Effect.sync(() => {
 								const currentBucket =
 									pendingStylesheets.get(bundle);
 								if (currentBucket !== undefined) {
-									currentBucket.delete(deferred);
+									currentBucket.delete(sheet);
 									if (currentBucket.size === 0) {
 										pendingStylesheets.delete(bundle);
 									}
@@ -815,7 +896,7 @@ export function createMemoryHost<MountTarget = unknown>(
 						waiters.push(Deferred.await(deferred));
 					}
 				}
-				const stylesheets: HostStylesheetSet = { bundles: unique };
+
 				const ready =
 					waiters.length === 0
 						? Effect.void
@@ -833,16 +914,25 @@ export function createMemoryHost<MountTarget = unknown>(
 			}
 		},
 
+		preloadAssets: (assets) => {
+			assetPreloads.push(assets);
+		},
+
 		planDocumentUpdate: ({
 			head: nextHead,
 			nextDocumentAttrs,
 			stylesheets,
+			stylesheetsOnly,
 		}) => {
 			const plan: HostDocumentPlan = {
 				applyFn: () => {
-					head = [...nextHead];
-					documentAttrs = mergeDocumentAttrs(nextDocumentAttrs);
-					activeStylesheets = [...stylesheets.bundles];
+					if (!stylesheetsOnly) {
+						head = [...nextHead];
+						documentAttrs = mergeDocumentAttrs(nextDocumentAttrs);
+					}
+					activeStylesheets = stylesheets
+						.filter((sheet) => !failedHandles.has(sheet))
+						.map((sheet) => sheet.bundle);
 					return Result.succeed(undefined);
 				},
 			};
@@ -939,12 +1029,17 @@ export function createMemoryHost<MountTarget = unknown>(
 				return;
 			}
 			pendingStylesheets.delete(bundle);
-			for (const deferred of Array.from(bucket)) {
+			for (const [sheet, deferred] of bucket) {
+				if (outcome === "failure") {
+					failedHandles.add(sheet);
+				}
 				Deferred.doneUnsafe(deferred, Effect.void);
 			}
 		},
 
 		getPreloadedModules: () => [...preloadedModules],
+
+		getAssetPreloads: () => [...assetPreloads],
 
 		getDocumentLoads: () => [...documentLoads],
 

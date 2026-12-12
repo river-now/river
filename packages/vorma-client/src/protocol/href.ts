@@ -1,5 +1,5 @@
 import * as Result from "effect/Result";
-import { HTTP_PROTOCOL, PATTERN_PROTOCOL } from "./contract.ts";
+import { PATTERN_PROTOCOL, TRANSPORT_QUERY_KEYS } from "./contract.ts";
 import type { PathWireError } from "./path.ts";
 import {
 	encodePathSegment,
@@ -160,8 +160,9 @@ function toQueryString(search: HrefSearch): Result.Result<string, HrefError> {
 	if (Result.isFailure(query)) {
 		return Result.fail(query.failure);
 	}
-	const reserved = HTTP_PROTOCOL.queryKeys.viewPayload;
-	if (new URLSearchParams(query.success).has(reserved)) {
+	const params = new URLSearchParams(query.success);
+	const reserved = TRANSPORT_QUERY_KEYS.find((key) => params.has(key));
+	if (reserved !== undefined) {
 		return failHref(
 			`the search parameter ${JSON.stringify(reserved)} is reserved for Vorma's wire protocol`,
 		);
@@ -191,19 +192,20 @@ function serializeSearchInput(
 			"a search input must be an object of fields or undefined",
 		);
 	}
-	const reserved = HTTP_PROTOCOL.queryKeys.viewPayload;
-	const hasReserved = Result.try(() => {
-		return (
-			Object.hasOwn(input, reserved) &&
-			(input as Record<string, unknown>)[reserved] !== undefined
-		);
+	const reserved = Result.try(() => {
+		return TRANSPORT_QUERY_KEYS.find((key) => {
+			return (
+				Object.hasOwn(input, key) &&
+				(input as Record<string, unknown>)[key] !== undefined
+			);
+		});
 	});
-	if (Result.isFailure(hasReserved)) {
+	if (Result.isFailure(reserved)) {
 		return failHref("the fields of the search input could not be read");
 	}
-	if (hasReserved.success) {
+	if (reserved.success !== undefined) {
 		return failHref(
-			`the search parameter ${JSON.stringify(reserved)} is reserved for Vorma's wire protocol`,
+			`the search parameter ${JSON.stringify(reserved.success)} is reserved for Vorma's wire protocol`,
 		);
 	}
 	const isEmpty = Result.try(() =>

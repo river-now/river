@@ -6,5 +6,5 @@ publish = false
 
 [dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
-vorma-build = "0.86.0-pre.14"
+vorma-build = "0.86.0-pre.15"
 vorma-renderer-example = { path = "../server" }

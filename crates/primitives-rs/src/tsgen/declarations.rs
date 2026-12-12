@@ -41,6 +41,11 @@ use super::{TypePhase, TypeRegistry};
 /// it keys its two phases with the convention that the method's
 /// documentation describes.
 pub trait TsGen: Send + Sync + 'static {
+	/// Whether Serde accepts an omitted field of this type without an explicit
+	/// default. This is independent of accepting an explicit JSON `null`.
+	/// Type aliases inherit the underlying type's behavior.
+	const DESERIALIZE_FIELD_PRESENCE: FieldPresence = FieldPresence::Required;
+
 	/// Return this type's default TypeScript reference.
 	fn type_ref() -> TypeRef;
 
@@ -582,7 +587,10 @@ pub(crate) use crate::contract::{
 #[doc(hidden)]
 #[allow(missing_docs)]
 pub mod __internal {
-	use super::{DESERIALIZE_PHASE_KEY_SUFFIX, SERIALIZE_PHASE_KEY_SUFFIX, TypePhase, TypeRef};
+	use super::{
+		DESERIALIZE_PHASE_KEY_SUFFIX, FieldPresence, SERIALIZE_PHASE_KEY_SUFFIX, TypeIdentity,
+		TypePhase, TypeRef,
+	};
 	use crate::tsgen::{Error, Result};
 
 	pub struct MergedContentMessages {
@@ -593,15 +601,34 @@ pub mod __internal {
 		pub nullable_param: &'static str,
 	}
 
-	pub fn phase_registry_key(base: &str, phase: TypePhase) -> String {
+	// TypeScript value types cannot tell whether Serde accepts an omitted
+	// field. Specialize on that bit of information per generic argument,
+	// retaining ordinary TS parameters for the values themselves.
+	pub fn phase_identity(
+		base: TypeIdentity<'_>,
+		phase: TypePhase,
+		presences: &[FieldPresence],
+	) -> (String, String) {
+		use std::fmt::Write;
+		let mut key = String::from(base.registry_key);
+		let mut name = String::from(base.export_name);
+		if presences.contains(&FieldPresence::Optional) {
+			name.push_str(crate::contract::TSGEN_OPTIONAL_ARGUMENTS_SUFFIX);
+			for (index, presence) in presences.iter().enumerate() {
+				if *presence == FieldPresence::Optional {
+					let _ = write!(name, "_{}", index + 1);
+				}
+			}
+			key.push('<');
+			key.push_str(&name[base.export_name.len()..]);
+			key.push('>');
+		}
 		let suffix = match phase {
 			TypePhase::Serialize => SERIALIZE_PHASE_KEY_SUFFIX,
 			TypePhase::Deserialize => DESERIALIZE_PHASE_KEY_SUFFIX,
 		};
-		let mut key = String::with_capacity(base.len() + suffix.len());
-		key.push_str(base);
 		key.push_str(suffix);
-		key
+		(key, name)
 	}
 
 	pub fn const_generic_export_name(base: &str, params: &[(&str, String)]) -> String {

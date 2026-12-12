@@ -24,6 +24,7 @@ import type {
 import type { VormaClient } from "./coordinator.ts";
 import type {
 	ApiEndpointError,
+	AssetPreloadError,
 	ClientBootError,
 	InvalidTargetError,
 	NavError,
@@ -60,7 +61,7 @@ export type PageState = {
 	readonly historyEntryKey: string | undefined;
 	/** History state of the committed entry, or `undefined` when the entry has none. */
 	readonly historyState: unknown;
-	/** Ordered list of matched view positions from root layout to leaf view. */
+	/** Matched views from the root down, ending before any failed position. */
 	readonly matches: ReadonlyArray<AnyPatternMatch>;
 	/** Active page error if the page failed at a view position, or `undefined` on success. */
 	readonly error: PageError | undefined;
@@ -79,6 +80,24 @@ export type PatternMatchSummary = {
 	/** Decoded route and search input for this position. */
 	readonly input: unknown;
 };
+
+/**
+ * The route from a page response or local preparation. Client loader and
+ * render failures do not change this result.
+ */
+export type PreparedRoute =
+	/** Vorma prepared the whole route, including a dedicated not-found view when applicable. */
+	| {
+			readonly kind: "complete";
+			/** All matches from the root through the leaf. */
+			readonly matches: ReadonlyArray<PatternMatchSummary>;
+	  }
+	/** The server reported a failure at a route position. */
+	| {
+			readonly kind: "failed";
+			/** Matches from the root up to but excluding the failed position. This array can be empty. */
+			readonly prefix: ReadonlyArray<PatternMatchSummary>;
+	  };
 
 // Navigation, prefetch, and revalidation success outcomes
 
@@ -191,17 +210,22 @@ export type ApiEndpointSuccess<
 
 // Reactive state snapshots
 
-/** Details recorded when the server refuses a request because the client build is stale. */
+/**
+ * A server reported a different build or refused the request for build skew.
+ * Page responses from another build invalidate cached routes and server packs.
+ * API calls can succeed across builds. Applications must keep their endpoint
+ * contracts compatible for as long as older clients can call them.
+ */
 export type BuildSkew = {
 	/** Build identifier embedded in this running browser client. */
 	readonly clientBuildId: string;
-	/** The build that the server named; undefined when the refusing response did not name one. */
+	/** The server build ID, or undefined if the response omitted it. */
 	readonly serverBuildId: string | undefined;
 	/** URL of the request that encountered build skew. */
 	readonly requestedHref: string;
 	/** Kind of Vorma request that encountered build skew. */
 	readonly requestKind: RequestKind;
-	/** HTTP status code of the refusing response. */
+	/** HTTP status code of the response. */
 	readonly status: number;
 };
 
@@ -209,6 +233,7 @@ export type BuildSkew = {
 export type RequestKind =
 	| "nav"
 	| "prefetch"
+	| "asset-preload"
 	| "revalidation"
 	| "query"
 	| "mutation";
@@ -306,16 +331,18 @@ export type ClientState = {
 	readonly apiEndpointCalls: ReadonlyArray<ActiveApiEndpointCall>;
 	/** Visibility state of the global work indicator. */
 	readonly workIndicator: { readonly visible: boolean };
-	/** Recorded build skew details if a request was refused for skew, or `undefined` otherwise. */
+	/** The latest build mismatch, or `undefined` if the client has observed none. */
 	readonly buildSkew: BuildSkew | undefined;
 };
 
 /** Subsystem that reported an unhandled or observational client failure. */
 export type FailureSource =
+	| "theme"
 	| "boot"
 	| "nav"
 	| "revalidation"
 	| "client-loader"
+	| "error-view"
 	| "client-output-cleanup"
 	| "pattern-matching"
 	| "render"
@@ -425,11 +452,14 @@ export type NavOptions = {
 };
 
 /**
- * Options of `invalidateClientData`. Without `destinations`, `patterns`, or
- * `endpoints`, invalidation covers the entire client (blocking page cache,
- * immediate per-layer SWR cache, prefetches, and active `createQueryAtom`
- * queries); with any filter set, it covers only the selected caches and active
- * queries.
+ * Without filters, Vorma invalidates page and query caches and prefetches
+ * and starts a new generation for declared resources. Vorma interrupts pending
+ * acquisitions. Old views keep existing holds until they unmount and cannot
+ * acquire resources from the new generation. Use a client Effect service for
+ * state that must survive full invalidation.
+ *
+ * Filtered invalidation refreshes only the selected data. It preserves the
+ * resource generation, as does ordinary revalidation.
  */
 export type InvalidateClientDataOptions = {
 	/** Specific destination hrefs for which cached blocking page entries and immediate layer entries are invalidated. */
@@ -438,7 +468,11 @@ export type InvalidateClientDataOptions = {
 	readonly patterns?: ReadonlyArray<string>;
 	/** Endpoint patterns for which cached query entries and active `createQueryAtom` queries are invalidated. */
 	readonly endpoints?: ReadonlyArray<string>;
-	/** Clears matching caches without triggering immediate revalidation of the current page when true. */
+	/**
+	 * Evicts matching data without starting page or query requests. Full
+	 * invalidation also resets watched queries to idle. The mounted page
+	 * stays visible until the application replaces it.
+	 */
 	readonly skipRevalidate?: boolean;
 };
 
@@ -451,7 +485,7 @@ export type QueryAtomOptions = {
 	 * or cache eviction. Defaults to 0.
 	 */
 	readonly staleTimeMillis?: number;
-	/** Keeps showing the previous answer with `waiting: true` while refreshing. Defaults to true. */
+	/** Keeps the previous answer while refreshing the same query within a session. Defaults to true. */
 	readonly staleWhileRevalidate?: boolean;
 };
 
@@ -478,7 +512,7 @@ export type CoreOptions<
 	MountTarget = unknown,
 > = {
 	/**
-	 * Application-level Effect services provided to loaders, hooks, commands, and
+	 * Application-level Effect services provided to client loaders, hooks, commands, and
 	 * `clientRuntime`. The layer may require `VormaClient` and `AtomRegistry` at
 	 * construction time.
 	 */
@@ -552,10 +586,23 @@ export type VormaClientService = {
 	readonly back: () => Effect.Effect<void, NavError>;
 	/** Moves one entry forward in browser history without awaiting `popstate`. */
 	readonly forward: () => Effect.Effect<void, NavError>;
-	/** Prefetches data and browser modules for a route or URL target. */
+	/** Prefetches data and browser modules. This can run server and client loaders. */
 	readonly prefetch: (
 		target: NavTarget,
 	) => Effect.Effect<PrefetchResult, PrefetchError>;
+	/**
+	 * Starts low-priority downloads without evaluating modules, applying
+	 * stylesheets, or running server or client loaders. Unless the server calls
+	 * `AppBuilder::enable_asset_preloading()`, the request completes without
+	 * starting any downloads. When enabled, the server runs task
+	 * middleware and checks strict search keys. The response can include
+	 * public assets for a view that a server loader would reject.
+	 * The operation completes when the downloads start. Caller
+	 * interruption, client disposal, or global invalidation cancels the request.
+	 */
+	readonly preloadAssets: (
+		target: NavTarget,
+	) => Effect.Effect<void, AssetPreloadError>;
 	/** Encodes a typed navigation target into an href string without navigating. */
 	readonly toHref: (
 		target: NavTarget,

@@ -1,6 +1,6 @@
 [package]
 name = "vorma-build"
-version = "0.86.0-pre.14"
+version = "0.86.0-pre.15"
 edition = "2024"
 rust-version = "1.97"
 license = "MIT OR Apache-2.0"
@@ -21,16 +21,15 @@ lightningcss = { version = "1.0.0-alpha.72", default-features = false, features 
 	"visitor",
 ] }
 notify = "9.0.0"
-# Keep `oxc_*` at `0.158.0` and `oxc_resolver` below `11.25.0` while `rolldown`
-# is on `1.3.2`: `rolldown_plugin` 1.3.2 exposes `oxc_ast` 0.158.0 AST types to
-# `bundler.rs`, and `oxc_resolver` 11.25.0 breaks `rolldown_resolver` 1.3.2.
+# Keep the OXC crates aligned with Rolldown's AST types. Version 11.25.0
+# of oxc_resolver breaks rolldown_resolver 1.3.2.
 oxc_allocator = "0.158.0"
 oxc_ast = "0.158.0"
 oxc_ast_visit = "0.158.0"
 oxc_parser = "0.158.0"
 oxc_resolver = ">=11.24.3, <11.25.0"
 oxc_span = "0.158.0"
-primitives-rs = { version = "0.0.1-pre.15", default-features = false, features = [
+primitives-rs = { version = "0.0.1-pre.16", default-features = false, features = [
 	"child-process",
 	"fs",
 	"html",
@@ -56,7 +55,7 @@ tokio = { version = "1", features = [
 	"time",
 ] }
 tokio-util = { version = "0.7", features = ["rt"] }
-vorma-contract = { path = "../vorma-contract", version = "0.86.0-pre.14" }
+vorma-contract = { path = "../vorma-contract", version = "0.86.0-pre.15" }
 
 [package.metadata.release]
 family = "vorma"

@@ -2,7 +2,7 @@
 
 use syn::visit::Visit;
 use syn::visit_mut::VisitMut;
-use syn::{GenericArgument, PathArguments, Type};
+use syn::{PathArguments, Type};
 
 /// Replaces each listed lifetime with `'static`.
 pub(crate) struct StaticLifetimeRewriter {
@@ -63,7 +63,8 @@ impl VisitMut for SymbolicTypeRewriter<'_> {
 				.position(|param| path.path.is_ident(param))
 			{
 				let ident = &self.replacements[index];
-				*ty = syn::parse_quote!(__ts_gen_markers::#ident);
+				let param = &self.params[index];
+				*ty = syn::parse_quote!(__ts_gen_markers::#ident<fn(&#param)>);
 				return;
 			}
 		}
@@ -134,51 +135,4 @@ pub(crate) fn path_segments_match(path: &syn::Path, candidates: &[&[&str]]) -> b
 					&& (index + 1 == len || matches!(segment.arguments, PathArguments::None))
 			})
 	})
-}
-
-pub(crate) fn is_option_type(ty: &Type) -> bool {
-	option_inner_type(ty).is_some()
-}
-
-/// The type `T` of a field that is written as `Option<T>`.
-pub(crate) fn option_inner_type(ty: &Type) -> Option<&Type> {
-	let Type::Path(path) = strip_parens_and_groups(ty) else {
-		return None;
-	};
-	if path.qself.is_some()
-		|| !path_segments_match(
-			&path.path,
-			&[
-				&["Option"],
-				&["std", "option", "Option"],
-				&["core", "option", "Option"],
-			],
-		) {
-		return None;
-	}
-	let segment = path.path.segments.last()?;
-	nth_generic_type(segment, 0)
-}
-
-fn strip_parens_and_groups(mut ty: &Type) -> &Type {
-	loop {
-		match ty {
-			Type::Paren(paren) => ty = &paren.elem,
-			Type::Group(group) => ty = &group.elem,
-			_ => return ty,
-		}
-	}
-}
-
-fn nth_generic_type(segment: &syn::PathSegment, index: usize) -> Option<&Type> {
-	let PathArguments::AngleBracketed(args) = &segment.arguments else {
-		return None;
-	};
-	args.args
-		.iter()
-		.filter_map(|arg| match arg {
-			GenericArgument::Type(ty) => Some(ty),
-			_ => None,
-		})
-		.nth(index)
 }

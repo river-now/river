@@ -1,10 +1,10 @@
 //! Shared protocol constants, filename validation, and wire types for Vorma crates.
 
 /// Format version of the declaration contract exported by `vorma` and read by `vorma-build`.
-pub const CONTRACT_FORMAT_VERSION: u32 = 1;
+pub const CONTRACT_FORMAT_VERSION: u32 = 4;
 
 /// Format version of `metadata.json` written by `vorma-build` and read by `vorma`.
-pub const BUILD_METADATA_FORMAT_VERSION: u32 = 1;
+pub const BUILD_METADATA_FORMAT_VERSION: u32 = 3;
 
 /// Environment variable that `vorma dev` sets to the configured build output directory.
 /// Its presence identifies a process started by `vorma dev`.
@@ -86,7 +86,17 @@ pub const DEV_EVENT_READY: &str = "ready";
 /// Query parameter key through which the browser requests a navigation payload and names its build.
 pub const VIEW_PAYLOAD_QUERY_KEY: &str = "vorma-json";
 
-/// Value of [`VIEW_PAYLOAD_QUERY_KEY`] that requests a navigation payload without naming a build.
+/// Query parameter key through which the browser requests the assets that a
+/// page discloses for preloading and names its build.
+pub const ASSET_PRELOAD_QUERY_KEY: &str = "vorma-assets";
+
+/// The query parameter keys of Vorma's page transport. Vorma reserves them
+/// from application search parameters and removes them from the URI that
+/// handlers see.
+pub const TRANSPORT_QUERY_KEYS: [&str; 2] = [VIEW_PAYLOAD_QUERY_KEY, ASSET_PRELOAD_QUERY_KEY];
+
+/// Value of a [`TRANSPORT_QUERY_KEYS`] key that requests the page's answer
+/// without naming a build.
 pub const UNNAMED_BUILD_QUERY_VALUE: &str = "_";
 
 /// HTTP header carrying the client or server build identifier.
@@ -172,6 +182,19 @@ pub const ROOT_ELEMENT_ID: &str = "vorma-root";
 /// Element `id` of the JSON bootstrap script element in the initial HTML document.
 pub const DATA_ELEMENT_ID: &str = "vorma-data-json";
 
+/// The document startup script carries the theme storage key and initial preference.
+pub const THEME_CONFIG_ATTR: &str = "data-vorma-theme";
+/// The default local storage key for Vorma's theme preference.
+pub const THEME_STORAGE_KEY: &str = "vorma.theme";
+/// The light preference and root class.
+pub const THEME_PREFERENCE_LIGHT: &str = "light";
+/// The dark preference and root class.
+pub const THEME_PREFERENCE_DARK: &str = "dark";
+/// The system preference and root class.
+pub const THEME_PREFERENCE_SYSTEM: &str = "system";
+/// Browser query for the system color scheme.
+pub const THEME_DARK_MEDIA_QUERY: &str = "(prefers-color-scheme: dark)";
+
 /// Element `id` of the inline critical CSS `<style>` element.
 pub const CRITICAL_CSS_ELEMENT_ID: &str = "vorma-critical-css";
 
@@ -219,6 +242,8 @@ pub const CSP_DIRECTIVE_FORM_ACTION: &str = "form-action";
 
 /// HTML attribute marking an active Vorma-managed stylesheet link element.
 pub const CSS_BUNDLE_ATTR: &str = "data-vorma-css-bundle";
+/// Entry styles and dynamic imports stay active across navigations.
+pub const CSS_PERSISTENT_ATTR: &str = "data-vorma-css-persistent";
 
 /// HTML attribute marking a preloaded Vorma stylesheet link element before commit.
 pub const CSS_PRELOAD_ATTR: &str = "data-vorma-css-preload";
@@ -272,12 +297,32 @@ pub const PUBLIC_ASSET_SPECIFIER_PREFIX: &str = "@public/";
 
 /// Named export exposed by every synthesized immediate transition pack module.
 pub const PACK_VIEWS_EXPORT_NAME: &str = "views";
+/// Named export for the local matcher data in a pack module.
+pub const PACK_ROUTES_EXPORT_NAME: &str = "routes";
+/// Optional export of compiled GET patterns that compete with pack members.
+pub const PACK_GET_ENDPOINTS_EXPORT_NAME: &str = "getEndpoints";
+/// Method of API endpoints that compete with view requests.
+pub const VIEW_REQUEST_METHOD: &str = "GET";
 
 /// Wire and generated-type value for blocking navigation transitions.
 pub const TRANSITION_MODE_BLOCKING: &str = "blocking";
 
 /// Wire and generated-type value for immediate navigation transitions.
 pub const TRANSITION_MODE_IMMEDIATE: &str = "immediate";
+
+/// The asset server strips this prefix from the raw request path. A browser
+/// must preserve the prefix and resolve it against the document's origin.
+pub fn is_valid_asset_path_prefix(prefix: &str) -> bool {
+	prefix.starts_with('/')
+		&& !prefix.starts_with("//")
+		&& prefix.ends_with('/')
+		&& prefix.split('/').all(|segment| {
+			segment.is_empty()
+				|| (segment.bytes().all(|byte| {
+					byte.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@%".contains(&byte)
+				}) && crate::decode_path_segment(segment).is_ok())
+		})
+}
 
 /// Returns whether `file_name` is a valid slash-separated relative published asset path.
 pub fn is_valid_published_file_name(file_name: &str) -> bool {
@@ -288,14 +333,6 @@ pub fn is_valid_published_file_name(file_name: &str) -> bool {
 				&& segment != ".."
 				&& !segment.contains(['\\', ':', '\0'])
 		})
-}
-
-/// Returns whether `scope` is a valid non-empty printable visibility-scope identifier.
-pub fn is_valid_visibility_scope(scope: &str) -> bool {
-	!scope.is_empty()
-		&& scope
-			.bytes()
-			.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b':'))
 }
 
 /// Returns whether `id` is a valid non-empty immediate-pack identifier suitable for
@@ -310,18 +347,9 @@ pub fn is_valid_immediate_pack_id(id: &str) -> bool {
 mod wire_types {
 	use std::collections::{BTreeMap, BTreeSet};
 
-	use primitives_rs::path_matcher::Segment;
 	use serde::{Deserialize, Serialize};
 
 	use crate::search::SearchShape;
-
-	fn is_false(value: &bool) -> bool {
-		!*value
-	}
-
-	fn default_true() -> bool {
-		true
-	}
 
 	/// Navigation transition mode declared for a view route.
 	///
@@ -352,17 +380,14 @@ mod wire_types {
 		/// In TypeScript, immediate views receive `LayerDataState<T, E>`
 		/// (`pending`, `ready` with `revalidating`, or `error` with `retryFn`)
 		/// for their `serverOutput` and `clientOutput` props. A client-only
-		/// immediate route commits with zero server requests and works offline.
-		/// On the web, unprepared cold first visits require bundling the route
-		/// into an `immediate_pack` under an enclosing shell layout; without a
-		/// pack, only cached revisits transition at `t = 0 ms`.
+		/// immediate route can work offline when a resident pack resolves the
+		/// destination locally. The server resolves declared exceptions,
+		/// delegated members, and strict routes with unknown query keys.
 		///
 		/// During background reconciliation, a server redirect replaces the
-		/// optimistic history entry so that navigating Back does not loop, a
-		/// declared error or not-found response transitions into the nearest
-		/// hierarchical error boundary, a build-skew response triggers a full
-		/// document reload, and a superseding navigation interrupts the older
-		/// background work.
+		/// optimistic history entry. A terminal page failure renders at the
+		/// failed position, a build mismatch triggers a document reload, and
+		/// a superseding navigation interrupts the older background work.
 		Immediate,
 	}
 
@@ -420,9 +445,6 @@ mod wire_types {
 		/// Published URL paths of CSS bundles required by this module.
 		#[serde(default, skip_serializing_if = "Vec::is_empty")]
 		pub css_bundle_urls: Vec<String>,
-		/// Whether the client view module defines a `clientLoader`.
-		#[serde(default, skip_serializing_if = "is_false")]
-		pub has_client_loader: bool,
 	}
 
 	/// Development-only Content-Security-Policy settings written to `metadata.json`.
@@ -433,64 +455,18 @@ mod wire_types {
 		pub events_origin: String,
 	}
 
-	/// Owned compiled nested path matcher pattern stored in build metadata.
-	#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-	pub struct CompiledPatternMetadata {
-		/// Present when matcher encoding changed the authored pattern spelling or for
-		/// standalone shadow patterns.
-		#[serde(default, skip_serializing_if = "Option::is_none")]
-		pub pattern: Option<String>,
-		/// Compiled path matcher segments in route order.
-		pub segments: Vec<Segment>,
-	}
-
-	/// One route entry inside an authorized immediate transition pack in `metadata.json`.
-	#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-	#[serde(rename_all = "camelCase")]
-	pub struct ImmediatePackRouteMetadata {
-		/// Declared route pattern.
-		pub pattern: String,
-		/// Compiled path matcher representation for local pack matching.
-		pub compiled_pattern: CompiledPatternMetadata,
-		/// Whether this route runs a Rust server loader.
-		#[serde(default, skip_serializing_if = "is_false")]
-		pub has_server_loader: bool,
-		/// Whether this route's client view defines a `clientLoader`.
-		#[serde(default, skip_serializing_if = "is_false")]
-		pub has_client_loader: bool,
-		/// Server-owned URL search parameter shape when declared.
-		#[serde(default, skip_serializing_if = "Option::is_none")]
-		pub search_shape: Option<SearchShape>,
-		/// Client-owned URL search parameter shape when declared.
-		#[serde(default, skip_serializing_if = "Option::is_none")]
-		pub client_only_search_shape: Option<SearchShape>,
-	}
-
-	/// One authorized, layout-scoped immediate transition pack in `metadata.json`.
+	/// The assets of one immediate transition pack, keyed by pack ID in `metadata.json`.
 	#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 	#[serde(rename_all = "camelCase")]
 	pub struct ImmediatePackMetadata {
-		/// Unique pack identifier.
-		pub id: String,
-		/// Shell layout route pattern whose successful commit authorizes this pack.
-		pub shell_pattern: String,
-		/// Published URL path of the co-bundled pack ES module entry chunk.
+		/// Published URL of the module that exports the pack’s views and local routes.
 		pub import_url: String,
 		/// Published URL paths of static chunk dependencies to preload for this pack.
 		#[serde(default, skip_serializing_if = "Vec::is_empty")]
 		pub dep_urls: Vec<String>,
-		/// Published URL paths of CSS bundles required by this pack in cascade order.
+		/// Styles to prepare for this pack. Each route defines its own cascade order.
 		#[serde(default, skip_serializing_if = "Vec::is_empty")]
 		pub css_bundle_urls: Vec<String>,
-		/// Sorted, deduplicated visibility scopes shared by the shell and every route in the pack.
-		#[serde(default, skip_serializing_if = "Vec::is_empty")]
-		pub visibility_scopes: Vec<String>,
-		/// Immediate routes bundled into this pack.
-		pub routes: Vec<ImmediatePackRouteMetadata>,
-		/// Registered more-specific sibling patterns outside the pack that can shadow
-		/// a dynamic or splat route inside this pack.
-		#[serde(default, skip_serializing_if = "Vec::is_empty")]
-		pub shadow_patterns: Vec<CompiledPatternMetadata>,
 	}
 
 	/// Serialized representation of `metadata.json` shared by `vorma-build` and `vorma`.
@@ -505,7 +481,8 @@ mod wire_types {
 		pub declarations_hash: String,
 		/// Whether this build targets production or development.
 		pub runtime_mode: RuntimeMode,
-		/// URL path prefix under which hashed static public assets are served.
+		/// Absolute, percent-encoded path for local asset requests. Individual
+		/// module and asset URLs can refer to a separate origin.
 		pub static_public_assets_serve_url_path_prefix: String,
 		/// Relative filenames inside `public/` served under the asset prefix.
 		pub static_public_asset_file_names: Vec<String>,
@@ -526,6 +503,9 @@ mod wire_types {
 		pub client_entry: ClientModuleMetadata,
 		/// View module metadata keyed by route pattern.
 		pub client_views: BTreeMap<String, ClientModuleMetadata>,
+		/// Independently loadable error modules keyed by route pattern.
+		#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+		pub error_views: BTreeMap<String, ClientModuleMetadata>,
 		/// Optional bundled module metadata for the declared not-found view.
 		#[serde(default, skip_serializing_if = "Option::is_none")]
 		pub not_found_view: Option<ClientModuleMetadata>,
@@ -579,15 +559,9 @@ mod wire_types {
 		/// Optional client view source file path relative to the build root.
 		#[serde(default, skip_serializing_if = "Option::is_none")]
 		pub client_view_file: Option<String>,
-		/// Sorted, deduplicated visibility scopes required to access this view.
-		#[serde(default, skip_serializing_if = "Vec::is_empty")]
-		pub visibility_scopes: Vec<String>,
 		/// Navigation transition mode declared for this view.
 		#[serde(default, skip_serializing_if = "TransitionMode::is_blocking")]
 		pub transition_mode: TransitionMode,
-		/// Whether this view executes a Rust server loader (`true` for server view loaders).
-		#[serde(default = "default_true")]
-		pub has_server_loader: bool,
 		/// Optional URL search parameter shape for server-parsed search input.
 		#[serde(default)]
 		pub search_shape: Option<SearchShape>,
@@ -612,15 +586,9 @@ mod wire_types {
 		pub pattern: String,
 		/// Client view source file path relative to the build root.
 		pub client_view_file: String,
-		/// Sorted, deduplicated visibility scopes required to access this view.
-		#[serde(default, skip_serializing_if = "Vec::is_empty")]
-		pub visibility_scopes: Vec<String>,
 		/// Navigation transition mode declared for this view.
 		#[serde(default, skip_serializing_if = "TransitionMode::is_blocking")]
 		pub transition_mode: TransitionMode,
-		/// Whether this view executes a Rust server loader (`false` for client-only views).
-		#[serde(default)]
-		pub has_server_loader: bool,
 		/// Optional URL search parameter shape for browser-only search input.
 		#[serde(default, skip_serializing_if = "Option::is_none")]
 		pub client_only_search_shape: Option<SearchShape>,
@@ -639,27 +607,27 @@ mod wire_types {
 		/// Optional client view source file path relative to the build root.
 		#[serde(default, skip_serializing_if = "Option::is_none")]
 		pub client_view_file: Option<String>,
-		/// Sorted, deduplicated visibility scopes required to access this not-found view.
-		#[serde(default, skip_serializing_if = "Vec::is_empty")]
-		pub visibility_scopes: Vec<String>,
 		/// Server loader output and declared error types, absent for a client-only not-found view.
 		#[serde(default, skip_serializing_if = "Option::is_none")]
 		pub types: Option<TypesContract>,
 	}
 
-	/// One authorized, layout-scoped immediate transition pack in the declaration contract.
+	/// One layout-scoped immediate transition pack in the declaration contract.
 	#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 	#[serde(rename_all = "camelCase")]
 	pub struct ImmediatePackContract {
 		/// Unique pack identifier.
 		pub id: String,
-		/// Shell layout route pattern whose successful commit authorizes this pack.
+		/// The client can use the pack while this layout remains mounted.
 		pub shell_pattern: String,
-		/// Sorted, deduplicated immediate route patterns bundled into this pack.
-		pub route_patterns: Vec<String>,
-		/// Sorted, deduplicated visibility scopes shared by the shell and every route in the pack.
-		#[serde(default, skip_serializing_if = "Vec::is_empty")]
-		pub visibility_scopes: Vec<String>,
+		/// Each member's resolution policy includes any inherited search restrictions.
+		pub routes: BTreeMap<String, crate::wire::PackResolution>,
+		/// Competing views included for routing alone.
+		#[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+		pub server_views: BTreeSet<String>,
+		/// Competing GET endpoints included for routing alone.
+		#[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+		pub server_get_endpoints: BTreeSet<String>,
 	}
 
 	/// One API endpoint declaration in the declaration contract.
@@ -688,6 +656,8 @@ mod wire_types {
 	#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 	#[serde(rename_all = "camelCase")]
 	pub struct DeclarationContractBody {
+		/// Whether the client bundle includes document theme management.
+		pub theme_enabled: bool,
 		/// Declaration contract format version.
 		pub format_version: u32,
 		/// Named TypeScript declarations referenced by handler types, sorted by name.
@@ -699,10 +669,13 @@ mod wire_types {
 		/// Client-only view declarations sorted by pattern.
 		#[serde(default)]
 		pub client_views: Vec<ClientViewContract>,
+		/// Error module files keyed by route pattern.
+		#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+		pub error_views: BTreeMap<String, String>,
 		/// Optional dedicated in-layout not-found view declaration.
 		#[serde(default, skip_serializing_if = "Option::is_none")]
 		pub not_found_view: Option<Box<NotFoundViewContract>>,
-		/// Authorized immediate transition pack declarations sorted by pack ID.
+		/// Layout-scoped immediate transition pack declarations sorted by pack ID.
 		#[serde(default, skip_serializing_if = "Vec::is_empty")]
 		pub immediate_packs: Vec<ImmediatePackContract>,
 		/// API endpoint declarations sorted by method and pattern.
@@ -715,6 +688,7 @@ mod wire_types {
 		/// diagnostics cleared for canonical hashing.
 		pub fn without_locations(&self) -> Self {
 			Self {
+				theme_enabled: self.theme_enabled,
 				format_version: self.format_version,
 				type_declarations: self.type_declarations.clone(),
 				view_loaders: self
@@ -725,6 +699,7 @@ mod wire_types {
 						..loader.clone()
 					})
 					.collect(),
+				error_views: self.error_views.clone(),
 				client_views: self
 					.client_views
 					.iter()
@@ -769,8 +744,8 @@ mod wire_types {
 
 pub use wire_types::{
 	ApiEndpointContract, ApiEndpointInputKind, ApiEndpointKind, BuildMetadataDocument,
-	ClientModuleMetadata, ClientViewContract, CompiledPatternMetadata, DeclarationContract,
-	DeclarationContractBody, DeclarationContractFile, DevCspMetadata, ImmediatePackContract,
-	ImmediatePackMetadata, ImmediatePackRouteMetadata, NotFoundViewContract, RuntimeMode,
-	TransitionMode, TypeDeclarationContract, TypeTextContract, TypesContract, ViewLoaderContract,
+	ClientModuleMetadata, ClientViewContract, DeclarationContract, DeclarationContractBody,
+	DeclarationContractFile, DevCspMetadata, ImmediatePackContract, ImmediatePackMetadata,
+	NotFoundViewContract, RuntimeMode, TransitionMode, TypeDeclarationContract, TypeTextContract,
+	TypesContract, ViewLoaderContract,
 };

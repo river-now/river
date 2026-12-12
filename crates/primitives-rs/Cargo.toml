@@ -1,6 +1,6 @@
 [package]
 name = "primitives-rs"
-version = "0.0.1-pre.15"
+version = "0.0.1-pre.16"
 edition = "2024"
 rust-version = "1.94"
 license = "MIT OR Apache-2.0"
@@ -11,7 +11,6 @@ include = ["/Cargo.toml", "/LICENSE", "/src/**/*.rs", "!**/tests/**"]
 
 [features]
 app-dirs = ["dep:dirs", "dep:thiserror"]
-browser-theme = ["html"]
 byte-encoding = ["dep:bs58", "dep:data-encoding", "dep:zeroize"]
 byte-prefix-range = []
 child-process = [
@@ -301,7 +300,7 @@ poly1305 = { version = "0.9.1", optional = true, default-features = false, featu
 polyval = { version = "0.7.3", optional = true, default-features = false, features = [
 	"zeroize",
 ] }
-primitives-rs-macros = { path = "../primitives-rs-macros", version = "0.0.1-pre.15", optional = true }
+primitives-rs-macros = { path = "../primitives-rs-macros", version = "0.0.1-pre.16", optional = true }
 rand_core = { version = "0.10.1", optional = true }
 rusqlite = { version = "0.43.0", optional = true, features = [
 	"bundled",
@@ -361,7 +360,6 @@ readme = true
 [package.metadata.docs.rs]
 features = [
 	"app-dirs",
-	"browser-theme",
 	"byte-encoding",
 	"byte-prefix-range",
 	"child-process",

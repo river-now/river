@@ -8,7 +8,7 @@
 		"build": "pnpm run gen && tsc -p client/tsconfig.json && cargo run --manifest-path ../build/Cargo.toml -- effect-ui build"
 	},
 	"devDependencies": {
-		"@vorma/client": "0.86.0-pre.14",
+		"@vorma/client": "0.86.0-pre.15",
 		"effect": "^4.2.1",
 		"typescript": "^7.0.2"
 	}

@@ -12,7 +12,7 @@ use primitives_rs::fs::{
 use primitives_rs::processes::local_locks::{ExistingLockPermissions, LockOptions, ProcessLock};
 
 use crate::contract::{
-	BUILD_METADATA_FILE_NAME, BUILD_METADATA_FORMAT_VERSION, BUILD_PUBLIC_DIR_NAME,
+	ASSET_INVENTORY_FORMATS, BUILD_METADATA_FILE_NAME, BUILD_PUBLIC_DIR_NAME,
 	BUILD_SOURCEMAPS_DIR_NAME, RuntimeMode,
 };
 use crate::error::BuildError;
@@ -186,7 +186,7 @@ pub(crate) fn promote_staged_build(
 		Ok(file) => {
 			let old: ServerBuildMetadata =
 				serde_json::from_reader(file).map_err(publication_error)?;
-			if old.format_version != BUILD_METADATA_FORMAT_VERSION
+			if !ASSET_INVENTORY_FORMATS.contains(&old.format_version)
 				|| old.runtime_mode != RuntimeMode::Prod
 				|| old.client_build_id.is_empty()
 			{

@@ -46,6 +46,8 @@ struct BuildIdInput<'a> {
 	declarations_hash: &'a str,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	dev: Option<&'a DevMetadataExtras>,
+	#[serde(skip_serializing_if = "BTreeMap::is_empty")]
+	error_views: &'a BTreeMap<String, ClientModuleMetadata>,
 	files: &'a [(&'a str, &'a str)],
 	#[serde(skip_serializing_if = "BTreeMap::is_empty")]
 	immediate_packs: &'a BTreeMap<String, ImmediatePackMetadata>,
@@ -66,6 +68,7 @@ pub(crate) struct AssembleMetadataInput<'a> {
 	pub(crate) critical_css: String,
 	pub(crate) client_entry: ClientModuleMetadata,
 	pub(crate) client_views: BTreeMap<String, ClientModuleMetadata>,
+	pub(crate) error_views: BTreeMap<String, ClientModuleMetadata>,
 	pub(crate) not_found_view: Option<ClientModuleMetadata>,
 	pub(crate) immediate_packs: BTreeMap<String, ImmediatePackMetadata>,
 	pub(crate) dev_extras: DevMetadataExtras,
@@ -85,6 +88,7 @@ pub(crate) fn assemble_metadata(
 		critical_css,
 		client_entry,
 		client_views,
+		error_views,
 		not_found_view,
 		immediate_packs,
 		dev_extras,
@@ -132,6 +136,7 @@ pub(crate) fn assemble_metadata(
 	let id_payload = BuildIdInput {
 		client_entry: &client_entry,
 		client_views: &client_views,
+		error_views: &error_views,
 		critical_css: &critical_css,
 		declarations_hash: &contract.declarations_hash,
 		// Each live dev runner has its own event listener and injects that origin into its document.
@@ -162,6 +167,7 @@ pub(crate) fn assemble_metadata(
 		dev_csp: dev_extras.dev_csp,
 		client_entry,
 		client_views,
+		error_views,
 		not_found_view,
 		immediate_packs,
 	})
@@ -178,75 +184,36 @@ pub(crate) fn serialize_metadata_pretty(
 	Ok(json)
 }
 
-/// Computes stylesheet URL replacements when only CSS bundle URLs changed
-/// between two builds and all JavaScript entry and dependency URLs remain
-/// identical. Returns `None` when any JavaScript module URL or view set changed.
+/// Return the CSS link replacements that an open document can apply.
+/// Mounted views retain error module URLs for later render failures, and
+/// packs retain their own asset references. Reload if either set changes.
 pub(crate) fn compute_css_link_replacements(
 	before: &ServerBuildMetadata,
 	after: &ServerBuildMetadata,
 ) -> Option<Vec<(String, String)>> {
-	if before.client_entry.import_url != after.client_entry.import_url
-		|| before.client_entry.dep_urls != after.client_entry.dep_urls
+	if before.declarations_hash != after.declarations_hash
+		|| before.error_views != after.error_views
+		|| before.static_public_asset_urls != after.static_public_asset_urls
+		|| before.critical_css != after.critical_css
 		|| before.client_views.len() != after.client_views.len()
-		|| before.immediate_packs.len() != after.immediate_packs.len()
+		|| before.immediate_packs != after.immediate_packs
 	{
 		return None;
 	}
 	let mut replacements: BTreeMap<String, String> = BTreeMap::new();
-	if !collect_css_url_diff(
-		&before.client_entry.css_bundle_urls,
-		&after.client_entry.css_bundle_urls,
-		&mut replacements,
-	) {
+	if !collect_module_diff(&before.client_entry, &after.client_entry, &mut replacements) {
 		return None;
 	}
-	for (pattern, old_mod) in &before.client_views {
-		let new_mod = after.client_views.get(pattern)?;
-		if old_mod.import_url != new_mod.import_url || old_mod.dep_urls != new_mod.dep_urls {
-			return None;
-		}
-		if !collect_css_url_diff(
-			&old_mod.css_bundle_urls,
-			&new_mod.css_bundle_urls,
-			&mut replacements,
-		) {
+	for (pattern, old_module) in &before.client_views {
+		let new_module = after.client_views.get(pattern)?;
+		if !collect_module_diff(old_module, new_module, &mut replacements) {
 			return None;
 		}
 	}
 	match (&before.not_found_view, &after.not_found_view) {
 		(None, None) => {}
-		(Some(old_mod), Some(new_mod)) => {
-			if old_mod.import_url != new_mod.import_url || old_mod.dep_urls != new_mod.dep_urls {
-				return None;
-			}
-			if !collect_css_url_diff(
-				&old_mod.css_bundle_urls,
-				&new_mod.css_bundle_urls,
-				&mut replacements,
-			) {
-				return None;
-			}
-		}
-		(Some(_), None) | (None, Some(_)) => return None,
-	}
-	for (pack_id, old_pack) in &before.immediate_packs {
-		let new_pack = after.immediate_packs.get(pack_id)?;
-		if old_pack.import_url != new_pack.import_url
-			|| old_pack.dep_urls != new_pack.dep_urls
-			|| old_pack.shell_pattern != new_pack.shell_pattern
-			|| old_pack.visibility_scopes != new_pack.visibility_scopes
-			|| old_pack.routes != new_pack.routes
-			|| old_pack.shadow_patterns != new_pack.shadow_patterns
-		{
-			return None;
-		}
-		if !collect_css_url_diff(
-			&old_pack.css_bundle_urls,
-			&new_pack.css_bundle_urls,
-			&mut replacements,
-		) {
-			return None;
-		}
+		(Some(old), Some(new)) if collect_module_diff(old, new, &mut replacements) => {}
+		_ => return None,
 	}
 	Some(
 		replacements
@@ -256,11 +223,16 @@ pub(crate) fn compute_css_link_replacements(
 	)
 }
 
-fn collect_css_url_diff(
-	before: &[String],
-	after: &[String],
+fn collect_module_diff(
+	before: &ClientModuleMetadata,
+	after: &ClientModuleMetadata,
 	out: &mut BTreeMap<String, String>,
 ) -> bool {
+	if before.import_url != after.import_url || before.dep_urls != after.dep_urls {
+		return false;
+	}
+	let before = &before.css_bundle_urls;
+	let after = &after.css_bundle_urls;
 	if before.len() != after.len() {
 		return false;
 	}

@@ -1,13 +1,15 @@
 import type * as Effect from "effect/Effect";
 import type * as Result from "effect/Result";
 import type * as Scope from "effect/Scope";
-import type { CompiledNestedPattern } from "primitives-ts/path-matcher";
+import type { CompiledFlatPattern } from "primitives-ts/path-matcher";
 import type {
+	AssetPreloadPayload,
 	BootstrapPayload,
 	DocumentAttrs,
 	HeadItem,
 	ImmediatePackRoute,
 } from "../protocol/wire.ts";
+import type { ActiveTheme, ThemeStorageError } from "./theme.ts";
 import type { PendingNav } from "./types.ts";
 import type { RendererNeutralViewDef } from "./views.ts";
 
@@ -120,16 +122,12 @@ export type HostBootstrapData =
 			readonly cause: unknown;
 	  };
 
-/** Opaque handle representing a page's prepared managed stylesheets. */
-export type HostStylesheetSet = {
-	/** Ordered managed stylesheet bundle URLs prepared for the page. */
-	readonly bundles: ReadonlyArray<string>;
-};
+/** Hosts return one opaque handle per URL. A commit can combine handles from
+ * the mounted layouts and a resident pack in the destination's cascade order. */
+export type HostStylesheetSet = ReadonlyArray<{ readonly bundle: string }>;
 
-/** Shared empty `HostStylesheetSet` used when a page has no managed stylesheets. */
-export const EMPTY_HOST_STYLESHEETS: HostStylesheetSet = {
-	bundles: [],
-};
+/** A page without managed view styles. */
+export const EMPTY_HOST_STYLESHEETS: HostStylesheetSet = [];
 
 /** Pre-validated document update ready to apply atomically after history is written. */
 export type HostDocumentPlan = {
@@ -192,23 +190,22 @@ export type HostEventHandlers = {
  * in-memory `NavigationHost`.
  *
  * Installed clients (such as Electron, Expo, or GPUI hosts) can supply resident
- * packs through `NavigationHost.residentImmediatePacks` so that matching
- * `"immediate"` routes transition at `t = 0 ms` on cold first visits without
- * downloading a browser pack bundle first. List any non-pack sibling routes
- * that overlap dynamic or splat routes in `shadowPatterns` so that those
- * siblings still fall back to server resolution.
+ * packs through `NavigationHost.residentImmediatePacks` to avoid downloading a
+ * browser bundle before the first visit. Include all competing outside views
+ * as `server` routes and all competing GET endpoints in `getEndpoints`, or
+ * set the affected member's `resolution` to `server` to delegate the whole
+ * pattern. For local resolution, use `strictSearch` if the route or any
+ * ancestor rejects unknown query keys and `local` otherwise.
  */
 export type HostResidentImmediatePack = {
 	/** Unique pack identifier. */
 	readonly id: string;
 	/** Shell layout route pattern enclosing this pack's routes. */
 	readonly shellPattern: string;
-	/** Optional managed CSS bundle URLs required by this pack in cascade order. */
-	readonly cssBundleUrls?: ReadonlyArray<string>;
 	/** Immediate routes served by this resident pack. */
 	readonly routes: ReadonlyArray<ImmediatePackRoute>;
-	/** Optional non-pack sibling patterns that shadow dynamic or splat routes in this pack. */
-	readonly shadowPatterns?: ReadonlyArray<CompiledNestedPattern>;
+	/** GET endpoints that can take precedence over these routes. */
+	readonly getEndpoints?: ReadonlyArray<CompiledFlatPattern>;
 	/** Pattern-keyed resident view definitions bundled with the host. */
 	readonly views: Readonly<Record<string, RendererNeutralViewDef>>;
 };
@@ -298,8 +295,16 @@ export type NavigationHost<MountTarget = unknown> = {
 	>;
 	/** Preloads static JavaScript module dependencies when supported by the host. */
 	readonly preloadModules: (urls: ReadonlyArray<string>) => void;
+	/**
+	 * Starts low-priority downloads of a page's modules and stylesheets that a
+	 * later navigation reuses, without evaluating the modules or applying the
+	 * stylesheets.
+	 */
+	readonly preloadAssets: (assets: AssetPreloadPayload) => void;
 	/** Validates and plans head, document attribute, and stylesheet updates without mutating presentation state. */
 	readonly planDocumentUpdate: (input: {
+		/** A local transition retains the current head and document attributes. */
+		readonly stylesheetsOnly?: boolean;
 		readonly head: ReadonlyArray<HeadItem>;
 		readonly previousDocumentAttrs: DocumentAttrs;
 		readonly nextDocumentAttrs: DocumentAttrs;
@@ -325,6 +330,11 @@ export type NavigationHost<MountTarget = unknown> = {
 		readonly moveFocus: boolean;
 	}) => Result.Result<void, unknown>;
 
+	/** Installs document theme listeners when the server enabled theme management. */
+	readonly installTheme?: (input: {
+		readonly onChangeFn: (theme: ActiveTheme | undefined) => void;
+		readonly onStorageErrorFn: (error: ThemeStorageError) => void;
+	}) => Effect.Effect<void, unknown, Scope.Scope>;
 	/** Registers host-level runtime hooks (lazy stylesheet loading and optional dev hooks) for the client's `Scope`. */
 	readonly attachRuntimeHooks: (input: {
 		readonly devMode: boolean;

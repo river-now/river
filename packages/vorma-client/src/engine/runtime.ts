@@ -5,7 +5,7 @@ import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
-import type * as Fiber from "effect/Fiber";
+import * as Fiber from "effect/Fiber";
 import * as Result from "effect/Result";
 import * as Scope from "effect/Scope";
 
@@ -64,67 +64,59 @@ export function closeScope(
 	});
 }
 
-/** Converts an `Effect<Exit<A, E>>` (such as `Deferred.await`) back into `Effect<A, E>`. */
-export function unwrapExitEffect<A, E, R = never>(
-	effect: Effect.Effect<Exit.Exit<A, E>, never, R>,
-): Effect.Effect<A, E, R> {
-	return Effect.flatMap(effect, (exit) => {
-		return Exit.match(exit, {
-			onSuccess: Effect.succeed,
-			onFailure: Effect.failCause,
-		});
-	});
-}
-
-/** Converts a `Deferred<Exit<A, E>>` into an interruptible `Effect<A, E>`. */
-export function awaitExitDeferred<A, E>(
-	deferred: Deferred.Deferred<Exit.Exit<A, E>>,
-): Effect.Effect<A, E> {
-	return unwrapExitEffect(Deferred.await(deferred));
-}
-
 /** An application resource ends when its last holder releases it or its owner closes. */
 export function createRetainedResource(input: {
 	readonly owner: Scope.Closeable;
-	readonly dispose: () => void;
+	readonly dispose: Effect.Effect<void>;
 }): { readonly retain: () => (() => void) | undefined } {
+	const lifetime = Scope.forkUnsafe(input.owner);
 	let state:
-		| { readonly kind: "idle" }
-		| { readonly kind: "active"; count: number }
-		| { readonly kind: "disposed" } = { kind: "idle" };
+		| { readonly kind: "open"; holds: number }
+		| {
+				readonly kind: "releasing";
+				readonly done: Deferred.Deferred<void>;
+		  } = { kind: "open", holds: 0 };
 
-	function disposeOnce(): void {
-		if (state.kind === "disposed") {
-			return;
-		}
-		state = { kind: "disposed" };
-		input.dispose();
-	}
-
-	addSyncFinalizer(input.owner, disposeOnce);
+	// Keep the child attached only until cleanup completes. If the owner
+	// closes during cleanup it must wait before releasing application services.
+	Effect.runCallback(
+		Scope.addFinalizer(
+			lifetime,
+			Effect.suspend(() => {
+				return state.kind === "open"
+					? input.dispose
+					: Deferred.await(state.done);
+			}),
+		),
+	);
 
 	function retain(): (() => void) | undefined {
-		if (state.kind === "disposed") {
+		if (state.kind !== "open" || checkScopeClosed(input.owner)) {
 			return undefined;
 		}
-		if (state.kind === "idle") {
-			state = { kind: "active", count: 1 };
-		} else {
-			state.count += 1;
-		}
+		state.holds += 1;
 		let released = false;
 		return () => {
-			if (released) {
+			if (
+				released ||
+				state.kind !== "open" ||
+				checkScopeClosed(lifetime)
+			) {
 				return;
 			}
 			released = true;
-			if (state.kind !== "active") {
+			state.holds -= 1;
+			if (state.holds !== 0) {
 				return;
 			}
-			state.count -= 1;
-			if (state.count === 0) {
-				disposeOnce();
-			}
+			const done = Deferred.makeUnsafe<void>();
+			state = { kind: "releasing", done };
+			Effect.runCallback(input.dispose, {
+				onExit: (exit) => {
+					Deferred.doneUnsafe(done, exit);
+					closeScope(lifetime);
+				},
+			});
 		};
 	}
 
@@ -167,17 +159,43 @@ export function createClientRuntime(
 	scope: Scope.Closeable,
 	getServices: () => Context.Context<never>,
 ): ClientRuntime {
-	const liveFibersByScope = new WeakMap<
-		Scope.Closeable,
-		Set<Fiber.Fiber<any, any>>
-	>();
+	// A navigation can end while its interrupted fibers still run finalizers.
+	// Register each fiber before application code can reenter client disposal.
+	const tasks = Scope.forkUnsafe(scope, "parallel");
+
+	const groups = new WeakMap<Scope.Closeable, Scope.Closeable>();
+
+	function supervise<A, E>(
+		effect: Effect.Effect<A, E, any>,
+		owner: Scope.Closeable = scope,
+	): Effect.Effect<A, E> {
+		return Effect.withFiber((fiber) => {
+			if (checkScopeClosed(scope) || checkScopeClosed(owner)) {
+				return Effect.interrupt;
+			}
+			Fiber.runIn(fiber, tasks);
+			if (owner !== scope) {
+				// Interrupt all siblings together. The client waits for cleanup
+				// even when the shorter-lived owner must release immediately.
+				let group = groups.get(owner);
+				if (group === undefined) {
+					const created = Scope.makeUnsafe("parallel");
+					groups.set(owner, created);
+					addSyncFinalizer(owner, () => closeScope(created));
+					group = created;
+				}
+				Fiber.runIn(fiber, group);
+			}
+			return effect as Effect.Effect<A, E>;
+		});
+	}
 
 	function runCallback<A, E>(
 		effect: Effect.Effect<A, E, any>,
 		options?: { readonly onExit?: (exit: Exit.Exit<A, E>) => void },
 	): () => void {
 		return Effect.runCallbackWith(getServices())(
-			effect as Effect.Effect<A, E, never>,
+			supervise(effect),
 			options?.onExit === undefined
 				? undefined
 				: { onExit: options.onExit },
@@ -200,32 +218,16 @@ export function createClientRuntime(
 		effect: Effect.Effect<A, E, any>,
 		options?: { readonly onExit?: (exit: Exit.Exit<A, E>) => void },
 	): Fiber.Fiber<A, E> | undefined {
-		if (ownerScope.state._tag === "Closed") {
+		if (checkScopeClosed(ownerScope) || checkScopeClosed(scope)) {
 			options?.onExit?.(Exit.interrupt());
 			return undefined;
 		}
-		let liveFibers = liveFibersByScope.get(ownerScope);
-		if (liveFibers === undefined) {
-			liveFibers = new Set();
-			liveFibersByScope.set(ownerScope, liveFibers);
-			const tracked = liveFibers;
-			addSyncFinalizer(ownerScope, () => {
-				const snapshot = Array.from(tracked);
-				tracked.clear();
-				for (const live of snapshot) {
-					live.interruptUnsafe();
-				}
-			});
-		}
 		const fiber = Effect.runForkWith(getServices())(
-			effect as Effect.Effect<A, E, never>,
+			supervise(effect, ownerScope),
 		);
-		const tracked = liveFibers;
-		tracked.add(fiber);
-		fiber.addObserver((exit) => {
-			tracked.delete(fiber);
-			options?.onExit?.(exit);
-		});
+		if (options?.onExit !== undefined) {
+			fiber.addObserver(options.onExit);
+		}
 		return fiber;
 	}
 

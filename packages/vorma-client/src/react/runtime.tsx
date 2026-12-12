@@ -32,8 +32,8 @@ import type {
 import { createBrowserHost } from "../browser/index.ts";
 import type { LinkBehaviorProps } from "../engine/adapter-shared/link.ts";
 import type {
-	ViewDeclaredErrorOf,
-	ViewPattern,
+	ErrorViewDeclaredErrorOf,
+	ErrorViewPattern,
 } from "../engine/public-client.ts";
 
 /** Default props shared by every React `Link`; props on an individual `Link` take precedence. */
@@ -60,9 +60,9 @@ export type VormaClientOptions<
 		readonly RootOutlet: ComponentType;
 		readonly rootElement: HTMLElement;
 	}) => MountRootTeardown;
-	/** Renders a failure when the parent view has no `childErrorComponent`, and renders a failed boot. */
+	/** Handles boot failures and failures without a working route error component. */
 	readonly defaultErrorComponent: ComponentType<{
-		readonly error: PageError<ViewDeclaredErrorOf<ViewPattern>>;
+		readonly error: PageError<ErrorViewDeclaredErrorOf<ErrorViewPattern>>;
 	}>;
 	/** Props that every `Link` starts from; a prop on the link wins. */
 	readonly defaultLinkProps?: DefaultLinkProps;
@@ -108,8 +108,8 @@ type FallbackBoundaryProps = BaseBoundaryProps & {
 
 type PositionBoundaryProps = BaseBoundaryProps & {
 	readonly frameFailure: FrameError | undefined;
-	readonly errorComponent: ReactErrorComponent;
-	readonly fallbackErrorComponent: ReactErrorComponent | undefined;
+	readonly frame: Frame;
+	readonly defaultErrorComponent: ReactErrorComponent;
 };
 
 type BoundaryState = {
@@ -198,18 +198,25 @@ class PositionBoundary extends BaseErrorBoundary<PositionBoundaryProps> {
 				? this.readRenderError(this.state.caught.cause)
 				: this.props.frameFailure?.error;
 		if (activeError !== undefined) {
-			const ErrorView = this.props.errorComponent;
-			const errorNode = <ErrorView error={activeError} />;
-			if (this.props.fallbackErrorComponent !== undefined) {
-				return (
+			const { component: ErrorView, fallbacks } = selectErrorComponents(
+				this.props,
+			);
+			let errorNode = <ErrorView error={activeError} />;
+			// A route error view can load after a layout fallback has thrown.
+			// Reset the enclosing boundaries when the new view takes precedence.
+			const presentationKey =
+				this.props.frameFailure?.presentation === undefined
+					? undefined
+					: this.props.revision;
+			for (const fallback of fallbacks) {
+				errorNode = (
 					<FallbackBoundary
+						key={presentationKey}
 						host={this.props.host}
 						positionIndex={this.props.positionIndex}
 						pattern={this.props.pattern}
 						revision={this.props.revision}
-						fallbackErrorComponent={
-							this.props.fallbackErrorComponent
-						}
+						fallbackErrorComponent={fallback}
 					>
 						{errorNode}
 					</FallbackBoundary>
@@ -302,12 +309,6 @@ export function ViewOutlet(props: {
 	if (frame === undefined) {
 		return null;
 	}
-	const { positionErrorComponent, fallbackErrorComponent } =
-		selectErrorComponents({
-			frame,
-			defaultErrorComponent,
-			positionIndex: props.positionIndex,
-		});
 	const failure =
 		frame.error !== undefined &&
 		frame.error.positionIndex === props.positionIndex
@@ -317,11 +318,13 @@ export function ViewOutlet(props: {
 		<PositionBoundary
 			host={host}
 			positionIndex={props.positionIndex}
-			pattern={frame.entries[props.positionIndex]?.pattern}
+			pattern={
+				failure?.pattern ?? frame.entries[props.positionIndex]?.pattern
+			}
 			revision={frame.revision}
 			frameFailure={failure}
-			errorComponent={positionErrorComponent}
-			fallbackErrorComponent={fallbackErrorComponent}
+			frame={frame}
+			defaultErrorComponent={defaultErrorComponent}
 		>
 			<EntryAtPosition positionIndex={props.positionIndex} />
 		</PositionBoundary>

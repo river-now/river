@@ -5,20 +5,56 @@ import { compareValuesForStructuralEquality } from "primitives-ts/value-comparis
 import type { AnyPatternMatch } from "../protocol/generated-types.ts";
 import type { SearchObjectShape } from "../protocol/search.ts";
 import type { DocumentAttrs } from "../protocol/wire.ts";
-import type { CommittedFrame, CoreSlices, RouteEntry } from "./core-state.ts";
+import type {
+	CommittedFrame,
+	CoreSlices,
+	RouteEntry,
+	FrameError,
+} from "./core-state.ts";
 import type { ClientCtx } from "./ctx.ts";
 import { reportFailure } from "./events.ts";
 import type {
+	HostStylesheetSet,
 	HostDocumentPlan,
 	HostHistoryWrite,
 	HostScrollTarget,
 } from "./host.ts";
 import { retainLayerResources } from "./layer-resources.ts";
 import type { PreparedPage } from "./prepare.ts";
-import { addSyncFinalizer } from "./runtime.ts";
+import { checkScopeClosed } from "./runtime.ts";
 import { getCoreState, updateState } from "./state.ts";
 import { readDestination } from "./targets.ts";
 import type { CommitReason } from "./types.ts";
+
+/** Only successful ancestors and the active error component contribute styles. */
+export function selectStylesheets(
+	prepared: Pick<PreparedPage, "records" | "stylesheets">,
+	failure: FrameError | undefined,
+): Result.Result<HostStylesheetSet, Error> {
+	const available = new Map(
+		prepared.stylesheets.map((sheet) => [sheet.bundle, sheet]),
+	);
+	const active = new Set(
+		prepared.records
+			.slice(0, failure?.positionIndex)
+			.flatMap((route) => route.cssBundles ?? []),
+	);
+	for (const sheet of failure?.presentation?.stylesheets ?? []) {
+		active.add(sheet.bundle);
+		available.set(sheet.bundle, sheet);
+	}
+	const stylesheets = [];
+	for (const bundle of active) {
+		const sheet = available.get(bundle);
+		if (sheet === undefined) {
+			return Result.fail(
+				new Error(`Missing stylesheet handle for ${bundle}.`),
+			);
+		}
+		stylesheets.push(sheet);
+	}
+	return Result.succeed(stylesheets);
+}
 
 export type CommitFailure =
 	| {
@@ -101,7 +137,9 @@ function reuseEntry(entries: {
 		splatValues === prevMatch.splatValues;
 	const keepPreviousResources =
 		resourceIdentityMatches ||
-		(sameLayerAddress && !next.layerResources.used);
+		(sameLayerAddress &&
+			next.view?.clientLoader === undefined &&
+			!next.layerResources.used);
 	const layerResources = keepPreviousResources
 		? previous.layerResources
 		: next.layerResources;
@@ -272,7 +310,22 @@ export function commitFrame(
 	const { prepared } = input;
 	// Phase 1: validate and plan document updates with zero history or host mutation.
 	let documentPlan: HostDocumentPlan | undefined;
-	if (input.documentUpdate === "apply") {
+	const selected = selectStylesheets(prepared, prepared.error);
+	if (Result.isFailure(selected)) {
+		return Result.fail({
+			stage: "document",
+			historyWritten: false,
+			cause: selected.failure,
+		});
+	}
+	const stylesheets = selected.success;
+	const stylesheetsOnly = input.documentUpdate === "skip";
+	const current = previous?.stylesheets ?? prepared.stylesheets;
+	if (
+		!stylesheetsOnly ||
+		current.length !== stylesheets.length ||
+		stylesheets.some((sheet, index) => sheet !== current[index])
+	) {
 		const planned = ctx.host.planDocumentUpdate({
 			head: prepared.head,
 			previousDocumentAttrs:
@@ -280,7 +333,8 @@ export function commitFrame(
 				input.previousDocumentAttrs ??
 				prepared.documentAttrs,
 			nextDocumentAttrs: prepared.documentAttrs,
-			stylesheets: prepared.stylesheets,
+			stylesheets,
+			stylesheetsOnly,
 		});
 		if (Result.isFailure(planned)) {
 			return Result.fail({
@@ -314,7 +368,10 @@ export function commitFrame(
 		}
 	}
 	const entries = prepared.entries.map((routeEntry, index) => {
-		const earlier = previous?.entries[index];
+		const earlier =
+			previous?.generation === prepared.generation
+				? previous.entries[index]
+				: undefined;
 		return earlier === undefined
 			? routeEntry
 			: reuseEntry({ previous: earlier, next: routeEntry });
@@ -329,8 +386,17 @@ export function commitFrame(
 		input.historyEntry.kind === "adopt" ||
 		input.historyEntry.kind === "boot";
 	const href = takesHostEntry ? entry.href : input.href;
+	// A renderer can present several revisions of one navigation together.
+	// Transfer an unconsumed request to the latest in-place revision only.
+	const pendingScroll =
+		input.historyEntry.kind === "keep" &&
+		ctx.scrollApplication.kind === "pending" &&
+		previous?.revision === ctx.scrollApplication.revision
+			? previous.scrollIntent
+			: undefined;
 	const frame: CommittedFrame = {
 		...prepared,
+		stylesheets,
 		destination: readDestination(new URL(href)),
 		revision: ++ctx.frameRevision,
 		href,
@@ -341,10 +407,44 @@ export function commitFrame(
 		entries,
 		commitReason: input.reason,
 		clientOnlySearchShapes,
-		scrollIntent: input.scrollIntent,
+		scrollIntent: input.scrollIntent ?? pendingScroll,
 	};
 
-	const releaseNextOutputs = retainLayerResources(entries);
+	return publishFrame(ctx, frame, input);
+}
+
+/** A render failure retires layers just like navigation, without changing history. */
+export function commitRenderFailure(
+	ctx: ClientCtx,
+	current: CommittedFrame,
+	error: FrameError,
+	stylesheets: HostStylesheetSet,
+): Result.Result<CommittedFrame, CommitFailure> {
+	return publishFrame(
+		ctx,
+		{
+			...current,
+			revision: ++ctx.frameRevision,
+			entries: current.entries.slice(0, error.positionIndex),
+			error,
+			stylesheets,
+			scrollIntent:
+				ctx.scrollApplication.kind === "pending" &&
+				ctx.scrollApplication.revision === current.revision
+					? current.scrollIntent
+					: undefined,
+		},
+		{ stateFields: {} },
+	);
+}
+
+/** Retain the new frame before publication, release the previous frame after acknowledgment. */
+function publishFrame(
+	ctx: ClientCtx,
+	frame: CommittedFrame,
+	input: Pick<CommitInput, "stateFields" | "beforePublishFn">,
+): Result.Result<CommittedFrame, CommitFailure> {
+	const releaseNextOutputs = retainLayerResources(frame.entries);
 	const releasePreviousOutputs = ctx.releaseFrameOutputs;
 	ctx.releaseFrameOutputs = releaseNextOutputs;
 	ctx.scrollApplication =
@@ -390,6 +490,13 @@ export function commitFrame(
 		});
 	}
 
+	if (getCoreState(ctx).frame === frame) {
+		ctx.immediatePacks.releaseUnmounted(frame);
+		if (frame.error !== undefined) {
+			ctx.activeImmediateReconciliation?.releaseHiddenWork(frame);
+		}
+	}
+
 	const ackResult = Result.try(() => ctx.renderer.awaitCommit?.(frame));
 	if (Result.isFailure(ackResult)) {
 		releaseDepartingOnce();
@@ -432,19 +539,15 @@ export function commitFrame(
 			);
 		}
 	} else {
-		let active = true;
-		addSyncFinalizer(ctx.scope, () => {
-			active = false;
-		});
 		void ack.then(
 			() => {
-				if (active) {
+				if (!checkScopeClosed(ctx.scope)) {
 					releaseDepartingOnce();
 					applyScrollAndFocusForRevision(ctx, frame.revision);
 				}
 			},
 			(cause) => {
-				if (active) {
+				if (!checkScopeClosed(ctx.scope)) {
 					reportFailure(ctx, "render", cause);
 					releaseDepartingOnce();
 				}

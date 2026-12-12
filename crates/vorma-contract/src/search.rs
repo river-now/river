@@ -5,7 +5,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::contract::VIEW_PAYLOAD_QUERY_KEY;
+use crate::contract::TRANSPORT_QUERY_KEYS;
 
 fn is_false(value: &bool) -> bool {
 	!*value
@@ -57,7 +57,7 @@ impl SearchShape {
 		match self {
 			Self::Object { fields } => fields.contains_key(key),
 			Self::Record { key: permitted, .. } => {
-				key != VIEW_PAYLOAD_QUERY_KEY && permitted.allows(key)
+				!TRANSPORT_QUERY_KEYS.contains(&key) && permitted.allows(key)
 			}
 		}
 	}

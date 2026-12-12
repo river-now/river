@@ -1,19 +1,20 @@
 /**
  * `@vorma/client/effect-ui` provides the Effect UI adapter: mounting the root
- * outlet without Effect UI's router, nesting routes through `slots: ["outlet"]`,
- * sharing reactive Vorma state through `UiAtom`, providing headless `parts`
- * `Link`, and exposing Effect-native Commands and Subscriptions. Import all
+ * outlet without Effect UI's router, nesting routes through `h.slots.outlet`,
+ * sharing reactive Vorma state through `UiAtom`, providing the headless
+ * navigation `Link`, and exposing Effect-native Commands and Subscriptions. Import all
  * renderer-neutral Vorma utilities and types from `@vorma/client`.
  * Applications must declare `effect` 4.2 or later.
  */
 
-import { brandRendererNeutralView } from "../adapter/index.ts";
+import { brandRendererNeutralView, defineErrorView } from "../adapter/index.ts";
 import type {
 	ChildErrorProps,
+	ErrorViewProps,
 	ClientLoaderFn,
 	NotFoundClientLoaderFn,
 } from "../adapter/index.ts";
-import type { ViewPattern } from "../engine/public-client.ts";
+import type { ErrorViewPattern, ViewPattern } from "../engine/public-client.ts";
 import { PATTERN_PROTOCOL } from "../protocol/contract.ts";
 import {
 	VormaCallApiEndpoint,
@@ -22,6 +23,7 @@ import {
 	VormaInvalidateClientData,
 	VormaNavigate,
 	VormaPrefetch,
+	VormaPreloadAssets,
 	VormaRevalidate,
 	backCommand,
 	callApiEndpointCommand,
@@ -30,13 +32,16 @@ import {
 	invalidateClientDataCommand,
 	navigateCommand,
 	prefetchCommand,
+	preloadAssetsCommand,
 	revalidateCommand,
 } from "./commands.ts";
 import type { VormaCommandServices } from "./commands.ts";
 import { Link } from "./link.ts";
+import { errorComponent, routeComponent } from "./read-only.ts";
 import { createVormaClient } from "./runtime.ts";
 import type { VormaClientOptions, VormaProvidedServices } from "./runtime.ts";
 import {
+	errorViewPropsSchema,
 	childErrorPropsSchema,
 	defaultErrorPropsSchema,
 	notFoundViewPropsSchema,
@@ -46,6 +51,7 @@ import type {
 	DefaultErrorProps,
 	DefaultLinkProps,
 	EffectUiErrorComponent,
+	EffectUiRouteComponent,
 	EffectUiViewComponent,
 	LinkDefaultHtmlProps,
 	LinkProps,
@@ -53,12 +59,15 @@ import type {
 	NotFoundViewOptions,
 	NotFoundViewProps,
 	OutletSlotName,
+	ReadOnlyViewFn,
 	ViewDef,
 	ViewOptions,
 	ViewProps,
 } from "./schemas.ts";
 import {
 	VormaBuildSkew,
+	VormaTheme,
+	VormaSetThemePreference,
 	VormaClientState,
 	VormaLinkState,
 	VormaNavState,
@@ -79,6 +88,8 @@ import type { UrlSyncSubscriptionOptions } from "./subscriptions.ts";
 export {
 	Link,
 	VormaBuildSkew,
+	VormaTheme,
+	VormaSetThemePreference,
 	VormaCallApiEndpoint,
 	VormaClientState,
 	VormaCommandsLayer,
@@ -90,16 +101,18 @@ export {
 	VormaPageState,
 	VormaPatternMatch,
 	VormaPrefetch,
+	VormaPreloadAssets,
 	VormaRevalidate,
 	VormaRevalidationState,
 	VormaWorkIndicatorActive,
 	VormaWorkState,
 	backCommand,
 	callApiEndpointCommand,
-	childErrorPropsSchema,
+	errorViewPropsSchema,
 	clientEventsSubscription,
 	clientStateSubscription,
 	createVormaClient,
+	childErrorPropsSchema,
 	defaultErrorPropsSchema,
 	forwardCommand,
 	goCommand,
@@ -107,6 +120,7 @@ export {
 	navigateCommand,
 	notFoundViewPropsSchema,
 	prefetchCommand,
+	preloadAssetsCommand,
 	revalidateCommand,
 	urlSyncSubscription,
 	viewPropsSchema,
@@ -114,9 +128,11 @@ export {
 
 export type {
 	ChildErrorProps,
+	ErrorViewProps,
 	DefaultErrorProps,
 	DefaultLinkProps,
 	EffectUiErrorComponent,
+	EffectUiRouteComponent,
 	EffectUiViewComponent,
 	LinkDefaultHtmlProps,
 	LinkProps,
@@ -125,6 +141,7 @@ export type {
 	NotFoundViewOptions,
 	NotFoundViewProps,
 	OutletSlotName,
+	ReadOnlyViewFn,
 	UrlSyncSubscriptionOptions,
 	ViewDef,
 	ViewOptions,
@@ -134,10 +151,25 @@ export type {
 	VormaProvidedServices,
 };
 
+/** Exports a route's error component from its independent module. */
+export function createErrorView<const Pattern extends ErrorViewPattern>(def: {
+	readonly pattern: Pattern;
+	readonly component: EffectUiErrorComponent<
+		ErrorViewProps<NoInfer<Pattern>>
+	>;
+}) {
+	return defineErrorView({
+		pattern: def.pattern,
+		component: errorComponent(def.component),
+	});
+}
+
 /**
  * Defines the Effect UI view for one route pattern.
  *
- * Pair this with `viewPropsSchema(pattern, clientLoader)` on the component so
+ * A read-only component receives typed route props in `h.props` and renders its
+ * matched child wherever it includes `h.slots.outlet`. Stateful components
+ * use `viewPropsSchema(pattern, clientLoader)` so
  * that generated types shape `props.serverOutput` and `props.clientOutput`
  * automatically from the Rust route declaration: ready values on default
  * `"blocking"` routes, `LayerDataState` (`pending`, `ready` with
@@ -150,7 +182,7 @@ export type {
 export function createView<const Pattern extends ViewPattern, ClientOutput>(
 	def: ViewOptions<Pattern> & {
 		readonly clientLoader: ClientLoaderFn<Pattern, ClientOutput>;
-		readonly component?: EffectUiViewComponent<
+		readonly component?: EffectUiRouteComponent<
 			ViewProps<Pattern, ClientOutput, true>
 		>;
 	},
@@ -158,20 +190,31 @@ export function createView<const Pattern extends ViewPattern, ClientOutput>(
 export function createView<const Pattern extends ViewPattern>(
 	def: ViewOptions<Pattern> & {
 		readonly clientLoader?: never;
-		readonly component?: EffectUiViewComponent<
+		readonly component?: EffectUiRouteComponent<
 			ViewProps<Pattern, undefined, false>
 		>;
 	},
 ): ViewDef<Pattern, undefined>;
-export function createView(def: object): object {
-	return brandRendererNeutralView(def);
+export function createView(def: {
+	readonly childErrorComponent?: EffectUiErrorComponent<ChildErrorProps>;
+	readonly component?: EffectUiRouteComponent<never>;
+}): object {
+	return brandRendererNeutralView({
+		...def,
+		...(def.childErrorComponent === undefined
+			? {}
+			: { childErrorComponent: errorComponent(def.childErrorComponent) }),
+		...(def.component === undefined
+			? {}
+			: { component: routeComponent(def.component) }),
+	});
 }
 
 /** Defines the dedicated in-layout Effect UI not-found view. */
 export function createNotFoundView<ClientOutput>(
 	def: NotFoundViewOptions & {
 		readonly clientLoader: NotFoundClientLoaderFn<ClientOutput>;
-		readonly component?: EffectUiViewComponent<
+		readonly component?: EffectUiRouteComponent<
 			NotFoundViewProps<ClientOutput>
 		>;
 	},
@@ -179,15 +222,20 @@ export function createNotFoundView<ClientOutput>(
 export function createNotFoundView(
 	def: NotFoundViewOptions & {
 		readonly clientLoader?: never;
-		readonly component?: EffectUiViewComponent<
+		readonly component?: EffectUiRouteComponent<
 			NotFoundViewProps<undefined>
 		>;
 	},
 ): NotFoundViewDef<undefined>;
-export function createNotFoundView(def: object): object {
+export function createNotFoundView(def: {
+	readonly component?: EffectUiRouteComponent<never>;
+}): object {
 	return brandRendererNeutralView({
 		...def,
 		pattern: PATTERN_PROTOCOL.notFoundPattern,
+		...(def.component === undefined
+			? {}
+			: { component: routeComponent(def.component) }),
 	});
 }
 

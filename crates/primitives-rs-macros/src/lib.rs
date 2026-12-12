@@ -110,6 +110,13 @@ use proc_macro::TokenStream;
 /// A generic field constructor that requires other parameter bounds needs
 /// concrete derivation on its containing type.
 ///
+/// Type arguments whose fields can be omitted on input select a separate
+/// declaration in both phases. The suffix lists their one-based positions.
+/// For example, `Pair<String, Option<bool>>` references
+/// `Pair_Optional_2<string, boolean | null>`. A field of the second type
+/// parameter can then be omitted on input, even inside a nested generic.
+/// Arguments with the same missing-field behavior share a declaration.
+///
 /// Const parameters select separate declarations with explicit value suffixes:
 /// `Fixed<T, 4>` with a const parameter named `N` becomes `Fixed_N_4<T>`.
 /// Non-alphanumeric bytes in a const value's debug representation use `_xx`
@@ -155,13 +162,14 @@ use proc_macro::TokenStream;
 /// optional when it has `#[serde(skip_serializing_if = "...")]`. The derive macro
 /// does not evaluate the predicate because any field with a predicate can
 /// be omitted from serialized output. The derive macro reads one predicate by its
-/// path: for a field that is written as `Option<T>` with a predicate path
+/// path: for a field of type `Option<T>` (including aliases) with a predicate path
 /// that ends in `Option::is_none`, `serde` writes the field only for `Some`,
 /// so the field's serialize-phase type is the type of `T`, such as
 /// `name?: string`. With any other predicate, the field's type is the type
 /// of the whole `Option<T>`, such as `name?: string | null`. In the
 /// deserialize phase, a field is
-/// optional when its type is `Option<T>`, when it has `#[serde(default)]`,
+/// optional when the type's `TsGen::DESERIALIZE_FIELD_PRESENCE` is optional
+/// (including aliases of `Option<T>`), when the field has `#[serde(default)]`,
 /// or when its struct has `#[serde(default)]`.
 ///
 /// # A named type in both phases

@@ -13,7 +13,7 @@ use std::sync::Arc;
 use http::Method;
 use primitives_rs::path_matcher::{Pattern, Segment};
 use serde_json::{Map, Value};
-use vorma_contract::contract::VIEW_PAYLOAD_QUERY_KEY;
+use vorma_contract::contract::TRANSPORT_QUERY_KEYS;
 use vorma_contract::encode_path_segment;
 
 use crate::outcome::{RedirectingApiEndpoint, ResolveTarget};
@@ -65,8 +65,8 @@ impl PageHrefs {
 	/// spells such entries is invalid. An array in the search input can hold
 	/// only scalars and null, because the href repeats the array's key for each
 	/// item and has no key for an item's own items or fields. The search input
-	/// cannot have the key `vorma-json` because the server removes that key
-	/// from a page's query. Path segments and search parameters get Vorma's encoding, and
+	/// must omit `vorma-json` and `vorma-assets` because the server removes
+	/// both keys from page queries. Path segments and search parameters get Vorma's encoding, and
 	/// the hash gets the URL standard's fragment encoding. The path that the
 	/// target builds must reach the target's own page: when another page
 	/// pattern or a `GET` API endpoint is more specific for that path, such as
@@ -528,7 +528,7 @@ struct SearchKeyRules<'a> {
 /// Why a target's search input cannot use the top-level key `key`, or `None`
 /// when it can.
 fn find_reserved_key_reason(kind: PatternKind, key: &str) -> Option<&'static str> {
-	if key == VIEW_PAYLOAD_QUERY_KEY {
+	if TRANSPORT_QUERY_KEYS.contains(&key) {
 		return Some(match kind {
 			PatternKind::View => {
 				"which the server removes from a page's query because Vorma's wire protocol uses it"

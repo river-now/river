@@ -9,6 +9,10 @@ pub const TSGEN_SERIALIZE_PHASE_KEY_SUFFIX: &str = "::serialize";
 #[cfg(feature = "tsgen")]
 pub const TSGEN_DESERIALIZE_PHASE_KEY_SUFFIX: &str = "::deserialize";
 
+/// Starts a generic specialization's list of one-based optional argument positions.
+#[cfg(feature = "tsgen")]
+pub const TSGEN_OPTIONAL_ARGUMENTS_SUFFIX: &str = "_Optional";
+
 /// Fixed diagnostic header written at the start of a local process lock file.
 #[cfg(feature = "process-lock")]
 pub const PROCESS_LOCK_RECORD_PREFIX: &[u8] = b"primitives-process-lock-v1\npid=";
@@ -81,22 +85,6 @@ pub const XDG_DEFAULT_CONFIG_DIRS: &str = "/etc/xdg";
 #[cfg(feature = "app-dirs")]
 pub const XDG_DEFAULT_DATA_DIRS: &str = "/usr/local/share:/usr/share";
 
-/// Browser theme preference token for the light theme.
-#[cfg(feature = "browser-theme")]
-pub const THEME_PREFERENCE_LIGHT: &str = "light";
-
-/// Browser theme preference token for the dark theme.
-#[cfg(feature = "browser-theme")]
-pub const THEME_PREFERENCE_DARK: &str = "dark";
-
-/// Browser theme preference token for following the operating-system color scheme.
-#[cfg(feature = "browser-theme")]
-pub const THEME_PREFERENCE_SYSTEM: &str = "system";
-
-/// Media query used to detect a dark browser color scheme.
-#[cfg(feature = "browser-theme")]
-pub const THEME_DARK_MEDIA_QUERY: &str = "(prefers-color-scheme: dark)";
-
 /// BLAKE3 domain-separation prefix for the Primitives mnemonic checksum.
 #[cfg(feature = "mnemonic")]
 pub const MNEMONIC_CHECKSUM_DOMAIN: &[u8] = b"mnemonic-codec/v1/checksum";
@@ -120,6 +108,14 @@ pub const COOKIE_SCOPE_AD_DOMAIN: &[u8] = b"primitives-rs/cookies/v1/scope";
 /// Child keyset purpose derived for encrypted cookies.
 #[cfg(feature = "cookies")]
 pub const COOKIE_ENCRYPTED_PURPOSE: &str = "primitives-rs.cookies.encrypted.v1";
+
+/// The standard CSRF token cookie name before the transport prefix.
+#[cfg(feature = "csrf")]
+pub const CSRF_COOKIE_NAME: &str = "csrf_token";
+
+/// The standard header for submitting a CSRF token.
+#[cfg(feature = "csrf")]
+pub const CSRF_HEADER_NAME: http::HeaderName = http::HeaderName::from_static("x-csrf-token");
 
 /// Cache-Control header value attached to responses that set CSRF token cookies.
 #[cfg(feature = "csrf")]

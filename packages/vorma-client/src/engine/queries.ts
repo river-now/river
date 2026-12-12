@@ -13,17 +13,11 @@ import type {
 	RawApiEndpointCall,
 	RejectUndeclaredOptions,
 } from "../protocol/generated-types.ts";
-import { checkPlainObject } from "../protocol/search.ts";
-import {
-	applicationContextsAtom,
-	endpointRefreshEpochFamily,
-	refreshEpochAtom,
-	writableRefreshEpochAtom,
-} from "./atoms.ts";
+import { applicationContextsAtom, writableRefreshEpochAtom } from "./atoms.ts";
+import { buildCacheKey } from "./client-cache.ts";
 import { VormaInternalCtx } from "./coordinator.ts";
 import type {
 	ActiveQueryHandle,
-	CachedQueryAnswer,
 	ClientCtx,
 	RevalidationExit,
 	SharedQueryFetch,
@@ -50,11 +44,8 @@ import type {
 
 /*
 Reactive query atoms built on `effect/reactivity` (`Atom` + `AsyncResult`).
-Active queries share in-flight requests and `staleTimeMillis` caches on
-`ClientCtx`, react to global `refreshEpochAtom` and per-endpoint
-`endpointRefreshEpochFamily`, and settle freshness acknowledgments
-deterministically so that revalidation and post-mutation refreshes wait for
-active queries to finish.
+Queries share in-flight requests and cached answers within one client. Each
+mounted query registers its own refresh and completion with that client.
 */
 
 function validateStaleTimeMillis(
@@ -74,61 +65,6 @@ function validateStaleTimeMillis(
 			msg: `Query staleTimeMillis must be 0 or greater (or Infinity), got ${String(staleTimeMillis)}.`,
 		}),
 	);
-}
-
-function canonicalizeForKey(
-	value: unknown,
-	seen: WeakSet<object>,
-): Result.Result<unknown, undefined> {
-	if (
-		value === null ||
-		typeof value === "string" ||
-		typeof value === "number" ||
-		typeof value === "boolean" ||
-		value === undefined
-	) {
-		return Result.succeed(value);
-	}
-	if (typeof value !== "object" || seen.has(value)) {
-		return Result.fail(undefined);
-	}
-	seen.add(value);
-	if (Array.isArray(value)) {
-		const items: Array<unknown> = [];
-		for (const item of value) {
-			const normalized = canonicalizeForKey(item, seen);
-			if (Result.isFailure(normalized)) {
-				seen.delete(value);
-				return normalized;
-			}
-			items.push(normalized.success);
-		}
-		seen.delete(value);
-		return Result.succeed(items);
-	}
-	if (!checkPlainObject(value)) {
-		seen.delete(value);
-		return Result.fail(undefined);
-	}
-	const sorted = Object.create(null) as Record<string, unknown>;
-	for (const key of Object.keys(value).sort()) {
-		const entry = (value as Record<string, unknown>)[key];
-		if (entry !== undefined) {
-			const normalized = canonicalizeForKey(entry, seen);
-			if (Result.isFailure(normalized)) {
-				seen.delete(value);
-				return normalized;
-			}
-			Object.defineProperty(sorted, key, {
-				value: normalized.success,
-				enumerable: true,
-				writable: true,
-				configurable: true,
-			});
-		}
-	}
-	seen.delete(value);
-	return Result.succeed(sorted);
 }
 
 function normalizeQueryCacheIdentity(
@@ -154,147 +90,97 @@ function normalizeQueryCacheIdentity(
 	) {
 		return { cacheKey: undefined, builtRequest: built };
 	}
-	const requestOptions = {
-		...call.requestOptions,
-		headers: Object.fromEntries(
-			Array.from(
-				request.headers,
-				([name, value]): readonly [string, string] => {
-					return [name.toLowerCase(), value];
-				},
-			).sort(([left], [right]) =>
-				left < right ? -1 : left > right ? 1 : 0,
+	const cacheKey = buildCacheKey({
+		pattern: call.pattern,
+		method: request.method,
+		href,
+		bodyKey,
+		options: {
+			...built.success.options,
+			headers: Object.fromEntries(
+				Array.from(request.headers, ([name, value]) => {
+					return [name.toLowerCase(), value] as const;
+				}),
 			),
-		),
-	};
-	const normalizedOptions = canonicalizeForKey(requestOptions, new WeakSet());
-	if (Result.isFailure(normalizedOptions)) {
-		return { cacheKey: undefined, builtRequest: built };
-	}
-	const serialized = Result.try(() => {
-		return JSON.stringify([
-			call.pattern,
-			request.method,
-			href,
-			bodyKey,
-			normalizedOptions.success,
-		]);
+		},
 	});
-	if (Result.isFailure(serialized)) {
-		return { cacheKey: undefined, builtRequest: built };
-	}
 	return {
-		cacheKey: serialized.success,
+		cacheKey,
 		builtRequest: built,
 	};
-}
-
-function getEndpointCacheEpoch(ctx: ClientCtx, pattern: string): number {
-	return ctx.endpointCacheEpochs.get(pattern) ?? 0;
 }
 
 function readFreshCachedExit(input: {
 	readonly ctx: ClientCtx;
 	readonly cacheKey: string;
 	readonly staleTimeMillis: number;
-	readonly minEpoch: number;
-	readonly cacheEpoch: number;
 }): Exit.Exit<QueryEndpointSuccess, QueryEndpointError> | undefined {
 	if (input.staleTimeMillis <= 0) {
 		return undefined;
 	}
 	const cached = input.ctx.queryCache.get(input.cacheKey);
-	if (cached === undefined) {
-		return undefined;
-	}
-	const now = input.ctx.runtime.monotonicTimeMillis();
 	if (
-		cached.generation !== input.ctx.generation ||
-		cached.epoch < input.minEpoch ||
-		cached.cacheEpoch < input.cacheEpoch ||
-		now - cached.settledAt >= input.staleTimeMillis
+		cached === undefined ||
+		input.ctx.runtime.monotonicTimeMillis() - cached.settledAt >=
+			input.staleTimeMillis
 	) {
 		return undefined;
 	}
 	return cached.exit;
 }
 
-function writeCachedExit(input: {
-	readonly ctx: ClientCtx;
-	readonly cacheKey: string;
-	readonly pattern: string;
-	readonly exit: Exit.Exit<QueryEndpointSuccess, QueryEndpointError>;
-	readonly generation: number;
-	readonly epoch: number;
-	readonly cacheEpoch: number;
-	readonly staleTimeMillis: number;
-}): void {
-	if (
-		input.staleTimeMillis <= 0 ||
-		input.generation !== input.ctx.generation ||
-		input.cacheEpoch < getEndpointCacheEpoch(input.ctx, input.pattern) ||
-		!Exit.isSuccess(input.exit)
-	) {
-		return;
-	}
-	const entry: CachedQueryAnswer = {
-		pattern: input.pattern,
-		exit: input.exit,
-		settledAt: input.ctx.runtime.monotonicTimeMillis(),
-		generation: input.generation,
-		epoch: input.epoch,
-		cacheEpoch: input.cacheEpoch,
-	};
-	input.ctx.queryCache.put(input.cacheKey, entry);
-}
-
-/** Evicts cached query entries matching any endpoint pattern in `endpoints`. */
+/** Only the request registered for a key can populate the cache. Eviction
+ * removes that authority even if a caller still awaits the original response.
+ */
 export function evictQueryCache(
 	ctx: ClientCtx,
-	endpoints: ReadonlyArray<string>,
+	endpoints?: ReadonlySet<string>,
 ): void {
-	const selected = new Set(endpoints);
-	for (const pattern of selected) {
-		ctx.endpointCacheEpochs.set(
-			pattern,
-			getEndpointCacheEpoch(ctx, pattern) + 1,
-		);
+	if (endpoints === undefined) {
+		ctx.queryCache.clear();
+		ctx.sharedQueryFetches.clear();
+		return;
+	}
+	if (endpoints.size === 0) {
+		return;
 	}
 	for (const [key, entry] of ctx.queryCache.entries()) {
-		if (selected.has(entry.pattern)) {
+		if (endpoints.has(entry.pattern)) {
 			ctx.queryCache.remove(key);
 		}
 	}
-	for (const [shareKey, shared] of ctx.sharedQueryFetches) {
-		if (selected.has(shared.pattern)) {
-			ctx.sharedQueryFetches.delete(shareKey);
+	for (const [key, shared] of ctx.sharedQueryFetches) {
+		if (endpoints.has(shared.pattern)) {
+			ctx.sharedQueryFetches.delete(key);
 		}
 	}
 }
 
-/** Bumps global or per-endpoint query refresh epochs in `ctx.registry`. */
-export function bumpQueryRefreshEpochs(
+/** Evict before notifying watchers so synchronous reads share only fresh work. */
+export function refreshActiveQueries(
 	ctx: ClientCtx,
 	endpoints?: ReadonlySet<string>,
-): number {
-	if (getCoreState(ctx).lifecycle === "disposed") {
-		return 0;
+): Array<Effect.Effect<RevalidationExit>> {
+	if (getCoreState(ctx).lifecycle === "disposed" || endpoints?.size === 0) {
+		return [];
 	}
-	if (endpoints === undefined || endpoints.size === 0) {
-		const next = ctx.registry.get(writableRefreshEpochAtom) + 1;
-		ctx.registry.set(writableRefreshEpochAtom, next);
-		return next;
+	evictQueryCache(ctx, endpoints);
+	function matches(query: ActiveQueryHandle): boolean {
+		return endpoints === undefined || endpoints.has(query.pattern);
 	}
-	let maxEpoch = ctx.registry.get(writableRefreshEpochAtom);
-	for (const pattern of endpoints) {
-		const atom = endpointRefreshEpochFamily(pattern);
-		const next = ctx.registry.get(atom) + 1;
-		ctx.registry.set(atom, next);
-		if (next > maxEpoch) {
-			maxEpoch = next;
+	for (const query of Array.from(ctx.activeQueries)) {
+		if (matches(query) && ctx.activeQueries.has(query)) {
+			query.invalidate();
 		}
 	}
-	return maxEpoch;
+	if (endpoints === undefined) {
+		ctx.registry.update(writableRefreshEpochAtom, (epoch) => epoch + 1);
+	}
+	// Effect drops unobserved runs during refresh. Await only the runs that
+	// still have an observer, without forcing a read of an idle atom.
+	return Array.from(ctx.activeQueries)
+		.filter(matches)
+		.map((query) => query.awaitRefresh());
 }
 
 function exitToRevalidationOutcome(
@@ -385,17 +271,13 @@ export function createQueryAtom<const Call extends QueryApiEndpointCall>(
 			)
 		: undefined;
 
-	// Per-registry tracking of the current active waiter and last resolved query
-	// identity for this atom so stale-while-revalidate never leaks data across
-	// distinct cache keys.
-	const latestWaiters = new WeakMap<
+	const lastIdentityByCtx = new WeakMap<
 		ClientCtx,
-		() => Effect.Effect<RevalidationExit>
+		{
+			readonly generation: ClientCtx["generation"];
+			readonly cacheKey: string | undefined;
+		}
 	>();
-	type PreviousQueryIdentity =
-		| { readonly kind: "key"; readonly cacheKey: string }
-		| { readonly kind: "static-uncached" };
-	const lastIdentityByCtx = new WeakMap<ClientCtx, PreviousQueryIdentity>();
 
 	type QueryAtomResult = AsyncResult.AsyncResult<
 		QueryEndpointSuccess<Call>,
@@ -437,40 +319,19 @@ export function createQueryAtom<const Call extends QueryApiEndpointCall>(
 			contextsOption.value as Context.Context<VormaInternalCtx>,
 			VormaInternalCtx,
 		);
-		const globalEpoch = get(refreshEpochAtom);
-		const endpointEpoch = get(endpointRefreshEpochFamily(call.pattern));
-		const minEpoch = Math.max(
-			globalEpoch,
-			endpointEpoch,
-			ctx.freshness.epoch,
-		);
-		const cacheEpoch = getEndpointCacheEpoch(ctx, call.pattern);
-
+		const generation = ctx.generation;
 		const previous = get.self<QueryAtomResult>();
 		const { cacheKey, builtRequest } = normalizeQueryCacheIdentity(
 			ctx,
 			call,
 		);
 		const previousIdentity = lastIdentityByCtx.get(ctx);
-		const currentIdentity: PreviousQueryIdentity | undefined =
-			cacheKey !== undefined
-				? { kind: "key", cacheKey }
-				: stableInputAtom === undefined
-					? { kind: "static-uncached" }
-					: undefined;
-		const sameIdentity =
-			currentIdentity !== undefined &&
-			previousIdentity !== undefined &&
-			(currentIdentity.kind === "key"
-				? previousIdentity.kind === "key" &&
-					previousIdentity.cacheKey === currentIdentity.cacheKey
-				: previousIdentity.kind === "static-uncached");
-		if (currentIdentity !== undefined) {
-			lastIdentityByCtx.set(ctx, currentIdentity);
-		} else {
-			lastIdentityByCtx.delete(ctx);
-		}
-		const retainPrevious = staleWhileRevalidate && sameIdentity;
+		const retainPrevious =
+			staleWhileRevalidate &&
+			previousIdentity?.generation === generation &&
+			previousIdentity.cacheKey === cacheKey &&
+			(cacheKey !== undefined || stableInputAtom === undefined);
+		lastIdentityByCtx.set(ctx, { generation, cacheKey });
 		const cached =
 			cacheKey === undefined
 				? undefined
@@ -478,8 +339,6 @@ export function createQueryAtom<const Call extends QueryApiEndpointCall>(
 						ctx,
 						cacheKey,
 						staleTimeMillis,
-						minEpoch,
-						cacheEpoch,
 					});
 
 		type RunState =
@@ -516,31 +375,23 @@ export function createQueryAtom<const Call extends QueryApiEndpointCall>(
 			});
 		}
 
-		latestWaiters.set(ctx, awaitThisRun);
+		function publish(result: QueryAtomResult): void {
+			if (runState.kind === "initializing") {
+				runState.syncResult = result;
+			} else if (runState.kind === "active") {
+				get.setSelf(result);
+			}
+		}
 
 		const handle: ActiveQueryHandle = {
-			getPattern: () =>
-				runState.kind === "stopped" ? undefined : call.pattern,
-			refresh: () => {
-				if (getCoreState(ctx).lifecycle === "disposed") {
-					return Effect.succeed(
-						Exit.succeed<RevalidationResult>({
-							kind: "revalidated",
-						}),
-					);
+			clear: () => {
+				if (generation !== ctx.generation) {
+					publish(AsyncResult.initial(false));
 				}
-				// Reading the dirty atom synchronously triggers its refreshed run
-				// immediately, even when the registry uses an async `scheduleTask`.
-				ctx.registry.get(queryAtom);
-				const nextWaiter = latestWaiters.get(ctx);
-				return nextWaiter === undefined
-					? Effect.succeed(
-							Exit.succeed<RevalidationResult>({
-								kind: "revalidated",
-							}),
-						)
-					: nextWaiter();
 			},
+			pattern: call.pattern,
+			invalidate: () => ctx.registry.refresh(queryAtom),
+			awaitRefresh: awaitThisRun,
 			stop: () => {
 				runState = { kind: "stopped" };
 				resolveWaiters(Exit.succeed({ kind: "revalidated" }));
@@ -552,15 +403,11 @@ export function createQueryAtom<const Call extends QueryApiEndpointCall>(
 			get.addFinalizer(() => {
 				runState = { kind: "stopped" };
 				ctx.activeQueries.delete(handle);
-				if (latestWaiters.get(ctx) === awaitThisRun) {
-					latestWaiters.delete(ctx);
-				}
 				resolveWaiters(Exit.succeed({ kind: "revalidated" }));
 			});
 			return AsyncResult.fromExit(cached) as QueryAtomResult;
 		}
 
-		const generation = ctx.generation;
 		function onQueryExit(
 			exit: Exit.Exit<QueryEndpointSuccess, QueryEndpointError>,
 		): void {
@@ -568,20 +415,8 @@ export function createQueryAtom<const Call extends QueryApiEndpointCall>(
 				QueryEndpointSuccess<Call>,
 				QueryEndpointError<Call>
 			>;
-			if (cacheKey !== undefined) {
-				writeCachedExit({
-					ctx,
-					cacheKey,
-					pattern: call.pattern,
-					exit: typedExit,
-					generation,
-					epoch: minEpoch,
-					cacheEpoch,
-					staleTimeMillis,
-				});
-			}
 			resolveWaiters(exitToRevalidationOutcome(exit));
-			if (runState.kind === "stopped") {
+			if (runState.kind === "stopped" || generation !== ctx.generation) {
 				return;
 			}
 			const nextResult = retainPrevious
@@ -592,37 +427,25 @@ export function createQueryAtom<const Call extends QueryApiEndpointCall>(
 							: get.self<QueryAtomResult>(),
 					)
 				: AsyncResult.fromExit(typedExit);
-			if (runState.kind === "initializing") {
-				runState.syncResult = nextResult;
-			} else {
-				get.setSelf(nextResult);
-			}
+			publish(nextResult);
 		}
 
 		const builtOption = builtRequest === undefined ? {} : { builtRequest };
 		let detach: () => void;
-		const shareKey =
-			cacheKey === undefined
-				? undefined
-				: `${cacheKey}\0${generation}\0${minEpoch}\0${cacheEpoch}`;
-		if (shareKey !== undefined) {
-			let shared = ctx.sharedQueryFetches.get(shareKey);
+		if (cacheKey !== undefined) {
+			const listener = {
+				cache: staleTimeMillis > 0,
+				receive: onQueryExit,
+			};
+			let shared = ctx.sharedQueryFetches.get(cacheKey);
 			if (shared === undefined) {
 				let sharedState: SharedFetchState = {
 					kind: "starting",
 					showWorkIndicator: call.skipWorkIndicator !== true,
 				};
-				function checkSharedSettled(): boolean {
-					return sharedState.kind === "settled";
-				}
-				const listeners = new Set<
-					(
-						exit: Exit.Exit<
-							QueryEndpointSuccess,
-							QueryEndpointError
-						>,
-					) => void
-				>([onQueryExit]);
+				const listeners: SharedQueryFetch["listeners"] = new Set([
+					listener,
+				]);
 				const effect = callApiEndpointEffect(ctx, call, {
 					endsWithGeneration: true,
 					...builtOption,
@@ -669,39 +492,48 @@ export function createQueryAtom<const Call extends QueryApiEndpointCall>(
 						cancelRun();
 					},
 				};
+				ctx.sharedQueryFetches.set(cacheKey, record);
 				const cancelRun = ctx.runtime.runCallback(effect, {
 					onExit: (exit) => {
 						sharedState = { kind: "settled" };
-						if (ctx.sharedQueryFetches.get(shareKey) === record) {
-							ctx.sharedQueryFetches.delete(shareKey);
-						}
 						const typedExit = exit as Exit.Exit<
 							QueryEndpointSuccess,
 							QueryEndpointError
 						>;
 						const snapshot = Array.from(listeners);
 						listeners.clear();
-						for (const listener of snapshot) {
-							listener(typedExit);
+						if (ctx.sharedQueryFetches.get(cacheKey) === record) {
+							ctx.sharedQueryFetches.delete(cacheKey);
+							if (
+								Exit.isSuccess(typedExit) &&
+								snapshot.some((subscriber) => subscriber.cache)
+							) {
+								ctx.queryCache.put(cacheKey, {
+									pattern: call.pattern,
+									exit: typedExit,
+									settledAt:
+										ctx.runtime.monotonicTimeMillis(),
+								});
+							}
+						}
+						for (const subscriber of snapshot) {
+							subscriber.receive(typedExit);
 						}
 					},
 				});
 				shared = record;
-				if (!checkSharedSettled()) {
-					ctx.sharedQueryFetches.set(shareKey, record);
-				}
 			} else {
+				shared.listeners.add(listener);
 				if (call.skipWorkIndicator !== true) {
 					shared.includeWork();
 				}
-				shared.listeners.add(onQueryExit);
 			}
 			const ownedShared = shared;
 			detach = () => {
-				ownedShared.listeners.delete(onQueryExit);
+				ownedShared.listeners.delete(listener);
 				if (ownedShared.listeners.size === 0) {
-					if (ctx.sharedQueryFetches.get(shareKey) === ownedShared) {
-						ctx.sharedQueryFetches.delete(shareKey);
+					if (ctx.sharedQueryFetches.get(cacheKey) === ownedShared) {
+						ctx.sharedQueryFetches.delete(cacheKey);
 					}
 					ownedShared.cancel();
 				}
@@ -732,9 +564,6 @@ export function createQueryAtom<const Call extends QueryApiEndpointCall>(
 		get.addFinalizer(() => {
 			runState = { kind: "stopped" };
 			ctx.activeQueries.delete(handle);
-			if (latestWaiters.get(ctx) === awaitThisRun) {
-				latestWaiters.delete(ctx);
-			}
 			detach();
 			resolveWaiters(Exit.succeed({ kind: "revalidated" }));
 		});

@@ -1,19 +1,9 @@
-import { createView, Link, viewPropsSchema } from "@vorma/client/effect-ui";
-import * as Schema from "effect/Schema";
-import * as Html from "effect/ui/html/Html";
+import { createView, Link } from "@vorma/client/effect-ui";
 
-const WorkspaceShellView = Html.component({
-	name: "WorkspaceShellView",
-	props: viewPropsSchema("/workspace"),
-	model: Schema.Struct({}),
-	message: Schema.Never,
-	slots: ["outlet"],
-}).make({
-	init: () => {
-		return {};
-	},
-	update: ($) => $.model,
-	view: (h) => {
+export default createView({
+	pattern: "/workspace",
+	// Blocking shell layout authorizing the `workspace` immediate pack.
+	component: (h) => {
 		return h.section.attr("data-workspace-shell", "").children(
 			h.h2(h.props.serverOutput.workspace_name),
 			h.nav(
@@ -45,10 +35,4 @@ const WorkspaceShellView = Html.component({
 			h.slots.outlet,
 		);
 	},
-});
-
-export default createView({
-	pattern: "/workspace",
-	// Blocking shell layout authorizing the `workspace` immediate pack.
-	component: WorkspaceShellView,
 });

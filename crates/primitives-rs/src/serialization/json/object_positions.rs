@@ -23,12 +23,12 @@ pub struct JsonObjectPositions {
 impl JsonObjectPositions {
 	/// Builds the object positions for `T`'s deserialized form.
 	///
-	/// Returns `None` when `T` declares no object (so no JSON document of `T`
-	/// requires the check) or when `T`'s type declarations cannot be collected.
-	pub fn of<T: TsGen>() -> Option<Self> {
+	/// Returns `Ok(None)` only when `T` declares no object. Callers must
+	/// handle errors in the input declarations before accepting documents.
+	pub fn of<T: TsGen>() -> crate::tsgen::Result<Option<Self>> {
 		let mut registry = TypeRegistry::default();
-		T::collect_type_defs_for(TypePhase::Deserialize, &mut registry).ok()?;
-		let graph = TypeGraph::new(T::type_ref_for(TypePhase::Deserialize), registry).ok()?;
+		T::collect_type_defs_for(TypePhase::Deserialize, &mut registry)?;
+		let graph = TypeGraph::new(T::type_ref_for(TypePhase::Deserialize), registry)?;
 		let positions = Self {
 			defs: graph
 				.type_defs
@@ -37,9 +37,9 @@ impl JsonObjectPositions {
 				.collect(),
 			root: graph.root,
 		};
-		positions
+		Ok(positions
 			.declares_object(&positions.root, &mut Vec::new())
-			.then_some(positions)
+			.then_some(positions))
 	}
 
 	/// Reports whether `body` is JSON with no array where the type declares an

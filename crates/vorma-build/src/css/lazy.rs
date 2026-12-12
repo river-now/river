@@ -5,8 +5,8 @@ use std::sync::LazyLock;
 use serde::Serialize;
 
 use crate::contract::{
-	APPLY_PREPARED_STYLESHEET_SYMBOL_KEY, CSS_BUNDLE_ATTR, CSS_PRELOAD_ATTR, HOST_HOOKS_SYMBOL_KEY,
-	LAZY_STYLESHEET_SYMBOL_KEY,
+	APPLY_PREPARED_STYLESHEET_SYMBOL_KEY, CSS_BUNDLE_ATTR, CSS_PERSISTENT_ATTR, CSS_PRELOAD_ATTR,
+	HOST_HOOKS_SYMBOL_KEY, LAZY_STYLESHEET_SYMBOL_KEY,
 };
 
 #[derive(Serialize)]
@@ -17,6 +17,7 @@ struct LazyStyleConfig {
 	apply_prop_key: &'static str,
 	preload_attr: &'static str,
 	bundle_attr: &'static str,
+	persistent_attr: &'static str,
 }
 
 const FUNCTION_BODY_TEMPLATE: &str = r##"(moduleUrl, paths, importModule) {
@@ -78,6 +79,7 @@ const FUNCTION_BODY_TEMPLATE: &str = r##"(moduleUrl, paths, importModule) {
 				previous ? previous.nextSibling : later || null,
 			);
 		}
+		link.setAttribute(CFG.persistentAttr, "");
 		previous = link;
 		return loaded;
 	});
@@ -95,6 +97,7 @@ fn rendered_body() -> &'static str {
 			apply_prop_key: APPLY_PREPARED_STYLESHEET_SYMBOL_KEY,
 			preload_attr: CSS_PRELOAD_ATTR,
 			bundle_attr: CSS_BUNDLE_ATTR,
+			persistent_attr: CSS_PERSISTENT_ATTR,
 		};
 		let config_json =
 			serde_json::to_string(&config).expect("lazy stylesheet config serializes");

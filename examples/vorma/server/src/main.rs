@@ -1,14 +1,12 @@
 //! Application-owned server binary shared by the React and Effect UI examples.
 
-use std::path::Path;
-
 use axum::handler::HandlerWithoutStateExt;
 use axum::middleware;
 use axum::response::Response;
 use axum::routing::get;
 use http::{HeaderValue, StatusCode, header};
+use vorma::App;
 use vorma::memoized_tasks::TaskRuntime;
-use vorma::{DEV_SERVER_PORT_ENV_VAR, EXPORT_CONTRACT_ARG};
 use vorma_renderer_example::declare_app;
 
 async fn add_security_headers(mut response: Response) -> Response {
@@ -28,21 +26,18 @@ async fn add_security_headers(mut response: Response) -> Response {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-	let args: Vec<String> = std::env::args().skip(1).collect();
-	if let [flag, path] = args.as_slice()
-		&& flag == EXPORT_CONTRACT_ARG
-	{
-		declare_app().export_contract_to_file(Path::new(path))?;
+	let app = declare_app();
+	if app.export_contract_if_requested(std::env::args_os().skip(1))? {
 		return Ok(());
 	}
 	tokio::runtime::Builder::new_multi_thread()
 		.enable_all()
 		.build()?
-		.block_on(serve())
+		.block_on(serve(app))
 }
 
-async fn serve() -> Result<(), Box<dyn std::error::Error>> {
-	let app = declare_app().load().await?;
+async fn serve(app: App<()>) -> Result<(), Box<dyn std::error::Error>> {
+	let app = app.load().await?;
 	let service = app.service(TaskRuntime::new(()));
 	let router = axum::Router::new()
 		.route("/healthz", get(|| async { "ok" }))
@@ -52,14 +47,10 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
 		)
 		.layer(app.static_public_assets_layer())
 		.layer(middleware::map_response(add_security_headers));
-	let raw_port = std::env::var(DEV_SERVER_PORT_ENV_VAR).map_err(|_| {
+	let port = vorma::server_port_from_env()?.ok_or_else(|| {
 		format!(
-			"{DEV_SERVER_PORT_ENV_VAR} environment variable is not set; set {DEV_SERVER_PORT_ENV_VAR} (for example, {DEV_SERVER_PORT_ENV_VAR}=8080) before starting the server"
-		)
-	})?;
-	let port: u16 = raw_port.parse().map_err(|error| {
-		format!(
-			"{DEV_SERVER_PORT_ENV_VAR} must be a valid TCP port number (got {raw_port:?}): {error}"
+			"set {} before starting the server",
+			vorma::DEV_SERVER_PORT_ENV_VAR
 		)
 	})?;
 	let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;

@@ -47,12 +47,15 @@ export {
 	type HostUnsettledTraversal,
 	type NavigationHost,
 } from "../engine/host.ts";
+export type { RetainResourceFn } from "../engine/resources.ts";
+export { defineErrorView } from "../engine/views.ts";
 export type {
+	ChildErrorProps,
 	BeforeLeaveCtx,
 	BeforeLeaveFn,
 	BeforePageCommitCtx,
 	BeforePageCommitFn,
-	ChildErrorProps,
+	ErrorViewProps,
 	ClientLoaderCtx,
 	ClientLoaderFn,
 	NotFoundClientLoaderCtx,
@@ -62,7 +65,6 @@ export type {
 	NotFoundViewProps,
 	RendererNeutralViewDef,
 	RendererNeutralViewProps,
-	RetainResourceFn,
 	ViewDef,
 	ViewOptions,
 	ViewProps,
@@ -80,3 +82,5 @@ export type {
 	VormaClientDefinition,
 	VormaClientService,
 } from "../engine/types.ts";
+
+export type { ActiveTheme, ThemeStorageError } from "../engine/theme.ts";

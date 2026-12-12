@@ -5,368 +5,269 @@ import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Scope from "effect/Scope";
-import type { CompiledNestedPattern } from "primitives-ts/path-matcher";
+import {
+	compileNestedPattern,
+	createIncrementalNestedValueMatcher,
+} from "primitives-ts/path-matcher";
 import { PATTERN_PROTOCOL } from "../protocol/contract.ts";
-import { canonicalizeRequestPath } from "../protocol/path.ts";
-import type { SearchObjectShape, SearchShape } from "../protocol/search.ts";
-import { mergeSearchInput, parseSearch } from "../protocol/search.ts";
-import type { RouteRecord } from "../protocol/wire.ts";
-import type { KeyedResourceRecord, LayerResources } from "./layer-resources.ts";
-import { createLayerResources } from "./layer-resources.ts";
+import {
+	canonicalizeRequestPath,
+	decodeMatch,
+	encodeRoutePattern,
+} from "../protocol/path.ts";
 import type {
-	createLearnedMatcher,
-	LearnedMatcher,
-} from "./learned-matching.ts";
+	SearchObjectShape,
+	SearchShape,
+	SearchParseError,
+} from "../protocol/search.ts";
+import { mergeSearchInput, parseSearch } from "../protocol/search.ts";
+import type {
+	PageServerFailure,
+	RouteRecord,
+	RouteRecordField,
+} from "../protocol/wire.ts";
+import { createClientCache } from "./client-cache.ts";
+import type { LayerResources } from "./layer-resources.ts";
+import { createLayerResources } from "./layer-resources.ts";
+import type { ClientGeneration } from "./resources.ts";
 import type { ClientRuntime } from "./runtime.ts";
-import { addSyncFinalizer, closeScope } from "./runtime.ts";
-import type { PatternMatchSummary } from "./types.ts";
+import { addSyncFinalizer, checkScopeClosed, closeScope } from "./runtime.ts";
+import type { PatternMatchSummary, PreparedRoute } from "./types.ts";
 import type { ClientLoaderCtx, RendererNeutralViewDef } from "./views.ts";
 
-/*
-Client loaders can start before server confirmation for a recently confirmed
-dynamic path or for the static prefix of a complete match against registrations
-from visited pages. The registry contains only server-issued route records for
-the loaded build and lasts for this document's lifetime. Early starts require
-the matching module, which loads after the first page commits.
-*/
+const LOADER_CACHE_CAPACITY = 4_096;
 
-const CONFIRMED_DYNAMIC_PATH_CAPACITY = 4_096;
-
-type LearnedMatching = {
-	readonly createLearnedMatcher: typeof createLearnedMatcher;
-};
-
-/** What a record taught the registry about one pattern; one entry per pattern for the document's life. */
-type PatternFacts = {
+type LoaderPosition = {
 	readonly pattern: string;
-	readonly positionIndex: number;
-	readonly compiled: CompiledNestedPattern | undefined;
-	/** Every segment is static or the index; a static match is the branch that the server's tree also takes. */
-	readonly isStatic: boolean;
 	readonly searchShape: SearchShape | undefined;
 	readonly clientOnlySearchShape: SearchObjectShape | undefined;
-	readonly staticAncestors: ReadonlyArray<PatternFacts>;
-	view: RendererNeutralViewDef | undefined;
+	readonly view: RendererNeutralViewDef | undefined;
 };
 
-type ProvenMatch = {
-	readonly positionIndex: number;
-	readonly pattern: string;
+type ProvenMatch = LoaderPosition & {
 	readonly params: Readonly<Record<string, string>>;
 	readonly splatValues: ReadonlyArray<string>;
-	readonly facts: PatternFacts;
 };
 
-type EligibleMatch = {
-	readonly positionIndex: number;
+type LearnedPosition = LoaderPosition & {
+	readonly paramNames: ReadonlyArray<string>;
+};
+
+export type EligibleMatch = {
 	readonly match: PatternMatchSummary;
 	readonly view: RendererNeutralViewDef | undefined;
 };
 
-function checkPatternStatic(record: RouteRecord): boolean {
-	if (record.compiledPattern !== undefined) {
-		return record.compiledPattern.segments.every((segment) => {
-			return segment.kind === "static" || segment.kind === "index";
-		});
+export type LoaderInput = {
+	readonly serverInput: RouteRecordField;
+	readonly mergedInput: unknown;
+};
+
+/** Parse the destination query even for positions that already have a mounted view. */
+export function parseLoaderInput(
+	route: Pick<RouteRecord, "searchShape" | "clientOnlySearchShape">,
+	params: URLSearchParams,
+): Result.Result<LoaderInput, SearchParseError> {
+	let serverInput: RouteRecordField = { kind: "absent" };
+	if (route.searchShape !== undefined) {
+		const parsed = parseSearch({ shape: route.searchShape, params });
+		if (Result.isFailure(parsed)) {
+			return Result.fail(parsed.failure);
+		}
+		serverInput = { kind: "present", value: parsed.success };
 	}
-	return (
-		Object.keys(record.params).length === 0 &&
-		record.splatValues.length === 0 &&
-		!record.pattern.split("/").some((segment) => {
-			return (
-				segment.startsWith(PATTERN_PROTOCOL.dynamicParamPrefix) ||
-				segment === PATTERN_PROTOCOL.splatSegment
-			);
-		})
-	);
+	return Result.succeed({
+		serverInput,
+		mergedInput: mergeSearchInput({
+			serverInput,
+			clientOnlySearchShape: route.clientOnlySearchShape,
+			params,
+		}),
+	});
 }
 
 export type ClientLoaderRegistry = {
-	/** Records the chain that the server confirmed for a URL. */
+	/** Record only complete successful server matches. */
 	readonly recordConfirmedChain: (input: {
 		readonly url: URL;
+		readonly guaranteedPrefixLength: number;
 		readonly positions: ReadonlyArray<{
 			readonly record: RouteRecord;
 			readonly view: RendererNeutralViewDef | undefined;
 		}>;
 	}) => void;
-	readonly installMatching: (matching: LearnedMatching) => void;
-	/** Discards cached confirmed paths after session or client-data invalidation. */
+	/** Discards exact paths after session or client-data invalidation. */
 	readonly clearConfirmedPaths: () => void;
 	/** The proven chain prefix for `url`, with each position's search input parsed but not validated. */
 	readonly findEligibleMatches: (url: URL) => ReadonlyArray<EligibleMatch>;
 };
 
 export function createClientLoaderRegistry(
+	owner: Scope.Closeable,
 	reportMatchingFailure: (cause: unknown) => void,
 ): ClientLoaderRegistry {
-	const facts = new Map<string, PatternFacts>();
-	const confirmedPaths = new Map<string, ReadonlyArray<ProvenMatch>>();
-	type MatchingState =
-		| { readonly kind: "uninstalled" }
-		| { readonly kind: "dirty"; readonly implementation: LearnedMatching }
-		| {
-				readonly kind: "ready";
-				readonly implementation: LearnedMatching;
-				readonly matcher: LearnedMatcher<PatternFacts>;
-		  }
-		/** The learned patterns occupy one matching position twice; a new pattern makes the state dirty again. */
-		| {
-				readonly kind: "unmatchable";
-				readonly implementation: LearnedMatching;
-		  };
-	let matching: MatchingState = { kind: "uninstalled" };
+	const confirmedPaths = createClientCache<ReadonlyArray<ProvenMatch>>({
+		owner,
+		capacity: LOADER_CACHE_CAPACITY,
+	});
+	const matcher = createIncrementalNestedValueMatcher<string>();
+	const learned = createClientCache<{
+		readonly positions: ReadonlyArray<LearnedPosition>;
+		readonly unregister: () => void;
+	}>({
+		owner,
+		capacity: LOADER_CACHE_CAPACITY,
+		onEvictFn: (entry) => entry.unregister(),
+	});
 
-	function invalidateMatcher(): void {
-		if (matching.kind !== "uninstalled") {
-			matching = {
-				kind: "dirty",
-				implementation: matching.implementation,
-			};
-		}
-	}
-
-	function getMatcher(): LearnedMatcher<PatternFacts> | null {
-		if (
-			matching.kind === "uninstalled" ||
-			matching.kind === "unmatchable"
-		) {
-			return null;
-		}
-		if (matching.kind === "dirty") {
-			const compiledEntries = [...facts.values()].flatMap((own) => {
-				return own.compiled === undefined
-					? []
-					: [{ pattern: own.compiled, value: own }];
-			});
-			const created =
-				matching.implementation.createLearnedMatcher(compiledEntries);
-			if (Result.isFailure(created)) {
-				matching = {
-					kind: "unmatchable",
-					implementation: matching.implementation,
-				};
-				reportMatchingFailure(created.failure);
-				return null;
-			}
-			matching = {
-				kind: "ready",
-				implementation: matching.implementation,
-				matcher: created.success,
-			};
-		}
-		return matching.matcher;
-	}
-
-	function matchLearned(path: string): ReadonlyArray<ProvenMatch> | null {
-		const chain = getMatcher()?.matchPath(path) ?? null;
-		if (chain === null) {
-			return null;
-		}
-		return chain.map((match) => {
-			return {
-				positionIndex: match.value.positionIndex,
-				pattern: match.value.pattern,
-				params: match.params,
-				splatValues: match.splatValues,
-				facts: match.value,
-			};
-		});
-	}
-
-	function selectStaticPrefix(
-		chain: ReadonlyArray<ProvenMatch>,
-	): ReadonlyArray<ProvenMatch> {
-		const end = chain.findIndex((match) => !match.facts.isStatic);
-		const prefix = end === -1 ? chain : chain.slice(0, end);
-		const deepest = prefix.at(-1);
-		if (deepest === undefined) {
-			return [];
-		}
-		const byPosition = new Map<number, ProvenMatch>();
-		for (const ancestor of deepest.facts.staticAncestors) {
-			byPosition.set(ancestor.positionIndex, {
-				positionIndex: ancestor.positionIndex,
-				pattern: ancestor.pattern,
-				params: {},
-				splatValues: [],
-				facts: ancestor,
-			});
-		}
-		for (const match of prefix) {
-			byPosition.set(match.positionIndex, match);
-		}
-		return [...byPosition.values()].sort(
-			(left, right) => left.positionIndex - right.positionIndex,
-		);
-	}
-
-	/** The chain that the registry can prove for `path`: the confirmed chain while the learned patterns agree with it, else the static prefix of a learned match. */
 	function proveChain(path: string): ReadonlyArray<ProvenMatch> {
-		const learned = matchLearned(path);
 		const confirmed = confirmedPaths.get(path);
 		if (confirmed !== undefined) {
-			const confirmedCompiled = confirmed.filter(
-				(match) => match.facts.compiled !== undefined,
-			);
-			const agrees =
-				learned === null ||
-				(learned.length === confirmedCompiled.length &&
-					learned.every((match, index) => {
-						return (
-							confirmedCompiled[index]?.pattern === match.pattern
-						);
-					}));
-			if (agrees) {
-				confirmedPaths.delete(path);
-				confirmedPaths.set(path, confirmed);
-				return confirmed;
-			}
-			confirmedPaths.delete(path);
+			return confirmed;
 		}
-		return learned === null ? [] : selectStaticPrefix(learned);
-	}
-
-	function recordConfirmedPath(
-		path: string,
-		matches: ReadonlyArray<ProvenMatch>,
-	): void {
-		confirmedPaths.delete(path);
-		const firstDynamicIndex = matches.findIndex(
-			(match) => !match.facts.isStatic,
-		);
-		if (firstDynamicIndex === -1) {
-			return;
+		const leaf = matcher.matchPath(path)?.at(-1);
+		if (leaf === undefined) {
+			return [];
 		}
-		const enablesAdditionalLoader = matches.some((match, index) => {
-			return (
-				index >= firstDynamicIndex &&
-				match.facts.view?.clientLoader !== undefined
-			);
+		const rule = learned.get(leaf.value);
+		if (rule === undefined) {
+			return [];
+		}
+		const decoded = decodeMatch(leaf);
+		if (Result.isFailure(decoded)) {
+			return [];
+		}
+		const { params, splatValues } = decoded.success;
+		// The server requires each descendant to use its ancestors' parameter
+		// names. A layout sees only the parameters that it declares.
+		return rule.positions.map(({ paramNames, ...position }) => {
+			return {
+				...position,
+				params: Object.fromEntries(
+					paramNames.map((name) => [name, params[name]!]),
+				),
+				splatValues: position.pattern === leaf.value ? splatValues : [],
+			};
 		});
-		if (!enablesAdditionalLoader) {
-			return;
-		}
-		confirmedPaths.set(path, matches);
-		if (confirmedPaths.size <= CONFIRMED_DYNAMIC_PATH_CAPACITY) {
-			return;
-		}
-		for (const leastRecentlyUsedPath of confirmedPaths.keys()) {
-			confirmedPaths.delete(leastRecentlyUsedPath);
-			break;
-		}
 	}
 
 	return {
-		recordConfirmedChain: ({ url, positions }) => {
-			const proven: Array<ProvenMatch> = [];
-			const ancestorsSoFar: Array<PatternFacts> = [];
-			let hasNotFoundPosition = false;
-			for (const [
-				positionIndex,
-				{ record, view },
-			] of positions.entries()) {
-				if (record.pattern === PATTERN_PROTOCOL.notFoundPattern) {
-					hasNotFoundPosition = true;
-					continue;
-				}
-				const isStatic = checkPatternStatic(record);
-				let own = facts.get(record.pattern);
-				if (own === undefined) {
-					own = {
-						pattern: record.pattern,
-						positionIndex,
-						compiled: record.compiledPattern,
-						isStatic,
-						searchShape: record.searchShape,
-						clientOnlySearchShape: record.clientOnlySearchShape,
-						staticAncestors: isStatic ? ancestorsSoFar.slice() : [],
-						view,
-					};
-					facts.set(record.pattern, own);
-					if (record.compiledPattern !== undefined) {
-						invalidateMatcher();
-					}
-				} else if (
-					own.compiled === undefined &&
-					record.compiledPattern !== undefined
-				) {
-					own = {
-						...own,
-						compiled: record.compiledPattern,
-						view: own.view ?? view,
-					};
-					facts.set(record.pattern, own);
-					invalidateMatcher();
-				}
-				ancestorsSoFar.push(own);
-				proven.push({
-					positionIndex,
-					pattern: record.pattern,
-					params: record.params,
-					splatValues: record.splatValues,
-					facts: own,
-				});
+		recordConfirmedChain: ({ url, positions, guaranteedPrefixLength }) => {
+			if (checkScopeClosed(owner)) {
+				return;
 			}
-			if (hasNotFoundPosition) {
+			const leaf = positions.at(-1)?.record.pattern;
+			if (
+				leaf === undefined ||
+				leaf === PATTERN_PROTOCOL.notFoundPattern
+			) {
+				return;
+			}
+			// Keep only the ancestors needed to start a client loader. An exact
+			// path earns a cache entry only if it enables an additional start.
+			let lastClient = -1;
+			let lastGuaranteed = -1;
+			for (const [index, { view }] of positions.entries()) {
+				if (view?.clientLoader !== undefined) {
+					lastClient = index;
+					if (index < guaranteedPrefixLength) {
+						lastGuaranteed = index;
+					}
+				}
+			}
+			const exact = lastClient > lastGuaranteed;
+			const learn =
+				lastGuaranteed >= 0 && learned.get(leaf) === undefined;
+			if (!learn && !exact) {
 				return;
 			}
 			const path = canonicalizeRequestPath(url.pathname);
-			if (Result.isSuccess(path)) {
-				recordConfirmedPath(path.success, proven);
+			if (Result.isFailure(path)) {
+				return;
 			}
+			const chain = positions
+				.slice(0, lastClient + 1)
+				.map(({ record, view }) => {
+					return {
+						pattern: record.pattern,
+						view,
+						searchShape: record.searchShape,
+						clientOnlySearchShape: record.clientOnlySearchShape,
+						params: record.params,
+						splatValues: record.splatValues,
+					};
+				});
+			if (exact) {
+				confirmedPaths.put(path.success, chain);
+			}
+			if (!learn) {
+				return;
+			}
+			const compiled = Result.flatMap(
+				encodeRoutePattern(leaf),
+				(pattern) => {
+					return compileNestedPattern({
+						pattern,
+						language: {
+							kind: "nested",
+							dynamicParamPrefix:
+								PATTERN_PROTOCOL.dynamicParamPrefix,
+							splatSegment: PATTERN_PROTOCOL.splatSegment,
+							explicitIndexSegment: PATTERN_PROTOCOL.indexSegment,
+						},
+					});
+				},
+			);
+			if (Result.isFailure(compiled)) {
+				reportMatchingFailure(compiled.failure);
+				return;
+			}
+			const added = matcher.register({
+				pattern: compiled.success,
+				value: leaf,
+			});
+			if (Result.isFailure(added)) {
+				reportMatchingFailure(added.failure);
+				return;
+			}
+			learned.put(leaf, {
+				unregister: added.success,
+				positions: chain
+					.slice(0, lastGuaranteed + 1)
+					.map(
+						({
+							params,
+							splatValues: _splatValues,
+							...position
+						}) => {
+							return {
+								...position,
+								paramNames: Object.keys(params),
+							};
+						},
+					),
+			});
 		},
-		installMatching: (installed) => {
-			matching = { kind: "dirty", implementation: installed };
-		},
-		clearConfirmedPaths: () => {
-			confirmedPaths.clear();
-		},
+		clearConfirmedPaths: confirmedPaths.clear,
 		findEligibleMatches: (url) => {
-			if (matching.kind === "uninstalled") {
-				return [];
-			}
 			const path = canonicalizeRequestPath(url.pathname);
 			if (Result.isFailure(path)) {
 				return [];
 			}
-			const proved = Result.try(() => proveChain(path.success));
-			if (Result.isFailure(proved)) {
-				reportMatchingFailure(proved.failure);
-				return [];
-			}
 			const eligible: Array<EligibleMatch> = [];
-			for (const match of proved.success) {
-				let serverInput:
-					| { readonly kind: "absent" }
-					| { readonly kind: "present"; readonly value: unknown } = {
-					kind: "absent",
-				};
-				if (match.facts.searchShape !== undefined) {
-					// The parser refuses input that the contract does not describe.
-					const parsed = parseSearch({
-						shape: match.facts.searchShape,
-						params: url.searchParams,
-					});
-					if (Result.isFailure(parsed)) {
-						break;
-					}
-					serverInput = { kind: "present", value: parsed.success };
+			for (const match of proveChain(path.success)) {
+				const parsed = parseLoaderInput(match, url.searchParams);
+				if (Result.isFailure(parsed)) {
+					break;
 				}
-				const input = mergeSearchInput({
-					serverInput,
-					clientOnlySearchShape: match.facts.clientOnlySearchShape,
-					params: url.searchParams,
-				});
 				eligible.push({
-					positionIndex: match.positionIndex,
 					match: {
 						pattern: match.pattern,
 						params: match.params,
 						splatValues: match.splatValues,
-						input,
+						input: parsed.success.mergedInput,
 					},
-					view: match.facts.view,
+					view: match.view,
 				});
 			}
 			return eligible;
@@ -374,42 +275,66 @@ export function createClientLoaderRegistry(
 	};
 }
 
-/** The one server result that every client loader of a candidate selects from. */
+type Resolution = {
+	readonly records: ReadonlyArray<RouteRecord>;
+	readonly route: PreparedRoute;
+};
+
+/** Resolve from one page response or the local plan, independently of client loader completion. */
 export type Confirmation = {
-	readonly records: Deferred.Deferred<ReadonlyArray<RouteRecord>>;
-	readonly confirm: (records: ReadonlyArray<RouteRecord>) => void;
+	readonly resolved: Resolution | undefined;
+	readonly records: Effect.Effect<ReadonlyArray<RouteRecord>>;
+	readonly preparedRoute: Effect.Effect<PreparedRoute>;
+	readonly confirm: (input: {
+		readonly records: ReadonlyArray<RouteRecord>;
+		readonly matches: ReadonlyArray<PatternMatchSummary>;
+		readonly failure: PageServerFailure | undefined;
+	}) => void;
 };
 
 export function createConfirmation(): Confirmation {
-	const records = Deferred.makeUnsafe<ReadonlyArray<RouteRecord>>();
+	const result = Deferred.makeUnsafe<Resolution>();
+	const resolution = Deferred.await(result);
 	return {
-		records,
-		confirm: (confirmed) => {
-			Deferred.doneUnsafe(records, Effect.succeed(confirmed));
+		get resolved() {
+			return Deferred.isDoneUnsafe(result)
+				? Effect.runSync(resolution)
+				: undefined;
+		},
+		records: Effect.map(resolution, (value) => value.records),
+		preparedRoute: Effect.map(resolution, (value) => value.route),
+		confirm: ({ records, matches, failure }) => {
+			const route: PreparedRoute =
+				failure === undefined
+					? { kind: "complete", matches }
+					: { kind: "failed", prefix: matches };
+			Deferred.doneUnsafe(result, Effect.succeed({ records, route }));
 		},
 	};
 }
 
-export function toKnownMatch(
-	record: RouteRecord,
+export function summarizeMatches(
+	records: ReadonlyArray<RouteRecord>,
 	params: URLSearchParams,
-): PatternMatchSummary {
-	return {
-		pattern: record.pattern,
-		params: record.params,
-		splatValues: record.splatValues,
-		input: mergeSearchInput({
-			serverInput: record.searchInput,
-			clientOnlySearchShape: record.clientOnlySearchShape,
-			params,
-		}),
-	};
+): ReadonlyArray<PatternMatchSummary> {
+	return records.map((record) => {
+		return {
+			pattern: record.pattern,
+			params: record.params,
+			splatValues: record.splatValues,
+			input: mergeSearchInput({
+				serverInput: record.searchInput,
+				clientOnlySearchShape: record.clientOnlySearchShape,
+				params,
+			}),
+		};
+	});
 }
 
 export type LoaderOutcome =
 	| { readonly kind: "success"; readonly value: unknown }
 	| { readonly kind: "failure"; readonly cause: unknown }
-	/** The loader's work was cancelled, so it says nothing about the page. */
+	/** Vorma cancelled this client loader before it produced an answer. */
 	| { readonly kind: "no-result" };
 
 export type RunningLoader = {
@@ -420,41 +345,51 @@ export type RunningLoader = {
 	readonly layerResources: LayerResources;
 };
 
-/**
- * Starts one client loader, joined to its candidate's server confirmation. The
- * loader's scope is a child of `parentScope`; closing it interrupts the loader's
- * fiber and makes its outcome `no-result`.
- */
+/** Interrupt client work with the preparation. The layer scope can outlive it. */
 export function startClientLoader(input: {
 	readonly runtime: ClientRuntime;
 	readonly view: RendererNeutralViewDef;
 	readonly positionIndex: number;
 	readonly href: string;
-	readonly params: URLSearchParams;
 	readonly historyState: unknown;
-	readonly match: PatternMatchSummary;
-	readonly known: ReadonlyArray<PatternMatchSummary>;
+	readonly matches: ReadonlyArray<PatternMatchSummary>;
 	readonly confirmation: Confirmation;
 	readonly parentScope: Scope.Closeable;
-	readonly outputParentScope: Scope.Closeable;
-	readonly retainedResources: Map<string, KeyedResourceRecord>;
+	readonly generation: ClientGeneration;
 	readonly layerResources?: LayerResources | undefined;
 	readonly onCleanupErrorFn: (cause: unknown) => void;
 	readonly onFailureFn?: () => void;
 }): RunningLoader {
-	const { match, positionIndex } = input;
-	const recordsEffect = Deferred.await(input.confirmation.records);
-	const context = {
+	const scope = Scope.forkUnsafe(input.parentScope, "sequential");
+	const layerResources =
+		input.layerResources ??
+		createLayerResources({
+			preparationScope: scope,
+			owner: input.generation,
+			onCleanupErrorFn: input.onCleanupErrorFn,
+		});
+	if (input.layerResources !== undefined) {
+		const releasePreparation = layerResources.retain();
+		if (releasePreparation !== undefined) {
+			addSyncFinalizer(scope, releasePreparation, input.onCleanupErrorFn);
+		}
+	}
+	const { matches, positionIndex, confirmation } = input;
+	const match = matches[positionIndex]!;
+	const recordsEffect = confirmation.records;
+	let ancestors: ReadonlyArray<PatternMatchSummary> | undefined;
+	const clientLoaderCtx = {
 		href: input.href,
 		historyState: input.historyState,
 		pattern: match.pattern,
 		params: match.params,
 		splatValues: match.splatValues,
 		input: match.input,
-		knownPatternMatches: input.known,
-		serverConfirmedPatternMatches: Effect.map(recordsEffect, (records) =>
-			records.map((record) => toKnownMatch(record, input.params)),
-		),
+		get ancestors() {
+			return (ancestors ??= matches.slice(0, positionIndex));
+		},
+		preparedRoute: confirmation.preparedRoute,
+		retainResource: layerResources.retainResource,
 		serverOutput: Effect.flatMap(recordsEffect, (records) => {
 			const record = records[positionIndex];
 			// A position that the server did not confirm is interrupted by reconciliation.
@@ -477,42 +412,7 @@ export function startClientLoader(input: {
 					: Option.none();
 			});
 		},
-	} as Omit<ClientLoaderCtx, "retainResource">;
-	return invokeClientLoader({ ...input, context });
-}
-
-/** Invokes a loader with separate preparation and layer Effect `Scope` lifetimes. */
-function invokeClientLoader(input: {
-	readonly runtime: ClientRuntime;
-	readonly view: RendererNeutralViewDef;
-	readonly positionIndex: number;
-	readonly context: Omit<ClientLoaderCtx, "retainResource">;
-	readonly parentScope: Scope.Closeable;
-	readonly outputParentScope: Scope.Closeable;
-	readonly retainedResources: Map<string, KeyedResourceRecord>;
-	readonly layerResources?: LayerResources | undefined;
-	readonly onCleanupErrorFn: (cause: unknown) => void;
-	readonly onFailureFn?: () => void;
-}): RunningLoader {
-	const scope = Scope.forkUnsafe(input.parentScope, "sequential");
-	const layerResources =
-		input.layerResources ??
-		createLayerResources({
-			preparationScope: scope,
-			documentScope: input.outputParentScope,
-			retainedResources: input.retainedResources,
-			onCleanupErrorFn: input.onCleanupErrorFn,
-		});
-	if (input.layerResources !== undefined) {
-		const releasePreparation = layerResources.retain();
-		if (releasePreparation !== undefined) {
-			addSyncFinalizer(scope, releasePreparation, input.onCleanupErrorFn);
-		}
-	}
-	const clientLoaderCtx: ClientLoaderCtx = {
-		...input.context,
-		retainResource: layerResources.retainResource,
-	};
+	} as ClientLoaderCtx;
 	const { clientLoader } = input.view;
 	const settled = Deferred.makeUnsafe<LoaderOutcome>();
 	let settledWithExplicitOutcome = false;
@@ -521,8 +421,6 @@ function invokeClientLoader(input: {
 			Deferred.doneUnsafe(settled, Effect.succeed({ kind: "no-result" }));
 		}
 	});
-	// A cancelled loader never delays the page; finalizers registered on
-	// `layerResources.scope` outlive preparation until departing views unmount.
 	if (clientLoader === undefined) {
 		settledWithExplicitOutcome = true;
 		Deferred.doneUnsafe(settled, Effect.succeed({ kind: "no-result" }));
@@ -547,13 +445,10 @@ function invokeClientLoader(input: {
 						);
 						return;
 					}
-					if (Cause.hasInterruptsOnly(exit.cause)) {
-						settledWithExplicitOutcome = true;
-						closeScope(scope, input.onCleanupErrorFn);
-						Deferred.doneUnsafe(
-							settled,
-							Effect.succeed({ kind: "no-result" }),
-						);
+					// Vorma closes the scope to cancel work. An interrupted
+					// dependency can also interrupt a client loader that the
+					// page still needs. Report that failure to the page.
+					if (checkScopeClosed(scope)) {
 						return;
 					}
 					settledWithExplicitOutcome = true;
@@ -572,7 +467,7 @@ function invokeClientLoader(input: {
 	}
 	return {
 		positionIndex: input.positionIndex,
-		pattern: input.context.pattern,
+		pattern: match.pattern,
 		scope,
 		outcome: Deferred.await(settled),
 		layerResources,

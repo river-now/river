@@ -27,7 +27,7 @@
 //! })?;
 //! let csrf = CsrfProtector::new(CsrfProtectorConfig {
 //!     cookie_manager: manager, extract_binding_fn: Arc::new(|_| Ok(None)),
-//!     cookie_name: "csrf".into(), header_name: "x-csrf-token".parse()?,
+//!     cookie_name: CSRF_COOKIE_NAME.into(), header_name: CSRF_HEADER_NAME,
 //!     token_max_age: CookieMaxAge::from_secs(3600)?,
 //!     same_site: None,
 //!     allowed_origins: vec!["https://example.com".into()],
@@ -79,6 +79,7 @@ mod layer;
 mod origin_helpers;
 mod payload;
 
+pub use crate::contract::{CSRF_COOKIE_NAME, CSRF_HEADER_NAME};
 pub use error::Error as CsrfError;
 use error::Error;
 use header_helpers::{append_set_cookie_headers, header_to_nonempty_str, submitted_token};

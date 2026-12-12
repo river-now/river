@@ -1,9 +1,13 @@
 import * as Effect from "effect/Effect";
 import * as Result from "effect/Result";
 import type { RedirectStatus } from "../protocol/contract.ts";
-import { HTTP_PROTOCOL, PATTERN_PROTOCOL } from "../protocol/contract.ts";
-import type { NavPayload } from "../protocol/wire.ts";
-import { readNavPayload } from "../protocol/wire.ts";
+import {
+	HTTP_PROTOCOL,
+	PATTERN_PROTOCOL,
+	TRANSPORT_QUERY_KEYS,
+} from "../protocol/contract.ts";
+import type { AssetPreloadPayload, NavPayload } from "../protocol/wire.ts";
+import { readAssetPreloadPayload, readNavPayload } from "../protocol/wire.ts";
 import { getBootMetadata } from "./boot-metadata.ts";
 import type { BootMetadata, ClientCtx } from "./ctx.ts";
 import {
@@ -14,8 +18,8 @@ import {
 import { readDestination } from "./targets.ts";
 import type { BuildSkew, RequestKind } from "./types.ts";
 
-export type PageRead =
-	| { readonly kind: "payload"; readonly payload: NavPayload }
+export type PageRead<Payload = NavPayload> =
+	| { readonly kind: "payload"; readonly payload: Payload }
 	/** Vorma's redirect of the read. */
 	| {
 			readonly kind: "redirect";
@@ -36,88 +40,86 @@ const REQUEST_HEADERS = HTTP_PROTOCOL.requestHeaders;
 const RESPONSE_HEADERS = HTTP_PROTOCOL.responseHeaders;
 const QUERY_KEYS = HTTP_PROTOCOL.queryKeys;
 
-/**
- * The query text of `search` without the pairs that name a key in `keys`, and
- * without a leading question mark. Every other pair keeps its spelling, so
- * that the server sees the query of a client read as it sees the query of a
- * document request for the same URL. A pair's key is decoded as the server
- * decodes it.
+const TRANSPORT_KEYS: ReadonlySet<string> = new Set(TRANSPORT_QUERY_KEYS);
+
+/** Keep the original spelling of every application query pair. Include
+ * the delimiter because assigning URL.search consumes one leading `?`,
+ * and the first application key can itself start with `?`.
  */
-function removeQueryPairs(input: {
-	readonly search: string;
-	readonly keys: ReadonlySet<string>;
-}): string {
-	const query = input.search.startsWith("?")
-		? input.search.slice(1)
-		: input.search;
-	if (query === "") {
+function applicationSearch(url: URL): string {
+	if (url.search === "") {
 		return "";
 	}
-	return query
+	const kept = url.search
+		.slice(1)
 		.split("&")
 		.filter((pair) => {
 			// The leading `&` keeps a `?` at the start of the pair in its key.
 			const key = new URLSearchParams(`&${pair}`).keys().next();
-			return key.done === true || !input.keys.has(key.value);
+			return key.done === true || !TRANSPORT_KEYS.has(key.value);
 		})
 		.join("&");
+	return kept === "" ? "" : `?${kept}`;
 }
 
-const TRANSPORT_KEYS: ReadonlySet<string> = new Set([QUERY_KEYS.viewPayload]);
-
-/** The URL without Vorma's transport query parameter (`vorma-json`). */
+/** The URL without Vorma's transport query parameters (`vorma-json` and `vorma-assets`). */
 function stripTransportKeys(url: URL): URL {
 	const stripped = new URL(url.href);
-	stripped.search = removeQueryPairs({
-		search: url.search,
-		keys: TRANSPORT_KEYS,
-	});
+	stripped.search = applicationSearch(url);
 	return stripped;
 }
 
 /**
- * The page request's URL: the destination without its hash, with the build ID
- * key appended. A key of the same name in the destination is removed first.
+ * The page request's URL: the destination without its hash and without
+ * Vorma's transport keys, with the transport key `queryKey` appended, which
+ * names the client's build.
  */
 function buildPageRequestUrl(input: {
 	readonly url: URL;
 	readonly metadata: BootMetadata;
+	readonly queryKey: string;
 }): URL {
-	const kept = removeQueryPairs({
-		search: input.url.search,
-		keys: TRANSPORT_KEYS,
-	});
-	const appended = `${encodeURIComponent(QUERY_KEYS.viewPayload)}=${encodeURIComponent(input.metadata.clientBuildId)}`;
+	const kept = applicationSearch(input.url);
+	const appended = `${encodeURIComponent(input.queryKey)}=${encodeURIComponent(input.metadata.clientBuildId)}`;
 	const requestUrl = new URL(input.url.href);
 	requestUrl.hash = "";
-	requestUrl.search = kept === "" ? appended : `${kept}&${appended}`;
+	requestUrl.search = kept === "" ? `?${appended}` : `${kept}&${appended}`;
 	return requestUrl;
 }
 
+/** A page answer's JSON body, with the response that carried it. */
+type PageJson = {
+	readonly value: unknown;
+	readonly response: Response;
+};
+
 /**
- * Builds the page request for a destination, runs the application's request
- * preparation, sends it inside an isolated request `Scope`, and classifies the
- * response. The request never follows an HTTP redirect itself: a redirect that
- * Vorma did not make, such as an authentication proxy's, makes the read a
- * `document` read, so that a navigation loads the requested URL as a document
- * and the browser follows the redirect.
+ * Builds the page request for a destination with the transport key
+ * `queryKey`, runs the application's request preparation, sends it inside an
+ * isolated request `Scope`, and classifies the response. The request never
+ * follows an HTTP redirect itself: a redirect that Vorma did not make, such
+ * as an authentication proxy's, makes the read a `document` read, so that a
+ * navigation loads the requested URL as a document and the browser follows
+ * the redirect.
  */
-export function readPage(
+function sendPageRead(
 	ctx: ClientCtx,
 	input: {
 		readonly url: URL;
+		readonly queryKey: string;
 		readonly requestKind: Extract<
 			RequestKind,
-			"nav" | "prefetch" | "revalidation"
+			"nav" | "prefetch" | "asset-preload" | "revalidation"
 		>;
 	},
-): Effect.Effect<PageRead> {
+): Effect.Effect<PageRead<PageJson>> {
 	return Effect.scoped(
 		Effect.gen(function* () {
 			const metadata = getBootMetadata(ctx);
 			const requestUrl = buildPageRequestUrl({
 				url: input.url,
 				metadata,
+				queryKey: input.queryKey,
 			});
 			const built = Result.try(() => {
 				return new Request(requestUrl, {
@@ -225,7 +227,33 @@ export function readPage(
 			if (Result.isFailure(parsed)) {
 				return { kind: "failure", cause: parsed.failure };
 			}
-			const payload = readNavPayload(parsed.success);
+			return {
+				kind: "payload",
+				payload: { value: parsed.success, response },
+			};
+		}),
+	);
+}
+
+/** Reads a page's navigation payload for a navigation, a prefetch, or a revalidation. */
+export function readPage(
+	ctx: ClientCtx,
+	input: {
+		readonly url: URL;
+		readonly requestKind: Extract<
+			RequestKind,
+			"nav" | "prefetch" | "revalidation"
+		>;
+	},
+): Effect.Effect<PageRead> {
+	return Effect.map(
+		sendPageRead(ctx, { ...input, queryKey: QUERY_KEYS.viewPayload }),
+		(read): PageRead => {
+			if (read.kind !== "payload") {
+				return read;
+			}
+			const { value, response } = read.payload;
+			const payload = readNavPayload(value);
 			if (Result.isFailure(payload)) {
 				return { kind: "failure", cause: payload.failure };
 			}
@@ -249,6 +277,34 @@ export function readPage(
 				};
 			}
 			return { kind: "payload", payload: payload.success };
+		},
+	);
+}
+
+/**
+ * Reads the assets that the server discloses for preloading a page. The
+ * server answers a page that its task middleware rejects with that status and
+ * no assets, and an unmatched page with status 404 and the assets of the
+ * not-found page.
+ */
+export function readAssetPreload(
+	ctx: ClientCtx,
+	input: { readonly url: URL },
+): Effect.Effect<PageRead<AssetPreloadPayload>> {
+	return Effect.map(
+		sendPageRead(ctx, {
+			url: input.url,
+			queryKey: QUERY_KEYS.assetPreload,
+			requestKind: "asset-preload",
 		}),
+		(read): PageRead<AssetPreloadPayload> => {
+			if (read.kind !== "payload") {
+				return read;
+			}
+			const payload = readAssetPreloadPayload(read.payload.value);
+			return Result.isFailure(payload)
+				? { kind: "failure", cause: payload.failure }
+				: { kind: "payload", payload: payload.success };
+		},
 	);
 }

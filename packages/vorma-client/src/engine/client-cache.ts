@@ -1,12 +1,12 @@
+import * as Result from "effect/Result";
 import type * as Scope from "effect/Scope";
+import { checkPlainObject } from "../protocol/search.ts";
 import { addSyncFinalizer } from "./runtime.ts";
 
 /** Bounded synchronous LRU cache bound to a client `Scope`. */
 export type ClientCache<Value> = {
 	readonly get: (key: string) => Value | undefined;
 	readonly put: (key: string, value: Value) => void;
-	/** Replaces an existing key's value in place without firing `onEvictFn` (for in-place state transitions). */
-	readonly replaceInPlace: (key: string, value: Value) => void;
 	readonly remove: (key: string) => void;
 	readonly clear: () => void;
 	readonly entries: () => Array<[string, Value]>;
@@ -75,12 +75,6 @@ export function createClientCache<Value>(input: {
 				input.onEvictFn?.(oldest.value[1]);
 			}
 		},
-		replaceInPlace: (key, value) => {
-			if (closed || !entries.has(key)) {
-				return;
-			}
-			entries.set(key, value);
-		},
 		remove: (key) => {
 			if (!entries.has(key)) {
 				return;
@@ -94,4 +88,71 @@ export function createClientCache<Value>(input: {
 			return closed ? [] : Array.from(entries.entries());
 		},
 	};
+}
+
+const uncacheable = Symbol();
+
+/**
+ * Query options and route inputs use plain data. Ignore absent optional
+ * fields and object key order. Skip caching when JSON would conflate a
+ * value with a different input or invoke an application serializer.
+ */
+export function buildCacheKey(
+	fields: Readonly<Record<string, unknown>>,
+): string | undefined {
+	const visiting = new WeakSet<object>();
+	function normalize(value: unknown): unknown {
+		if (
+			value === null ||
+			typeof value === "string" ||
+			typeof value === "boolean"
+		) {
+			return value;
+		}
+		if (typeof value === "number") {
+			return Number.isFinite(value) && !Object.is(value, -0)
+				? value
+				: uncacheable;
+		}
+		if (typeof value !== "object" || visiting.has(value)) {
+			return uncacheable;
+		}
+		visiting.add(value);
+		if (Array.isArray(value)) {
+			const items: Array<unknown> = [];
+			for (const item of value) {
+				const normalized = normalize(item);
+				if (normalized === uncacheable) {
+					return uncacheable;
+				}
+				items.push(normalized);
+			}
+			visiting.delete(value);
+			return items;
+		}
+		if (!checkPlainObject(value)) {
+			return uncacheable;
+		}
+		const sorted = Object.create(null) as Record<string, unknown>;
+		for (const key of Object.keys(value).sort()) {
+			const entry = value[key];
+			if (entry === undefined) {
+				continue;
+			}
+			const normalized = normalize(entry);
+			if (normalized === uncacheable) {
+				return uncacheable;
+			}
+			sorted[key] = normalized;
+		}
+		visiting.delete(value);
+		return sorted;
+	}
+	const encoded = Result.try(() => {
+		const normalized = normalize(fields);
+		return normalized === uncacheable
+			? undefined
+			: JSON.stringify(normalized);
+	});
+	return Result.isSuccess(encoded) ? encoded.success : undefined;
 }

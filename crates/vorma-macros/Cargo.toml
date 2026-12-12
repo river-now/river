@@ -1,6 +1,6 @@
 [package]
 name = "vorma-macros"
-version = "0.86.0-pre.14"
+version = "0.86.0-pre.15"
 edition = "2024"
 rust-version = "1.94"
 license = "MIT OR Apache-2.0"
@@ -13,14 +13,14 @@ include = ["/Cargo.toml", "/LICENSE", "/src/**/*.rs", "!**/tests/**"]
 proc-macro = true
 
 [dependencies]
-primitives-rs = { version = "0.0.1-pre.15", default-features = false, features = [
+primitives-rs = { version = "0.0.1-pre.16", default-features = false, features = [
 	"path-matcher",
 ] }
-primitives-rs-macros-core = { version = "0.0.1-pre.15" }
+primitives-rs-macros-core = { version = "0.0.1-pre.16" }
 proc-macro2 = "1"
 quote = "1"
 syn = "3"
-vorma-contract = { path = "../vorma-contract", version = "0.86.0-pre.14" }
+vorma-contract = { path = "../vorma-contract", version = "0.86.0-pre.15" }
 
 [package.metadata.release]
 family = "vorma"

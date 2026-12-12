@@ -69,14 +69,10 @@ import {
 	holdExistingPrefetch,
 	recordBuildSkewAndRetire,
 	retainCommittedFrameOutputs,
+	trackRouteCacheWrite,
 	takePrefetchForNav,
 } from "./route-cache.ts";
-import {
-	addSyncFinalizer,
-	awaitExitDeferred,
-	checkScopeClosed,
-	closeScope,
-} from "./runtime.ts";
+import { addSyncFinalizer, checkScopeClosed, closeScope } from "./runtime.ts";
 import { getCoreState, patchState, updateState } from "./state.ts";
 import {
 	checkAllowedNavProtocol,
@@ -214,7 +210,7 @@ function createCandidate(
 	input: {
 		readonly role: CandidateRole;
 		readonly intent: NavIntent;
-		readonly waiter: Deferred.Deferred<NavExit> | undefined;
+		readonly waiter: Deferred.Deferred<NavResult, NavError> | undefined;
 		readonly preparation: Preparation | undefined;
 		readonly unsettledTraversal: HostUnsettledTraversal | undefined;
 	},
@@ -336,7 +332,7 @@ function endCandidate(candidate: Candidate, exit: NavExit): void {
 	candidate.completion = { kind: "ended", exit: accepted };
 	closeScope(candidate.scope);
 	if (completion.waiter !== undefined) {
-		Deferred.doneUnsafe(completion.waiter, Effect.succeed(accepted));
+		Deferred.doneUnsafe(completion.waiter, accepted);
 	}
 }
 
@@ -463,13 +459,6 @@ function decideScrollIntent(input: {
 	return intent.scrollToTop === false ? undefined : { x: 0, y: 0 };
 }
 
-function exitToNavEffect(exit: NavExit): Effect.Effect<NavResult, NavError> {
-	return Exit.match(exit, {
-		onSuccess: Effect.succeed,
-		onFailure: Effect.failCause,
-	});
-}
-
 // Navigating
 
 /**
@@ -510,7 +499,6 @@ export function startNav(
 	}
 	if (!checkNavigableOrigin(url, baseHref)) {
 		notifyNavStart(ctx, input.source);
-		cancelActiveImmediateReconciliation(ctx);
 		const unsettledTraversal = readActiveUnsettledTraversal(ctx);
 		const leavingNav: PendingNav | undefined =
 			unsettledTraversal === undefined
@@ -528,6 +516,7 @@ export function startNav(
 			unsettledTraversal,
 		});
 		if (Result.isSuccess(left)) {
+			cancelActiveImmediateReconciliation(ctx);
 			if (unsettledTraversal !== undefined) {
 				vacateSlot(ctx, { preserveHostLeaving: true });
 			} else {
@@ -576,20 +565,19 @@ export function startNav(
 	const active = getActiveCandidate(ctx);
 	if (
 		input.source === "navigate" &&
+		frame.generation === ctx.generation &&
 		checkLocalNavigationEligible({
 			frame,
 			url,
 			forceServerPreparation: input.forceServerPreparation,
 		})
 	) {
-		return exitToNavEffect(
-			commitToCommittedDestination(ctx, {
-				url,
-				intent,
-				role,
-				cancelRevalidation: false,
-			}),
-		);
+		return commitToCommittedDestination(ctx, {
+			url,
+			intent,
+			role,
+			cancelRevalidation: false,
+		});
 	}
 	if (input.source === "navigate" && !checkHasBeforeLeaveHooks(ctx)) {
 		const immediatePlan = ctx.immediatePacks.matchImmediateTransition(ctx, {
@@ -602,27 +590,28 @@ export function startNav(
 			immediatePlan !== undefined &&
 			!checkHasPageCommitInterceptors(ctx, immediatePlan.prepared)
 		) {
-			return exitToNavEffect(
-				commitImmediateTransitionNow(ctx, {
-					url,
-					intent,
-					role,
-					plan: immediatePlan,
-				}),
-			);
+			return commitImmediateTransitionNow(ctx, {
+				url,
+				intent,
+				role,
+				plan: immediatePlan,
+			});
 		}
 	}
 	if (
 		input.read === "shared" &&
-		active !== undefined &&
+		active?.generation === ctx.generation &&
 		active.role.kind === role.kind &&
 		checkSameIntent({ left: active.intent, right: intent })
 	) {
 		const completion = active.completion;
 		if (completion.kind === "ended") {
-			return exitToNavEffect(completion.exit);
+			return completion.exit;
 		}
-		const waiter = (completion.waiter ??= Deferred.makeUnsafe<NavExit>());
+		const waiter = (completion.waiter ??= Deferred.makeUnsafe<
+			NavResult,
+			NavError
+		>());
 		if (active.intent.skipWorkIndicator && !intent.skipWorkIndicator) {
 			active.intent = { ...active.intent, skipWorkIndicator: false };
 			updateState(ctx, (state) => {
@@ -635,12 +624,14 @@ export function startNav(
 				};
 			});
 		}
-		return awaitExitDeferred(waiter);
+		return Deferred.await(waiter);
 	}
-	const waiter = Deferred.makeUnsafe<NavExit>();
+	const waiter = Deferred.makeUnsafe<NavResult, NavError>();
 	const taken =
 		input.read === "shared" &&
-		active !== undefined &&
+		(intent.forceServerPreparation !== true ||
+			active?.intent.forceServerPreparation === true) &&
+		active?.generation === ctx.generation &&
 		checkSameDestination({ left: url, right: new URL(active.intent.href) })
 			? takePreparation(active)
 			: undefined;
@@ -655,7 +646,7 @@ export function startNav(
 			unsettledTraversal,
 		}),
 	);
-	return awaitExitDeferred(waiter);
+	return Deferred.await(waiter);
 }
 
 function takePreparation(candidate: Candidate): Preparation | undefined {
@@ -814,7 +805,7 @@ function commitToCommittedDestination(
 }
 
 /**
- * Commits an authorized immediate transition synchronously at `t = 0 ms` when
+ * Commits a local immediate transition synchronously at `t = 0 ms` when
  * no `beforeLeave`, `beforePageCommit`, or `commitPageFn` interceptor applies,
  * then launches concurrent `clientLoader`s and background server reconciliation.
  */
@@ -837,7 +828,6 @@ function commitImmediateTransitionNow(
 	const { url, intent, role, plan } = input;
 	vacateSlot(ctx);
 	cancelActiveRevalidation(ctx);
-	cancelActiveImmediateReconciliation(ctx);
 	if (role.kind !== "traversal" && frame.entryKey !== undefined) {
 		ctx.host.rememberScroll(frame.entryKey, ctx.host.readScrollPosition());
 	}
@@ -847,10 +837,11 @@ function commitImmediateTransitionNow(
 	});
 	const committed = commitFrame(ctx, {
 		prepared: plan.prepared,
+		beforePublishFn: () => cancelActiveImmediateReconciliation(ctx),
 		href: intent.href,
 		historyState: intent.historyState,
 		reason: selectCommitReason(role),
-		documentUpdate: plan.hasPackStylesheets ? "apply" : "skip",
+		documentUpdate: "skip",
 		historyEntry: selectHistoryEntryWrite(role),
 		scrollIntent: decideScrollIntent({
 			intent,
@@ -958,6 +949,7 @@ export function handleTraversal(ctx: ClientCtx): void {
 				: ctx.host.recallScroll(arrived.entryKey),
 	} as const;
 	if (
+		frame.generation === ctx.generation &&
 		checkLocalNavigationEligible({
 			frame,
 			url,
@@ -1115,32 +1107,26 @@ function obtainPreparationOutcome(
 			candidate.preparation.kind === "owned" &&
 			candidate.preparation.preparation.destination === destination
 		) {
-			return yield* candidate.preparation.preparation.outcome;
+			const preparation = candidate.preparation.preparation.retarget({
+				url,
+				historyState: candidate.intent.historyState,
+			});
+			candidate.preparation = { kind: "owned", preparation };
+			return yield* preparation.outcome;
 		}
 		const stale = takePreparation(candidate);
 		if (stale !== undefined) {
 			closeScope(stale.scope);
 		}
-		const retained = findFreshDestinationOutputs(ctx, destination);
-		const taken = takePrefetchForNav(ctx, destination);
-		const historyStateMatches =
-			retained !== undefined &&
-			compareValuesForStructuralEquality({
-				left: retained.historyState,
-				right: candidate.intent.historyState,
-			});
-		const canReuseRetainedWithRerun =
-			retained !== undefined &&
-			(historyStateMatches ||
-				retained.records.length > 0 ||
-				!retained.entries.some(
-					(entry) => entry.view?.clientLoader !== undefined,
-				));
+		const forced = candidate.intent.forceServerPreparation === true;
+		const retained = forced
+			? undefined
+			: findFreshDestinationOutputs(ctx, destination);
+		const taken = takePrefetchForNav(ctx, destination, forced);
 		if (
 			retained !== undefined &&
-			canReuseRetainedWithRerun &&
 			(taken === undefined ||
-				retained.readSequence > taken.preparation.startSequence)
+				retained.readSequence >= taken.preparation.readSequence)
 		) {
 			addSyncFinalizer(
 				candidate.scope,
@@ -1150,34 +1136,33 @@ function obtainPreparationOutcome(
 				closeScope(taken.preparation.scope);
 			}
 			const stylesheets = yield* Scope.provide(
-				ctx.host.prepareStylesheets(retained.stylesheets.bundles),
+				ctx.host.prepareStylesheets(
+					retained.stylesheets.map((sheet) => sheet.bundle),
+				),
 				candidate.scope,
 			);
 			yield* stylesheets.ready;
 			if (checkScopeClosed(candidate.scope)) {
 				return { kind: "aborted" };
 			}
-			return { ...retained, stylesheets: stylesheets.stylesheets };
-		}
-		if (taken !== undefined) {
-			candidate.preparation = {
-				kind: "owned",
-				preparation: taken.preparation,
+			return {
+				...retained,
+				cacheWrite: { state: { kind: "retired" } } as const,
+				stylesheets: stylesheets.stylesheets,
 			};
-			if (checkScopeClosed(candidate.scope)) {
-				const owned = takePreparation(candidate);
-				if (owned !== undefined) {
-					closeScope(owned.scope);
-				}
-			}
-			return yield* taken.preparation.outcome;
 		}
-		const preparation = startPreparation(ctx, {
-			url,
-			requestKind: "nav",
-			historyState: candidate.intent.historyState,
-			mayPrestartLoaders: true,
-		});
+		const preparation =
+			taken !== undefined
+				? taken.preparation.retarget({
+						url,
+						historyState: candidate.intent.historyState,
+					})
+				: startPreparation(ctx, {
+						url,
+						requestKind: "nav",
+						historyState: candidate.intent.historyState,
+						mayPrestartLoaders: true,
+					});
 		candidate.preparation = { kind: "owned", preparation };
 		if (checkScopeClosed(candidate.scope)) {
 			const owned = takePreparation(candidate);
@@ -1244,10 +1229,11 @@ const runCandidate = Effect.fnUntraced(function* (
 		}
 	}
 
-	cancelActiveImmediateReconciliation(ctx);
-
 	let redirects = 0;
 	for (;;) {
+		if (candidate.generation !== ctx.generation) {
+			return { kind: "superseded" };
+		}
 		const url = new URL(candidate.intent.href);
 		if (redirects === 0 && selectNavSource(candidate.role) !== "redirect") {
 			const currentFrame = getCoreState(ctx).frame;
@@ -1261,6 +1247,17 @@ const runCandidate = Effect.fnUntraced(function* (
 							candidate.intent.forceServerPreparation === true,
 					});
 				if (immediatePlan !== undefined) {
+					// Hooks can outlive the cached layers they are about to commit.
+					// Keep the candidate's own hold until publication or cancellation.
+					addSyncFinalizer(
+						candidate.scope,
+						retainLayerResources(immediatePlan.prepared.entries),
+					);
+					trackRouteCacheWrite(ctx, {
+						scope: candidate.scope,
+						cacheWrite: immediatePlan.prepared.cacheWrite,
+						destination: immediatePlan.prepared.destination,
+					});
 					return yield* acceptPrepared(
 						ctx,
 						candidate,
@@ -1277,12 +1274,16 @@ const runCandidate = Effect.fnUntraced(function* (
 		if (
 			outcome.kind === "prepared" &&
 			!compareValuesForStructuralEquality({
-				left: outcome.historyState,
-				right: candidate.intent.historyState,
+				left: outcome.loaderLocation,
+				right: {
+					href: url.href,
+					historyState: candidate.intent.historyState,
+				},
 			}) &&
-			outcome.entries.some(
-				(entry) => entry.view?.clientLoader !== undefined,
-			)
+			(outcome.error?.error.kind === "client-loader-failure" ||
+				outcome.entries.some(
+					(entry) => entry.view?.clientLoader !== undefined,
+				))
 		) {
 			const prepared = outcome;
 			outcome = yield* rerunClientLoaders(ctx, {
@@ -1468,10 +1469,7 @@ function acceptPrepared(
 					historyState: candidate.intent.historyState,
 					reason,
 					documentUpdate:
-						immediatePlan === undefined ||
-						immediatePlan.hasPackStylesheets
-							? "apply"
-							: "skip",
+						immediatePlan === undefined ? "apply" : "skip",
 					historyEntry,
 					scrollIntent: decideScrollIntent({
 						intent: candidate.intent,
@@ -1739,7 +1737,7 @@ function finishCandidate(
 			committedFrame: end.frame,
 		});
 		if (completion.waiter !== undefined) {
-			Deferred.doneUnsafe(completion.waiter, Effect.succeed(exit));
+			Deferred.doneUnsafe(completion.waiter, exit);
 		}
 		if (!end.immediatePlan.needsServerReconciliation) {
 			maybeStartAttempt(ctx);
@@ -1747,21 +1745,14 @@ function finishCandidate(
 		return;
 	}
 	settleFreshness(ctx, { candidate, end });
-	if (
-		end.kind === "committed" &&
-		end.frame.error === undefined &&
-		end.prepared.immediatePacks.length > 0
-	) {
-		ctx.immediatePacks.registerServerPacks(
-			ctx,
-			end.prepared.immediatePacks,
-		);
+	if (end.kind === "committed") {
+		ctx.immediatePacks.registerServerPacks(ctx, end.prepared);
 	}
 	if (end.kind === "failure" && isTraversal && end.stage !== "document") {
 		reloadDocument(ctx, end.cause, pendingReloadLeaving);
 	}
 	if (completion.waiter !== undefined) {
-		Deferred.doneUnsafe(completion.waiter, Effect.succeed(exit));
+		Deferred.doneUnsafe(completion.waiter, exit);
 	}
 	maybeStartAttempt(ctx);
 }

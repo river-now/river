@@ -14,6 +14,7 @@ export {
 	SseMissingBodyError,
 	SseOptionsError,
 	SseReconnectExhaustedError,
+	SseResumeIdError,
 	SseTimeoutError,
 	SseTransportError,
 	type SseClientError,

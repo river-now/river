@@ -194,6 +194,13 @@ impl CspPolicy {
 		self
 	}
 
+	/// Authorizes these exact inline script contents under `script-src`.
+	/// Pass only application-trusted JavaScript. Vorma hashes the text as the
+	/// browser parses it and quotes the resulting SHA-512 source.
+	pub fn allow_inline_script(self, trusted_script: &str) -> Self {
+		self.add_sources(CSP_DIRECTIVE_SCRIPT_SRC, [to_csp_hash(trusted_script)])
+	}
+
 	/// Appends additional sources to a CSP directive. If the directive is absent,
 	/// adds it. If the directive holds only `'none'` or is a valueless flag
 	/// directive, replaces it with the added sources.

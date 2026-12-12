@@ -1603,6 +1603,10 @@ fn classify_changes(
 
 		let is_critical_source = layout.critical_css_file.as_ref() == Some(path)
 			|| sets.critical_css_sources.contains(path);
+		let is_static_asset = layout
+			.static_public_assets_src_dir
+			.as_ref()
+			.is_some_and(|dir| path.starts_with(dir));
 		let in_client_dir = layout
 			.entry_file
 			.parent()
@@ -1611,17 +1615,14 @@ fn classify_changes(
 			&& in_client_dir
 			&& is_plain_css_file(path)
 			&& !sets.client_watched.contains(path)
-			&& !path.starts_with(&layout.static_public_assets_src_dir);
-		let is_client_file = path.starts_with(&layout.static_public_assets_src_dir)
+			&& !is_static_asset;
+		let is_client_file = is_static_asset
 			|| sets.client_watched.contains(path)
 			|| (client_dir_fallback && in_client_dir);
 		if (is_critical_source || is_critical_recovery_css) && !sets.client_watched.contains(path) {
 			out.client_rebuild.merge(ClientRebuildKind::CriticalCssOnly);
 		} else if is_client_file || is_critical_source {
-			if !is_critical_source
-				&& is_plain_css_file(path)
-				&& !path.starts_with(&layout.static_public_assets_src_dir)
-			{
+			if !is_critical_source && is_plain_css_file(path) && !is_static_asset {
 				out.client_rebuild.merge(ClientRebuildKind::PlainCssOnly);
 			} else {
 				out.client_rebuild.merge(ClientRebuildKind::Full);

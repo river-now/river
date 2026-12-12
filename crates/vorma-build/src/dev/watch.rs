@@ -315,13 +315,13 @@ fn collect_watched_entries(
 		files.insert(file.clone());
 	}
 	let mut roots = vec![
-		layout.static_public_assets_src_dir.clone(),
 		layout
 			.entry_file
 			.parent()
 			.unwrap_or(&layout.root_dir)
 			.to_owned(),
 	];
+	roots.extend(layout.static_public_assets_src_dir.iter().cloned());
 	roots.extend(sets.fallback_server_roots.iter().cloned());
 	for hook in &config.pre_build_hooks {
 		roots.extend(

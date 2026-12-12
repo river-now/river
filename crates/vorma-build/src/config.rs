@@ -71,11 +71,11 @@ pub enum ProdSourcemapMode {
 /// Static public asset source directory and published URL prefix.
 #[derive(Clone, Debug)]
 pub struct StaticPublicAssetsConfig {
-	/// Directory containing static public asset source files, resolved relative
-	/// to [`VormaBuildConfig::root_dir`] when relative.
-	pub src_dir: PathBuf,
-	/// URL path prefix under which immutable hashed build outputs are served
-	/// (for example `"/_vorma/"` or `"/static/"`). Must begin and end with `'/'`.
+	/// Optional directory of additional files to publish alongside the client
+	/// bundles. Relative paths resolve against [`VormaBuildConfig::root_dir`].
+	pub src_dir: Option<PathBuf>,
+	/// Absolute URL path for local assets, such as `"/static/"`. Start with
+	/// one slash, end with a slash, and percent-encode spaces and Unicode text.
 	pub serve_url_path_prefix: String,
 }
 
@@ -84,7 +84,16 @@ impl StaticPublicAssetsConfig {
 	/// [`DEFAULT_ASSET_URL_PREFIX`] (`"/_vorma/"`).
 	pub fn new(src_dir: impl Into<PathBuf>) -> Self {
 		Self {
-			src_dir: src_dir.into(),
+			src_dir: Some(src_dir.into()),
+			..Self::default()
+		}
+	}
+}
+
+impl Default for StaticPublicAssetsConfig {
+	fn default() -> Self {
+		Self {
+			src_dir: None,
 			serve_url_path_prefix: DEFAULT_ASSET_URL_PREFIX.to_owned(),
 		}
 	}
@@ -230,7 +239,7 @@ pub(crate) struct ResolvedLayout {
 	pub(crate) build_dir: PathBuf,
 	pub(crate) public_dir: PathBuf,
 	pub(crate) metadata_path: PathBuf,
-	pub(crate) static_public_assets_src_dir: PathBuf,
+	pub(crate) static_public_assets_src_dir: Option<PathBuf>,
 	pub(crate) serve_url_path_prefix: String,
 	pub(crate) entry_file: PathBuf,
 	pub(crate) ts_gen_out_file: PathBuf,
@@ -408,7 +417,14 @@ impl VormaBuildConfig {
 		let root_dir = fs::canonicalize(&raw_root_dir)
 			.unwrap_or_else(|_| normalize_lexical_path(&raw_root_dir));
 		let dist_dir = resolve_path(&root_dir, &self.dist_dir);
-		let static_src = resolve_path(&root_dir, &self.static_public_assets.src_dir);
+		let static_src = match self.static_public_assets.src_dir.as_deref() {
+			Some(path) if path.as_os_str().is_empty() => {
+				return Err(BuildError::InvalidConfig(
+					"static_public_assets.src_dir must not be empty".to_owned(),
+				));
+			}
+			path => path.map(|path| resolve_path(&root_dir, path)),
+		};
 		let entry_file = resolve_path(&root_dir, &self.client.entry_file);
 		let ts_gen_out_file = resolve_path(&root_dir, &self.client.ts_gen_out_file);
 		let critical_css_file = self
@@ -418,14 +434,9 @@ impl VormaBuildConfig {
 			.map(|path| resolve_path(&root_dir, path));
 
 		let prefix = &self.static_public_assets.serve_url_path_prefix;
-		if !prefix.starts_with('/') || !prefix.ends_with('/') {
+		if !crate::contract::is_valid_asset_path_prefix(prefix) {
 			return Err(BuildError::InvalidConfig(format!(
-				"static_public_assets.serve_url_path_prefix must begin and end with '/', got {prefix:?}"
-			)));
-		}
-		if prefix.contains('?') || prefix.contains('#') || prefix.contains('\\') {
-			return Err(BuildError::InvalidConfig(format!(
-				"static_public_assets.serve_url_path_prefix must be a clean URL path prefix, got {prefix:?}"
+				"static_public_assets.serve_url_path_prefix must be an absolute percent-encoded path with a single leading slash, a trailing slash and no dot segments, got {prefix:?}"
 			)));
 		}
 
@@ -436,20 +447,23 @@ impl VormaBuildConfig {
 				dist_dir.display()
 			)));
 		}
-		if is_path_inside_dir(&ts_gen_out_file, &static_src) {
+		if let Some(dir) = &static_src
+			&& is_path_inside_dir(&ts_gen_out_file, dir)
+		{
 			return Err(BuildError::InvalidConfig(format!(
 				"client.ts_gen_out_file ({}) must not be inside static_public_assets.src_dir ({})",
 				ts_gen_out_file.display(),
-				static_src.display()
+				dir.display()
 			)));
 		}
 		if let Some(critical) = &critical_css_file
-			&& is_path_inside_dir(critical, &static_src)
+			&& let Some(dir) = &static_src
+			&& is_path_inside_dir(critical, dir)
 		{
 			return Err(BuildError::InvalidConfig(format!(
 				"client.critical_css_file ({}) must not be inside static_public_assets.src_dir ({})",
 				critical.display(),
-				static_src.display()
+				dir.display()
 			)));
 		}
 		for hook in &self.pre_build_hooks {
@@ -599,6 +613,7 @@ fn is_path_inside_dir(path: &Path, dir: &Path) -> bool {
 struct TomlConfigDoc {
 	root_dir: Option<PathBuf>,
 	dist_dir: Option<PathBuf>,
+	#[serde(default)]
 	static_public_assets: TomlStaticPublicAssets,
 	contract: Option<TomlContract>,
 	verify_server_cmd: Option<Vec<String>>,
@@ -608,10 +623,10 @@ struct TomlConfigDoc {
 	dev: Option<TomlDev>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TomlStaticPublicAssets {
-	src_dir: PathBuf,
+	src_dir: Option<PathBuf>,
 	serve_url_path_prefix: Option<String>,
 }
 

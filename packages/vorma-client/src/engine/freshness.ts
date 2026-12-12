@@ -25,7 +25,6 @@ export type FreshnessTransition = {
 };
 const IDLE_ATTEMPT: FreshnessAttempt = { phase: "idle" };
 export const INITIAL_FRESHNESS: FreshnessFacts = {
-	epoch: 0,
 	state: { kind: "idle" },
 };
 
@@ -55,7 +54,7 @@ function settleWaiters(
 	return waiters.map((waiter) => () => waiter(exit));
 }
 
-/** Registers a demand and resets query expectations for its new epoch. */
+/** A global demand replaces all pending query reads. A scoped demand adds its own reads. */
 export function registerDemand(
 	facts: FreshnessFacts,
 	input: {
@@ -98,7 +97,6 @@ export function registerDemand(
 	};
 	return {
 		facts: {
-			epoch: input.scoped === true ? facts.epoch : facts.epoch + 1,
 			state: {
 				kind: "outstanding",
 				demand,

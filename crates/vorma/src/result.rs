@@ -626,8 +626,8 @@ impl ApiEndpointTarget {
 
 	/// Sets search input for a follow-up `GET` request. The input must fit the
 	/// endpoint's input type, and the endpoint must receive every entry of the
-	/// href's query in its input. The input cannot have the key `vorma-json`,
-	/// which Vorma's wire protocol reserves. An array in the input can contain
+	/// href's query in its input. The input must omit Vorma's reserved keys
+	/// `vorma-json` and `vorma-assets`. An array in the input can contain
 	/// only scalars and null because the href repeats the array's key for each
 	/// item. Input
 	/// that breaks these rules or cannot be serialized, such as input with a

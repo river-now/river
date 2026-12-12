@@ -1,6 +1,6 @@
 [package]
 name = "vorma-contract"
-version = "0.86.0-pre.14"
+version = "0.86.0-pre.15"
 edition = "2024"
 rust-version = "1.94"
 license = "MIT OR Apache-2.0"
@@ -10,7 +10,7 @@ publish = false
 include = ["/Cargo.toml", "/LICENSE", "/src/**/*.rs", "!**/tests/**"]
 
 [dependencies]
-primitives-rs = { version = "0.0.1-pre.15", default-features = false, features = [
+primitives-rs = { version = "0.0.1-pre.16", default-features = false, features = [
 	"path-matcher",
 ] }
 serde = { version = "1.0.228", features = ["derive"] }

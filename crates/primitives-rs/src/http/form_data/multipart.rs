@@ -42,6 +42,8 @@ pub struct UploadedFile {
 	/// The parsed part content type, when present and well-formed. This does not
 	/// verify the uploaded contents.
 	pub content_type: Option<String>,
+	/// The original number of bytes in the submitted file contents.
+	pub received_size: usize,
 	/// The path of the closed temporary file. Dropping it deletes the file.
 	pub temp_path: TempPath,
 }
@@ -187,10 +189,11 @@ where
 			parse_disposition(headers.disposition.as_bytes())?;
 		let value = if let Some(file_name) = file_name {
 			let content_type = part_content_type.map(|media_type| media_type.to_string());
-			let temp_path = store_file(&mut reader, config).await?;
+			let (temp_path, received_size) = store_file(&mut reader, config).await?;
 			FormValue::File(UploadedFile {
 				file_name,
 				content_type,
+				received_size,
 				temp_path,
 			})
 		} else {
@@ -419,7 +422,7 @@ use crate::http::syntax::{
 async fn store_file<S, E>(
 	reader: &mut MultipartReader<S>,
 	config: &FormDecodeConfig,
-) -> Result<TempPath, FormDecodeError>
+) -> Result<(TempPath, usize), FormDecodeError>
 where
 	S: Stream<Item = Result<Bytes, E>>,
 	E: Into<BoxError>,
@@ -450,5 +453,5 @@ where
 	// Closing the file here keeps a form's open descriptors independent of its
 	// number of file parts.
 	drop(handle.into_std().await);
-	Ok(temp_path)
+	Ok((temp_path, size))
 }

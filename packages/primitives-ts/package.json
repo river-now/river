@@ -1,6 +1,6 @@
 {
 	"name": "primitives-ts",
-	"version": "0.0.1-pre.15",
+	"version": "0.0.1-pre.16",
 	"private": true,
 	"release": {
 		"family": "primitives",
@@ -40,11 +40,6 @@
 			"import": "./dist/browser/focus/index.js",
 			"default": "./dist/browser/focus/index.js"
 		},
-		"./browser/theme": {
-			"types": "./dist/browser/theme/index.d.ts",
-			"import": "./dist/browser/theme/index.js",
-			"default": "./dist/browser/theme/index.js"
-		},
 		"./browser/visibility": {
 			"types": "./dist/browser/visibility/index.d.ts",
 			"import": "./dist/browser/visibility/index.js",
@@ -59,6 +54,11 @@
 			"types": "./dist/encoding/mnemonic/index.d.ts",
 			"import": "./dist/encoding/mnemonic/index.js",
 			"default": "./dist/encoding/mnemonic/index.js"
+		},
+		"./encoding/percent": {
+			"types": "./dist/encoding/percent/index.d.ts",
+			"import": "./dist/encoding/percent/index.js",
+			"default": "./dist/encoding/percent/index.js"
 		},
 		"./encoding/utf8": {
 			"types": "./dist/encoding/utf8/index.d.ts",

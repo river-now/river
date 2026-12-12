@@ -5,7 +5,7 @@
 //! its own patterns.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -16,12 +16,11 @@ use primitives_rs::path_matcher::{
 };
 use vorma_contract::contract::{
 	INDEX_SEGMENT, ImmediatePackContract, ImmediatePackMetadata, SPLAT_SEGMENT, TransitionMode,
-	is_valid_immediate_pack_id, is_valid_visibility_scope,
 };
 use vorma_contract::search::{ChainSearchOwner, SearchOwnerKind, find_chain_search_collisions};
+use vorma_contract::wire::PackResolution;
 use vorma_contract::{
 	PathWireError, compile_api_pattern, compile_view_pattern, decode_path_segment,
-	view_ancestor_chains,
 };
 
 use crate::build_output::{BuildOutputError, BuildSnapshot, ClientModule, RuntimeMode};
@@ -98,9 +97,11 @@ pub(crate) struct ClientOnlySearchNode {
 /// client definition without a `component`, is a pass-through view: the client
 /// renders its child in its place.
 pub(crate) struct ViewNode<State> {
+	pub(crate) packs: Vec<String>,
 	/// The authored identity exposed to application and browser code.
 	pub(crate) pattern: &'static str,
 	pub(crate) compiled_pattern: NestedPattern,
+	pub(crate) guaranteed_prefix_length: usize,
 	pub(crate) kind: ViewKind<State>,
 	/// The loaders at and above this position with search fields that compose
 	/// into its input, outermost first.
@@ -114,9 +115,6 @@ pub(crate) struct ViewNode<State> {
 	pub(crate) reject_unknown_search_params: bool,
 	/// Navigation transition mode declared for this view.
 	pub(crate) transition_mode: TransitionMode,
-	/// Sorted, deduplicated visibility scopes resolved for this view.
-	#[allow(dead_code)]
-	pub(crate) visibility_scopes: Vec<String>,
 }
 
 /// What defines a view position.
@@ -770,6 +768,7 @@ fn check_get_endpoint_view_ties<State>(
 }
 
 struct CompiledPlanParts<State> {
+	packs: Vec<ImmediatePackContract>,
 	view_nodes: Vec<ViewNode<State>>,
 	view_matcher: NestedMatcher<usize>,
 	view_by_authored_pattern: HashMap<&'static str, usize>,
@@ -785,12 +784,40 @@ impl<State> Plan<State> {
 		declarations: &Declarations<State>,
 		snapshot: Arc<BuildSnapshot>,
 	) -> Result<Self, PlanError> {
-		let parts = Self::compile_parts(
+		let errors = &snapshot.metadata.error_views;
+		let declared = declarations
+			.view_loaders
+			.iter()
+			.filter(|view| view.error_view_file.is_some())
+			.map(|view| view.pattern)
+			.chain(
+				declarations
+					.not_found_view
+					.iter()
+					.filter(|view| view.error_view_file.is_some())
+					.map(|_| vorma_contract::contract::NOT_FOUND_VIEW_PATTERN),
+			);
+		if declared.clone().count() != errors.len()
+			|| declared
+				.into_iter()
+				.any(|pattern| !errors.contains_key(pattern))
+		{
+			return Err(PlanError {
+				problems: vec![
+					"The build's error views do not match the declared routes.".to_owned(),
+				],
+			});
+		}
+		let mut parts = Self::compile_parts(
 			declarations,
 			&snapshot.metadata.client_views,
 			snapshot.metadata.not_found_view.as_ref(),
 			Some(&snapshot.metadata.immediate_packs),
 		)?;
+		for pack in std::mem::take(&mut parts.packs) {
+			let shell = parts.view_by_authored_pattern[pack.shell_pattern.as_str()];
+			parts.view_nodes[shell].packs.push(pack.id);
+		}
 		Ok(Self {
 			snapshot,
 			view_nodes: parts.view_nodes,
@@ -832,30 +859,6 @@ impl<State> Plan<State> {
 		let (middleware, middleware_patterns) =
 			compile_middlewares(&declarations.task_middlewares, &mut problems);
 
-		let chains = view_ancestor_chains(view_nodes.iter().map(|node| &node.compiled_pattern));
-		link_search_owners(&mut view_nodes, &chains);
-		check_chain_search_collisions(&view_nodes, &chains, &mut problems);
-		let resolved_visibility = resolve_visibility_and_validate_packs(
-			&declarations.task_middlewares,
-			&declarations.view_loaders,
-			declarations.not_found_view.is_some(),
-			&declarations.immediate_packs,
-			Some(client_views),
-			immediate_packs_metadata,
-			&mut problems,
-		);
-		for node in &mut view_nodes {
-			if let Some(scopes) = resolved_visibility.view_scopes_by_pattern.get(node.pattern) {
-				node.visibility_scopes = scopes.clone();
-			}
-		}
-		let view_registrations: Vec<_> = view_nodes
-			.iter()
-			.map(|node| (node.pattern, node.compiled_pattern.as_pattern()))
-			.collect();
-		for conflict in find_param_conflicts(&view_registrations) {
-			problems.push(format!("view patterns: {conflict}"));
-		}
 		let view_matcher = NestedMatcher::new(
 			view_nodes
 				.iter()
@@ -871,6 +874,21 @@ impl<State> Plan<State> {
 				));
 			}
 		});
+
+		if let Ok(matcher) = &view_matcher {
+			let chains = matcher.registration_chains();
+			check_chain_param_names(&view_nodes, &chains, &mut problems);
+			link_search_owners(&mut view_nodes, &chains);
+			check_chain_search_collisions(&view_nodes, &chains, &mut problems);
+		}
+		let packs = validate_packs(
+			&declarations.view_loaders,
+			&declarations.api_endpoints,
+			&declarations.immediate_packs,
+			Some(client_views),
+			immediate_packs_metadata,
+			&mut problems,
+		);
 		check_unused_middlewares(
 			&declarations.task_middlewares,
 			&middleware_patterns,
@@ -917,7 +935,7 @@ impl<State> Plan<State> {
 		let Ok(view_matcher) = view_matcher else {
 			unreachable!("a view matcher that cannot be built adds a problem");
 		};
-		let api_endpoint_matchers = api_endpoint_matchers
+		let api_endpoint_matchers: HashMap<_, _> = api_endpoint_matchers
 			.into_iter()
 			.map(|(method, matcher)| {
 				let Ok(matcher) = matcher else {
@@ -926,8 +944,14 @@ impl<State> Plan<State> {
 				(method, matcher)
 			})
 			.collect();
+		let prefixes =
+			view_matcher.guaranteed_prefix_lengths(api_endpoint_matchers.get(&Method::GET));
+		for (node, length) in view_nodes.iter_mut().zip(prefixes) {
+			node.guaranteed_prefix_length = length;
+		}
 		let api_endpoint_nodes = endpoints;
 		Ok(CompiledPlanParts {
+			packs,
 			view_by_authored_pattern: view_nodes
 				.iter()
 				.enumerate()
@@ -1201,6 +1225,8 @@ fn build_view_nodes<State>(
 			None => None,
 		};
 		nodes.push(ViewNode {
+			guaranteed_prefix_length: 0,
+			packs: Vec::new(),
 			pattern: declaration.pattern,
 			compiled_pattern,
 			kind,
@@ -1209,7 +1235,6 @@ fn build_view_nodes<State>(
 			client_only_search_owners: Vec::new(),
 			reject_unknown_search_params: declaration.reject_unknown_search_params,
 			transition_mode: declaration.transition_mode,
-			visibility_scopes: Vec::new(),
 		});
 	}
 	for pattern in modules.keys() {
@@ -1327,478 +1352,136 @@ fn link_search_owners<State>(nodes: &mut [ViewNode<State>], chains: &[Vec<usize>
 	}
 }
 
-/// View patterns must use one parameter name at each shared dynamic
-/// position. Vorma and its build find the views at and above a view pattern,
-/// which contribute search input and render the parent views, by comparing
-/// pattern segments with their parameter names, while the nested matcher
-/// ignores parameter names, so a second name at a shared position would make
-/// the two disagree. Each conflict names the pattern that arrived second.
-fn find_param_conflicts(registrations: &[(&str, &Pattern)]) -> Vec<String> {
-	#[derive(Default)]
-	struct Branch {
-		static_children: HashMap<String, Branch>,
-		dynamic: Option<(String, Box<Branch>)>,
-	}
-	let mut root = Branch::default();
-	let mut conflicts = Vec::new();
-	for (authored, pattern) in registrations {
-		let mut branch = &mut root;
-		for segment in pattern.segments() {
-			match segment {
-				Segment::Splat | Segment::Index => break,
-				Segment::Static { value } => {
-					branch = branch.static_children.entry(value.clone()).or_default();
-				}
-				Segment::Dynamic { param_name } => {
-					let dynamic = branch
-						.dynamic
-						.get_or_insert_with(|| (param_name.clone(), Box::default()));
-					if dynamic.0 != *param_name {
-						conflicts.push(format!(
-							"{authored:?} names the dynamic segment {param_name:?} where another pattern names it {:?}",
-							dynamic.0
-						));
-						break;
-					}
-					branch = &mut dynamic.1;
-				}
-			}
-		}
-	}
-	conflicts
-}
-
-/// Resolved per-view visibility scopes and validated immediate-pack contracts.
-pub(crate) struct ResolvedVisibilityAndPacks {
-	pub(crate) view_scopes_by_pattern: HashMap<&'static str, Vec<String>>,
-	pub(crate) not_found_scopes: Vec<String>,
-	pub(crate) pack_contracts: Vec<ImmediatePackContract>,
-}
-
-struct ViewPathForm<'a> {
-	prefix: &'a [Segment],
-	open: bool,
-}
-
-fn view_path_forms(pattern: &NestedPattern) -> Vec<ViewPathForm<'_>> {
-	let segments = pattern.as_pattern().segments();
-	match segments.split_last() {
-		Some((Segment::Splat, prefix)) => {
-			let mut forms = vec![ViewPathForm { prefix, open: true }];
-			if prefix.is_empty() {
-				forms.push(ViewPathForm {
-					prefix,
-					open: false,
-				});
-			}
-			forms
-		}
-		Some((Segment::Index, prefix)) => vec![ViewPathForm {
-			prefix,
-			open: false,
-		}],
-		_ => vec![ViewPathForm {
-			prefix: segments,
-			open: false,
-		}],
-	}
-}
-
-fn segment_covers(filter_seg: &Segment, view_seg: &Segment) -> bool {
-	match (filter_seg, view_seg) {
-		(Segment::Dynamic { .. }, Segment::Static { .. } | Segment::Dynamic { .. }) => true,
-		(Segment::Static { value: left }, Segment::Static { value: right }) => left == right,
-		_ => false,
-	}
-}
-
-fn flat_pattern_covers_form(filter: &FlatPattern, form: &ViewPathForm<'_>) -> bool {
-	let pattern = filter.as_pattern();
-	if pattern.has_trailing_slash() {
-		return false;
-	}
-	let (filter_prefix, filter_splat) = match pattern.segments().split_last() {
-		Some((Segment::Splat, prefix)) => (prefix, true),
-		_ => (pattern.segments(), false),
-	};
-	if form.open {
-		if !filter_splat || filter_prefix.len() > form.prefix.len() {
-			return false;
-		}
-		filter_prefix
+/// A local transition checks the destination's parameter values against
+/// the mounted layouts by name. Only a registered ancestor binds a name
+/// for a descendant. Checking each direct parent also covers its ancestors.
+fn check_chain_param_names<State>(
+	nodes: &[ViewNode<State>],
+	chains: &[Vec<usize>],
+	problems: &mut Vec<String>,
+) {
+	for (node, chain) in nodes.iter().zip(chains) {
+		let [.., parent_index, _] = chain.as_slice() else {
+			continue;
+		};
+		let parent = &nodes[*parent_index];
+		for (ancestor, child) in parent
+			.compiled_pattern
+			.as_pattern()
+			.segments()
 			.iter()
-			.zip(&form.prefix[..filter_prefix.len()])
-			.all(|(filter_seg, view_seg)| segment_covers(filter_seg, view_seg))
-	} else if filter_splat {
-		if filter_prefix.is_empty() {
-			true
-		} else {
-			form.prefix.len() > filter_prefix.len()
-				&& filter_prefix
-					.iter()
-					.zip(&form.prefix[..filter_prefix.len()])
-					.all(|(filter_seg, view_seg)| segment_covers(filter_seg, view_seg))
-		}
-	} else {
-		filter_prefix.len() == form.prefix.len()
-			&& filter_prefix
-				.iter()
-				.zip(form.prefix)
-				.all(|(filter_seg, view_seg)| segment_covers(filter_seg, view_seg))
-	}
-}
-
-fn flat_filters_cover_nested_pattern(filters: &[FlatPattern], view: &NestedPattern) -> bool {
-	view_path_forms(view).iter().all(|form| {
-		filters
-			.iter()
-			.any(|filter| flat_pattern_covers_form(filter, form))
-	})
-}
-
-fn flat_filters_cover_all_paths(filters: &[FlatPattern]) -> bool {
-	let root = ViewPathForm {
-		prefix: &[],
-		open: false,
-	};
-	let non_root = ViewPathForm {
-		prefix: &[],
-		open: true,
-	};
-	filters
-		.iter()
-		.any(|filter| flat_pattern_covers_form(filter, &root))
-		&& filters
-			.iter()
-			.any(|filter| flat_pattern_covers_form(filter, &non_root))
-}
-
-enum MiddlewareCoverage {
-	Every,
-	Filters(Vec<FlatPattern>),
-}
-
-impl MiddlewareCoverage {
-	fn covers_view(&self, view: &NestedPattern) -> bool {
-		match self {
-			Self::Every => true,
-			Self::Filters(filters) => flat_filters_cover_nested_pattern(filters, view),
-		}
-	}
-
-	fn covers_all_paths(&self) -> bool {
-		match self {
-			Self::Every => true,
-			Self::Filters(filters) => flat_filters_cover_all_paths(filters),
-		}
-	}
-}
-
-fn compile_middleware_coverage<State>(declaration: &TaskMiddleware<State>) -> MiddlewareCoverage {
-	let Some(filters) = &declaration.patterns else {
-		return MiddlewareCoverage::Every;
-	};
-	let splat_suffix = format!("/{SPLAT_SEGMENT}");
-	let mut compiled = Vec::new();
-	for filter in filters {
-		match filter {
-			MiddlewarePatternFilter::Exact(pattern) => {
-				if let Ok(pat) = compile_api_pattern(pattern) {
-					compiled.push(pat);
-				}
-			}
-			MiddlewarePatternFilter::Subtree(prefix) => {
-				if prefix.ends_with(&splat_suffix) {
-					continue;
-				}
-				let normalized = match prefix.strip_suffix('/') {
-					Some(stripped) if !stripped.is_empty() && !stripped.ends_with('/') => stripped,
-					_ => prefix.as_str(),
-				};
-				let descendant = if normalized == "/" {
-					splat_suffix.clone()
-				} else {
-					format!("{normalized}{splat_suffix}")
-				};
-				if let (Ok(root_pat), Ok(desc_pat)) = (
-					compile_api_pattern(normalized),
-					compile_api_pattern(&descendant),
-				) {
-					compiled.push(root_pat);
-					compiled.push(desc_pat);
-				}
+			.zip(node.compiled_pattern.as_pattern().segments())
+		{
+			if let (
+				Segment::Dynamic {
+					param_name: expected,
+				},
+				Segment::Dynamic { param_name: actual },
+			) = (ancestor, child)
+				&& actual != expected
+			{
+				problems.push(format!(
+					"view patterns: {:?} names the dynamic segment {actual:?} where its parent {:?} names it {expected:?}",
+					node.pattern, parent.pattern
+				));
+				break;
 			}
 		}
 	}
-	MiddlewareCoverage::Filters(compiled)
 }
 
-/// Validates declared visibility scopes and immediate packs and computes each
-/// view's resolved visibility scopes.
-pub(crate) fn resolve_visibility_and_validate_packs<State>(
-	task_middlewares: &[TaskMiddleware<State>],
+pub(crate) fn validate_packs<State>(
 	view_loaders: &[ViewLoader<State>],
-	has_not_found_view: bool,
+	endpoints: &[ApiEndpoint<State>],
 	immediate_packs: &[ImmediatePackDeclaration],
 	client_views: Option<&BTreeMap<String, ClientModule>>,
 	immediate_packs_metadata: Option<&BTreeMap<String, ImmediatePackMetadata>>,
 	problems: &mut Vec<String>,
-) -> ResolvedVisibilityAndPacks {
-	let mut scoped_middlewares: Vec<(MiddlewareCoverage, Vec<&str>)> = Vec::new();
-	for middleware in task_middlewares {
-		let mut valid_scopes = Vec::new();
-		for scope in &middleware.visibility_scopes {
-			if is_valid_visibility_scope(scope) {
-				valid_scopes.push(scope.as_str());
-			} else {
-				problems.push(format!(
-					"{}: visibility scope {scope:?} must be a non-empty identifier containing only ASCII letters, digits, '_', '-', '.', or ':'",
-					middleware.describe()
-				));
-			}
-		}
-		if !valid_scopes.is_empty() && middleware.selects_method(&Method::GET) {
-			scoped_middlewares.push((compile_middleware_coverage(middleware), valid_scopes));
-		}
+) -> Vec<ImmediatePackContract> {
+	if immediate_packs.is_empty() && immediate_packs_metadata.is_none_or(BTreeMap::is_empty) {
+		return Vec::new();
 	}
-
-	struct CompiledViewEntry<'a, State> {
-		declaration: &'a ViewLoader<State>,
-		compiled: NestedPattern,
-		valid_direct_scopes: Vec<&'a str>,
-	}
-
-	let mut compiled_views: Vec<CompiledViewEntry<'_, State>> =
-		Vec::with_capacity(view_loaders.len());
-	let mut seen_canonical = HashSet::new();
-	for view in view_loaders {
-		let mut valid_direct_scopes = Vec::new();
-		for scope in &view.visibility_scopes {
-			if is_valid_visibility_scope(scope) {
-				valid_direct_scopes.push(scope.as_str());
-			} else {
-				problems.push(format!(
-					"{}: visibility scope {scope:?} must be a non-empty identifier containing only ASCII letters, digits, '_', '-', '.', or ':'",
-					view.describe()
-				));
-			}
+	let registry = match vorma_contract::packs::ViewRegistry::new(
+		view_loaders
+			.iter()
+			.map(|view| (view.pattern, view.transition_mode)),
+	) {
+		Ok(registry) => registry,
+		Err(error) => {
+			problems.push(error);
+			return Vec::new();
 		}
-		let Ok(compiled) = compile_view_pattern(view.pattern) else {
-			continue;
-		};
-		if !seen_canonical.insert(compiled.as_pattern().as_str().to_owned()) {
-			continue;
-		}
-		compiled_views.push(CompiledViewEntry {
-			declaration: view,
-			compiled,
-			valid_direct_scopes,
-		});
-	}
-
-	let chains = view_ancestor_chains(compiled_views.iter().map(|entry| &entry.compiled));
-	let mut direct_mw_scopes: Vec<BTreeSet<String>> = vec![BTreeSet::new(); compiled_views.len()];
-	let mut all_paths_mw_scopes: BTreeSet<String> = BTreeSet::new();
-	for (coverage, scopes) in &scoped_middlewares {
-		if coverage.covers_all_paths() {
-			for &scope in scopes {
-				all_paths_mw_scopes.insert(scope.to_owned());
-			}
-		}
-		for (index, entry) in compiled_views.iter().enumerate() {
-			if coverage.covers_view(&entry.compiled) {
-				for &scope in scopes {
-					direct_mw_scopes[index].insert(scope.to_owned());
-				}
-			}
-		}
-	}
-
-	let mut resolved_scopes: Vec<Vec<String>> = Vec::with_capacity(compiled_views.len());
-	let mut index_by_pattern: HashMap<&'static str, usize> =
-		HashMap::with_capacity(compiled_views.len());
-	for (index, entry) in compiled_views.iter().enumerate() {
-		index_by_pattern.insert(entry.declaration.pattern, index);
-		let mut effective_mw = direct_mw_scopes[index].clone();
-		for (desc_index, chain) in chains.iter().enumerate() {
-			if desc_index != index && chain.contains(&index) {
-				effective_mw.retain(|scope| direct_mw_scopes[desc_index].contains(scope));
-			}
-		}
-		if has_not_found_view && entry.declaration.pattern == "/" {
-			effective_mw.retain(|scope| all_paths_mw_scopes.contains(scope));
-		}
-		let mut combined = effective_mw;
-		for &ancestor_index in &chains[index] {
-			for &scope in &compiled_views[ancestor_index].valid_direct_scopes {
-				combined.insert(scope.to_owned());
-			}
-		}
-		resolved_scopes.push(combined.into_iter().collect());
-	}
-
-	let mut not_found_scope_set = all_paths_mw_scopes;
-	if let Some(&root_index) = index_by_pattern.get("/") {
-		for &scope in &compiled_views[root_index].valid_direct_scopes {
-			not_found_scope_set.insert(scope.to_owned());
-		}
-	}
-	let not_found_scopes: Vec<String> = not_found_scope_set.into_iter().collect();
-
-	let mut seen_pack_ids = HashSet::new();
-	let mut seen_shell_routes: HashSet<(&str, &str)> = HashSet::new();
-	let mut pack_contracts: Vec<ImmediatePackContract> = Vec::new();
+	};
+	let mut pack_contracts = Vec::new();
 	for pack in immediate_packs {
-		let mut pack_valid = true;
-		if !is_valid_immediate_pack_id(&pack.id) {
-			problems.push(format!(
-				"immediate_pack {:?}: pack ID must be a non-empty identifier containing only ASCII letters, digits, '_', or '-'",
-				pack.id
-			));
-			pack_valid = false;
-		} else if !seen_pack_ids.insert(pack.id.as_str()) {
-			problems.push(format!("immediate_pack {:?}: duplicate pack ID", pack.id));
-			pack_valid = false;
-		}
-		if pack.route_patterns.is_empty() {
-			problems.push(format!(
-				"immediate_pack {:?}: pack must list at least one route pattern",
-				pack.id
-			));
-			pack_valid = false;
-		}
-		let Some(&shell_index) = index_by_pattern.get(pack.shell_pattern.as_str()) else {
-			problems.push(format!(
-				"immediate_pack {:?}: shell_pattern {:?} is not a registered view pattern",
-				pack.id, pack.shell_pattern
-			));
-			continue;
-		};
-		let shell_scopes = &resolved_scopes[shell_index];
-
-		let mut seen_in_pack = HashSet::new();
-		let mut valid_route_indices: Vec<usize> = Vec::new();
-		for route_pattern in &pack.route_patterns {
-			if !seen_in_pack.insert(route_pattern.as_str()) {
-				problems.push(format!(
-					"immediate_pack {:?}: duplicate route pattern {:?}",
-					pack.id, route_pattern
-				));
-				pack_valid = false;
-				continue;
-			}
-			let Some(&route_index) = index_by_pattern.get(route_pattern.as_str()) else {
-				problems.push(format!(
-					"immediate_pack {:?}: route pattern {:?} is not a registered view pattern",
-					pack.id, route_pattern
-				));
-				pack_valid = false;
-				continue;
-			};
-			if !seen_shell_routes.insert((pack.shell_pattern.as_str(), route_pattern.as_str())) {
-				problems.push(format!(
-					"immediate_pack {:?}: route pattern {:?} is already included in another immediate pack under shell {:?}",
-					pack.id, route_pattern, pack.shell_pattern
-				));
-				pack_valid = false;
-			}
-			let chain = &chains[route_index];
-			let Some(shell_pos) = chain.iter().position(|&idx| idx == shell_index) else {
-				problems.push(format!(
-					"immediate_pack {:?}: route pattern {:?} is not equal to or a descendant of shell_pattern {:?}",
-					pack.id, route_pattern, pack.shell_pattern
-				));
-				pack_valid = false;
-				continue;
-			};
-			if compiled_views[route_index].declaration.transition_mode != TransitionMode::Immediate
-			{
-				problems.push(format!(
-					"immediate_pack {:?}: route pattern {:?} must opt into TransitionMode::Immediate",
-					pack.id, route_pattern
-				));
-				pack_valid = false;
-			}
-			for &mid_index in &chain[shell_pos..] {
-				let mid_pattern = compiled_views[mid_index].declaration.pattern;
-				let mid_scopes = &resolved_scopes[mid_index];
-				if mid_scopes != shell_scopes {
-					problems.push(format!(
-						"immediate_pack {:?}: view {:?} has visibility scopes {mid_scopes:?}, which differs from shell {:?} visibility scopes {shell_scopes:?}; immediate packs cannot cross visibility-scope boundaries",
-						pack.id, mid_pattern, pack.shell_pattern
-					));
-					pack_valid = false;
-				}
-			}
-			valid_route_indices.push(route_index);
-		}
-
-		for &route_index in &valid_route_indices {
-			let is_pass_through_parent = valid_route_indices
-				.iter()
-				.any(|&other| other != route_index && chains[other].contains(&route_index));
-			if !is_pass_through_parent
-				&& let Some(client_views) = client_views
-				&& !client_views.contains_key(compiled_views[route_index].declaration.pattern)
-			{
-				problems.push(format!(
-					"immediate_pack {:?}: immediate leaf route {:?} has no built client view module",
-					pack.id, compiled_views[route_index].declaration.pattern
-				));
-				pack_valid = false;
-			}
-		}
-
-		if pack_valid {
-			let mut route_patterns: Vec<String> = valid_route_indices
-				.iter()
-				.map(|&idx| compiled_views[idx].declaration.pattern.to_owned())
-				.collect();
-			route_patterns.sort();
-			pack_contracts.push(ImmediatePackContract {
-				id: pack.id.clone(),
-				shell_pattern: pack.shell_pattern.clone(),
-				route_patterns,
-				visibility_scopes: shell_scopes.clone(),
+		let mut routes = BTreeMap::new();
+		for pattern in &pack.route_patterns {
+			let strict = registry.chain(pattern).is_some_and(|chain| {
+				chain
+					.iter()
+					.any(|&i| view_loaders[i].reject_unknown_search_params)
 			});
+			let resolution = if strict {
+				PackResolution::StrictSearch
+			} else {
+				PackResolution::Local
+			};
+			if routes.insert(pattern.clone(), resolution).is_some() {
+				problems.push(format!(
+					"immediate_pack {:?}: duplicate route pattern {pattern:?}",
+					pack.id
+				));
+			}
 		}
+		for pattern in &pack.server_resolved_members {
+			match routes.get_mut(pattern) {
+				None => problems.push(format!(
+					"immediate_pack {:?}: resolve_on_server requires a pack member, but {pattern:?} is not a member",
+					pack.id
+				)),
+				Some(PackResolution::Server) => problems.push(format!(
+					"immediate_pack {:?}: duplicate resolve_on_server member {pattern:?}",
+					pack.id
+				)),
+				Some(resolution) => *resolution = PackResolution::Server,
+			}
+		}
+		let contract = ImmediatePackContract {
+			id: pack.id.clone(),
+			shell_pattern: pack.shell_pattern.clone(),
+			routes,
+			server_views: pack.server_views.iter().cloned().collect(),
+			server_get_endpoints: pack.server_get_endpoints.iter().cloned().collect(),
+		};
+		if contract.server_views.len() != pack.server_views.len()
+			|| contract.server_get_endpoints.len() != pack.server_get_endpoints.len()
+		{
+			problems.push(format!(
+				"immediate_pack {:?}: duplicate server exception",
+				pack.id
+			));
+		}
+		pack_contracts.push(contract);
 	}
+	problems.extend(
+		registry.validate_packs(
+			&pack_contracts,
+			endpoints
+				.iter()
+				.filter(|endpoint| endpoint.method == Method::GET)
+				.map(|endpoint| endpoint.pattern),
+			client_views,
+		),
+	);
 	pack_contracts.sort_by(|left, right| left.id.cmp(&right.id));
 
 	if let Some(meta_packs) = immediate_packs_metadata {
 		let declared_ids: HashSet<&str> =
 			pack_contracts.iter().map(|pack| pack.id.as_str()).collect();
 		for contract in &pack_contracts {
-			let Some(meta) = meta_packs.get(&contract.id) else {
+			if !meta_packs.contains_key(&contract.id) {
 				problems.push(format!(
 					"immediate_pack {:?}: the build has no bundled metadata for this immediate pack",
-					contract.id
-				));
-				continue;
-			};
-			if meta.shell_pattern != contract.shell_pattern {
-				problems.push(format!(
-					"immediate_pack {:?}: the build metadata shell_pattern {:?} does not match declared shell_pattern {:?}",
-					contract.id, meta.shell_pattern, contract.shell_pattern
-				));
-			}
-			if meta.visibility_scopes != contract.visibility_scopes {
-				problems.push(format!(
-					"immediate_pack {:?}: the build metadata visibility_scopes {:?} do not match declared visibility_scopes {:?}",
-					contract.id, meta.visibility_scopes, contract.visibility_scopes
-				));
-			}
-			let mut meta_routes: Vec<&str> = meta
-				.routes
-				.iter()
-				.map(|route| route.pattern.as_str())
-				.collect();
-			meta_routes.sort_unstable();
-			let declared_routes: Vec<&str> =
-				contract.route_patterns.iter().map(String::as_str).collect();
-			if meta_routes != declared_routes {
-				problems.push(format!(
-					"immediate_pack {:?}: the build metadata routes {meta_routes:?} do not match declared routes {declared_routes:?}",
 					contract.id
 				));
 			}
@@ -1812,15 +1495,5 @@ pub(crate) fn resolve_visibility_and_validate_packs<State>(
 		}
 	}
 
-	let view_scopes_by_pattern = compiled_views
-		.into_iter()
-		.zip(resolved_scopes)
-		.map(|(entry, scopes)| (entry.declaration.pattern, scopes))
-		.collect();
-
-	ResolvedVisibilityAndPacks {
-		view_scopes_by_pattern,
-		not_found_scopes,
-		pack_contracts,
-	}
+	pack_contracts
 }

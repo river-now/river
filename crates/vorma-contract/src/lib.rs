@@ -15,22 +15,19 @@
 
 pub mod contract;
 pub mod dev_assets;
+pub mod packs;
 pub mod search;
 pub mod wire;
 
 use std::borrow::Cow;
-use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::LazyLock;
 
+use primitives_rs::encoding::percent::{PercentDecodeError, decode_percent_text};
 use primitives_rs::path_matcher::{
 	FlatPattern, FlatPatternLanguage, FlatPatternOptions, NestedPattern, NestedPatternLanguage,
-	NestedPatternOptions, Pattern, PatternComparison, Segment, compare_matching_patterns,
-	patterns_can_match_one_path,
+	NestedPatternOptions,
 };
-
-use contract::{CompiledPatternMetadata, DeclarationContractBody, ImmediatePackContract};
 
 const HEX: &[u8; 16] = b"0123456789ABCDEF";
 
@@ -67,130 +64,6 @@ pub fn compile_api_pattern(pattern: &str) -> Result<FlatPattern, String> {
 		.map_err(|error| error.to_string())
 }
 
-/// Returns each declared view's chain of positions, including itself, in
-/// outermost-to-innermost order. Each index refers to the input order.
-/// Index and splat views terminate a chain and can never be ancestors.
-pub fn view_ancestor_chains<'a>(
-	patterns: impl Iterator<Item = &'a NestedPattern> + Clone,
-) -> Vec<Vec<usize>> {
-	let branches: HashMap<_, _> = patterns
-		.clone()
-		.enumerate()
-		.filter_map(|(index, pattern)| {
-			let segments = pattern.as_pattern().segments();
-			(!matches!(segments.last(), Some(Segment::Index | Segment::Splat)))
-				.then_some((segments, index))
-		})
-		.collect();
-	patterns
-		.enumerate()
-		.map(|(index, pattern)| {
-			let segments = pattern.as_pattern().segments();
-			let terminal = matches!(segments.last(), Some(Segment::Index | Segment::Splat));
-			let depth = segments.len() - usize::from(terminal);
-			let mut chain: Vec<_> = (0..=depth)
-				.filter_map(|end| branches.get(&segments[..end]).copied())
-				.collect();
-			if terminal {
-				chain.push(index);
-			}
-			chain
-		})
-		.collect()
-}
-
-/// Computes registered non-pack view and `GET` API endpoint patterns that are
-/// more specific than at least one route inside `pack` and can match the same
-/// path, so the client's local pack matcher never mis-matches a non-pack
-/// sibling against a dynamic or splat pack route.
-pub fn compute_immediate_pack_shadow_patterns(
-	contract: &DeclarationContractBody,
-	pack: &ImmediatePackContract,
-) -> Result<Vec<CompiledPatternMetadata>, String> {
-	let pack_route_set: HashSet<&str> = pack.route_patterns.iter().map(String::as_str).collect();
-	let mut pack_compiled = Vec::with_capacity(pack.route_patterns.len());
-	for pattern in &pack.route_patterns {
-		pack_compiled.push(compile_view_pattern(pattern)?);
-	}
-
-	let mut candidates: Vec<(Pattern, bool)> = Vec::new();
-	for pattern in contract
-		.view_loaders
-		.iter()
-		.map(|view| view.pattern.as_str())
-		.chain(
-			contract
-				.client_views
-				.iter()
-				.map(|view| view.pattern.as_str()),
-		) {
-		if pack_route_set.contains(pattern) {
-			continue;
-		}
-		candidates.push((compile_view_pattern(pattern)?.into_pattern(), false));
-	}
-	for endpoint in &contract.api_endpoints {
-		if endpoint.method == "GET" {
-			candidates.push((compile_api_pattern(&endpoint.pattern)?.into_pattern(), true));
-		}
-	}
-
-	let mut shadows_by_segments: HashMap<Vec<Segment>, String> = HashMap::new();
-	for (candidate, is_api_endpoint) in &candidates {
-		let candidate_is_index = matches!(candidate.segments().last(), Some(Segment::Index));
-		let shadows_any_pack_route = pack_compiled.iter().any(|pack_pat| {
-			if !patterns_can_match_one_path(PatternComparison {
-				left: candidate,
-				right: pack_pat.as_pattern(),
-			}) {
-				return false;
-			}
-			let ord = compare_matching_patterns(PatternComparison {
-				left: candidate,
-				right: pack_pat.as_pattern(),
-			});
-			let pack_is_index = matches!(
-				pack_pat.as_pattern().segments().last(),
-				Some(Segment::Index)
-			);
-			ord == Ordering::Less
-				|| (ord == Ordering::Equal
-					&& (*is_api_endpoint || (candidate_is_index && !pack_is_index)))
-		});
-		if !shadows_any_pack_route {
-			continue;
-		}
-		let segments: Vec<Segment> = match candidate.segments().split_last() {
-			Some((Segment::Index, prefix)) => prefix.to_vec(),
-			_ => candidate.segments().to_vec(),
-		};
-		let canonical_pattern = candidate
-			.as_str()
-			.strip_suffix(&format!("/{INDEX_SEGMENT}"))
-			.map(|prefix| if prefix.is_empty() { "/" } else { prefix })
-			.unwrap_or_else(|| candidate.as_str())
-			.to_owned();
-		shadows_by_segments
-			.entry(segments)
-			.and_modify(|existing| {
-				if canonical_pattern < *existing {
-					*existing = canonical_pattern.clone();
-				}
-			})
-			.or_insert(canonical_pattern);
-	}
-
-	let mut result: Vec<CompiledPatternMetadata> = shadows_by_segments
-		.into_iter()
-		.map(|(segments, pattern)| CompiledPatternMetadata {
-			pattern: Some(pattern),
-			segments,
-		})
-		.collect();
-	result.sort_by(|left, right| left.pattern.cmp(&right.pattern));
-	Ok(result)
-}
-
 /// Normalizes a request path and query into Vorma's canonical destination string
 /// by removing a lone trailing `?` when the query string is empty.
 pub fn canonicalize_destination(path_and_query: &str) -> &str {
@@ -219,7 +92,7 @@ pub fn canonicalize_request_path(path: &str) -> Result<String, PathWireError> {
 		if segment.is_empty() {
 			continue;
 		}
-		let decoded = decode_percent_str(segment)?;
+		let decoded = decode_segment_text(segment)?;
 		encode_bytes_into(decoded.as_bytes(), &mut encoded);
 	}
 	Ok(encoded)
@@ -288,7 +161,7 @@ pub fn decode_path_segment(segment: &str) -> Result<String, PathWireError> {
 	if segment.contains('/') {
 		return Err(PathWireError::SegmentContainsLiteralSlash);
 	}
-	let value = decode_percent_str(segment)?.into_owned();
+	let value = decode_segment_text(segment)?.into_owned();
 	if value == "." || value == ".." {
 		return Err(PathWireError::DotSegment { value });
 	}
@@ -360,46 +233,18 @@ impl fmt::Display for PathWireError {
 
 impl std::error::Error for PathWireError {}
 
-/// Strictly percent-decodes a UTF-8 string without splitting on `/`.
-pub fn decode_percent_str(segment: &str) -> Result<Cow<'_, str>, PathWireError> {
-	let Some(mut index) = segment.find('%') else {
-		return Ok(Cow::Borrowed(segment));
-	};
-	let bytes = segment.as_bytes();
-	let mut decoded = Vec::with_capacity(bytes.len());
-	decoded.extend_from_slice(&bytes[..index]);
-	while index < bytes.len() {
-		if bytes[index] != b'%' {
-			decoded.push(bytes[index]);
-			index += 1;
-			continue;
-		}
-		let digits = bytes
-			.get(index + 1..index + 3)
-			.and_then(|pair| Some((decode_hex_digit(pair[0])?, decode_hex_digit(pair[1])?)));
-		let Some((high, low)) = digits else {
-			return Err(PathWireError::MalformedPercentEncoding {
+fn decode_segment_text(segment: &str) -> Result<Cow<'_, str>, PathWireError> {
+	decode_percent_text(segment).map_err(|error| match error {
+		PercentDecodeError::InvalidEscape { byte_offset } => {
+			PathWireError::MalformedPercentEncoding {
 				segment: segment.to_owned(),
-				byte_offset: index,
-			});
-		};
-		decoded.push((high << 4) | low);
-		index += 3;
-	}
-	String::from_utf8(decoded)
-		.map(Cow::Owned)
-		.map_err(|_| PathWireError::InvalidUtf8 {
+				byte_offset,
+			}
+		}
+		PercentDecodeError::InvalidUtf8 => PathWireError::InvalidUtf8 {
 			segment: segment.to_owned(),
-		})
-}
-
-fn decode_hex_digit(byte: u8) -> Option<u8> {
-	match byte {
-		b'0'..=b'9' => Some(byte - b'0'),
-		b'a'..=b'f' => Some(byte - b'a' + 10),
-		b'A'..=b'F' => Some(byte - b'A' + 10),
-		_ => None,
-	}
+		},
+	})
 }
 
 fn encode_bytes_into(bytes: &[u8], encoded: &mut String) {
