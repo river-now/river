@@ -155,12 +155,8 @@ struct ControlStateWire {
 	pending_upgrade: Option<PendingUpgradeWire>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PendingUpgradeWire {
-	#[allow(dead_code, reason = "v1 wire field for strict decoding")]
-	metadata: Box<RawValue>,
-}
+mod recorded_upgrade;
+use recorded_upgrade::PendingUpgradeWire;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -381,7 +377,8 @@ pub(crate) fn parse_v1_control_body(
 	}
 	let wire: ControlStateWire =
 		parse_control_doc(body, c::V1_SCHEMA_INSTALLATION_CONTROL, "v1 control")?;
-	if parse_u64_decimal(&wire.generation).map_err(V1DetectError::InvalidControl)? == 0 {
+	let generation = parse_u64_decimal(&wire.generation).map_err(V1DetectError::InvalidControl)?;
+	if generation == 0 {
 		return Err(V1DetectError::InvalidControl(
 			"v1 control generation must be positive".to_owned(),
 		));
@@ -479,7 +476,10 @@ pub(crate) fn parse_v1_control_body(
 		queue_job_writer_version,
 		app_scopes,
 		cache_payload_policy,
-		has_pending_v1_upgrade: wire.pending_upgrade.is_some(),
+		recorded_upgrade: wire
+			.pending_upgrade
+			.map(|work| work.status(installation_id, generation, retired_v10.as_ref()))
+			.transpose()?,
 		retired_v10,
 	}))
 }

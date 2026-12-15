@@ -372,21 +372,44 @@ export function createBrowserHost(
 			return wrapBrowserStylesheets(readDocumentStylesheets());
 		},
 
-		prepareStylesheets: (bundles) => {
-			return Effect.map(prepareStylesheets(bundles), (prepared) => {
-				return {
-					stylesheets: wrapBrowserStylesheets(prepared.stylesheets),
-					ready: prepared.ready,
-				};
-			});
+		prepareStylesheets: (bundles, priority) => {
+			return Effect.map(
+				prepareStylesheets(bundles, priority),
+				(prepared) => {
+					return {
+						stylesheets: wrapBrowserStylesheets(
+							prepared.stylesheets,
+						),
+						ready: prepared.ready,
+					};
+				},
+			);
 		},
 
 		preloadAssets: (assets) => {
 			preloadModules(assets.moduleUrls, "low");
 			preloadStylesheets(assets.cssBundles);
 		},
-		preloadModules: (urls) => {
-			preloadModules(urls, "auto");
+		// A new task after the frame lets page effects and animation frame
+		// callbacks start requests before the pack can fill the connection pool.
+		yieldToPage: Effect.callback<void>((resume) => {
+			let cancel: () => void;
+			const frame = window.requestAnimationFrame(() => {
+				const task = window.setTimeout(() => resume(Effect.void), 0);
+				cancel = () => window.clearTimeout(task);
+			});
+			cancel = () => window.cancelAnimationFrame(frame);
+			return Effect.sync(() => cancel());
+		}),
+		preloadModules: (urls, background) => {
+			const entry =
+				options?.loadModuleFn === undefined
+					? background?.importUrl
+					: undefined;
+			preloadModules(
+				entry === undefined ? urls : [entry, ...urls],
+				background?.priority ?? "auto",
+			);
 		},
 
 		planDocumentUpdate: ({

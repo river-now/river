@@ -391,6 +391,25 @@ pub(crate) enum V1CachePayloadPolicy {
 	},
 }
 
+/// V1 retains a record after the upgrade has stopped changing policy.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum V1UpgradeStatus {
+	Queued,
+	Building,
+	Completed,
+	Cancelled,
+}
+
+impl V1UpgradeStatus {
+	pub(crate) fn is_unfinished(self) -> bool {
+		match self {
+			Self::Queued | Self::Building => true,
+			Self::Completed | Self::Cancelled => false,
+		}
+	}
+}
+
 /// Full parsed snapshot of an active v1 `paranoid_control` document.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct V1ControlSnapshot {
@@ -399,7 +418,7 @@ pub(crate) struct V1ControlSnapshot {
 	pub(crate) queue_job_writer_version: u32,
 	pub(crate) app_scopes: Vec<V1AppScopeDescriptor>,
 	pub(crate) cache_payload_policy: Option<V1CachePayloadPolicy>,
-	pub(crate) has_pending_v1_upgrade: bool,
+	pub(crate) recorded_upgrade: Option<V1UpgradeStatus>,
 	pub(crate) retired_v10: Option<RetiredV10Source>,
 }
 

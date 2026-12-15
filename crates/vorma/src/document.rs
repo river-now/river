@@ -22,8 +22,9 @@ pub(crate) use primitives_rs::html::{Attrs as AttrSettings, PreparedElement};
 use std::collections::HashMap;
 use std::fmt;
 use vorma_contract::contract::{
-	HTML_CLASS_ATTR, RAW_HTML_MARKER_END, RAW_HTML_MARKER_START, THEME_PREFERENCE_DARK,
-	THEME_PREFERENCE_LIGHT, THEME_PREFERENCE_SYSTEM,
+	HEAD_MARKER_NAME, HTML_CLASS_ATTR, RAW_HTML_MARKER_END, RAW_HTML_MARKER_START,
+	THEME_META_DARK_ATTR, THEME_META_LIGHT_ATTR, THEME_PREFERENCE_DARK, THEME_PREFERENCE_LIGHT,
+	THEME_PREFERENCE_SYSTEM,
 };
 
 /// One contribution to the head, as a result's `head_items` method returns
@@ -234,7 +235,9 @@ impl DocumentParts {
 					HeadChange::Place(PreparedHeadItem::RawHtml(html))
 				}
 				HeadItem::Element(element) => {
-					HeadChange::Place(PreparedHeadItem::Element(prepare_element(element, &path)?))
+					let prepared = prepare_element(element, &path)?;
+					validate_theme_meta(&prepared, document_rules, &path)?;
+					HeadChange::Place(PreparedHeadItem::Element(prepared))
 				}
 				HeadItem::Remove(element) => {
 					HeadChange::Remove(prepare_removal(element, document_rules, &path)?)
@@ -286,6 +289,45 @@ fn prepare_document_attrs(
 ) -> Result<AttrSettings, DocumentError> {
 	AttrSettings::parse(attrs)
 		.map_err(|error| document_error(format!("{element}_{}", error.path), error.msg))
+}
+
+fn validate_theme_meta(
+	element: &PreparedElement,
+	rules: &DocumentRules,
+	path: &str,
+) -> Result<(), DocumentError> {
+	let attr = |key: &str| {
+		element
+			.attrs()
+			.iter()
+			.find(|(name, _)| name == key)
+			.map(|(_, value)| value.as_str())
+	};
+	let light = attr(THEME_META_LIGHT_ATTR);
+	let dark = attr(THEME_META_DARK_ATTR);
+	if light.is_none() && dark.is_none() {
+		return Ok(());
+	}
+	if !rules.theme_enabled {
+		return Err(document_error(
+			path.to_owned(),
+			"theme metadata requires an enabled document theme",
+		));
+	}
+	if element.tag() != "meta"
+		|| light.is_none()
+		|| dark.is_none()
+		|| attr("name").is_none_or(|name| name.trim().is_empty() || name == HEAD_MARKER_NAME)
+		|| ["http-equiv", "charset", "content", "itemprop"]
+			.iter()
+			.any(|key| attr(key).is_some())
+	{
+		return Err(document_error(
+			path.to_owned(),
+			"theme metadata requires a named meta element with light and dark values and no competing content or identity",
+		));
+	}
+	Ok(())
 }
 
 fn prepare_element(element: HeadElement, path: &str) -> Result<PreparedElement, DocumentError> {

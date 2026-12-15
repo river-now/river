@@ -1,7 +1,7 @@
 import { DOCUMENT_PROTOCOL } from "../protocol/contract.ts";
 /**
  * The request priority of a module preload: the browser's default for a
- * navigation's modules, or low for an asset preload.
+ * navigation's modules, or low for an asset preload or background pack.
  */
 export type ModulePreloadPriority = "auto" | "low";
 
@@ -17,15 +17,19 @@ export function preloadModules(
 	if (paths.length === 0) {
 		return;
 	}
-	const existing = new Set(
+	const existing = new Map(
 		[
 			...document.head.querySelectorAll<HTMLLinkElement>(
 				`link[rel="${DOCUMENT_PROTOCOL.linkRelations.modulePreload}"]`,
 			),
-		].map((link) => link.getAttribute("href")),
+		].map((link) => [link.getAttribute("href"), link] as const),
 	);
 	for (const path of paths) {
-		if (existing.has(path)) {
+		const pending = existing.get(path);
+		if (pending !== undefined) {
+			if (priority === "auto" && pending.fetchPriority === "low") {
+				pending.fetchPriority = "auto";
+			}
 			continue;
 		}
 		const link = document.createElement("link");
@@ -42,6 +46,6 @@ export function preloadModules(
 		link.addEventListener("load", remove, { once: true });
 		link.addEventListener("error", remove, { once: true });
 		document.head.appendChild(link);
-		existing.add(path);
+		existing.set(path, link);
 	}
 }

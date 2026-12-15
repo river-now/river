@@ -44,9 +44,9 @@ use crate::declaration_contract::{
 use crate::error::BuildError;
 use crate::metadata::{DevMetadataExtras, ServerBuildMetadata, write_metadata_atomically};
 use crate::process::{
-	CommandOutcome, ProcessStreamCapture, cargo_build_binary, discover_fallback_server_watch_roots,
-	read_server_source_files, run_pre_build_hooks_until_cancelled, spawn_in_process_group,
-	terminate_child,
+	CommandOutcome, ProcessStreamCapture, ServerExecutable, cargo_build_binary,
+	discover_fallback_server_watch_roots, read_server_source_files,
+	run_pre_build_hooks_until_cancelled, spawn_in_process_group, terminate_child,
 };
 use crate::publication::{hash_staged_public_files, lock_output, publish_build};
 use primitives_rs::processes::local_locks::ProcessLock;
@@ -62,12 +62,15 @@ enum DevProcessState {
 	/// No application server process is running.
 	Idle,
 	/// Application server is running and answered `/.vorma/healthz` with HTTP 200.
-	Ready { child: ChildProcess },
+	Ready {
+		child: ChildProcess,
+		_executable: Arc<ServerExecutable>,
+	},
 }
 
 impl DevProcessState {
 	async fn stop(&mut self) -> Result<(), BuildError> {
-		if let Self::Ready { child } = std::mem::replace(self, Self::Idle) {
+		if let Self::Ready { child, _executable } = std::mem::replace(self, Self::Idle) {
 			terminate_child(&child).await?;
 		}
 		Ok(())
@@ -83,7 +86,7 @@ enum ServerBuildState {
 	/// fallback roots when a later rebuild fails (for example after adding a new module or
 	/// path dependency in `Cargo.toml` before Cargo writes an updated `.d` depfile).
 	Built {
-		executable: PathBuf,
+		executable: Arc<ServerExecutable>,
 		server_sources: BTreeSet<PathBuf>,
 		contract: Box<DeclarationContractFile>,
 		recovery_roots: BTreeSet<PathBuf>,
@@ -715,7 +718,7 @@ async fn execute_pending_steps(
 		{
 			Ok(CommandOutcome::Cancelled) => return Ok(PipelineOutcome::Cancelled),
 			Ok(CommandOutcome::Completed(new_exe)) => {
-				let mut new_sources = match read_server_source_files(&new_exe, manifest_file) {
+				let mut new_sources = match read_server_source_files(&new_exe.path, manifest_file) {
 					Ok(sources) => sources,
 					Err(err) => {
 						eprintln!("[vorma dev] could not read server build inputs: {err}");
@@ -745,7 +748,7 @@ async fn execute_pending_steps(
 					}
 				}
 				match read_contract_from_executable(
-					&new_exe,
+					&new_exe.path,
 					&dev_config.server.export_contract_args,
 					&layout.root_dir,
 					&dev_config.server.env,
@@ -765,7 +768,7 @@ async fn execute_pending_steps(
 							pending.insert(DevBuildStep::BuildClient);
 						}
 						*server_state = ServerBuildState::Built {
-							executable: new_exe,
+							executable: Arc::new(new_exe),
 							server_sources: new_sources,
 							contract: Box::new(new_contract),
 							recovery_roots: BTreeSet::new(),
@@ -1172,7 +1175,7 @@ enum ServerPort {
 }
 
 struct StartServerInput<'a> {
-	executable: &'a Path,
+	executable: &'a Arc<ServerExecutable>,
 	dev_config: &'a DevConfig,
 	layout: &'a ResolvedLayout,
 	selection: ServerPort,
@@ -1196,7 +1199,7 @@ async fn start_and_await_server(
 	} = input;
 	state.stop().await?;
 	let mut cmd = Vec::with_capacity(1 + dev_config.server.bin_args.len());
-	cmd.push(executable.to_string_lossy().into_owned());
+	cmd.push(executable.path.to_string_lossy().into_owned());
 	cmd.extend(dev_config.server.bin_args.iter().cloned());
 
 	let mut env = dev_config.server.env.clone();
@@ -1291,7 +1294,10 @@ async fn start_and_await_server(
 				"waiting for build {expected_build} on 127.0.0.1:{port}{DEV_READINESS_PATH}: {err}{probe_detail}"
 			)));
 		}
-		*state = DevProcessState::Ready { child };
+		*state = DevProcessState::Ready {
+			child,
+			_executable: Arc::clone(executable),
+		};
 		return Ok(port);
 	}
 }
@@ -2013,7 +2019,7 @@ async fn wait_for_next_dev_event(
 			_ = shutdown_token.cancelled() => LoopWake::Shutdown,
 			exit = async {
 				match process_state {
-					DevProcessState::Ready { child } => child.wait_for_completion().await,
+					DevProcessState::Ready { child, .. } => child.wait_for_completion().await,
 					DevProcessState::Idle => std::future::pending().await,
 				}
 			} => LoopWake::ServerExited(exit?),

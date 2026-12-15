@@ -493,10 +493,6 @@ export function createImmediatePackRegistry(): ImmediatePackRegistry {
 				};
 				serverPacks.set(pack.id, loadingState);
 
-				if (pack.depUrls.length > 0) {
-					ctx.host.preloadModules(pack.depUrls);
-				}
-
 				// Load the pack module and prepare its CSS in the background
 				// without triggering the global work indicator.
 				const loadModule =
@@ -504,6 +500,21 @@ export function createImmediatePackRegistry(): ImmediatePackRegistry {
 				ctx.runtime.forkInScope(
 					packScope,
 					Effect.gen(function* () {
+						if (ctx.host.yieldToPage !== undefined) {
+							yield* ctx.host.yieldToPage;
+						}
+						if (
+							checkScopeClosed(packScope) ||
+							serverPacks.get(pack.id) !== loadingState
+						) {
+							return;
+						}
+						ctx.host.preloadModules(pack.depUrls, {
+							priority: "low",
+							...(ctx.options.loadModuleFn === undefined
+								? { importUrl: pack.importUrl }
+								: {}),
+						});
 						const stylesheetsTask =
 							pack.cssBundleUrls.length === 0
 								? Effect.succeed({
@@ -513,6 +524,7 @@ export function createImmediatePackRegistry(): ImmediatePackRegistry {
 								: Scope.provide(
 										ctx.host.prepareStylesheets(
 											pack.cssBundleUrls,
+											"low",
 										),
 										packScope,
 									);

@@ -351,7 +351,7 @@ fn test_module(import_url: String) -> ClientModule {
 /// development session:
 ///
 /// - `script_src` contains `'self'`, for the browser modules that pages load,
-///   the optional theme script hash, and any external origins (`scheme://authority` or scheme-relative
+///   the optional theme script hashes, and any external origins (`scheme://authority` or scheme-relative
 ///   `authority`) of built script URLs. Development and production share
 ///   identical `script_src` values because development browser controls load
 ///   from an external same-origin module.
@@ -421,6 +421,7 @@ impl BuildSnapshot {
 		let mut sources = read_csp_sources(&metadata);
 		if let Some(script) = &theme {
 			push_unique_csp_source(&mut sources.script_src, script.hash.clone());
+			push_unique_csp_source(&mut sources.script_src, script.metadata_hash.clone());
 		}
 		let page_csp_sources = Arc::new(sources);
 		let default_strict_csp_header =

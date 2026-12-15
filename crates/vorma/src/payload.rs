@@ -8,6 +8,7 @@ use primitives_rs::html::escaping::escape_json_text_for_html_script;
 use vorma_contract::contract::{
 	CRITICAL_CSS_ELEMENT_ID, CSS_BUNDLE_ATTR, CSS_PERSISTENT_ATTR, DATA_ELEMENT_ID,
 	HEAD_MARKER_NAME, HEAD_REGION_ASSETS, HEAD_REGION_ITEMS, ROOT_ELEMENT_ID,
+	THEME_META_LIGHT_ATTR,
 };
 use vorma_contract::wire::{DocumentAttrsWire, HeadElementWire, HeadItemWire, OrderedObject};
 
@@ -210,15 +211,23 @@ pub(crate) fn render_document(input: DocumentInput<'_>) -> String {
 		assets.push(element("link", &[("rel", "modulepreload"), ("href", href)]));
 	}
 	let join = |items: Vec<String>| items.join("\n");
+	let mut asset_html = assets
+		.into_iter()
+		.map(render_asset_element)
+		.collect::<Vec<_>>();
+	if let Some(theme) = input.theme
+		&& input.head.items.iter().any(|item| {
+			matches!(item, PreparedHeadItem::Element(element)
+			if element.attrs().iter().any(|(name, _)| name == THEME_META_LIGHT_ATTR))
+		}) {
+		asset_html.insert(0, theme.metadata_html.clone());
+	}
 	let sections = [
 		(
 			HEAD_REGION_ITEMS,
 			join(input.head.items.iter().map(render_head_item).collect()),
 		),
-		(
-			HEAD_REGION_ASSETS,
-			join(assets.into_iter().map(render_asset_element).collect()),
-		),
+		(HEAD_REGION_ASSETS, join(asset_html)),
 	];
 	let head_html = sections
 		.iter()

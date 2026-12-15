@@ -220,6 +220,10 @@ pub const HTML_CLASS_ATTR: &str = "class";
 
 /// The document startup script carries the theme storage key and initial preference.
 pub const THEME_CONFIG_ATTR: &str = "data-vorma-theme";
+/// Light theme content for a named meta element.
+pub const THEME_META_LIGHT_ATTR: &str = "data-vorma-theme-light";
+/// Dark theme content for a named meta element.
+pub const THEME_META_DARK_ATTR: &str = "data-vorma-theme-dark";
 /// The default local storage key for Vorma's theme preference.
 pub const THEME_STORAGE_KEY: &str = "vorma.theme";
 /// The light preference and root class.

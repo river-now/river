@@ -112,7 +112,7 @@ pub use service::{
 	AppService, NotFound, NotFoundPageService, StaticPublicAssetsLayer, StaticPublicAssetsService,
 };
 pub use static_public_asset::StaticPublicAssetBody;
-pub use theme::{ThemeConfig, ThemePreference};
+pub use theme::{ThemeConfig, ThemeMetaContent, ThemePreference};
 pub use tsgen::TsGen;
 pub use vorma_contract::contract::{
 	DEV_SERVER_PORT_ENV_VAR, DeclarationContract, EXPORT_CONTRACT_ARG, TransitionMode,

@@ -9,4 +9,4 @@ axum = "0.8"
 http = "1"
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1.54.2", features = ["macros", "net", "rt-multi-thread"] }
-vorma = "0.86.0-pre.16"
+vorma = "0.86.0-pre.17"

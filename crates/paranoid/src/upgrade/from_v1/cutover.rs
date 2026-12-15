@@ -43,7 +43,10 @@ pub(crate) async fn validate_snapshot_for_cutover(
 			"V1 installation identity or queue recovery policy changed before cutover",
 		));
 	}
-	if snapshot.has_pending_v1_upgrade {
+	if snapshot
+		.recorded_upgrade
+		.is_some_and(|status| status.is_unfinished())
+	{
 		return Err(ParanoidError::precondition_failed(
 			"0.0.1-pre.14 installation has an unfinished legacy upgrade; complete it before upgrading to V2",
 		));

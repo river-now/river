@@ -1,8 +1,13 @@
 import * as Result from "effect/Result";
 import { getErrorMsg } from "primitives-ts/error-msgs";
-import { DOCUMENT_PROTOCOL } from "../protocol/contract.ts";
+import { THEME_ENABLED } from "../engine/theme.ts";
+import {
+	DOCUMENT_PROTOCOL,
+	THEME_META_SELECTOR,
+} from "../protocol/contract.ts";
 import type { HeadElement, HeadItem, HeadRawHtml } from "../protocol/wire.ts";
 import { checkHexKey32 } from "../protocol/wire.ts";
+import { applyThemeMeta } from "./theme-meta.ts";
 
 /*
 Reconciles the managed head items region. The server bounds the managed head
@@ -224,26 +229,40 @@ function createHeadElement(wire: HeadElement): Element {
 	return element;
 }
 
+function checkThemeMeta(node: Node): node is HTMLMetaElement {
+	return (
+		THEME_ENABLED &&
+		node instanceof HTMLMetaElement &&
+		node.matches(THEME_META_SELECTOR)
+	);
+}
+
+function declaredAttributes(element: Element) {
+	const attrs: Array<readonly [string, string]> = [];
+	// The declared values identify the element across preference changes.
+	const themed = checkThemeMeta(element);
+	for (const attr of element.attributes) {
+		if (themed && attr.name === "content") {
+			continue;
+		}
+		attrs.push([attr.name, attr.value]);
+	}
+	return attrs;
+}
+
 function readHeadElement(element: Element): HeadElement {
 	const cssRules = managedRules.get(element);
-	const attrs = Object.fromEntries(
-		[...element.attributes].map((attr) => {
-			return [attr.name, attr.value];
-		}),
-	);
+	const attrs = declaredAttributes(element);
 	return {
 		tag: element.localName,
-		...(Object.keys(attrs).length === 0 ? {} : { attrs }),
+		...(attrs.length === 0 ? {} : { attrs: Object.fromEntries(attrs) }),
 		...(cssRules === undefined ? {} : { cssRules }),
 		...(element.innerHTML === "" ? {} : { html: element.innerHTML }),
 	};
 }
 
 function computeFingerprint(element: Element): string {
-	const attrs: Array<readonly [string, string]> = [];
-	for (const attr of element.attributes) {
-		attrs.push([attr.name, attr.value]);
-	}
+	const attrs = declaredAttributes(element);
 	attrs.sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0));
 	return JSON.stringify([
 		element.tagName.toUpperCase(),
@@ -433,6 +452,9 @@ function applyRegionPlan(plan: RegionPlan): void {
 	}
 	let cursor: Node = boundary.start;
 	for (const node of plan.nodes) {
+		if (checkThemeMeta(node)) {
+			applyThemeMeta(node);
+		}
 		if (cursor.nextSibling !== node) {
 			parent.insertBefore(node, cursor.nextSibling);
 			populateSheet(node);

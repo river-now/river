@@ -8,14 +8,14 @@ The open source home (osh) for Vorma, Paranoid, and more.
 
 | Package                                             | Version       | Documentation                                              |
 | --------------------------------------------------- | ------------- | ---------------------------------------------------------- |
-| [vorma](https://crates.io/crates/vorma)             | 0.86.0-pre.16 | [docs.rs](https://docs.rs/crate/vorma/0.86.0-pre.16)       |
-| [vorma-build](https://crates.io/crates/vorma-build) | 0.86.0-pre.16 | [docs.rs](https://docs.rs/crate/vorma-build/0.86.0-pre.16) |
+| [vorma](https://crates.io/crates/vorma)             | 0.86.0-pre.17 | [docs.rs](https://docs.rs/crate/vorma/0.86.0-pre.17)       |
+| [vorma-build](https://crates.io/crates/vorma-build) | 0.86.0-pre.17 | [docs.rs](https://docs.rs/crate/vorma-build/0.86.0-pre.17) |
 
 ### npm
 
 | Package                                                 | Version       | Documentation                                                           |
 | ------------------------------------------------------- | ------------- | ----------------------------------------------------------------------- |
-| [@vorma/client](https://npmx.dev/package/@vorma/client) | 0.86.0-pre.16 | [npmx.dev](https://npmx.dev/package-docs/@vorma/client/v/0.86.0-pre.16) |
+| [@vorma/client](https://npmx.dev/package/@vorma/client) | 0.86.0-pre.17 | [npmx.dev](https://npmx.dev/package-docs/@vorma/client/v/0.86.0-pre.17) |
 
 ## Paranoid
 
@@ -23,8 +23,8 @@ The open source home (osh) for Vorma, Paranoid, and more.
 
 | Package                                                       | Version      | Documentation                                                  |
 | ------------------------------------------------------------- | ------------ | -------------------------------------------------------------- |
-| [paranoid](https://crates.io/crates/paranoid)                 | 0.0.1-pre.15 | [docs.rs](https://docs.rs/crate/paranoid/0.0.1-pre.15)         |
-| [paranoid-testing](https://crates.io/crates/paranoid-testing) | 0.0.1-pre.15 | [docs.rs](https://docs.rs/crate/paranoid-testing/0.0.1-pre.15) |
+| [paranoid](https://crates.io/crates/paranoid)                 | 0.0.1-pre.16 | [docs.rs](https://docs.rs/crate/paranoid/0.0.1-pre.16)         |
+| [paranoid-testing](https://crates.io/crates/paranoid-testing) | 0.0.1-pre.16 | [docs.rs](https://docs.rs/crate/paranoid-testing/0.0.1-pre.16) |
 
 ## Primitives
 

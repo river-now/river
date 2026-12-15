@@ -228,7 +228,9 @@ pub struct DevServerConfig {
 	pub cargo_manifest_file: PathBuf,
 	/// Name of the Cargo binary target to build and run.
 	pub cargo_bin: String,
-	/// Extra arguments passed to `cargo build`.
+	/// Extra arguments passed to `cargo build`. Vorma gives each build a private
+	/// output directory inside the selected target directory and reuses Cargo's
+	/// configured intermediate build directory.
 	pub cargo_args: Vec<String>,
 	/// Extra arguments passed to the compiled server executable when serving HTTP traffic.
 	pub bin_args: Vec<String>,

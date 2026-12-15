@@ -1,6 +1,6 @@
 [package]
 name = "vorma-build"
-version = "0.86.0-pre.16"
+version = "0.86.0-pre.17"
 edition = "2024"
 rust-version = "1.97"
 license = "MIT OR Apache-2.0"
@@ -55,7 +55,7 @@ tokio = { version = "1.54.2", features = [
 	"time",
 ] }
 tokio-util = { version = "0.7", features = ["rt"] }
-vorma-contract = { path = "../vorma-contract", version = "0.86.0-pre.16" }
+vorma-contract = { path = "../vorma-contract", version = "0.86.0-pre.17" }
 
 [package.metadata.release]
 family = "vorma"

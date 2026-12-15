@@ -290,6 +290,7 @@ export type NavigationHost<MountTarget = unknown> = {
 	/** Prepares managed stylesheets inside a `Scope`; never fails navigation on stylesheet error. */
 	readonly prepareStylesheets: (
 		bundles: ReadonlyArray<string>,
+		priority?: "auto" | "low",
 	) => Effect.Effect<
 		{
 			readonly stylesheets: HostStylesheetSet;
@@ -298,8 +299,13 @@ export type NavigationHost<MountTarget = unknown> = {
 		never,
 		Scope.Scope
 	>;
-	/** Preloads static JavaScript module dependencies when supported by the host. */
-	readonly preloadModules: (urls: ReadonlyArray<string>) => void;
+	/** Yield to the visible page before starting background downloads. */
+	readonly yieldToPage?: Effect.Effect<void>;
+	/** A background import can also hint its entry when the host controls the import. */
+	readonly preloadModules: (
+		urls: ReadonlyArray<string>,
+		background?: { readonly priority: "low"; readonly importUrl?: string },
+	) => void;
 	/**
 	 * Starts low-priority downloads of a page's modules and stylesheets that a
 	 * later navigation reuses, without evaluating the modules or applying the

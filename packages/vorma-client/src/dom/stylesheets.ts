@@ -18,7 +18,7 @@ Managed stylesheets are the stylesheet bundles that Vorma adds to the document
 for the pages that client navigation commits. For each bundle that the document
 does not have, a preparation inserts a stylesheet link with a media query that
 matches no medium, so that the stylesheet loads and the browser parses it
-without applying it. In the same task, the preparation inserts a style preload
+without applying it. In the same task, a foreground preparation inserts a style preload
 for the same URL before the stylesheet link. Chromium gives a stylesheet with a
 media query that matches no medium a lower request priority than a style
 preload, so the preload starts the request at the priority of a style preload,
@@ -273,6 +273,7 @@ function adoptAppliedLink(
  */
 export function prepareStylesheets(
 	bundles: ReadonlyArray<string>,
+	priority: "auto" | "low" = "auto",
 ): Effect.Effect<
 	{
 		readonly stylesheets: PageStylesheets;
@@ -321,6 +322,7 @@ export function prepareStylesheets(
 				}
 			}
 			const preparation = yield* acquireStylesheet({
+				priority,
 				order,
 				index,
 				path,
@@ -393,6 +395,7 @@ function findInsertionPoint(input: {
  * release finalizer immediately and removes the newly inserted links.
  */
 function acquireStylesheet(input: {
+	readonly priority: "auto" | "low";
 	readonly order: ReadonlyArray<string>;
 	readonly index: number;
 	readonly path: string;
@@ -403,6 +406,13 @@ function acquireStylesheet(input: {
 		if (previous !== undefined) {
 			const held = yield* acquireAdditionalHold(previous);
 			if (held) {
+				if (
+					input.priority === "auto" &&
+					previous.state.kind === "loading" &&
+					previous.state.priority.kind === "background"
+				) {
+					previous.link.fetchPriority = "auto";
+				}
 				return previous;
 			}
 		}
@@ -410,7 +420,11 @@ function acquireStylesheet(input: {
 			Effect.sync(() => {
 				const created = insertPreparation({
 					...input,
-					priority: "style-preload",
+					priority:
+						input.priority === "low"
+							? "background"
+							: "style-preload",
+					hold: "scoped",
 				});
 				if (Result.isFailure(created)) {
 					throw created.failure;
@@ -453,6 +467,7 @@ function insertPreparation(input: {
 	readonly path: string;
 	readonly linkIndex: ManagedLinkIndex;
 	readonly priority: StylesheetRequestPriority["kind"];
+	readonly hold: "scoped" | "until-commit";
 }): Result.Result<StylesheetPreparation, unknown> {
 	const { path, linkIndex } = input;
 	linkIndex.preloaded.get(path)?.remove();
@@ -493,7 +508,7 @@ function insertPreparation(input: {
 		settledPromise: settledResolvers.promise,
 		resolveSettledFn: settledResolvers.resolve,
 		holdCount: 1,
-		hasBackgroundHold: input.priority === "background",
+		hasBackgroundHold: input.hold === "until-commit",
 		state: {
 			kind: "loading",
 			priority,
@@ -561,6 +576,7 @@ export function preloadStylesheets(bundles: ReadonlyArray<string>): void {
 			path,
 			linkIndex,
 			priority: "background",
+			hold: "until-commit",
 		});
 	}
 }

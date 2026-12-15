@@ -1,6 +1,6 @@
 {
 	"name": "@vorma/client",
-	"version": "0.86.0-pre.16",
+	"version": "0.86.0-pre.17",
 	"private": true,
 	"release": {
 		"family": "vorma",

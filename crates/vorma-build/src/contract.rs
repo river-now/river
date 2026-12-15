@@ -30,6 +30,12 @@ pub const DEFAULT_DEV_PORT: u16 = 8080;
 
 pub(crate) const MAP_INVENTORY_FILE: &str = ".vorma-maps.json";
 pub(crate) const DEV_STAGING_DIR_PREFIX: &str = "dev-";
+pub(crate) const DEV_SERVER_OUTPUT_PREFIX: &str = ".vorma-server-";
+pub(crate) const CARGO_TARGET_DIR_ARG: &str = "--target-dir";
+/// Cargo's output directory for final artifacts.
+pub const CARGO_TARGET_DIR_ENV: &str = "CARGO_TARGET_DIR";
+/// Cargo's directory for intermediate artifacts.
+pub const CARGO_BUILD_DIR_ENV: &str = "CARGO_BUILD_BUILD_DIR";
 pub(crate) const DEV_PUBLISH_LOCK_FILE: &str = ".vorma-dev-publish.lock";
 pub(crate) const PROD_PUBLISH_LOCK_FILE: &str = ".vorma-prod-publish.lock";
 

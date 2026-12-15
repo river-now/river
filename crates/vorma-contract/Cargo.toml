@@ -1,6 +1,6 @@
 [package]
 name = "vorma-contract"
-version = "0.86.0-pre.16"
+version = "0.86.0-pre.17"
 edition = "2024"
 rust-version = "1.94"
 license = "MIT OR Apache-2.0"

@@ -2,7 +2,7 @@
 export type StylesheetRequestPriority =
 	/** A style preload for the same URL, inserted before the stylesheet link. */
 	| { readonly kind: "style-preload"; readonly preloadLink: HTMLLinkElement }
-	/** The stylesheet link alone, with a low fetch priority, for an asset preload. */
+	/** A low-priority stylesheet link for an asset preload or a background pack. */
 	| { readonly kind: "background" };
 
 export type PreparationState =

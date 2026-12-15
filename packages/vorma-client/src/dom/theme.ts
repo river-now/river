@@ -18,11 +18,13 @@ import {
 	DOM_EVENT_PAGESHOW,
 	DOM_EVENT_STORAGE,
 	THEME_DARK_MEDIA_QUERY,
+	THEME_META_SELECTOR,
 	THEME_PREFERENCES,
 	THEME_PREFERENCE_DARK,
 	THEME_PREFERENCE_LIGHT,
 	THEME_PREFERENCE_SYSTEM,
 } from "../protocol/contract.ts";
+import { applyThemeMeta } from "./theme-meta.ts";
 
 export type ThemeConfig = {
 	/** `localStorage` key used to persist the theme preference. */
@@ -148,12 +150,17 @@ export function installTheme(input: {
 				});
 			}
 
-			function applyClasses(state: ThemeState): void {
+			function applyDocumentTheme(state: ThemeState): void {
 				const classes = targetWindow.document.documentElement.classList;
 				classes.remove(...THEME_PREFERENCES);
 				classes.add(state.preference);
 				if (state.preference === THEME_PREFERENCE_SYSTEM) {
 					classes.add(state.resolvedTheme);
+				}
+				for (const meta of targetWindow.document.head.querySelectorAll<HTMLMetaElement>(
+					THEME_META_SELECTOR,
+				)) {
+					applyThemeMeta(meta);
 				}
 			}
 
@@ -172,7 +179,7 @@ export function installTheme(input: {
 
 			function applyPreference(preference: ThemePreference): void {
 				const next = resolveState(preference);
-				applyClasses(next);
+				applyDocumentTheme(next);
 				publishState(next);
 			}
 
@@ -245,7 +252,7 @@ export function installTheme(input: {
 							? initialPreference.success
 							: defaultPreference,
 					);
-					applyClasses(resolved);
+					applyDocumentTheme(resolved);
 					return resolved;
 				},
 				catch: (cause) => new ThemeBrowserError({ cause }),

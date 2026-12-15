@@ -1,8 +1,30 @@
 use primitives_rs::html::{AttrValue, Child, Element};
 use vorma_contract::contract::{
-	THEME_CONFIG_ATTR, THEME_DARK_MEDIA_QUERY, THEME_PREFERENCE_DARK, THEME_PREFERENCE_LIGHT,
-	THEME_PREFERENCE_SYSTEM, THEME_STORAGE_KEY,
+	THEME_CONFIG_ATTR, THEME_DARK_MEDIA_QUERY, THEME_META_DARK_ATTR, THEME_META_LIGHT_ATTR,
+	THEME_PREFERENCE_DARK, THEME_PREFERENCE_LIGHT, THEME_PREFERENCE_SYSTEM, THEME_STORAGE_KEY,
 };
+
+/// Content for a named meta element that follows the resolved document theme.
+/// Enable [`crate::AppBuilder::theme`] or [`crate::AppBuilder::theme_with`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ThemeMetaContent {
+	/// Content when the document uses the light theme.
+	pub light: String,
+	/// Content when the document uses the dark theme.
+	pub dark: String,
+}
+
+impl ThemeMetaContent {
+	/// Contribute this element on the routes where it applies. Vorma sets
+	/// `content` before first paint and updates it on navigation and theme changes.
+	/// The browser determines how it displays the metadata.
+	pub fn named(self, name: impl Into<String>) -> Element {
+		Element::new("meta")
+			.set_attr("name", AttrValue::Text(name.into()))
+			.set_attr(THEME_META_LIGHT_ATTR, AttrValue::Text(self.light))
+			.set_attr(THEME_META_DARK_ATTR, AttrValue::Text(self.dark))
+	}
+}
 
 /// The theme preference that Vorma uses when local storage has no valid value.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -49,6 +71,8 @@ impl Default for ThemeConfig {
 pub(crate) struct ThemeScript {
 	pub(crate) html: String,
 	pub(crate) hash: String,
+	pub(crate) metadata_html: String,
+	pub(crate) metadata_hash: String,
 }
 
 impl ThemeScript {
@@ -75,6 +99,24 @@ if(preference===system)classes.add(window.matchMedia("{THEME_DARK_MEDIA_QUERY}")
 			.add_child(Child::DangerousRawJs(script))
 			.render()
 			.expect("Vorma's theme script is valid HTML");
-		Self { html, hash }
+		// Run after the managed elements exist and before the framework styles.
+		// Content stays in escaped attributes so both CSP hashes are static.
+		let metadata = format!(
+			r#"(function(){{
+const attr=document.documentElement.classList.contains("{THEME_PREFERENCE_DARK}")?"{THEME_META_DARK_ATTR}":"{THEME_META_LIGHT_ATTR}";
+for(const meta of document.head.querySelectorAll("meta[name][{THEME_META_LIGHT_ATTR}][{THEME_META_DARK_ATTR}]"))meta.content=meta.getAttribute(attr);
+}})();"#
+		);
+		let metadata_hash = crate::build_output::to_csp_hash(&metadata);
+		let metadata_html = Element::new("script")
+			.add_child(Child::DangerousRawJs(metadata))
+			.render()
+			.expect("Vorma's theme metadata script is valid HTML");
+		Self {
+			html,
+			hash,
+			metadata_html,
+			metadata_hash,
+		}
 	}
 }

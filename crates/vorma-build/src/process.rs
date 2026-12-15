@@ -15,6 +15,9 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{CommandHook, resolve_path};
+use crate::contract::{
+	CARGO_BUILD_DIR_ENV, CARGO_TARGET_DIR_ARG, CARGO_TARGET_DIR_ENV, DEV_SERVER_OUTPUT_PREFIX,
+};
 use crate::error::BuildError;
 
 /// Grace period before escalating `SIGTERM` to `SIGKILL` for supervised process groups.
@@ -309,16 +312,27 @@ pub(crate) async fn run_pre_build_hooks_until_cancelled(
 	Ok(CommandOutcome::Completed(()))
 }
 
-/// Builds a Cargo binary target and returns the compiled executable path reported
-/// by `cargo build --message-format=json-render-diagnostics`, terminating and
-/// reaping the Cargo process group cleanly if `cancel` is triggered.
+/// The development supervisor retains this directory through the last server exit.
+pub(crate) struct ServerExecutable {
+	pub(crate) path: PathBuf,
+	pub(crate) _output: tempfile::TempDir,
+}
+
+#[derive(serde::Deserialize)]
+struct CargoDirectories {
+	target_directory: PathBuf,
+	build_directory: PathBuf,
+}
+
+/// Isolate the executable and depfile before Cargo starts. Copying the file
+/// after Cargo exits would race another build that uses the same output path.
 pub(crate) async fn cargo_build_binary(
 	manifest_file: &Path,
 	cargo_bin: &str,
 	cargo_args: &[String],
 	cwd: &Path,
 	cancel: &CancellationToken,
-) -> Result<CommandOutcome<PathBuf>, BuildError> {
+) -> Result<CommandOutcome<ServerExecutable>, BuildError> {
 	if cancel.is_cancelled() {
 		return Ok(CommandOutcome::Cancelled);
 	}
@@ -331,12 +345,61 @@ pub(crate) async fn cargo_build_binary(
 		cargo_bin.to_owned(),
 		"--message-format=json-render-diagnostics".to_owned(),
 	];
-	cmd.extend(cargo_args.iter().cloned());
+	let mut target_dir = None;
+	let mut args = cargo_args.iter();
+	while let Some(arg) = args.next() {
+		let value = if arg == CARGO_TARGET_DIR_ARG {
+			Some(
+				args.next()
+					.ok_or_else(|| {
+						BuildError::InvalidConfig(format!("{CARGO_TARGET_DIR_ARG} requires a path"))
+					})?
+					.as_str(),
+			)
+		} else {
+			arg.strip_prefix(CARGO_TARGET_DIR_ARG)
+				.and_then(|suffix| suffix.strip_prefix('='))
+		};
+		if let Some(path) = value {
+			if path.is_empty() || target_dir.replace(path).is_some() {
+				return Err(BuildError::InvalidConfig(format!(
+					"expected one nonempty {CARGO_TARGET_DIR_ARG} path"
+				)));
+			}
+		} else {
+			cmd.push(arg.clone());
+		}
+	}
+	let CommandOutcome::Completed(directories) = cargo_metadata::<CargoDirectories>(
+		manifest_file,
+		cargo_args,
+		cwd,
+		cancel,
+		MetadataQuery::Directories { target_dir },
+	)
+	.await?
+	else {
+		return Ok(CommandOutcome::Cancelled);
+	};
+	let parent = &directories.target_directory;
+	fs::create_dir_all(parent).map_err(|err| BuildError::io(parent, err))?;
+	let output = tempfile::Builder::new()
+		.prefix(DEV_SERVER_OUTPUT_PREFIX)
+		.tempdir_in(parent)
+		.map_err(|err| BuildError::io(parent, err))?;
+	cmd.extend([
+		CARGO_TARGET_DIR_ARG.to_owned(),
+		output.path().to_string_lossy().into_owned(),
+	]);
+	let build_env = BTreeMap::from([(
+		CARGO_BUILD_DIR_ENV.to_owned(),
+		directories.build_directory.to_string_lossy().into_owned(),
+	)]);
 
 	let mut child = spawn_in_process_group(
 		&cmd,
 		cwd,
-		&BTreeMap::new(),
+		&build_env,
 		ProcessStreamCapture::PipeStdoutAndStderr,
 	)?;
 	let (Some(stdout), Some(stderr)) = (child.take_stdout(), child.take_stderr()) else {
@@ -437,7 +500,13 @@ pub(crate) async fn cargo_build_binary(
 	}
 
 	executable
-		.map(CommandOutcome::Completed)
+		.filter(|path| path.starts_with(output.path()))
+		.map(|path| {
+			CommandOutcome::Completed(ServerExecutable {
+				path,
+				_output: output,
+			})
+		})
 		.ok_or_else(|| BuildError::Command {
 			command: cmd.join(" "),
 			message: format!("cargo build did not produce an executable for bin {cargo_bin:?}"),
@@ -532,12 +601,18 @@ pub(crate) async fn discover_fallback_server_watch_roots(
 	Ok(CommandOutcome::Completed(roots))
 }
 
-async fn read_cargo_metadata_local_roots(
+enum MetadataQuery<'a> {
+	Directories { target_dir: Option<&'a str> },
+	WatchRoots,
+}
+
+async fn cargo_metadata<T: serde::de::DeserializeOwned>(
 	manifest_file: &Path,
 	cargo_args: &[String],
 	cwd: &Path,
 	cancel: &CancellationToken,
-) -> Result<CommandOutcome<Option<BTreeSet<PathBuf>>>, BuildError> {
+	query: MetadataQuery<'_>,
+) -> Result<CommandOutcome<T>, BuildError> {
 	if cancel.is_cancelled() {
 		return Ok(CommandOutcome::Cancelled);
 	}
@@ -547,25 +622,44 @@ async fn read_cargo_metadata_local_roots(
 		"--manifest-path".into(),
 		manifest_file.as_os_str().to_os_string(),
 	];
-	for flag in ["--offline", "--frozen", "--locked"] {
-		if cargo_args.iter().any(|arg| arg == flag) {
+	let mut env = BTreeMap::new();
+	let stderr = match query {
+		MetadataQuery::Directories { target_dir } => {
+			args.push("--no-deps".into());
+			if let Some(path) = target_dir {
+				env.insert(CARGO_TARGET_DIR_ENV.into(), path.into());
+			}
+			Stdio::inherit()
+		}
+		MetadataQuery::WatchRoots => Stdio::null(),
+	};
+	let mut flags = cargo_args.iter();
+	while let Some(flag) = flags.next() {
+		if matches!(flag.as_str(), "--offline" | "--frozen" | "--locked")
+			|| flag.starts_with("--config=")
+		{
 			args.push(flag.into());
+		} else if flag == "--config" {
+			args.push(flag.into());
+			if let Some(value) = flags.next() {
+				args.push(value.into());
+			}
 		}
 	}
-	let Ok(mut child) = ChildProcess::spawn(
+	let mut child = ChildProcess::spawn(
 		&ProcessCmd {
 			program: "cargo".into(),
 			args,
 			current_dir: Some(cwd.to_owned()),
 			environment: ProcessEnvironment::Inherit {
 				remove: Vec::new(),
-				set: BTreeMap::new(),
+				set: env,
 			},
 		},
 		ChildProcessStdio {
 			stdin: Stdio::null(),
 			stdout: Stdio::piped(),
-			stderr: Stdio::null(),
+			stderr,
 		},
 		ChildProcessOptions {
 			termination_scope: TerminationScope::ProcessGroup,
@@ -574,13 +668,13 @@ async fn read_cargo_metadata_local_roots(
 				reap_timeout: SHUTDOWN_GRACE_PERIOD,
 			},
 		},
-	) else {
-		return Ok(CommandOutcome::Completed(None));
-	};
+	)?;
 
 	let Some(mut stdout) = child.take_stdout() else {
 		terminate_child(&child).await?;
-		return Ok(CommandOutcome::Completed(None));
+		return Err(BuildError::Dev(
+			"cargo metadata did not provide stdout".into(),
+		));
 	};
 	let finished = tokio::select! {
 		biased;
@@ -598,9 +692,21 @@ async fn read_cargo_metadata_local_roots(
 	};
 	let status = status?;
 	if !read_ok || !status.success() {
-		return Ok(CommandOutcome::Completed(None));
+		return Err(BuildError::Dev(format!(
+			"could not read cargo metadata ({status})"
+		)));
 	}
+	serde_json::from_str(&raw)
+		.map(CommandOutcome::Completed)
+		.map_err(|err| BuildError::Dev(format!("invalid cargo metadata: {err}")))
+}
 
+async fn read_cargo_metadata_local_roots(
+	manifest_file: &Path,
+	cargo_args: &[String],
+	cwd: &Path,
+	cancel: &CancellationToken,
+) -> Result<CommandOutcome<Option<BTreeSet<PathBuf>>>, BuildError> {
 	#[derive(serde::Deserialize)]
 	struct CargoMetadataDoc {
 		workspace_members: Vec<String>,
@@ -639,8 +745,23 @@ async fn read_cargo_metadata_local_roots(
 		kind: Option<String>,
 	}
 
-	let Ok(doc) = serde_json::from_str::<CargoMetadataDoc>(&raw) else {
-		return Ok(CommandOutcome::Completed(None));
+	let doc = match cargo_metadata::<CargoMetadataDoc>(
+		manifest_file,
+		cargo_args,
+		cwd,
+		cancel,
+		MetadataQuery::WatchRoots,
+	)
+	.await
+	{
+		Ok(CommandOutcome::Completed(doc)) => doc,
+		Ok(CommandOutcome::Cancelled) => return Ok(CommandOutcome::Cancelled),
+		Err(err @ BuildError::Dev(_)) => {
+			// A broken manifest must remain editable while discovery is unavailable.
+			eprintln!("[vorma dev] cannot discover package watch roots: {err}");
+			return Ok(CommandOutcome::Completed(None));
+		}
+		Err(err) => return Err(err),
 	};
 	let mut roots = BTreeSet::new();
 	let workspace_toml = doc.workspace_root.join("Cargo.toml");

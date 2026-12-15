@@ -271,3 +271,6 @@ export const DOM_EVENT_PAGESHOW = "pageshow";
 export const DOM_EVENT_STORAGE = "storage";
 
 export const THEME_CONFIG_ATTR = "data-vorma-theme";
+export const THEME_META_LIGHT_ATTR = "data-vorma-theme-light";
+export const THEME_META_DARK_ATTR = "data-vorma-theme-dark";
+export const THEME_META_SELECTOR = `meta[name][${THEME_META_LIGHT_ATTR}][${THEME_META_DARK_ATTR}]`;
