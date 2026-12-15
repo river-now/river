@@ -192,17 +192,20 @@ export function compileFlatPattern(input: {
 	readonly language: FlatPatternLanguage;
 }): Result.Result<CompiledFlatPattern, PatternCompileError> {
 	const { pattern } = input;
-	const checked = validatePatternSyntax({
-		pattern,
-		language: input.language,
-	});
+	const { dynamicParamPrefix, splatSegment } = input.language;
+	const language: FlatPatternLanguage = {
+		kind: "flat",
+		dynamicParamPrefix,
+		splatSegment,
+	};
+	const checked = validatePatternSyntax({ pattern, language });
 	if (Result.isFailure(checked)) {
 		return Result.fail(checked.failure);
 	}
 	const hasTrailingSlash = pattern.length > 1 && pattern.endsWith("/");
 	const segments = parsePatternSegments({
 		pattern,
-		language: input.language,
+		language,
 		values: splitSegments(
 			hasTrailingSlash ? pattern.slice(0, -1) : pattern,
 		),
@@ -232,10 +235,15 @@ export function compileNestedPattern(input: {
 	readonly language: NestedPatternLanguage;
 }): Result.Result<CompiledNestedPattern, PatternCompileError> {
 	const { pattern } = input;
-	const checked = validatePatternSyntax({
-		pattern,
-		language: input.language,
-	});
+	const { dynamicParamPrefix, splatSegment, explicitIndexSegment } =
+		input.language;
+	const language: NestedPatternLanguage = {
+		kind: "nested",
+		dynamicParamPrefix,
+		splatSegment,
+		explicitIndexSegment,
+	};
+	const checked = validatePatternSyntax({ pattern, language });
 	if (Result.isFailure(checked)) {
 		return Result.fail(checked.failure);
 	}
@@ -247,7 +255,7 @@ export function compileNestedPattern(input: {
 	}
 	const segments = parsePatternSegments({
 		pattern,
-		language: input.language,
+		language,
 		values: splitSegments(pattern),
 	});
 	if (Result.isFailure(segments)) {

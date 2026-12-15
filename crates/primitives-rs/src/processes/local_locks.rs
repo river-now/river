@@ -46,12 +46,15 @@ use std::ffi::OsStr;
 use std::fmt;
 use std::fs::{File, TryLockError};
 use std::io::{self, Seek, Write};
+use std::path::Path;
 
 use cap_fs_ext::{FollowSymlinks, MetadataExt, OpenOptionsFollowExt, OpenOptionsSyncExt};
 use cap_std::fs::{Dir as CapDir, OpenOptions};
 
 use crate::contract::PROCESS_LOCK_RECORD_PREFIX as RECORD_PREFIX;
-use crate::fs::{Dir, Permissions, RelativePath, apply_permissions, clear_nonblocking};
+use crate::fs::{
+	Dir, DirIdentity, Permissions, RelativePath, apply_permissions, clear_nonblocking,
+};
 use crate::io::bounded_reads::{ReadError, ReadOptions, read_to_end};
 
 // A u32 PID needs at most ten decimal digits followed by one newline.
@@ -176,6 +179,7 @@ impl From<io::Error> for LockError {
 #[must_use = "retain the guard throughout the coordinated operation"]
 pub struct ProcessLock {
 	file: File,
+	existing_permissions: ExistingLockPermissions,
 }
 
 impl ProcessLock {
@@ -237,7 +241,17 @@ impl ProcessLock {
 		file.rewind()?;
 		file.write_all(&serialized)?;
 		validate_lock_path(dir, path, &file, options.existing_permissions)?;
-		Ok(Self { file })
+		Ok(Self {
+			file,
+			existing_permissions: options.existing_permissions,
+		})
+	}
+
+	/// Checks that the supplied directory entry still names this locked file.
+	/// The check does not prevent a subsequent rename. Coordinate writes
+	/// through the same open directory and keep external writers out.
+	pub fn validate_at(&self, dir: &Dir, path: &RelativePath) -> Result<(), LockError> {
+		validate_lock_path(dir, path, &self.file, self.existing_permissions)
 	}
 
 	/// Duplicates this guard's handle to retain the same acquired lock.
@@ -245,7 +259,100 @@ impl ProcessLock {
 	pub fn try_clone(&self) -> io::Result<Self> {
 		Ok(Self {
 			file: self.file.try_clone()?,
+			existing_permissions: self.existing_permissions,
 		})
+	}
+}
+
+/// An exclusive OS lock on an existing directory. The last open handle
+/// retains ownership until it closes.
+///
+/// On Unix the lock applies to the directory descriptor. On Windows it
+/// applies to a dedicated named data stream on the directory. Windows
+/// requires a local filesystem that supports named streams and permission
+/// to create and open the stream. The empty stream persists across uses.
+/// Participants must keep the stream intact while any holder can use it.
+#[derive(Debug)]
+#[must_use = "retain the guard throughout the coordinated operation"]
+pub struct DirLock {
+	dir: Dir,
+	identity: DirIdentity,
+	_lock_file: File,
+}
+
+#[cfg(unix)]
+fn open_dir_lock(path: &Path) -> io::Result<File> {
+	use rustix::fs::{Mode, OFlags, open};
+	// Linux rejects flock on the O_PATH descriptor that cap_std may use.
+	Ok(File::from(open(
+		path,
+		OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+		Mode::empty(),
+	)?))
+}
+
+#[cfg(windows)]
+fn open_dir_lock(path: &Path) -> io::Result<File> {
+	// A stream belongs to the directory across renames and path aliases.
+	// Resolve trailing separators and dot components before appending its name.
+	let mut stream = std::fs::canonicalize(path)?.into_os_string();
+	stream.push(crate::contract::DIR_LOCK_STREAM_SUFFIX);
+	std::fs::OpenOptions::new()
+		.read(true)
+		.write(true)
+		.create(true)
+		.truncate(false)
+		.open(stream)
+}
+
+impl DirLock {
+	/// Attempts a non-blocking exclusive lock without creating directory entries.
+	pub fn try_acquire(path: &Path) -> Result<Self, LockError> {
+		ensure_supported_platform()?;
+		let dir = Dir::open(path)?;
+		let identity = dir.identity()?;
+		let lock_file = open_dir_lock(path)?;
+		let lock_meta = cap_std::fs::Metadata::from_file(&lock_file)?;
+		if identity.parts() != (lock_meta.dev(), lock_meta.ino()) {
+			return Err(LockError::PathChanged);
+		}
+		match lock_file.try_lock() {
+			Ok(()) => {}
+			Err(TryLockError::WouldBlock) => {
+				return Err(LockError::Contended {
+					recorded_process_id: None,
+				});
+			}
+			Err(TryLockError::Error(error)) => return Err(error.into()),
+		}
+		let guard = Self {
+			dir,
+			identity,
+			_lock_file: lock_file,
+		};
+		guard.validate_at(path)?;
+		Ok(guard)
+	}
+
+	/// Returns the open locked dir handle so callers can perform coordinated
+	/// operations relative to the locked dir identity.
+	pub fn dir(&self) -> &Dir {
+		&self.dir
+	}
+
+	/// Checks that `path` still resolves to this locked dir's identity.
+	pub fn validate_at(&self, path: &Path) -> Result<(), LockError> {
+		let observed = match DirIdentity::read(path) {
+			Ok(observed) => observed,
+			Err(error) if error.kind() == io::ErrorKind::NotFound => {
+				return Err(LockError::PathChanged);
+			}
+			Err(error) => return Err(error.into()),
+		};
+		if observed != self.identity {
+			return Err(LockError::PathChanged);
+		}
+		Ok(())
 	}
 }
 

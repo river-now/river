@@ -1,6 +1,6 @@
-use crate::containers::{PGBOUNCER_ADMIN_DATABASE_NAME, SUPERUSER_ROLE_NAME};
 pub(crate) use crate::contract::PGOPTIONS_REJECTION;
 use crate::contract::{CLIENT_APPLICATION_NAME, LOOPBACK_HOST};
+use crate::contract::{PGBOUNCER_ADMIN_DATABASE_NAME, SUPERUSER_ROLE_NAME};
 use crate::error::{PgTestHarnessError, PgTestHarnessPhase};
 use crate::harness::{PgTestHarnessEndpoint, PgTestHarnessPooler, PgTestHarnessRole};
 use paranoid::__internal::contract::PGOPTIONS_ENV_VAR;
@@ -52,25 +52,25 @@ pub(crate) struct HarnessClient {
 	/// which differs from the password of the roles.
 	pub(crate) superuser_password: SecretString,
 	pub(crate) pg_port: u16,
-	/// The ports of the two PgBouncer servers: `[Transaction, Statement]`.
-	pub(crate) pgbouncer_ports: [u16; 2],
+	/// The ports of enabled PgBouncer servers: `[Transaction, Statement]`.
+	pub(crate) pgbouncer_ports: [Option<u16>; 2],
 	pub(crate) connect_timeout: Duration,
 	pub(crate) query_timeout: Duration,
 }
 
 impl HarnessClient {
-	/// The port of one of the two PgBouncer servers.
-	pub(crate) fn pgbouncer_port(&self, pooler: PgTestHarnessPooler) -> u16 {
+	/// The port of an enabled PgBouncer server, or `None` when that pooler is disabled.
+	pub(crate) fn pgbouncer_port(&self, pooler: PgTestHarnessPooler) -> Option<u16> {
 		match pooler {
 			PgTestHarnessPooler::Transaction => self.pgbouncer_ports[0],
 			PgTestHarnessPooler::Statement => self.pgbouncer_ports[1],
 		}
 	}
 
-	/// The port of the server behind an endpoint.
-	pub(crate) fn port(&self, endpoint: PgTestHarnessEndpoint) -> u16 {
+	/// The port of the server behind an endpoint, or `None` when that endpoint's pooler is disabled.
+	pub(crate) fn port(&self, endpoint: PgTestHarnessEndpoint) -> Option<u16> {
 		match endpoint {
-			PgTestHarnessEndpoint::Pg => self.pg_port,
+			PgTestHarnessEndpoint::Pg => Some(self.pg_port),
 			PgTestHarnessEndpoint::PgBouncerTransaction => {
 				self.pgbouncer_port(PgTestHarnessPooler::Transaction)
 			}
@@ -115,16 +115,16 @@ impl HarnessClient {
 		.await
 	}
 
-	/// The admin console of one of the two PgBouncer servers, as the writer role.
+	/// The admin console of an enabled PgBouncer server, as the writer role.
 	pub(crate) fn pgbouncer_admin_target(
 		&self,
 		pooler: PgTestHarnessPooler,
-	) -> ConnectionTarget<'static> {
-		ConnectionTarget {
-			port: self.pgbouncer_port(pooler),
+	) -> Option<ConnectionTarget<'static>> {
+		Some(ConnectionTarget {
+			port: self.pgbouncer_port(pooler)?,
 			login: Login::Role(PgTestHarnessRole::Writer),
 			database: PGBOUNCER_ADMIN_DATABASE_NAME,
-		}
+		})
 	}
 
 	/// The superuser's target in a database of PostgreSQL itself, for the harness's own

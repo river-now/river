@@ -1,30 +1,22 @@
-use super::connection::{
-	TransactionConnection, TransactionConnectionLifecycle, acquire_pool_connection,
-};
-use super::control_tracker::{TransactionControlTracker, run_to_end_in_background};
-use super::registration::OwnedTransactionRegistration;
+use super::connection::{GuardedPoolConnection, TransactionConnection};
+use super::statement_state::StatementInterruption;
 use crate::contract::constants::{
 	DB_BEGIN_TRANSACTION_LABEL as BEGIN_TRANSACTION_LABEL,
 	DB_SET_LOCAL_CLIENT_CONNECTION_CHECK_INTERVAL_PREFIX_SQL, DB_TX_COMMIT_LABEL as COMMIT_LABEL,
 	DB_TX_COMMIT_PROBE_LABEL as COMMIT_PROBE_LABEL, DB_TX_COMMIT_PROBE_SQL,
 	DB_TX_ROLLBACK_LABEL as ROLLBACK_LABEL,
 };
-use crate::db::operation_observer::PendingStatementFault;
 use crate::db::transaction_ending::{
 	CommitAttemptMarker, PendingTransactionEnding, RequestedTransactionEnding,
-	TransactionEndingDisposition, TransactionEndingPublisher, TransactionEndingReceipt,
-	TransactionEndingResult, TransactionEndingSnapshot,
 };
 use crate::db::{
 	DatabaseError, DatabaseOperationKind, DatabaseOperationObserver, TransactionPhase,
-	unparameterized_simple_query,
+	raw_simple_sql,
 };
-use crate::runtime::local_admission::RuntimeTransactionPermit;
-use crate::runtime::local_admission::lease_work::RuntimeLeaseCallerWorkPermit;
 use sqlx::{Database, PgPool, Postgres, SqlSafeStr};
 use sqlx_core::transaction::TransactionManager;
 use std::fmt;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 /// A transaction that owns its pooled connection.
 ///
@@ -42,17 +34,35 @@ use std::sync::{Arc, OnceLock};
 /// answer shows that the connection is not safe to reuse. A pooler between Paranoid and
 /// PostgreSQL then sees the statement end instead of a client that disconnects while the
 /// statement is in flight, so the transaction's fate does not depend on whether a pooler is
-/// present. A dropped future yields no result; a retained receipt can still observe local
-/// disposal or transaction ending.
-pub(crate) struct OwnedTransaction {
+/// present. A dropped future yields no result.
+pub(super) struct OwnedTransaction {
 	connection: TransactionConnection,
-	transaction_control: Arc<TransactionControlTracker>,
 	/// Retained by the background ending task, including when the commit caller cancels.
-	runtime_permits: Vec<RuntimeTransactionPermit>,
-	retained_resources: Vec<Box<dyn Send + Sync>>,
-	/// The same caller lifetime follows background BEGIN and ending ownership.
-	lease_caller: Option<RuntimeLeaseCallerWorkPermit>,
-	ending: OnceLock<TransactionEndingPublisher>,
+	retained_resources: Vec<Box<dyn std::any::Any + Send + Sync>>,
+}
+
+/// Owns a begun transaction until the caller receives it. A caller can stop waiting even
+/// after the task reads the answer to `BEGIN`.
+struct UndeliveredTransaction(Option<OwnedTransaction>);
+
+impl UndeliveredTransaction {
+	fn deliver(mut self) -> OwnedTransaction {
+		self.0
+			.take()
+			.expect("a begun transaction is delivered once")
+	}
+}
+
+impl Drop for UndeliveredTransaction {
+	fn drop(&mut self) {
+		if let Some(transaction) = self.0.take() {
+			let runtime = transaction.connection.runtime_handle().clone();
+			let _enter = runtime.enter();
+			runtime.spawn(async move {
+				transaction.abandon_begun_transaction().await;
+			});
+		}
+	}
 }
 
 /// The statement that ends a transaction, with what that statement needs. The requested ending
@@ -138,8 +148,7 @@ impl TransactionEndingFailure {
 }
 
 /// Records the begin, commit, or rollback of a transaction when an observer is attached, and
-/// returns the failure when the observer's fault hook fails the operation. The failure stands
-/// in the place of the driver's error of the operation.
+/// returns any injected fault error.
 pub(super) fn record_transaction_control(
 	operation_observer: Option<&DatabaseOperationObserver>,
 	kind: DatabaseOperationKind,
@@ -155,48 +164,24 @@ pub(super) fn record_transaction_control(
 pub(super) struct BeginOwnedTransactionInput<'a> {
 	pub(super) pool: &'a PgPool,
 	pub(super) runtime: tokio::runtime::Handle,
-	pub(super) transaction_connections: Option<&'a Arc<tokio::sync::Semaphore>>,
-	pub(super) transaction_control: &'a Arc<TransactionControlTracker>,
 	pub(super) begin_statement: &'static str,
 	pub(super) client_connection_check_interval_millis: u32,
-	pub(super) pending_statement_fault: Option<PendingStatementFault>,
-	pub(super) registration: Option<OwnedTransactionRegistration>,
+	pub(super) interrupted_statement: Arc<StatementInterruption>,
 }
 
 impl OwnedTransaction {
-	pub(super) fn attach_registration(
-		&mut self,
-		publisher: TransactionEndingPublisher,
-		permit: RuntimeTransactionPermit,
-		lease_caller: Option<RuntimeLeaseCallerWorkPermit>,
-	) {
-		self.runtime_permits.push(permit);
-		self.lease_caller = lease_caller;
-		assert!(
-			self.ending.set(publisher).is_ok(),
-			"registration transfers into an unobserved transaction"
-		);
+	pub(super) fn connection_mut(&mut self) -> &mut TransactionConnection {
+		&mut self.connection
 	}
 
-	pub(super) fn ending_receipt(&mut self) -> TransactionEndingReceipt {
-		self.ending
-			.get_or_init(TransactionEndingPublisher::new)
-			.receipt()
-	}
-
-	pub(super) fn retain_resource(&mut self, resource: Box<dyn Send + Sync>) {
-		self.retained_resources.push(resource);
-	}
-
-	pub(super) fn retain_runtime_permit(&mut self, permit: RuntimeTransactionPermit) {
-		let runtime_identity = permit.runtime_identity();
-		if !self
-			.runtime_permits
+	pub(super) fn retained<T: std::any::Any>(&self) -> impl Iterator<Item = &T> {
+		self.retained_resources
 			.iter()
-			.any(|held| held.runtime_identity() == runtime_identity)
-		{
-			self.runtime_permits.push(permit);
-		}
+			.filter_map(|item| item.downcast_ref::<T>())
+	}
+
+	pub(super) fn retain_resource(&mut self, resource: Box<dyn std::any::Any + Send + Sync>) {
+		self.retained_resources.push(resource);
 	}
 
 	pub(super) fn note_statement_failure(&self) {
@@ -212,78 +197,40 @@ impl OwnedTransaction {
 	/// wait.
 	///
 	/// Acquiring the connection is a wait that the caller can interrupt. The `BEGIN` is not: when
-	/// the caller drops the future after `BEGIN` was sent, the task reads its answer and queues
-	/// rollback before returning the connection. Queued cleanup confirms no server rollback. A
-	/// `BEGIN` that fails closes the connection instead of returning it.
+	/// the caller drops the future after `BEGIN` was sent, Paranoid reads its answer and confirms
+	/// rollback before returning the connection. A failed `BEGIN` closes the connection.
 	pub(super) async fn begin(
 		input: BeginOwnedTransactionInput<'_>,
 	) -> Result<Self, DatabaseError> {
 		let BeginOwnedTransactionInput {
 			pool,
 			runtime,
-			transaction_connections,
-			transaction_control,
 			begin_statement,
 			client_connection_check_interval_millis,
-			pending_statement_fault,
-			registration,
+			interrupted_statement,
 		} = input;
-		let (connection_permit, pooled) = acquire_pool_connection(pool, transaction_connections)
+		let guarded = GuardedPoolConnection::acquire(pool, runtime.clone())
 			.await
-			.map_err(|driver_error| {
-				let error = Self::begin_error(begin_statement, driver_error);
-				if let Some(registration) = &registration {
-					registration.publish_failure(&error);
-				}
-				error
-			})?;
+			.map_err(|driver_error| Self::begin_error(begin_statement, driver_error))?;
 		// The transaction exists before BEGIN is sent, so a transaction that the task cannot
 		// finish closes the connection.
-		let mut transaction = OwnedTransaction {
-			connection: TransactionConnection::new_beginning(
-				pooled,
-				connection_permit,
-				begin_statement,
-				runtime,
-				pending_statement_fault,
-			),
-			transaction_control: Arc::clone(transaction_control),
-			runtime_permits: Vec::new(),
+		let transaction = OwnedTransaction {
+			connection: TransactionConnection::new_beginning(guarded, interrupted_statement),
 			retained_resources: Vec::new(),
-			lease_caller: None,
-			ending: OnceLock::new(),
 		};
-		if let Some(registration) = registration {
-			registration.transfer_to(&mut transaction);
-		}
-		let receipt = transaction
-			.ending
-			.get()
-			.map(TransactionEndingPublisher::receipt);
-		let in_flight = transaction_control.register_statement();
-		run_to_end_in_background(
-			in_flight,
-			async move {
+		let task = {
+			let _enter = runtime.enter();
+			runtime.spawn(async move {
 				transaction
 					.run_begin(begin_statement, client_connection_check_interval_millis)
 					.await
-			},
-			|begun: Result<Self, DatabaseError>| {
-				if let Ok(transaction) = begun {
-					transaction.abandon_begun_transaction();
-				}
-			},
-		)
-		.await
-		.map_err(|driver_error| {
-			if let Some(receipt) = &receipt
-				&& let TransactionEndingSnapshot::Terminal(outcome) = receipt.snapshot()
-				&& let Some(error) = outcome.error()
-			{
-				return error.shared();
-			}
-			Self::begin_error(begin_statement, driver_error)
-		})?
+					.map(|begun| UndeliveredTransaction(Some(begun)))
+			})
+		};
+		let begun = task
+			.await
+			.map_err(|_| Self::begin_error(begin_statement, sqlx::Error::WorkerCrashed))??;
+		Ok(begun.deliver())
 	}
 
 	pub(super) fn begin_error(
@@ -296,12 +243,6 @@ impl OwnedTransaction {
 			Some(begin_statement),
 			driver_error,
 		)
-	}
-
-	fn publish_disposal_failure(&self, error: &DatabaseError) {
-		if let Some(publisher) = self.ending.get() {
-			publisher.complete_unconfirmed(error);
-		}
 	}
 
 	async fn run_begin(
@@ -324,9 +265,7 @@ impl OwnedTransaction {
 			// rollback, but the session can still be inside the transaction block that the
 			// `BEGIN` opened. The connection stays `Beginning`, and dropping the transaction
 			// closes it.
-			let error = Self::begin_error(begin_statement, driver_error);
-			self.publish_disposal_failure(&error);
-			return Err(error);
+			return Err(Self::begin_error(begin_statement, driver_error));
 		}
 		self.connection.confirm_begin();
 		Ok(self)
@@ -361,43 +300,21 @@ impl OwnedTransaction {
 			.await
 	}
 
-	/// Publishes from owned ending work before delivery to its possibly cancelled waiter.
 	async fn end(
 		mut self,
 		statement: EndingStatement,
 		request: PendingTransactionEnding,
 	) -> Result<(), DatabaseError> {
 		self.connection.start_ending();
-		let receipt = self.ending.get().map(TransactionEndingPublisher::receipt);
 		let pending = request.shared();
-		if let Some(publisher) = self.ending.get() {
-			publisher.mark_pending(pending.shared());
-		}
-		let in_flight = self.transaction_control.register_statement();
-		match run_to_end_in_background(
-			in_flight,
-			self.run_ending_statement(statement, request),
-			|_| {},
-		)
-		.await
-		{
+		let runtime = self.connection.runtime_handle().clone();
+		let task = {
+			let _enter = runtime.enter();
+			runtime.spawn(async move { self.run_ending_statement(statement, request).await })
+		};
+		match task.await {
 			Ok(result) => result,
-			Err(error) => {
-				if let Some(receipt) = receipt {
-					let outcome = receipt.wait_until_terminal().await;
-					if let Some(error) = outcome.error() {
-						return Err(error.shared());
-					}
-					if matches!(
-						outcome.disposition(),
-						TransactionEndingDisposition::KnownCommit
-							| TransactionEndingDisposition::KnownRollback
-					) {
-						return Ok(());
-					}
-				}
-				Err(pending.abandoned_error(error).1)
-			}
+			Err(_) => Err(pending.abandoned_error(sqlx::Error::WorkerCrashed)),
 		}
 	}
 
@@ -406,39 +323,32 @@ impl OwnedTransaction {
 		statement: EndingStatement,
 		request: PendingTransactionEnding,
 	) -> Result<(), DatabaseError> {
-		let (result, ending) = match statement {
+		match statement {
 			EndingStatement::Commit {
 				after_failed_statement,
 				observer,
 				attempted,
 			} => {
 				let probe = if after_failed_statement {
-					if let Some(observer) = &observer {
-						observer.record_statement(
+					let fault = observer.as_ref().and_then(|observer| {
+						observer.observe(
 							DatabaseOperationKind::Execute,
 							COMMIT_PROBE_LABEL,
 							Some(DB_TX_COMMIT_PROBE_SQL),
-						);
+						)
+					});
+					match fault {
+						Some(fault) => Err(self.connection.fail_statement(fault).await),
+						None => raw_simple_sql(DB_TX_COMMIT_PROBE_SQL)
+							.execute(self.connection.connection_mut())
+							.await
+							.map(|_| ()),
 					}
-					unparameterized_simple_query(DB_TX_COMMIT_PROBE_SQL)
-						.execute(self.as_mut())
-						.await
-						.map(|_| ())
 				} else {
 					Ok(())
 				};
 				if let Err(primary) = probe {
 					let primary = Arc::new(primary);
-					if let Some(publisher) = self.ending.get() {
-						publisher.record_primary_before_rollback(
-							DatabaseError::for_transaction_shared_driver(
-								request.operation_label(),
-								request.requested().phase(),
-								Arc::clone(&primary),
-							)
-							.with_commit_attempted(false),
-						);
-					}
 					let recorded = record_transaction_control(
 						observer.as_ref(),
 						DatabaseOperationKind::RollbackTransaction,
@@ -446,70 +356,36 @@ impl OwnedTransaction {
 						None,
 					);
 					let rollback = self.perform_rollback(recorded).await;
-					let rolled_back = rollback.is_ok();
 					let error = ending_error(
 						&request,
 						TransactionEndingFailure::with_rollback(primary, rollback),
 					);
-					let ending = if rolled_back {
-						TransactionEndingResult::KnownRollback {
-							error: Some(error.shared()),
-						}
-					} else {
-						TransactionEndingResult::UnconfirmedDisposal {
-							error: Some(error.shared()),
-						}
-					};
-					(Err(error), ending)
+					Err(error)
 				} else {
 					attempted.mark_attempted();
 					let committed = <Postgres as Database>::TransactionManager::commit(
 						self.connection.connection_mut(),
 					)
 					.await;
-					match self.finish_connection(committed) {
-						Ok(()) => (Ok(()), TransactionEndingResult::KnownCommit),
-						Err(failure) => {
-							let error = ending_error(&request, failure.into());
-							let ending = TransactionEndingResult::Unknown {
-								error: error.shared(),
-							};
-							(Err(error), ending)
-						}
-					}
+					self.connection
+						.finish(committed)
+						.map_err(|failure| ending_error(&request, failure.into()))
 				}
 			}
 			EndingStatement::Rollback { recorded } => {
 				match (self.perform_rollback(recorded).await, request.primary()) {
-					(Ok(()), None) => (
-						Ok(()),
-						TransactionEndingResult::KnownRollback { error: None },
-					),
+					(Ok(()), None) => Ok(()),
 					(Ok(()), Some(primary)) => {
-						let error = requested_ending_error(&request, primary.shared());
-						let ending = TransactionEndingResult::KnownRollback {
-							error: Some(error.shared()),
-						};
-						(Err(error), ending)
+						Err(requested_ending_error(&request, primary.shared()))
 					}
-					(Err(failure), _) => {
-						let error = ending_error(&request, failure);
-						let ending = TransactionEndingResult::UnconfirmedDisposal {
-							error: Some(error.shared()),
-						};
-						(Err(error), ending)
-					}
+					(Err(failure), _) => Err(ending_error(&request, failure)),
 				}
 			}
-		};
-		if let Some(publisher) = self.ending.get() {
-			publisher.complete(ending);
 		}
-		result
 	}
 
 	async fn perform_rollback(
-		&mut self,
+		mut self,
 		recorded: Result<(), sqlx::Error>,
 	) -> Result<(), TransactionEndingFailure> {
 		let rolled_back = match recorded {
@@ -521,53 +397,20 @@ impl OwnedTransaction {
 			}
 			Err(error) => Err(error),
 		};
-		self.finish_connection(rolled_back)
+		self.connection
+			.finish(rolled_back)
 			.map_err(TransactionEndingFailure::from)
 	}
 
-	/// Returns the connection to the pool only after a confirmed `COMMIT` or `ROLLBACK`.
-	/// On any error, the connection stays in `Ending` so dropping it closes and discards it.
-	fn finish_connection(&mut self, completed: Result<(), sqlx::Error>) -> Result<(), sqlx::Error> {
-		if completed.is_ok() {
-			self.connection.return_after_control();
-		}
-		completed
-	}
-
 	pub(super) fn discard(self, error: DatabaseError) -> Result<(), DatabaseError> {
-		self.publish_disposal_failure(&error);
 		Err(error)
 	}
 
-	/// Returns the connection of a transaction that began after its caller stopped waiting. The
-	/// connection's next use rolls the transaction back.
-	fn abandon_begun_transaction(mut self) {
-		<Postgres as Database>::TransactionManager::start_rollback(
-			self.connection.connection_mut(),
-		);
-		self.connection.return_after_control();
-	}
-}
-
-impl Drop for OwnedTransaction {
-	fn drop(&mut self) {
-		if let TransactionConnectionLifecycle::Beginning { statement } = self.connection.lifecycle()
-		{
-			self.publish_disposal_failure(&Self::begin_error(
-				statement,
-				sqlx::Error::WorkerCrashed,
-			));
-		}
-		if let Some(publisher) = self.ending.get() {
-			publisher.mark_owner_dropped();
-		}
-	}
-}
-
-/// The executor of the statements of Paranoid's operations in the transaction.
-impl AsMut<TransactionConnection> for OwnedTransaction {
-	fn as_mut(&mut self) -> &mut TransactionConnection {
-		&mut self.connection
+	/// Explicitly rolls back a transaction that finished `BEGIN` after its caller stopped waiting,
+	/// returning the connection to the pool after PostgreSQL confirms rollback.
+	async fn abandon_begun_transaction(mut self) {
+		self.connection.start_ending();
+		let _ = self.perform_rollback(Ok(())).await;
 	}
 }
 
@@ -575,7 +418,7 @@ impl fmt::Debug for OwnedTransaction {
 	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
 		formatter
 			.debug_struct("OwnedTransaction")
-			.field("lifecycle", self.connection.lifecycle())
+			.field("connection", &self.connection)
 			.finish_non_exhaustive()
 	}
 }

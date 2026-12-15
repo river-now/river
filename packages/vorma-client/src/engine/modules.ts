@@ -15,23 +15,49 @@ export type ModuleLoadError = {
 	readonly cause: unknown;
 };
 
-type ModuleNamespace = Readonly<Record<string, unknown>>;
-
-/** The views of a view file's default export. */
-function listViews(exported: unknown): ReadonlyArray<RendererNeutralViewDef> {
-	if (exported === undefined) {
-		return [];
+export function selectView<View extends { readonly pattern: string }>(input: {
+	readonly imported: unknown;
+	readonly pattern: string;
+	readonly checkViewFn: (value: unknown) => value is View;
+}): Result.Result<View, string> {
+	const { imported, pattern, checkViewFn } = input;
+	const exported =
+		typeof imported === "object" &&
+		imported !== null &&
+		"default" in imported
+			? imported.default
+			: undefined;
+	const candidates: ReadonlyArray<unknown> = Array.isArray(exported)
+		? exported
+		: [exported];
+	let selected: View | undefined;
+	for (const candidate of candidates) {
+		if (!checkViewFn(candidate) || candidate.pattern !== pattern) {
+			continue;
+		}
+		if (selected !== undefined) {
+			return Result.fail(
+				`The view module's default export has multiple views for ${pattern}`,
+			);
+		}
+		selected = candidate;
 	}
-	return (Array.isArray(exported) ? exported : [exported]).filter(
-		checkRendererNeutralView,
-	);
+	return selected === undefined
+		? Result.fail(
+				`The view module's default export has no view for ${pattern}`,
+			)
+		: Result.succeed(selected);
 }
 
-/** Validates optional `staleTimeMillis` and `retainTimeMillis` on a loaded view definition. */
-export function validateViewTimingOptions(input: {
+export function validateView(input: {
 	readonly view: RendererNeutralViewDef;
 	readonly pattern: string;
 }): Result.Result<RendererNeutralViewDef, string> {
+	if (input.view.pattern !== input.pattern) {
+		return Result.fail(
+			`The view for ${input.pattern} declares pattern ${input.view.pattern}`,
+		);
+	}
 	const { staleTimeMillis, retainTimeMillis } = input.view;
 	if (
 		staleTimeMillis !== undefined &&
@@ -52,26 +78,6 @@ export function validateViewTimingOptions(input: {
 	return Result.succeed(input.view);
 }
 
-/**
- * Selects the view that has the pattern among a module's views. A module
- * without that view, and a view with an invalid `staleTimeMillis` or
- * `retainTimeMillis`, are errors of the module.
- */
-function selectView(input: {
-	readonly views: ReadonlyArray<RendererNeutralViewDef>;
-	readonly pattern: string;
-}): Result.Result<RendererNeutralViewDef, string> {
-	const view = input.views.find(
-		(candidate) => candidate.pattern === input.pattern,
-	);
-	if (view === undefined) {
-		return Result.fail(
-			`The view module's default export has no view for ${input.pattern}`,
-		);
-	}
-	return validateViewTimingOptions({ view, pattern: input.pattern });
-}
-
 /** Imports an ES module dynamically by URL. */
 export function importDynamicModule(url: string): Promise<unknown> {
 	return import(/* @vite-ignore */ url);
@@ -87,7 +93,7 @@ export function loadView(input: {
 	return Effect.gen(function* () {
 		const imported = yield* Effect.tryPromise({
 			try: () => {
-				return loadModule(input.url) as Promise<ModuleNamespace>;
+				return loadModule(input.url);
 			},
 			catch: (cause): ModuleLoadError => {
 				return {
@@ -97,10 +103,15 @@ export function loadView(input: {
 				};
 			},
 		});
-		const view = selectView({
-			views: listViews(imported["default"]),
-			pattern: input.pattern,
-		});
+		const view = Result.flatMap(
+			selectView({
+				imported,
+				pattern: input.pattern,
+				checkViewFn: checkRendererNeutralView,
+			}),
+			(selected) =>
+				validateView({ view: selected, pattern: input.pattern }),
+		);
 		if (Result.isFailure(view)) {
 			return yield* Effect.fail<ModuleLoadError>({
 				kind: "module-load-error",

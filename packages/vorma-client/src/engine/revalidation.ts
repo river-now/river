@@ -11,7 +11,7 @@ import type {
 	ActiveRevalidation,
 	ClientCtx,
 	RevalidationExit,
-	Waiter,
+	RevalidationWaiter,
 } from "./ctx.ts";
 import { RevalidationError } from "./errors.ts";
 import { reportFailure } from "./events.ts";
@@ -39,7 +39,7 @@ import {
 	retainCommittedFrameOutputs,
 	retireAllRouteCache,
 } from "./route-cache.ts";
-import { addSyncFinalizer, checkScopeClosed, closeScope } from "./runtime.ts";
+import { checkScopeClosed, closeScope } from "./runtime.ts";
 import { getCoreState, updateState } from "./state.ts";
 import {
 	checkNavigableOrigin,
@@ -55,7 +55,7 @@ via `ctx.revalidationDebounce` (`Effect.sleep`) so demands in one turn share
 one read; a mutation's demand starts immediately.
 */
 
-const REQUEST_DEBOUNCE_MILLIS = 8;
+export const REVALIDATION_DEBOUNCE_MILLIS = 8;
 
 /** Writes the public revalidation state from the freshness facts. */
 function syncRevalidationState(ctx: ClientCtx): void {
@@ -191,7 +191,7 @@ export function registerRevalidationDemand(
 	input: {
 		readonly immediate: boolean;
 		readonly skipWorkIndicator: boolean;
-		readonly waiter: Waiter | undefined;
+		readonly waiter: RevalidationWaiter | undefined;
 		readonly afterSequence?: number;
 		readonly endpoints?: ReadonlySet<string>;
 	},
@@ -263,7 +263,7 @@ export function registerRevalidationDemand(
 		startAttemptNow(ctx);
 		return;
 	}
-	ctx.revalidationDebounce.schedule(REQUEST_DEBOUNCE_MILLIS, () => {
+	ctx.revalidationDebounce.schedule(REVALIDATION_DEBOUNCE_MILLIS, () => {
 		startAttemptNow(ctx);
 	});
 	syncRevalidationState(ctx);
@@ -416,16 +416,13 @@ function executeRevalidationAttempt(
 
 	return Effect.acquireUseRelease(
 		Effect.sync(() => {
-			const preparation = startPreparation(ctx, {
+			return startPreparation(ctx, {
+				owner: run.scope,
 				url,
 				requestKind: "revalidation",
 				historyState: run.historyState,
-				mayPrestartLoaders: true,
+				mayPrestartClientLoaders: true,
 			});
-			addSyncFinalizer(run.scope, () => {
-				closeScope(preparation.scope);
-			});
-			return preparation;
 		}),
 		(preparation) => {
 			return Effect.gen(function* () {

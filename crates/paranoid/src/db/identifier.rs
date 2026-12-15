@@ -1,6 +1,8 @@
 use std::fmt;
 use std::str::FromStr;
 
+use crate::InvalidInputError;
+
 /// Maximum byte length for a Postgres identifier.
 pub const MAX_PG_IDENTIFIER_LEN: usize = 63;
 
@@ -28,37 +30,12 @@ pub struct QuotedPgIdentifier<'a>(&'a PgIdentifier);
 #[derive(Clone, Copy, Debug)]
 pub struct QuotedPgQualifiedTableName<'a>(&'a PgQualifiedTableName);
 
-/// Error returned when a Postgres identifier is rejected.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum InvalidPgIdentifierError {
-	/// Identifier text must not be empty.
-	Empty,
-	/// Identifier text exceeded its maximum byte length.
-	TooLong {
-		/// The supplied identifier's length in bytes.
-		actual: usize,
-		/// Maximum accepted byte length.
-		max: usize,
-	},
-	/// The first identifier byte was not an ASCII letter or underscore.
-	InvalidFirstByte {
-		/// Invalid first byte.
-		byte: u8,
-	},
-	/// A non-first identifier byte was not an ASCII letter, digit, or underscore.
-	InvalidByte {
-		/// Zero-based byte index where validation failed.
-		index: usize,
-		/// Invalid byte value.
-		byte: u8,
-	},
-}
-
 impl PgIdentifier {
 	/// Validates and copies an unqualified Postgres identifier.
-	pub fn new(input: impl AsRef<str>) -> Result<Self, InvalidPgIdentifierError> {
-		validate_pg_identifier(input.as_ref(), MAX_PG_IDENTIFIER_LEN)?;
-		Ok(Self(input.as_ref().to_owned()))
+	pub fn new(input: impl AsRef<str>) -> Result<Self, InvalidInputError> {
+		let input = input.as_ref();
+		validate_pg_identifier(input)?;
+		Ok(Self(input.to_owned()))
 	}
 
 	/// Returns the validated identifier text.
@@ -79,7 +56,7 @@ impl PgSchemaName {
 	}
 
 	/// Validates and copies a Postgres schema name.
-	pub fn from_identifier_text(input: impl AsRef<str>) -> Result<Self, InvalidPgIdentifierError> {
+	pub fn from_identifier_text(input: impl AsRef<str>) -> Result<Self, InvalidInputError> {
 		Ok(Self(PgIdentifier::new(input)?))
 	}
 
@@ -133,40 +110,8 @@ impl fmt::Display for QuotedPgQualifiedTableName<'_> {
 	}
 }
 
-pub fn pg_table_name_set_contains_duplicate(table_names: &[&PgQualifiedTableName]) -> bool {
-	for (index, left) in table_names.iter().enumerate() {
-		for right in &table_names[index + 1..] {
-			if left == right {
-				return true;
-			}
-		}
-	}
-	false
-}
-
-impl fmt::Display for InvalidPgIdentifierError {
-	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		match self {
-			Self::Empty => write!(f, "Postgres identifier must not be empty"),
-			Self::TooLong { actual, max } => {
-				write!(f, "Postgres identifier is {actual} bytes, maximum is {max}")
-			}
-			Self::InvalidFirstByte { byte } => write!(
-				f,
-				"Postgres identifier first byte 0x{byte:02x} is not an ASCII letter or underscore"
-			),
-			Self::InvalidByte { index, byte } => write!(
-				f,
-				"Postgres identifier byte 0x{byte:02x} at index {index} is not an ASCII letter, digit, or underscore"
-			),
-		}
-	}
-}
-
-impl std::error::Error for InvalidPgIdentifierError {}
-
 impl FromStr for PgIdentifier {
-	type Err = InvalidPgIdentifierError;
+	type Err = InvalidInputError;
 
 	fn from_str(input: &str) -> Result<Self, Self::Err> {
 		Self::new(input)
@@ -174,33 +119,49 @@ impl FromStr for PgIdentifier {
 }
 
 impl FromStr for PgSchemaName {
-	type Err = InvalidPgIdentifierError;
+	type Err = InvalidInputError;
 
 	fn from_str(input: &str) -> Result<Self, Self::Err> {
 		Self::from_identifier_text(input)
 	}
 }
 
-fn validate_pg_identifier(input: &str, max_len: usize) -> Result<(), InvalidPgIdentifierError> {
+fn validate_pg_identifier(input: &str) -> Result<(), InvalidInputError> {
 	if input.is_empty() {
-		return Err(InvalidPgIdentifierError::Empty);
+		return Err(InvalidInputError::new(
+			"pg_identifier",
+			"Postgres identifier must not be empty",
+		));
 	}
-	if input.len() > max_len {
-		return Err(InvalidPgIdentifierError::TooLong {
-			actual: input.len(),
-			max: max_len,
-		});
+	if input.len() > MAX_PG_IDENTIFIER_LEN {
+		return Err(InvalidInputError::new(
+			"pg_identifier",
+			format!(
+				"Postgres identifier is {} bytes, maximum is {MAX_PG_IDENTIFIER_LEN}",
+				input.len()
+			),
+		));
 	}
 
 	let bytes = input.as_bytes();
 	let first = bytes[0];
 	if !is_pg_identifier_first_byte(first) {
-		return Err(InvalidPgIdentifierError::InvalidFirstByte { byte: first });
+		return Err(InvalidInputError::new(
+			"pg_identifier",
+			format!(
+				"Postgres identifier first byte 0x{first:02x} is not an ASCII letter or underscore"
+			),
+		));
 	}
 
 	for (index, byte) in bytes.iter().copied().enumerate().skip(1) {
 		if !is_pg_identifier_trailing_byte(byte) {
-			return Err(InvalidPgIdentifierError::InvalidByte { index, byte });
+			return Err(InvalidInputError::new(
+				"pg_identifier",
+				format!(
+					"Postgres identifier byte 0x{byte:02x} at index {index} is not an ASCII letter, digit, or underscore"
+				),
+			));
 		}
 	}
 
@@ -213,14 +174,4 @@ fn is_pg_identifier_first_byte(byte: u8) -> bool {
 
 fn is_pg_identifier_trailing_byte(byte: u8) -> bool {
 	is_pg_identifier_first_byte(byte) || byte.is_ascii_digit()
-}
-
-/// Names a table in the `public` schema for synthetic internal handles.
-#[cfg(test)]
-pub(crate) fn table_name_for_tests(table: &str) -> PgQualifiedTableName {
-	PgQualifiedTableName::new(
-		PgSchemaName::from_identifier_text(crate::contract::constants::PG_PUBLIC_SCHEMA)
-			.expect("test table name must be a valid Postgres identifier"),
-		PgIdentifier::new(table).expect("test table name must be a valid Postgres identifier"),
-	)
 }

@@ -1,7 +1,7 @@
 import * as Result from "effect/Result";
 import { getErrorMsg } from "primitives-ts/error-msgs";
 import { DOCUMENT_PROTOCOL } from "../protocol/contract.ts";
-import type { HeadEl, HeadItem, HeadRawHtml } from "../protocol/wire.ts";
+import type { HeadElement, HeadItem, HeadRawHtml } from "../protocol/wire.ts";
 import { checkHexKey32 } from "../protocol/wire.ts";
 
 /*
@@ -174,27 +174,58 @@ export function readDocumentHead(): Result.Result<
 			return part.kind === "raw-html"
 				? [readRawHtmlItem(part.unit)]
 				: part.node.nodeType === Node.ELEMENT_NODE
-					? [readHeadEl(part.node as Element)]
+					? [readHeadElement(part.node as Element)]
 					: [];
 		}),
 	);
 }
 
+// CSSOM edits do not change a style element's text. Keep its source for
+// reconciliation and reapply the rules if moving it creates another sheet.
+const managedRules = new WeakMap<Element, ReadonlyArray<string>>();
+
+function populateSheet(element: Node): void {
+	if (!(element instanceof HTMLStyleElement)) {
+		return;
+	}
+	const rules = managedRules.get(element);
+	const sheet = element.sheet;
+	if (rules === undefined || sheet === null || sheet.cssRules.length !== 0) {
+		return;
+	}
+	for (const rule of rules) {
+		// Ignore unsupported or malformed rules individually as the browser
+		// does when it parses a stylesheet.
+		const inserted = Result.try(() =>
+			sheet.insertRule(rule, sheet.cssRules.length),
+		);
+		if (
+			Result.isFailure(inserted) &&
+			!(inserted.failure instanceof DOMException)
+		) {
+			throw inserted.failure;
+		}
+	}
+}
+
 /** The element of one element item. */
-function createHeadEl(wire: HeadEl): Element {
+function createHeadElement(wire: HeadElement): Element {
 	const element = document.createElement(wire.tag);
 	if (wire.attrs !== undefined) {
 		for (const [name, value] of Object.entries(wire.attrs)) {
 			element.setAttribute(name, value);
 		}
 	}
-	if (wire.html !== undefined) {
+	if (wire.cssRules !== undefined && element instanceof HTMLStyleElement) {
+		managedRules.set(element, wire.cssRules);
+	} else if (wire.html !== undefined) {
 		element.innerHTML = wire.html;
 	}
 	return element;
 }
 
-function readHeadEl(element: Element): HeadEl {
+function readHeadElement(element: Element): HeadElement {
+	const cssRules = managedRules.get(element);
 	const attrs = Object.fromEntries(
 		[...element.attributes].map((attr) => {
 			return [attr.name, attr.value];
@@ -203,6 +234,7 @@ function readHeadEl(element: Element): HeadEl {
 	return {
 		tag: element.localName,
 		...(Object.keys(attrs).length === 0 ? {} : { attrs }),
+		...(cssRules === undefined ? {} : { cssRules }),
 		...(element.innerHTML === "" ? {} : { html: element.innerHTML }),
 	};
 }
@@ -216,7 +248,7 @@ function computeFingerprint(element: Element): string {
 	return JSON.stringify([
 		element.tagName.toUpperCase(),
 		attrs,
-		element.innerHTML,
+		managedRules.get(element)?.join("") ?? element.innerHTML,
 	]);
 }
 
@@ -257,45 +289,53 @@ function readMarkerKey(input: {
  */
 function readRegionParts(boundary: Boundary): Array<RegionPart> {
 	const nodes = readRegionNodes(boundary);
-	const parts: Array<RegionPart> = [];
-	let index = 0;
-	for (;;) {
-		const node = nodes[index];
-		if (node === undefined) {
-			return parts;
+	// Index the nearest matching end even for malformed or overlapping
+	// markers. Repeatedly searching the region would rescan earlier units.
+	const nextEnd = new Map<string, number>();
+	const units = new Map<
+		number,
+		{ readonly key: string; readonly end: number }
+	>();
+	for (let index = nodes.length - 1; index >= 0; index--) {
+		const node = nodes[index]!;
+		const closing = readMarkerKey({ node, prefix: RAW_HTML_MARKERS.end });
+		if (closing !== undefined) {
+			nextEnd.set(closing, index);
+			continue;
 		}
 		const key = readMarkerKey({ node, prefix: RAW_HTML_MARKERS.start });
-		const end =
-			key === undefined
-				? -1
-				: nodes.findIndex((candidate, position) => {
-						return (
-							position > index &&
-							readMarkerKey({
-								node: candidate,
-								prefix: RAW_HTML_MARKERS.end,
-							}) === key
-						);
-					});
-		if (key === undefined || end === -1) {
-			parts.push({ kind: "node", node });
-			index += 1;
+		if (key !== undefined) {
+			const end = nextEnd.get(key);
+			if (end !== undefined) {
+				units.set(index, { key, end });
+			}
+		}
+	}
+	const parts: Array<RegionPart> = [];
+	for (let index = 0; index < nodes.length; index++) {
+		const unit = units.get(index);
+		if (unit === undefined) {
+			parts.push({ kind: "node", node: nodes[index]! });
 		} else {
 			parts.push({
 				kind: "raw-html",
-				unit: { key, nodes: nodes.slice(index, end + 1) },
+				unit: {
+					key: unit.key,
+					nodes: nodes.slice(index, unit.end + 1),
+				},
 			});
-			index = end + 1;
+			index = unit.end;
 		}
 	}
+	return parts;
 }
 
 /** The raw HTML item of a unit in the document, with the markup of the nodes between its comments. */
 function readRawHtmlItem(unit: RawHtmlUnit): HeadRawHtml {
 	const template = document.createElement("template");
-	template.content.append(
-		...unit.nodes.slice(1, -1).map((node) => node.cloneNode(true)),
-	);
+	for (let index = 1; index < unit.nodes.length - 1; index++) {
+		template.content.appendChild(unit.nodes[index]!.cloneNode(true));
+	}
 	return { rawHtml: template.innerHTML, key: unit.key };
 }
 
@@ -324,22 +364,16 @@ type RegionPlan = {
 	readonly nodes: ReadonlyArray<Node>;
 };
 
-type PlannedItem =
-	| {
-			readonly kind: "element";
-			readonly element: Element;
-			readonly fingerprint: string;
-	  }
-	| { readonly kind: "raw-html"; readonly unit: RawHtmlUnit };
-
 /** Decides a region's nodes without changing the document. */
 function planRegion(input: {
-	readonly items: ReadonlyArray<HeadEl | HeadRawHtml>;
+	readonly items: ReadonlyArray<HeadItem>;
 	readonly boundary: Boundary;
 }): RegionPlan {
 	const unitsByKey = new Map<string, Array<RawHtmlUnit>>();
-	const elementsByFingerprint = new Map<string, Array<Element>>();
-	for (const part of readRegionParts(input.boundary)) {
+	const elementsByFingerprint = new Map<string, Element>();
+	// Pop equal raw units in document order. A structured element can
+	// occur only once in the destination, so keep its first match.
+	for (const part of readRegionParts(input.boundary).reverse()) {
 		if (part.kind === "raw-html") {
 			const units = unitsByKey.get(part.unit.key);
 			if (units === undefined) {
@@ -349,31 +383,14 @@ function planRegion(input: {
 			}
 		} else if (part.node.nodeType === Node.ELEMENT_NODE) {
 			const element = part.node as Element;
-			const fingerprint = computeFingerprint(element);
-			const elements = elementsByFingerprint.get(fingerprint);
-			if (elements === undefined) {
-				elementsByFingerprint.set(fingerprint, [element]);
-			} else {
-				elements.push(element);
-			}
+			elementsByFingerprint.set(computeFingerprint(element), element);
 		}
-	}
-	const usedUnits = new Set<RawHtmlUnit>();
-	function resolveRawHtmlUnit(item: HeadRawHtml): RawHtmlUnit {
-		const held = unitsByKey
-			.get(item.key)
-			?.find((unit) => !usedUnits.has(unit));
-		if (held === undefined) {
-			return createRawHtmlUnit(item);
-		}
-		usedUnits.add(held);
-		return held;
 	}
 	const created = input.items.map((item) => {
 		if ("rawHtml" in item) {
 			return item;
 		}
-		const element = createHeadEl(item);
+		const element = createHeadElement(item);
 		return { element, fingerprint: computeFingerprint(element) };
 	});
 	const lastPositionByFingerprint = new Map<string, number>();
@@ -382,31 +399,20 @@ function planRegion(input: {
 			lastPositionByFingerprint.set(item.fingerprint, position);
 		}
 	}
-	const planned: Array<PlannedItem> = [];
+	const nodes: Array<Node> = [];
 	for (const [position, item] of created.entries()) {
 		if ("rawHtml" in item) {
-			planned.push({ kind: "raw-html", unit: resolveRawHtmlUnit(item) });
+			const unit =
+				unitsByKey.get(item.key)?.pop() ?? createRawHtmlUnit(item);
+			for (const node of unit.nodes) {
+				nodes.push(node);
+			}
 		} else if (
 			lastPositionByFingerprint.get(item.fingerprint) === position
 		) {
-			planned.push({ kind: "element", ...item });
-		}
-	}
-	const usedElements = new Set<Element>();
-	const nodes: Array<Node> = [];
-	for (const item of planned) {
-		if (item.kind === "raw-html") {
-			nodes.push(...item.unit.nodes);
-			continue;
-		}
-		const match = elementsByFingerprint
-			.get(item.fingerprint)
-			?.find((element) => !usedElements.has(element));
-		if (match === undefined) {
-			nodes.push(item.element);
-		} else {
-			usedElements.add(match);
-			nodes.push(match);
+			nodes.push(
+				elementsByFingerprint.get(item.fingerprint) ?? item.element,
+			);
 		}
 	}
 	return { boundary: input.boundary, nodes };
@@ -429,6 +435,7 @@ function applyRegionPlan(plan: RegionPlan): void {
 	for (const node of plan.nodes) {
 		if (cursor.nextSibling !== node) {
 			parent.insertBefore(node, cursor.nextSibling);
+			populateSheet(node);
 		}
 		cursor = node;
 	}

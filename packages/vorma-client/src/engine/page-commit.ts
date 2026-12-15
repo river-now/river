@@ -10,6 +10,7 @@ import { pageStateAtom } from "./atoms.ts";
 import type { CommitFailure } from "./commit.ts";
 import type { CommittedFrame } from "./core-state.ts";
 import type { ClientCtx } from "./ctx.ts";
+import type { RuntimeApp } from "./generated-types.ts";
 import type { PreparedPage } from "./prepare.ts";
 import { checkScopeClosed } from "./runtime.ts";
 import { getCoreState } from "./state.ts";
@@ -58,7 +59,7 @@ export function previewPage(input: {
 	readonly historyEntryKey: string | undefined;
 	readonly historyState: unknown;
 	readonly reason: CommitReason;
-}): PageState {
+}): PageState<RuntimeApp> {
 	return {
 		href: input.href,
 		historyEntryKey: input.historyEntryKey,
@@ -160,7 +161,7 @@ export function runBeforeLeaveHooks(
 		if (currentPage === undefined || frame === undefined) {
 			return { kind: "proceed" };
 		}
-		const guards: Array<BeforeLeaveFn<any>> = [];
+		const guards: Array<BeforeLeaveFn<RuntimeApp, any>> = [];
 		if (ctx.options.beforeLeaveFn !== undefined) {
 			guards.push(ctx.options.beforeLeaveFn);
 		}
@@ -254,8 +255,8 @@ export function runPageCommit(
 	input: {
 		readonly scope: Scope.Closeable;
 		readonly prepared: PreparedPage;
-		readonly reason: BeforePageCommitCtx["reason"];
-		readonly next: PageState;
+		readonly reason: BeforePageCommitCtx<RuntimeApp>["reason"];
+		readonly next: PageState<RuntimeApp>;
 		readonly commitNowFn: () =>
 			| Result.Result<CommittedFrame, CommitFailure>
 			| undefined;

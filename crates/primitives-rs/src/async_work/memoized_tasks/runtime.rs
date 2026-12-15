@@ -45,10 +45,17 @@ impl<State> TaskRuntime<State> {
 		state: impl Into<Arc<State>>,
 		options: ObservationOptions,
 	) -> Result<Self, ObservationOptionsError> {
-		if options.event_capacity.get() > usize::MAX / 2 {
+		let capacity = options.event_capacity.get();
+		// Tokio rounds to a power of two and stores one synchronized slot
+		// with a receiver count, sequence number and optional event per item.
+		type EventSlot = Mutex<(usize, u64, Option<TaskEvent>)>;
+		if capacity
+			.checked_next_power_of_two()
+			.is_none_or(|slots| std::alloc::Layout::array::<EventSlot>(slots).is_err())
+		{
 			return Err(ObservationOptionsError);
 		}
-		let (sender, _) = broadcast::channel(options.event_capacity.get());
+		let (sender, _) = broadcast::channel(capacity);
 		Ok(Self::create(state.into(), Some(sender)))
 	}
 
@@ -343,18 +350,43 @@ impl Drop for WaitGuard {
 type ErasedCache = Arc<dyn Any + Send + Sync>;
 
 #[derive(Default)]
-pub(crate) struct TaskCaches(Mutex<HashMap<u64, ErasedCache>>);
+pub(crate) struct TaskCaches(Mutex<LocalCaches>);
+
+#[derive(Default)]
+struct LocalCaches {
+	entries: HashMap<u64, (Weak<TaskIdentity>, ErasedCache)>,
+	prune_at: usize,
+}
 
 impl TaskCaches {
 	pub(crate) fn get_or_create<Cache: Default + Send + Sync + 'static>(
 		&self,
-		id: u64,
+		task: &Arc<TaskIdentity>,
 	) -> Arc<Cache> {
-		let cache = Arc::clone(
-			lock(&self.0)
-				.entry(id)
-				.or_insert_with(|| Arc::new(Cache::default())),
-		);
+		// Prune in the context itself, so every request using a static task
+		// avoids registering with a process-wide collection of live contexts.
+		// Doubling the threshold amortizes the scan over new definitions.
+		let mut removed = Vec::new();
+		let mut local = lock(&self.0);
+		let cache = if let Some((_, cache)) = local.entries.get(&task.id) {
+			Arc::clone(cache)
+		} else {
+			if local.entries.len() >= local.prune_at {
+				removed.extend(
+					local
+						.entries
+						.extract_if(|_, (task, _)| task.strong_count() == 0),
+				);
+				local.prune_at = local.entries.len().saturating_mul(2).max(1);
+			}
+			let cache: ErasedCache = Arc::new(Cache::default());
+			local
+				.entries
+				.insert(task.id, (Arc::downgrade(task), Arc::clone(&cache)));
+			cache
+		};
+		drop(local);
+		drop(removed);
 		cache
 			.downcast()
 			.unwrap_or_else(|_| unreachable!("one task identity has one cache type"))
@@ -362,7 +394,7 @@ impl TaskCaches {
 
 	pub(crate) fn find<Cache: Send + Sync + 'static>(&self, id: u64) -> Option<Arc<Cache>> {
 		Some(
-			Arc::clone(lock(&self.0).get(&id)?)
+			Arc::clone(&lock(&self.0).entries.get(&id)?.1)
 				.downcast()
 				.unwrap_or_else(|_| unreachable!("one task identity has one cache type")),
 		)

@@ -15,13 +15,14 @@ use primitives_rs::tsgen::render::{render_exported_type_def, render_type_ref};
 use primitives_rs::tsgen::{ModuleError, PhaseNaming, TypeModule, TypeRef, TypeRegistry};
 use vorma_contract::contract::{
 	ApiEndpointContract, CONTRACT_FORMAT_VERSION, ClientViewContract, DeclarationContract,
-	DeclarationContractBody, DeclarationContractFile, NotFoundViewContract, TransitionMode,
-	TypeDeclarationContract, TypeTextContract, TypesContract, ViewLoaderContract,
+	DeclarationContractBody, DeclarationContractFile, NotFoundViewContract,
+	ServerViewLoaderContract, TransitionMode, TypeDeclarationContract, TypeTextContract,
+	TypesContract,
 };
 
 use crate::declarations::{
 	ApiEndpoint, ApiEndpointInputKind, ApiEndpointKind, HandlerTypeRefs, ImmediatePackDeclaration,
-	NotFoundView, NotFoundViewKind, ViewLoader, ViewLoaderKind,
+	NotFoundView, NotFoundViewKind, View, ViewDeclarationKind,
 };
 use crate::plan::validate_packs;
 use crate::search::SearchShape;
@@ -261,7 +262,7 @@ fn describe_conflict(name: &str, keys: &[String], conflict: SharedTypeNameConfli
 /// the build records and the hash that `load` compares come from one
 /// computation.
 pub(crate) fn describe<State>(
-	views: &[ViewLoader<State>],
+	views: &[View<State>],
 	not_found_view: Option<&NotFoundView<State>>,
 	endpoints: &[ApiEndpoint<State>],
 	immediate_packs: &[ImmediatePackDeclaration],
@@ -279,7 +280,7 @@ pub(crate) fn describe<State>(
 		None,
 		&mut collector.problems,
 	);
-	struct PendingViewLoader {
+	struct PendingServerViewLoader {
 		location: String,
 		pattern: &'static str,
 		client_view_file: Option<String>,
@@ -341,16 +342,16 @@ pub(crate) fn describe<State>(
 			}
 		}
 	}
-	let mut pending_loaders = Vec::with_capacity(views.len());
+	let mut pending_server_loaders = Vec::with_capacity(views.len());
 	let mut pending_client_views = Vec::new();
-	for loader in views {
-		let location = loader.describe();
-		let (client_only_search_shape, client_only_search_type) = match loader.client_only_search {
+	for view in views {
+		let location = view.describe();
+		let (client_only_search_shape, client_only_search_type) = match view.client_only_search {
 			Some(spec) => collector.collect_client_only_search(&location, spec),
 			None => (None, None),
 		};
-		match &loader.kind {
-			ViewLoaderKind::ServerLoader {
+		match &view.kind {
+			ViewDeclarationKind::ServerLoader {
 				server,
 				client_view_file,
 			} => {
@@ -371,18 +372,18 @@ pub(crate) fn describe<State>(
 					None
 				});
 				let types = collector.collect(&location, server.collect_types_fn);
-				pending_loaders.push(PendingViewLoader {
+				pending_server_loaders.push(PendingServerViewLoader {
 					location,
-					pattern: loader.pattern,
+					pattern: view.pattern,
 					client_view_file,
-					transition_mode: loader.transition_mode,
+					transition_mode: view.transition_mode,
 					search_shape,
 					client_only_search_shape,
 					client_only_search_type,
 					types,
 				});
 			}
-			ViewLoaderKind::ClientOnly(file) => {
+			ViewDeclarationKind::ClientOnly(file) => {
 				let client_view_file = describe_file(file);
 				if !validate_client_view_file(
 					&mut collector.problems,
@@ -394,9 +395,9 @@ pub(crate) fn describe<State>(
 				}
 				pending_client_views.push(PendingClientView {
 					location,
-					pattern: loader.pattern,
+					pattern: view.pattern,
 					client_view_file,
-					transition_mode: loader.transition_mode,
+					transition_mode: view.transition_mode,
 					client_only_search_shape,
 					client_only_search_type,
 				});
@@ -479,7 +480,7 @@ pub(crate) fn describe<State>(
 	}
 	let (module, type_declarations) = collector.into_module_and_declarations()?;
 	let mut render_problems = Vec::new();
-	let mut view_loaders: Vec<ViewLoaderContract> = pending_loaders
+	let mut server_view_loaders: Vec<ServerViewLoaderContract> = pending_server_loaders
 		.into_iter()
 		.map(|pending| {
 			let types = render_pending_types(
@@ -495,7 +496,7 @@ pub(crate) fn describe<State>(
 				"client-only search",
 				&mut render_problems,
 			);
-			ViewLoaderContract {
+			ServerViewLoaderContract {
 				location: Some(pending.location),
 				pattern: pending.pattern.to_owned(),
 				client_view_file: pending.client_view_file,
@@ -562,7 +563,7 @@ pub(crate) fn describe<State>(
 			problems: render_problems,
 		});
 	}
-	view_loaders.sort_by(|left, right| left.pattern.cmp(&right.pattern));
+	server_view_loaders.sort_by(|left, right| left.pattern.cmp(&right.pattern));
 	client_views.sort_by(|left, right| left.pattern.cmp(&right.pattern));
 	api_endpoints.sort_by(|left, right| {
 		(left.method.as_str(), left.pattern.as_str())
@@ -572,7 +573,7 @@ pub(crate) fn describe<State>(
 		theme_enabled,
 		format_version: CONTRACT_FORMAT_VERSION,
 		type_declarations,
-		view_loaders,
+		server_view_loaders,
 		client_views,
 		error_views,
 		not_found_view,

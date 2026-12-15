@@ -1,8 +1,8 @@
-import { createView, Link } from "@vorma/client/effect-ui";
+import { createView, Link } from "../vorma.gen.ts";
 
 export default createView({
 	pattern: "/workspace",
-	// Blocking shell layout authorizing the `workspace` immediate pack.
+	// The server supplies the workspace pack when this layout loads.
 	component: (h) => {
 		return h.section.attr("data-workspace-shell", "").children(
 			h.h2(h.props.serverOutput.workspace_name),
@@ -28,8 +28,7 @@ export default createView({
 				Link(h, {
 					key: "notes",
 					props: { pattern: "/workspace/notes" },
-					view: (link) =>
-						link.anchor(h.a).children("Notes (Offline)"),
+					view: (link) => link.anchor(h.a).children("Notes"),
 				}),
 			),
 			h.slots.outlet,

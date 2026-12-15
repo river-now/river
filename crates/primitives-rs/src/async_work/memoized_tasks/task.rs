@@ -175,6 +175,9 @@ where
 
 	/// Shares this task's work across the task contexts of a runtime.
 	///
+	/// This defines a fresh task identity. Neither local nor shared results
+	/// from calls under an earlier policy are reused.
+	///
 	/// Returns [`TaskSharingError`] when a retention duration is zero.
 	pub fn set_sharing(
 		mut self,
@@ -188,6 +191,7 @@ where
 		{
 			return Err(TaskSharingError);
 		}
+		self.identity = Arc::new(TaskIdentity::new(allocate_id(&NEXT_TASK_ID)));
 		self.sharing = Some(sharing);
 		Ok(self)
 	}
@@ -291,7 +295,7 @@ where
 		let cache = ctx
 			.state
 			.caches
-			.get_or_create::<LocalCache<Input, Output, Failure>>(self.identity.id);
+			.get_or_create::<LocalCache<Input, Output, Failure>>(&self.identity);
 		let mut entries = lock(&cache);
 		let found = match entries.get(input) {
 			Some(LocalEntry::Done(outcome)) => {
@@ -356,15 +360,16 @@ where
 			.shared_caches
 			.find::<Mutex<SharedCache<Input, Output, Failure>>>(self.identity.id)
 		{
-			let mut shared = lock(&shared);
-			shared.remove(input);
+			let removed = lock(&shared).remove(input);
+			drop(removed);
 		}
 		if let Some(local) = ctx
 			.state
 			.caches
 			.find::<LocalCache<Input, Output, Failure>>(self.identity.id)
 		{
-			lock(&local).remove(input);
+			let removed = lock(&local).remove_entry(input);
+			drop(removed);
 		}
 		emit(
 			&ctx.state.runtime.events,
@@ -393,27 +398,29 @@ where
 			.shared_caches
 			.find::<Mutex<SharedCache<Input, Output, Failure>>>(self.identity.id)
 		{
+			let mut removed = Vec::new();
 			let mut shared = lock(&shared);
-			shared.remove_where(|input| {
-				if let Some(&selected) = selections.get(input) {
-					return selected;
-				}
-				let selected = predicate_fn(input);
-				selections.insert(input.clone(), selected);
-				selected
-			});
+			shared.remove_where(
+				|input| {
+					let selected = predicate_fn(input);
+					selections.insert(input.clone(), selected);
+					selected
+				},
+				&mut removed,
+			);
 		}
 		if let Some(local) = ctx
 			.state
 			.caches
 			.find::<LocalCache<Input, Output, Failure>>(self.identity.id)
 		{
-			lock(&local).retain(|input, _| {
-				!selections
+			let mut removed = Vec::new();
+			removed.extend(lock(&local).extract_if(|input, _| {
+				selections
 					.get(input)
 					.copied()
 					.unwrap_or_else(|| predicate_fn(input))
-			});
+			}));
 		}
 		emit(
 			&ctx.state.runtime.events,
@@ -438,7 +445,8 @@ where
 			.caches
 			.find::<LocalCache<Input, Output, Failure>>(self.identity.id)
 		{
-			lock(&local).clear();
+			let removed = std::mem::take(&mut *lock(&local));
+			drop(removed);
 		}
 		emit(
 			&ctx.state.runtime.events,
@@ -519,7 +527,8 @@ impl<Input: Clone + Eq + Hash, Output, Failure> ClearCache
 	for Mutex<SharedCache<Input, Output, Failure>>
 {
 	fn clear(&self) {
-		lock(self).clear();
+		let removed = std::mem::take(&mut *lock(self));
+		drop(removed);
 	}
 }
 
@@ -684,6 +693,7 @@ where
 		return RunOutcome::Settled(Err(Error::Cancelled));
 	};
 	let selection = {
+		let mut removed = Vec::new();
 		let mut state = lock(&cache);
 		if runtime.shared_execution_is_closed() {
 			return RunOutcome::Settled(Err(Error::Cancelled));
@@ -693,7 +703,9 @@ where
 			location: call.location,
 		};
 		let (retained, expired) = match call.sharing {
-			TaskSharing::RetainResults { .. } => state.get_retained(&call.input, Instant::now()),
+			TaskSharing::RetainResults { .. } => {
+				state.get_retained(&call.input, Instant::now(), &mut removed)
+			}
 			TaskSharing::InFlight => (None, 0),
 		};
 		if expired > 0 {
@@ -790,6 +802,7 @@ where
 	if let (TaskSharing::RetainResults { ttl, result_limit }, RunOutcome::Settled(Ok(value))) =
 		(run.sharing, &outcome)
 	{
+		let mut removed = Vec::new();
 		let mut cache = lock(&run.cache);
 		let now = Instant::now();
 		let expires_at = match ttl {
@@ -801,12 +814,13 @@ where
 			&& let Some((expired, evicted)) = cache.retain_result(
 				run.run_id,
 				RetainedResultInsertion {
-					input: run.input,
+					input: &run.input,
 					value: Arc::clone(value),
 					now,
 					expires_at,
 					limit: result_limit,
 				},
+				&mut removed,
 			) {
 			if expired > 0 {
 				emit(
@@ -999,8 +1013,8 @@ struct SharedRunGuard<Input: Clone + Eq + Hash, Output, Failure> {
 
 impl<Input: Clone + Eq + Hash, Output, Failure> Drop for SharedRunGuard<Input, Output, Failure> {
 	fn drop(&mut self) {
-		let mut cache = lock(&self.cache);
-		cache.remove_running(&self.input, self.run_id);
+		let removed = lock(&self.cache).remove_running(&self.input, self.run_id);
+		drop(removed);
 	}
 }
 

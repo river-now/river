@@ -7,8 +7,10 @@
 //! without a distinct state or runtime location return `None` for that location.
 //!
 //! On Linux, config and data searches include the user location first, followed
-//! by `XDG_CONFIG_DIRS` or `XDG_DATA_DIRS` in order. If a search variable contains no absolute paths, discovery uses `/etc/xdg` and `/usr/local/share:/usr/share`, respectively. Relative XDG
-//! paths are ignored, as required by the [XDG specification](https://specifications.freedesktop.org/basedir/latest/).
+//! by `XDG_CONFIG_DIRS` or `XDG_DATA_DIRS` in order. Discovery uses the
+//! [XDG defaults](https://specifications.freedesktop.org/basedir/) only for
+//! unset or empty search variables. It ignores relative entries in a nonempty
+//! list, even if no system directories remain.
 //! Other platforms have no system search locations in this facility.
 //!
 //! [`AppDirName`] is one literal filename, such as `org.example.editor`. Its case
@@ -49,7 +51,8 @@ use std::path::{Component, Path, PathBuf};
 
 /// One literal application directory name, without separators, `.`/`..`, or NUL.
 ///
-/// Both `/` and `\` are rejected on every platform. Parsing checks native path
+/// Both `/` and `\` are rejected on every platform. Windows also rejects `:`
+/// to exclude drive prefixes and alternate data streams. Parsing checks native path
 /// components; filesystem-specific length and reserved-name rules apply when
 /// opening or creating the directory. Parsing preserves case and spelling.
 /// Use a stable filesystem name rather than a localized display name.
@@ -65,6 +68,10 @@ impl AppDirName {
 			.iter()
 			.any(|byte| matches!(byte, 0 | b'/' | b'\\'))
 		{
+			return Err(InvalidAppDirName);
+		}
+		#[cfg(windows)]
+		if name.as_encoded_bytes().contains(&b':') {
 			return Err(InvalidAppDirName);
 		}
 		let mut components = Path::new(name).components();
@@ -306,13 +313,10 @@ fn application_search_dirs(
 
 #[cfg(target_os = "linux")]
 fn xdg_search_dirs(variable: &str, default: &str) -> Vec<PathBuf> {
-	let value = std::env::var_os(variable).unwrap_or_default();
-	let paths: Vec<_> = std::env::split_paths(&value)
+	let value = std::env::var_os(variable)
+		.filter(|value| !value.is_empty())
+		.unwrap_or_else(|| default.into());
+	std::env::split_paths(&value)
 		.filter(|path| path.is_absolute())
-		.collect();
-	if paths.is_empty() {
-		std::env::split_paths(default).collect()
-	} else {
-		paths
-	}
+		.collect()
 }

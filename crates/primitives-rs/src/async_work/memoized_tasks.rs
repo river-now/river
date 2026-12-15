@@ -27,7 +27,8 @@
 //! result that the task retains, removes the task's expired results from its
 //! runtime so that an expired result leaves without a call that has its input.
 //! Dropping a task releases its shared cache, including the results that it
-//! retains, in every runtime.
+//! retains, in every runtime. Long-lived contexts periodically discard
+//! dropped tasks' local outcomes when new task definitions enter the context.
 //! [`TaskRuntime::close`] and dropping the last runtime clone stop shared runs
 //! and release retained results, even while task contexts still exist.
 //!

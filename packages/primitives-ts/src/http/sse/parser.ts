@@ -123,7 +123,7 @@ export function createSseParser(input: {
 		const decoded = decodeUtf8(buffer.line.subarray(0, buffer.lineSize), {
 			invalidBytes: "replace",
 		});
-		let value = Result.isSuccess(decoded) ? decoded.success : "";
+		let value = Result.getOrThrow(decoded);
 		buffer.lineSize = 0;
 		if (buffer.linePosition === "initial" && value.startsWith("\uFEFF")) {
 			value = value.slice(1);

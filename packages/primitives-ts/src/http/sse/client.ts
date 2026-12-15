@@ -8,6 +8,7 @@ import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import {
 	FETCH_CACHE_NO_STORE,
+	FETCH_MODE_NO_CORS,
 	HTTP_HEADER_ACCEPT,
 	HTTP_HEADER_CONTENT_TYPE,
 	HTTP_HEADER_LAST_EVENT_ID,
@@ -17,6 +18,8 @@ import {
 } from "../../contract.ts";
 import { encodeUtf8 } from "../../encoding/utf8/index.ts";
 import { fetchScoped } from "../fetch/index.ts";
+import { withRequestFields } from "../request-init.ts";
+import { trimHttpWhitespace } from "../syntax.ts";
 import { createSseParser } from "./parser.ts";
 import type { SseEvent, SseParser } from "./parser.ts";
 
@@ -42,14 +45,19 @@ export type SseClientOptions = {
 	/** Target SSE endpoint URL. */
 	readonly url: string | URL;
 	/**
-	 * Native Fetch options, excluding method, body, signal, and cache. Every
+	 * Fetch options must allow a readable response. Omit method, body, signal, and cache. Every
 	 * request uses the `no-store` cache mode. The client sets `Accept` and
 	 * `Last-Event-ID`, so headers that contain either name are invalid options.
 	 */
 	readonly request?: Omit<
 		RequestInit,
-		"method" | "body" | "signal" | "cache"
-	>;
+		"method" | "body" | "signal" | "cache" | "mode"
+	> & {
+		readonly mode?: Exclude<
+			RequestMode,
+			typeof FETCH_MODE_NO_CORS | "navigate"
+		>;
+	};
 	/** Optional Fetch implementation overriding `globalThis.fetch`. */
 	readonly fetchFn?: (request: Request) => Promise<Response>;
 	/** Maximum allowed input size in bytes for one SSE frame. */
@@ -254,15 +262,18 @@ function parseEventStreamBody(
 	}
 	const contentType = response.headers.get(HTTP_HEADER_CONTENT_TYPE);
 	if (
-		contentType?.split(";", 1)[0]?.trim().toLowerCase() !== SSE_MEDIA_TYPE
+		contentType === null ||
+		trimHttpWhitespace(contentType.split(";", 1)[0]!).toLowerCase() !==
+			SSE_MEDIA_TYPE
 	) {
 		return Result.fail(
 			new SseContentTypeError({ value: contentType ?? undefined }),
 		);
 	}
-	return response.body === null
+	const body = response.body;
+	return body === null
 		? Result.fail(new SseMissingBodyError())
-		: Result.succeed(response.body);
+		: Result.succeed(body);
 }
 
 function validateSseOptions(input: SseClientOptions): Result.Result<
@@ -279,15 +290,21 @@ function validateSseOptions(input: SseClientOptions): Result.Result<
 	},
 	SseOptionsError
 > {
+	const { maxFrameSize, openTimeoutMillis, idleTimeoutMillis } = input;
+	const reconnect = input.reconnect;
+	if (!reconnect) {
+		return Result.fail(new SseOptionsError({}));
+	}
+	const { maxAttempts, minDelayMillis, maxDelayMillis } = reconnect;
 	if (
-		!Number.isSafeInteger(input.maxFrameSize) ||
-		input.maxFrameSize < 1 ||
-		!Number.isSafeInteger(input.reconnect.maxAttempts) ||
-		input.reconnect.maxAttempts < 0 ||
-		!checkDelay(input.reconnect.minDelayMillis) ||
-		!checkDelay(input.reconnect.maxDelayMillis) ||
-		input.reconnect.maxDelayMillis < input.reconnect.minDelayMillis ||
-		[input.openTimeoutMillis, input.idleTimeoutMillis].some(
+		!Number.isSafeInteger(maxFrameSize) ||
+		maxFrameSize < 1 ||
+		!Number.isSafeInteger(maxAttempts) ||
+		maxAttempts < 0 ||
+		!checkDelay(minDelayMillis) ||
+		!checkDelay(maxDelayMillis) ||
+		maxDelayMillis < minDelayMillis ||
+		[openTimeoutMillis, idleTimeoutMillis].some(
 			(value) =>
 				value !== undefined && (!checkDelay(value) || value === 0),
 		)
@@ -296,11 +313,34 @@ function validateSseOptions(input: SseClientOptions): Result.Result<
 	}
 	const initial = Result.try({
 		try: () => {
-			return new Request(input.url, {
-				...input.request,
-				method: HTTP_METHOD_GET,
-				cache: FETCH_CACHE_NO_STORE,
-			});
+			const options: RequestInit = input.request ?? {};
+			const headers = new Headers(options.headers);
+			// Inspect the original fields before the native Request guard can
+			// silently remove a header, for example in no-cors mode.
+			if (
+				options.method !== undefined ||
+				options.body !== undefined ||
+				options.signal !== undefined ||
+				options.cache !== undefined ||
+				headers.has(HTTP_HEADER_ACCEPT) ||
+				headers.has(HTTP_HEADER_LAST_EVENT_ID)
+			) {
+				return undefined;
+			}
+			headers.set(HTTP_HEADER_ACCEPT, SSE_MEDIA_TYPE);
+			return new Request(
+				input.url,
+				withRequestFields({
+					options,
+					fields: {
+						headers,
+						method: HTTP_METHOD_GET,
+						cache: FETCH_CACHE_NO_STORE,
+						body: null,
+						signal: null,
+					},
+				}),
+			);
 		},
 		catch: (cause) => new SseOptionsError({ cause }),
 	});
@@ -308,20 +348,16 @@ function validateSseOptions(input: SseClientOptions): Result.Result<
 		return Result.fail(initial.failure);
 	}
 	const baseRequest = initial.success;
-	if (
-		baseRequest.headers.has(HTTP_HEADER_ACCEPT) ||
-		baseRequest.headers.has(HTTP_HEADER_LAST_EVENT_ID)
-	) {
+	if (baseRequest === undefined || baseRequest.mode === FETCH_MODE_NO_CORS) {
 		return Result.fail(new SseOptionsError({}));
 	}
-	baseRequest.headers.set(HTTP_HEADER_ACCEPT, SSE_MEDIA_TYPE);
 	return Result.succeed({
 		baseRequest,
 		fetchFn: input.fetchFn,
-		maxFrameSize: input.maxFrameSize,
-		openTimeoutMillis: input.openTimeoutMillis,
-		idleTimeoutMillis: input.idleTimeoutMillis,
-		reconnect: { ...input.reconnect },
+		maxFrameSize,
+		openTimeoutMillis,
+		idleTimeoutMillis,
+		reconnect: { maxAttempts, minDelayMillis, maxDelayMillis },
 		onStateChangeFn: input.onStateChangeFn,
 	});
 }
@@ -504,14 +540,10 @@ export function createSseStream(
 					yield* Scope.addFinalizer(
 						attemptScope,
 						Effect.sync(() => {
-							void reader
-								.cancel()
-								.catch(() => undefined)
-								.finally(() => {
-									Result.try(() => {
-										reader.releaseLock();
-									});
-								});
+							// Cancellation finishes pending reads synchronously. The
+							// underlying source's cleanup promise can stay pending.
+							void reader.cancel().catch(() => undefined);
+							reader.releaseLock();
 						}),
 					);
 

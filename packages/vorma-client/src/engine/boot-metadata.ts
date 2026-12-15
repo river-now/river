@@ -59,19 +59,17 @@ export function awaitBootMetadata(ctx: ClientCtx): Effect.Effect<boolean> {
 	});
 }
 
-/**
- * Succeeds with true when the client is ready, and false when its boot failed
- * or it was disposed.
- */
-export function awaitBoot(ctx: ClientCtx): Effect.Effect<boolean> {
+/** Waits for the first commit and interrupts if boot fails or the client is disposed. */
+export function awaitReady(ctx: ClientCtx): Effect.Effect<void> {
 	return Effect.suspend(() => {
 		const lifecycle = getCoreState(ctx).lifecycle;
 		if (lifecycle !== "pre-boot" && lifecycle !== "booting") {
-			return Effect.succeed(lifecycle === "ready");
+			return lifecycle === "ready" ? Effect.void : Effect.interrupt;
 		}
-		return Effect.map(
-			Deferred.await(ctx.bootSettled),
-			(ready) => ready && getCoreState(ctx).lifecycle === "ready",
-		);
+		return Effect.flatMap(Deferred.await(ctx.bootSettled), (ready) => {
+			return ready && getCoreState(ctx).lifecycle === "ready"
+				? Effect.void
+				: Effect.interrupt;
+		});
 	});
 }

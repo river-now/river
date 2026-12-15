@@ -1,8 +1,9 @@
 import type * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
-import type { AnyPatternMatch } from "../protocol/generated-types.ts";
 import type { SearchObjectShape } from "../protocol/search.ts";
 import type { NavError } from "./errors.ts";
+import type { RuntimeApp } from "./generated-types.ts";
+import type { AnyPatternMatch } from "./generated-types.ts";
 import type {
 	HostStylesheetSet,
 	HostHistoryPosition,
@@ -21,24 +22,19 @@ import type {
 } from "./types.ts";
 import type { RendererNeutralViewDef } from "./views.ts";
 
-export type Lifecycle =
-	| "pre-boot"
-	| "booting"
-	| "ready"
-	| "boot-failed"
-	| "disposed";
+export type Lifecycle = "pre-boot" | "booting" | "ready" | "disposed";
 
 /** One matched position of a committed page, with the data and Effect `Scope` that its view reads. */
 export type RouteEntry = {
 	/** The public form of this entry, which keeps its identity while the entry's values are unchanged. */
-	readonly match: AnyPatternMatch;
+	readonly match: AnyPatternMatch<RuntimeApp>;
 	/** The view's client definition; undefined for a view without one. */
 	readonly view: RendererNeutralViewDef | undefined;
 	/** Route-scoped Effect `Scope` and `retainResource` ownership for this mounted layer. */
 	readonly layerResources: LayerResources;
 };
 
-/** A page's failure and the position of the first position that cannot render. */
+/** A page's failure and the first position that cannot render. */
 export type FrameError = {
 	/** The route's loaded component and styles. An absent presentation selects the application fallback. */
 	readonly presentation?: {
@@ -47,14 +43,14 @@ export type FrameError = {
 	};
 	/** Zero-based index of the first route position that failed. */
 	readonly positionIndex: number;
-	/** Route pattern at `positionIndex`, or `undefined` when unavailable (such as a boot failure). */
+	/** Route pattern at `positionIndex`, or `undefined` when unavailable. */
 	readonly pattern: string | undefined;
 	/** Structured page error value rendered by the active error component. */
 	readonly error: PageError;
 };
 
 /** The committed page: what the screen shows and what the public page state describes. */
-export type Frame = Pick<
+export type CoreFrame = Pick<
 	PreparedPage,
 	| "entries"
 	| "error"
@@ -89,7 +85,7 @@ export type Frame = Pick<
 };
 
 /** The engine keeps the prepared read's identity when it commits the page. */
-export type CommittedFrame = Frame & PreparedPage;
+export type CommittedFrame = CoreFrame & PreparedPage;
 
 /** The internal state record stored in `coreStateAtom`. Public atoms derive from it. */
 export type CoreSlices = {
@@ -98,7 +94,7 @@ export type CoreSlices = {
 	readonly revalidation: RevalidationState;
 	readonly prefetches: ReadonlyArray<{ readonly href: string }>;
 	readonly apiEndpointCalls: ReadonlyArray<ActiveApiEndpointCall>;
-	readonly workIndicatorVisible: boolean;
+	readonly workIndicatorActive: boolean;
 	readonly buildSkew: BuildSkew | undefined;
 };
 
@@ -109,7 +105,7 @@ export type CoreState = CoreSlices &
 				readonly frame: undefined;
 		  }
 		| {
-				readonly lifecycle: "ready" | "boot-failed";
+				readonly lifecycle: "ready";
 				readonly frame: CommittedFrame;
 		  }
 		| {
@@ -129,6 +125,6 @@ export const INITIAL_CORE_STATE: CoreState = {
 	},
 	prefetches: [],
 	apiEndpointCalls: [],
-	workIndicatorVisible: false,
+	workIndicatorActive: false,
 	buildSkew: undefined,
 };

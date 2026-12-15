@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use primitives_rs::fs::WriteMode;
 
+use crate::config::AssetBoundary;
 use crate::error::BuildError;
 use crate::publication::write_file_atomically;
 
@@ -25,7 +26,7 @@ pub(crate) struct StaticPublicAsset {
 	pub(crate) hash_hex: String,
 }
 
-/// All published static public assets for one build (or scanned keys for `gen`).
+/// All published static public assets for one build (or scanned keys for `tsgen`).
 #[derive(Clone, Debug, Default)]
 pub(crate) struct StaticPublicAssetProjection {
 	pub(crate) assets: Vec<StaticPublicAsset>,
@@ -47,12 +48,12 @@ pub(crate) fn is_forbidden_public_asset_name(name: &str) -> bool {
 	lower == ".env" || lower.starts_with(".env.")
 }
 
-/// Scans static public asset keys without hashing or copying bytes (used by `gen`).
-pub(crate) fn scan_static_public_assets_for_gen(
+/// Scans static public asset keys without hashing or copying bytes (used by `tsgen`).
+pub(crate) fn scan_static_public_assets_for_tsgen(
 	src_dir: &Path,
-	project_root_dir: &Path,
+	boundary: &AssetBoundary,
 ) -> Result<StaticPublicAssetProjection, BuildError> {
-	let files = collect_source_files(src_dir, project_root_dir)?;
+	let files = collect_source_files(src_dir, boundary)?;
 	let mut projection = StaticPublicAssetProjection::default();
 
 	for (source_path, _) in &files {
@@ -72,12 +73,12 @@ pub(crate) fn scan_static_public_assets_for_gen(
 /// into `dest_public_dir`.
 pub(crate) fn collect_and_publish_static_public_assets(
 	src_dir: &Path,
-	project_root_dir: &Path,
+	boundary: &AssetBoundary,
 	dest_public_dir: &Path,
 	serve_url_path_prefix: &str,
 ) -> Result<StaticPublicAssetProjection, BuildError> {
 	fs::create_dir_all(dest_public_dir).map_err(|err| BuildError::io(dest_public_dir, err))?;
-	let files = collect_source_files(src_dir, project_root_dir)?;
+	let files = collect_source_files(src_dir, boundary)?;
 
 	let mut projection = StaticPublicAssetProjection::default();
 
@@ -123,7 +124,7 @@ pub(crate) fn collect_and_publish_static_public_assets(
 
 fn collect_source_files(
 	src_dir: &Path,
-	project_root_dir: &Path,
+	boundary: &AssetBoundary,
 ) -> Result<Vec<(PathBuf, PathBuf)>, BuildError> {
 	if !src_dir.exists() {
 		return Err(BuildError::StaticPublicAsset {
@@ -139,16 +140,14 @@ fn collect_source_files(
 			message: "static public assets source path is not a directory".to_owned(),
 		});
 	}
-	let canonical_project_root =
-		fs::canonicalize(project_root_dir).map_err(|err| BuildError::io(project_root_dir, err))?;
-
+	boundary.verify_asset_path(&canonical_src_root)?;
 	let mut files: Vec<(PathBuf, PathBuf)> = Vec::new();
 	let mut ancestors = BTreeSet::new();
 	ancestors.insert(canonical_src_root.clone());
 	walk_public_dir(
 		src_dir,
 		&canonical_src_root,
-		&canonical_project_root,
+		boundary,
 		&mut ancestors,
 		&mut files,
 	)?;
@@ -157,13 +156,14 @@ fn collect_source_files(
 }
 
 fn source_key_for(src_dir: &Path, source_path: &Path) -> Result<String, BuildError> {
-	let rel = source_path
-		.strip_prefix(src_dir)
-		.map_err(|_| BuildError::StaticPublicAsset {
-			path: source_path.to_path_buf(),
-			message: "asset path escaped source directory".to_owned(),
-		})?;
-	path_to_posix(rel)
+	let relative_path =
+		source_path
+			.strip_prefix(src_dir)
+			.map_err(|_| BuildError::StaticPublicAsset {
+				path: source_path.to_path_buf(),
+				message: "asset path escaped source directory".to_owned(),
+			})?;
+	path_to_posix(relative_path)
 }
 
 fn path_has_forbidden_public_asset_component(path: &Path) -> bool {
@@ -179,7 +179,7 @@ fn path_has_forbidden_public_asset_component(path: &Path) -> bool {
 fn walk_public_dir(
 	dir: &Path,
 	canonical_dir: &Path,
-	canonical_project_root: &Path,
+	boundary: &AssetBoundary,
 	ancestors: &mut BTreeSet<PathBuf>,
 	files: &mut Vec<(PathBuf, PathBuf)>,
 ) -> Result<(), BuildError> {
@@ -215,13 +215,7 @@ fn walk_public_dir(
 		if link_meta.is_dir() {
 			let child_canonical = canonical_dir.join(name);
 			ancestors.insert(child_canonical.clone());
-			walk_public_dir(
-				&entry_path,
-				&child_canonical,
-				canonical_project_root,
-				ancestors,
-				files,
-			)?;
+			walk_public_dir(&entry_path, &child_canonical, boundary, ancestors, files)?;
 			ancestors.remove(&child_canonical);
 			continue;
 		}
@@ -233,7 +227,7 @@ fn walk_public_dir(
 		}
 		let canonical =
 			fs::canonicalize(&entry_path).map_err(|err| BuildError::io(&entry_path, err))?;
-		let Ok(relative_to_root) = canonical.strip_prefix(canonical_project_root) else {
+		let Ok(relative_to_root) = canonical.strip_prefix(&boundary.root_dir) else {
 			return Err(BuildError::StaticPublicAsset {
 				path: entry_path,
 				message:
@@ -253,6 +247,7 @@ fn walk_public_dir(
 					.to_owned(),
 			});
 		}
+		boundary.verify_asset_path(&canonical)?;
 		let target_meta =
 			fs::metadata(&canonical).map_err(|err| BuildError::io(&entry_path, err))?;
 		if target_meta.is_file() {
@@ -266,13 +261,7 @@ fn walk_public_dir(
 							.to_owned(),
 				});
 			}
-			walk_public_dir(
-				&entry_path,
-				&canonical,
-				canonical_project_root,
-				ancestors,
-				files,
-			)?;
+			walk_public_dir(&entry_path, &canonical, boundary, ancestors, files)?;
 			ancestors.remove(&canonical);
 		} else {
 			return Err(BuildError::StaticPublicAsset {

@@ -2,7 +2,6 @@ import { blake3 } from "@noble/hashes/blake3.js";
 import * as Result from "effect/Result";
 import { MNEMONIC_CHECKSUM_DOMAIN } from "../../contract.ts";
 import { ENGLISH_WORDS } from "../english-words.ts";
-import { encodeUtf8 } from "../utf8/index.ts";
 
 /** Failures contain no mnemonic words or decoded bytes. */
 export type MnemonicDecodeError =
@@ -32,14 +31,7 @@ function getWordIndices(): Map<string, number> {
 }
 
 function getChecksumDomain(): Uint8Array {
-	if (checksumDomain === undefined) {
-		const encoded = encodeUtf8(MNEMONIC_CHECKSUM_DOMAIN, {
-			invalidText: "replace",
-		});
-		checksumDomain = Result.isSuccess(encoded)
-			? encoded.success
-			: new Uint8Array(0);
-	}
+	checksumDomain ??= new TextEncoder().encode(MNEMONIC_CHECKSUM_DOMAIN);
 	return checksumDomain;
 }
 
@@ -106,16 +98,16 @@ export function decodeMnemonicToBytes(
  */
 export function decodeMnemonicIntoBytes(
 	text: string,
-	options: { readonly output: Uint8Array },
+	{ output }: { readonly output: Uint8Array },
 ): Result.Result<number, MnemonicDecodeError> {
-	const parsed = parseMnemonicWords(text, options.output.length);
+	const parsed = parseMnemonicWords(text, output.length);
 	if (Result.isFailure(parsed)) {
-		options.output.fill(0);
+		output.fill(0);
 		return Result.fail(parsed.failure);
 	}
-	const result = decodeWordsInto(parsed.success, options.output);
+	const result = decodeWordsInto(parsed.success, output);
 	if (Result.isFailure(result)) {
-		options.output.fill(0);
+		output.fill(0);
 	}
 	return result;
 }

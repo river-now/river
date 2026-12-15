@@ -1,44 +1,64 @@
-//! Expiring per-key token buckets with a persistent configuration per group.
+//! Expiring per-key token buckets with a persistent configuration per group backed directly by
+//! `paranoid_rate_limit_groups` and `paranoid_rate_limit_buckets`.
+//!
+//! - Uses exact `u128` token-bucket arithmetic from `primitives_rs::rate_limit::token_bucket`.
+//! - Steady-state denials lock the bucket without updating its balance.
+//! - Supports both pool-owned transactions (`&Pool<Write>`) and caller-owned transactions
+//!   (`&mut Tx<'_, Write>`).
+//! - Provides bounded set-based expired-bucket cleanup via [`PgRateLimiter::cleanup_expired`].
 
-use crate::contract::constants::{
-	RATE_LIMITER_KEY_HASH_CONTEXT as KEY_HASH_CONTEXT,
-	RATE_LIMITER_KEY_KIND_BUCKET as KEY_KIND_BUCKET,
-	RATE_LIMITER_KEY_KIND_CONFIG as KEY_KIND_CONFIG, RATE_LIMITER_KEY_PREFIX as KEY_PREFIX,
-	RATE_LIMITER_RECORD_FORMAT as RECORD_FORMAT,
-};
-use crate::db::{DatabaseError, TransactionFailure, WriteDatabase};
-use crate::fleet::RateLimit;
-use crate::kv::{AtomicMutation, MIN_TTL, PgRawFields, RecordKey, Ttl};
-use crate::runtime::PgRuntime;
-use crate::scope::ScopeIdentity;
+use std::fmt;
+use std::num::{NonZeroU32, NonZeroU64};
+use std::sync::Arc;
+use std::time::Duration;
+
 use primitives_rs::rate_limit::token_bucket;
-use std::{
-	num::{NonZeroU32, NonZeroU64},
-	sync::Arc,
-	time::Duration,
+use primitives_rs::time::duration_from_nanos_u128;
+use sqlx::Row;
+use sqlx::postgres::PgRow;
+
+mod combined;
+pub use combined::PgRateLimitCharge;
+
+use crate::contract::constants as c;
+use crate::db::audited_sql::PgStatementMicrosSql;
+use crate::db::bytea::Bytea;
+use crate::db::{Database, Tx, Write, owned_portable_query};
+use crate::error::ParanoidError;
+use crate::fleet::RateLimit;
+use crate::fleet::gates::{
+	biased_duration_to_pg_micros as gates_biased_duration_to_pg_micros,
+	decode_u128_be as gates_decode_u128_be, pg_micros_to_biased_duration,
 };
+use crate::installation::context::RuntimeContext;
+use crate::installation::expiry::{ExpiryScope, expire_scoped};
+use crate::installation::format_fence::{check_row_format_version, write_format_version};
+use crate::installation::layout::PgLayout;
+use crate::kv::{MIN_TTL, Ttl};
 
-const GROUP_RECORD_LEN: usize = 33;
-const BUCKET_RECORD_LEN: usize = 57;
+/// Maximum UTF-8 byte length of [`PgRateLimiterConfig::group`].
+pub const MAX_RATE_LIMIT_GROUP_NAME_LEN: usize = 128;
+/// Maximum size of an identity supplied to a rate limiter, in bytes.
+pub const MAX_RATE_LIMIT_KEY_LEN: usize = 2048;
 
-/// A group of independently keyed buckets that all use the same persistent rate configuration.
-pub struct PgRateLimiterFields {
-	/// The runtime that owns the declared Raw scope.
-	pub runtime: Arc<PgRuntime>,
-	/// A Raw scope reserved for rate-limit records, with reader and writer roles.
-	pub scope: ScopeIdentity,
-	/// The stable group name, from one through 128 bytes. Different groups have independent budgets.
+/// Configuration for opening a [`PgRateLimiter`] group.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PgRateLimiterConfig {
+	/// A nonempty stable group name of up to [`MAX_RATE_LIMIT_GROUP_NAME_LEN`] UTF-8 bytes without NUL. Different groups
+	/// have independent budgets.
 	pub group: String,
-	/// The configuration generation. A higher generation atomically replaces the stored rate.
-	/// Handles from an older generation reject further charges. Equal generations require equal rates.
+	/// The positive configuration generation (at most `i64::MAX`). A higher generation atomically
+	/// replaces the stored rate; handles from an older generation reject further charges; equal
+	/// generations require equal rates.
 	pub generation: NonZeroU64,
 	/// The capacity and refill rate that every instance must use for this group.
 	pub rate: RateLimit,
 }
 
 /// An atomic token charge for one key.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PgRateLimitInput<'a> {
-	/// The identity to limit. The maximum length is 2,048 bytes; an empty identity is allowed.
+	/// The identity to limit. The maximum length is [`MAX_RATE_LIMIT_KEY_LEN`] bytes. An empty identity is allowed.
 	pub key: &'a [u8],
 	/// The number of tokens to consume, which must not exceed the configured capacity.
 	pub cost: NonZeroU32,
@@ -46,552 +66,579 @@ pub struct PgRateLimitInput<'a> {
 
 /// A rate-limit result, calculated using the database clock while the bucket is locked.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[must_use = "check admission before doing rate-limited work"]
 pub enum PgRateLimitResult {
-	/// The bucket consumed the requested credit.
+	/// Every requested bucket consumed its requested credit.
 	Allowed,
-	/// The bucket lacks credit. The wait assumes no other consumption or database-clock adjustment.
+	/// No bucket spent credit. The longest required wait assumes no other consumption,
+	/// configuration changes or database clock adjustments.
 	RetryAfter(Duration),
 }
 
-/// Independent rate budgets with bounded idle retention.
+/// Independent per-key rate budgets with bounded idle retention.
 ///
-/// One permanent record retains each group's configuration. Individual bucket records expire
-/// once their credit would be full, so forgotten keys do not require permanent storage.
-/// Callers must run bounded expired-record cleanup on the reserved Raw scope. Configuration
-/// records do not expire. Opening a higher configuration generation replaces the shared rate.
-/// Each charge checks that generation. Existing buckets retain available whole tokens up to
-/// the new capacity; conversion discards less than one fractional token and starts refill at
-/// the new rate. Already-issued allowances are not revoked by a configuration change.
-///
-/// Operations on a pool commit their charge before returning. Operations in a caller's
-/// transaction commit with that transaction; callers must commit before acting on an allowance.
-/// A failed or cancelled application operation does not refund committed credit. The limiter
-/// stores no concurrency slots, circuit state, or task ownership.
+/// Rows in `paranoid_rate_limit_groups` retain each group's active and historical configuration
+/// generations. Individual rows in `paranoid_rate_limit_buckets` reference their generation and
+/// expire once full credit and [`MIN_TTL`] are both reached. [`PgRateLimiter::cleanup_expired`] reclaims expired
+/// bucket rows in bounded batches.
 #[derive(Clone)]
 pub struct PgRateLimiter {
-	runtime: Arc<PgRuntime>,
-	scope: ScopeIdentity,
-	config_key: RecordKey,
-	bucket_key_prefix: Vec<u8>,
+	ctx: Arc<RuntimeContext>,
+	group: String,
+	generation: NonZeroU64,
+	generation_i64: i64,
 	config: token_bucket::Config,
-	generation: NonZeroU64,
-}
-
-/// Invalid rate-limit input, incompatible stored data, or a failed storage operation.
-#[derive(Debug, thiserror::Error)]
-pub enum PgRateLimiterError {
-	/// A transaction could not begin or settle.
-	#[error("keyed rate-limit transaction failed")]
-	Database(#[source] crate::db::DatabaseError),
-	/// The installation cannot admit this operation.
-	#[error("keyed rate-limit protocol admission failed")]
-	Protocol(#[source] crate::db::ProtocolError),
-	/// The operation failed and its transaction also failed to roll back.
-	#[error("keyed rate-limit operation and rollback failed")]
-	RollbackFailed {
-		/// The original operation failure.
-		#[source]
-		operation_error: Box<Self>,
-		/// The subsequent rollback failure.
-		rollback_error: crate::db::DatabaseError,
-	},
-	/// The group, rate, key, or cost is outside the supported range.
-	#[error("invalid keyed rate-limit configuration or input")]
-	InvalidInput,
-	/// A group already has a different persistent configuration.
-	#[error("keyed rate-limit group configuration does not match")]
-	ConfigMismatch,
-	/// Stored data is malformed or uses an unsupported representation.
-	#[error("invalid or unsupported keyed rate-limit record")]
-	InvalidRecord,
-	/// A database operation failed. No allowance is returned after uncertain completion.
-	#[error("keyed rate-limit storage operation failed")]
-	Storage(#[source] Box<dyn std::error::Error + Send + Sync>),
-}
-
-impl TransactionFailure for PgRateLimiterError {
-	fn from_database_error(error: DatabaseError) -> Self {
-		Self::Database(error)
-	}
-
-	fn from_protocol_error(error: crate::db::ProtocolError) -> Self {
-		Self::Protocol(error)
-	}
-
-	fn from_rollback_failure(operation_error: Self, rollback_error: DatabaseError) -> Self {
-		Self::RollbackFailed {
-			operation_error: Box::new(operation_error),
-			rollback_error,
-		}
-	}
-
-	fn involves_database_failure(&self) -> bool {
-		self.database_error().is_some()
-	}
-
-	fn commit_outcome_is_unknown(&self) -> bool {
-		PgRateLimiterError::commit_outcome_is_unknown(self)
-	}
-}
-
-impl PgRateLimiterError {
-	/// The database error, when a database statement or the transaction's own control failed.
-	pub fn database_error(&self) -> Option<&crate::db::DatabaseError> {
-		match self {
-			Self::Database(error) => Some(error),
-			Self::RollbackFailed {
-				operation_error,
-				rollback_error,
-			} => operation_error.database_error().or(Some(rollback_error)),
-			Self::Storage(error) => {
-				if let Some(point_error) =
-					error.downcast_ref::<crate::kv::raw::engine::store::NativeRawKvError<Self>>()
-				{
-					return crate::kv::raw::handle::error::point_database_error(point_error);
-				}
-				if let Some(raw_error) = error.downcast_ref::<crate::kv::PgRawError<Self>>() {
-					return raw_error.database_error();
-				}
-				let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error.as_ref());
-				while let Some(source) = current {
-					if let Some(db_error) = source.downcast_ref::<crate::db::DatabaseError>() {
-						return Some(db_error);
-					}
-					current = source.source();
-				}
-				None
-			}
-			Self::Protocol(_) | Self::InvalidInput | Self::ConfigMismatch | Self::InvalidRecord => {
-				None
-			}
-		}
-	}
-
-	/// Whether a transaction's own `COMMIT` failed, which means that the rate-limit change
-	/// may or may not have been stored.
-	pub fn commit_outcome_is_unknown(&self) -> bool {
-		self.database_error()
-			.is_some_and(crate::db::DatabaseError::commit_outcome_is_unknown)
-	}
-}
-
-#[derive(Debug, Eq, PartialEq)]
-struct GroupRecord {
-	generation: NonZeroU64,
-	rate: RateRecord,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct RateRecord {
-	capacity: u32,
-	refill_tokens: u32,
-	period_nanos: u128,
-}
-
-#[derive(Debug, Eq, PartialEq)]
-struct BucketRecord {
-	generation: NonZeroU64,
-	rate: RateRecord,
-	credit_units: u128,
-	last_time_micros: u64,
-}
-
-enum RateLimitDecision {
-	Awaiting,
-	Prepared(PgRateLimitResult),
-}
-
-enum PreparedBucket {
-	Unchanged(token_bucket::TokenBucket),
-	Converted(token_bucket::TokenBucket),
-}
-
-impl PreparedBucket {
-	fn bucket_mut(&mut self) -> &mut token_bucket::TokenBucket {
-		match self {
-			Self::Unchanged(bucket) | Self::Converted(bucket) => bucket,
-		}
-	}
 }
 
 impl PgRateLimiter {
-	/// Opens a group and atomically creates or checks its persistent configuration.
-	/// With a pool, the configuration commits before this method returns a handle.
-	/// With a caller's transaction, that transaction must commit before the handle is used elsewhere.
-	pub async fn open(
-		database: impl WriteDatabase,
-		fields: PgRateLimiterFields,
-	) -> Result<Self, PgRateLimiterError> {
-		if fields.group.is_empty() || fields.group.len() > 128 {
-			return Err(PgRateLimiterError::InvalidInput);
-		}
-		let config = token_bucket::Config {
-			capacity: NonZeroU32::new(fields.rate.capacity)
-				.ok_or(PgRateLimiterError::InvalidInput)?,
-			refill_tokens: NonZeroU32::new(fields.rate.tokens_per_interval)
-				.ok_or(PgRateLimiterError::InvalidInput)?,
-			refill_period: fields.rate.interval,
-		};
-		let mut bucket = token_bucket::TokenBucket::new(config, Duration::ZERO)
-			.map_err(|_| PgRateLimiterError::InvalidInput)?;
-		let drained = bucket.try_take(token_bucket::TakeInput {
-			tokens: config.capacity,
-			now: Duration::ZERO,
-		});
-		assert!(
-			matches!(drained, token_bucket::Admission::Allowed),
-			"draining a newly constructed token bucket by its capacity must succeed"
-		);
-		// TTL arithmetic uses signed microseconds. Reject rates that cannot retain a drained bucket.
-		Ttl::expires_after(bucket.time_until_full().max(MIN_TTL))
-			.map_err(|_| PgRateLimiterError::InvalidInput)?;
-		let (config_key, bucket_key_prefix) = build_group_key_parts(&fields.group)?;
-		let expected = GroupRecord {
-			generation: fields.generation,
-			rate: RateRecord::from_config(config),
-		};
-		let raw = fields
-			.runtime
-			.raw(PgRawFields {
-				scope: fields.scope.clone(),
-			})
-			.map_err(storage_error)?;
-		raw.mutate(database, &config_key, |current| {
-			if let Some(bytes) = current.live_value() {
-				let actual = GroupRecord::decode(bytes)?;
-				if actual.generation > expected.generation
-					|| actual.generation == expected.generation && actual.rate != expected.rate
-				{
-					return Err(PgRateLimiterError::ConfigMismatch);
-				}
-				if actual == expected {
-					return Ok(AtomicMutation::KeepExisting);
-				}
-			}
-			Ok(AtomicMutation::SetBytes {
-				value: expected.encode().to_vec(),
-				ttl: Ttl::NO_EXPIRATION,
-			})
+	/// Opens a group and atomically creates, validates, or upgrades its persistent configuration
+	/// in `paranoid_rate_limit_groups`.
+	pub(crate) async fn open(
+		ctx: Arc<RuntimeContext>,
+		database: impl Database<Write>,
+		config: PgRateLimiterConfig,
+	) -> Result<Self, ParanoidError> {
+		let _work = ctx
+			.lifecycle
+			.enter_work()
+			.ok_or_else(ParanoidError::runtime_stopped)?;
+
+		let validated = validate_open_config(&config)?;
+		let layout = &ctx.layout;
+		let group = &config.group;
+
+		ctx.write(database, c::RATE_LIMITER_OPEN_GROUP_LABEL, async |tx| {
+			open_group_v2(
+				tx,
+				layout,
+				group,
+				validated.generation_i64,
+				validated.token_bucket_config,
+			)
+			.await
 		})
-		.await
-		.map_err(mutation_error)?;
+		.await?;
+
 		Ok(Self {
-			runtime: fields.runtime,
-			scope: fields.scope,
-			config_key,
-			bucket_key_prefix,
-			config,
-			generation: fields.generation,
+			ctx,
+			group: config.group,
+			generation: config.generation,
+			generation_i64: validated.generation_i64,
+			config: validated.token_bucket_config,
 		})
 	}
 
-	/// Charges one key under a row lock. Rejected charges rewrite a bucket only when its
-	/// configuration generation needs conversion. A stale handle rejects new charges.
-	/// A backwards database-clock adjustment neither creates credit nor shortens its retention.
+	/// Returns the rate-limiter group name.
+	pub fn group(&self) -> &str {
+		&self.group
+	}
+
+	/// Returns the handle's configuration generation.
+	pub fn generation(&self) -> NonZeroU64 {
+		self.generation
+	}
+
+	fn bucket_key(&self, input: PgRateLimitInput<'_>) -> Result<[u8; 32], ParanoidError> {
+		if input.key.len() > MAX_RATE_LIMIT_KEY_LEN {
+			return Err(ParanoidError::invalid_input(
+				"key",
+				format!("rate limit key exceeds {MAX_RATE_LIMIT_KEY_LEN} bytes"),
+			));
+		}
+		if input.cost > self.config.capacity {
+			return Err(excessive_cost());
+		}
+		Ok(derive_bucket_key(input.key))
+	}
+
+	/// Charges one key under a row lock. Use [`Self::try_acquire_all`] when all
+	/// requested charges must succeed together.
+	///
+	/// A steady-state denial takes one database round trip after admission.
+	/// Caller-owned transactions also use a savepoint so that a failed charge
+	/// cannot leave a newly reserved bucket behind.
+	/// PostgreSQL can write to the WAL when it locks a row. If the bucket uses
+	/// an older configuration generation, its first charge under the newer
+	/// generation converts remaining credit monotonically (clamped to the new capacity, never
+	/// creating credit) and writes the converted bucket row even if that charge is denied. Stale
+	/// handles from an older generation fail with
+	/// [`ParanoidErrorKind::ConfigMismatch`](crate::ParanoidErrorKind::ConfigMismatch). Backwards
+	/// database-clock adjustments neither create credit nor shorten retention.
 	pub async fn try_acquire(
 		&self,
-		database: impl WriteDatabase,
+		database: impl Database<Write>,
 		input: PgRateLimitInput<'_>,
-	) -> Result<PgRateLimitResult, PgRateLimiterError> {
-		if input.key.len() > 2048 || input.cost > self.config.capacity {
-			return Err(PgRateLimiterError::InvalidInput);
-		}
-		let key = build_bucket_key(&self.bucket_key_prefix, input.key);
-		let raw = self
-			.runtime
-			.raw_scope(PgRawFields {
-				scope: self.scope.clone(),
-			})
-			.map_err(storage_error)?;
-		crate::db::run_transaction_write(
-			database,
-			crate::contract::constants::DB_RATE_LIMIT_ACQUIRE_LABEL,
-			async |tx| {
-				let mut decision = RateLimitDecision::Awaiting;
-				raw.mutate_after_read(
-					tx,
-					&self.config_key,
-					&key,
-					|bytes| {
-						let bytes = bytes.ok_or(PgRateLimiterError::InvalidRecord)?;
-						let group = GroupRecord::decode(bytes)?;
-						if group.generation != self.generation
-							|| group.rate != RateRecord::from_config(self.config)
-						{
-							return Err(PgRateLimiterError::ConfigMismatch);
-						}
-						Ok(group)
-					},
-					|current, group| {
-						// Bias the signed PostgreSQL timestamp into an unsigned monotonic coordinate.
-						let now = Duration::from_micros(
-							(i128::from(current.observed_at().as_i64()) - i128::from(i64::MIN))
-								as u64,
-						);
-						let mut prepared = if let Some(bytes) = current.live_value() {
-							let record = BucketRecord::decode(bytes)?;
-							if record.generation > self.generation {
-								return Err(PgRateLimiterError::ConfigMismatch);
-							}
-							if record.generation == self.generation && record.rate != group.rate {
-								return Err(PgRateLimiterError::InvalidRecord);
-							}
-							let mut bucket = token_bucket::TokenBucket::from_snapshot(
-								record.rate.config()?,
-								token_bucket::Snapshot {
-									credit_units: record.credit_units,
-									last_time: Duration::from_micros(record.last_time_micros),
-								},
-							)
-							.map_err(|_| PgRateLimiterError::InvalidRecord)?;
-							if record.generation < self.generation && record.rate != group.rate {
-								bucket.refill(now);
-								let snapshot = bucket.snapshot();
-								let available = (snapshot.credit_units / record.rate.period_nanos)
-									.min(u128::from(self.config.capacity.get()));
-								bucket = token_bucket::TokenBucket::from_snapshot(
-									self.config,
-									token_bucket::Snapshot {
-										credit_units: available
-											* self.config.refill_period.as_nanos(),
-										last_time: snapshot.last_time,
-									},
-								)
-								.map_err(|_| PgRateLimiterError::InvalidRecord)?;
-							}
-							if record.generation < self.generation {
-								PreparedBucket::Converted(bucket)
-							} else {
-								PreparedBucket::Unchanged(bucket)
-							}
-						} else {
-							PreparedBucket::Unchanged(
-								token_bucket::TokenBucket::new(self.config, now)
-									.map_err(|_| PgRateLimiterError::InvalidInput)?,
-							)
-						};
-						let bucket = prepared.bucket_mut();
-						let result = bucket.try_take(token_bucket::TakeInput {
-							tokens: input.cost,
-							now,
-						});
-						let snapshot = bucket.snapshot();
-						let clock_delay = snapshot.last_time.saturating_sub(now);
-						let outcome = match result {
-							token_bucket::Admission::Allowed => PgRateLimitResult::Allowed,
-							token_bucket::Admission::RetryAfter(delay) => {
-								PgRateLimitResult::RetryAfter(
-									clock_delay
-										.checked_add(delay)
-										.ok_or(PgRateLimiterError::InvalidRecord)?,
-								)
-							}
-							token_bucket::Admission::ExceedsCapacity => {
-								return Err(PgRateLimiterError::InvalidInput);
-							}
-						};
-						let mutation = match prepared {
-							PreparedBucket::Unchanged(_)
-								if result != token_bucket::Admission::Allowed =>
-							{
-								AtomicMutation::KeepExisting
-							}
-							PreparedBucket::Unchanged(bucket)
-							| PreparedBucket::Converted(bucket) => {
-								let ttl = clock_delay
-									.checked_add(bucket.time_until_full())
-									.ok_or(PgRateLimiterError::InvalidRecord)?;
-								let ttl = Ttl::expires_after(ttl.max(MIN_TTL))
-									.map_err(|_| PgRateLimiterError::InvalidRecord)?;
-								let record = BucketRecord {
-									generation: self.generation,
-									rate: group.rate.clone(),
-									credit_units: snapshot.credit_units,
-									last_time_micros: snapshot
-										.last_time
-										.as_micros()
-										.try_into()
-										.map_err(|_| PgRateLimiterError::InvalidRecord)?,
-								};
-								AtomicMutation::SetBytes {
-									value: record.encode().to_vec(),
-									ttl,
-								}
-							}
-						};
-						decision = RateLimitDecision::Prepared(outcome);
-						Ok(mutation)
-					},
-				)
-				.await
-				.map_err(native_mutation_error)?;
-				match decision {
-					RateLimitDecision::Prepared(outcome) => Ok(outcome),
-					RateLimitDecision::Awaiting => {
-						unreachable!("successful atomic mutation evaluated its callback")
-					}
-				}
-			},
-		)
+	) -> Result<PgRateLimitResult, ParanoidError> {
+		Self::try_acquire_all(database, &[self.charge(input.key, input.cost)]).await
+	}
+
+	/// Examines up to the requested number of expired rows and skips locked
+	/// rows. A zero count can mean that all examined rows were locked.
+	pub async fn cleanup_expired(
+		&self,
+		database: impl Database<Write>,
+		limit: NonZeroU32,
+	) -> Result<u64, ParanoidError> {
+		let ctx = &self.ctx;
+		let _work = ctx
+			.lifecycle
+			.enter_work()
+			.ok_or_else(ParanoidError::runtime_stopped)?;
+		let label = c::RATE_LIMITER_CLEANUP_EXPIRED_LABEL;
+		ctx.write(database, label, async |tx| {
+			Ok(u64::from(
+				expire_scoped(tx, ctx, ExpiryScope::Buckets(&self.group), limit, label)
+					.await?
+					.deleted,
+			))
+		})
 		.await
 	}
 }
 
-impl RateRecord {
-	fn from_config(config: token_bucket::Config) -> Self {
-		Self {
-			capacity: config.capacity.get(),
-			refill_tokens: config.refill_tokens.get(),
-			period_nanos: config.refill_period.as_nanos(),
-		}
-	}
-	fn config(&self) -> Result<token_bucket::Config, PgRateLimiterError> {
-		if self.period_nanos == 0 {
-			return Err(PgRateLimiterError::InvalidRecord);
-		}
-		let refill_period = primitives_rs::time::duration_from_nanos_u128(self.period_nanos)
-			.map_err(|_| PgRateLimiterError::InvalidRecord)?;
-		let config = token_bucket::Config {
-			capacity: NonZeroU32::new(self.capacity).ok_or(PgRateLimiterError::InvalidRecord)?,
-			refill_tokens: NonZeroU32::new(self.refill_tokens)
-				.ok_or(PgRateLimiterError::InvalidRecord)?,
-			refill_period,
-		};
-		token_bucket::TokenBucket::new(config, Duration::ZERO)
-			.map_err(|_| PgRateLimiterError::InvalidRecord)?;
-		Ok(config)
+impl fmt::Debug for PgRateLimiter {
+	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+		formatter
+			.debug_struct("PgRateLimiter")
+			.field("group", &self.group)
+			.field("generation", &self.generation)
+			.finish_non_exhaustive()
 	}
 }
 
-impl GroupRecord {
-	fn encode(&self) -> [u8; GROUP_RECORD_LEN] {
-		let mut out = [0u8; GROUP_RECORD_LEN];
-		out[0] = RECORD_FORMAT;
-		out[1..9].copy_from_slice(&self.generation.get().to_be_bytes());
-		out[9..13].copy_from_slice(&self.rate.capacity.to_be_bytes());
-		out[13..17].copy_from_slice(&self.rate.refill_tokens.to_be_bytes());
-		out[17..33].copy_from_slice(&self.rate.period_nanos.to_be_bytes());
-		out
-	}
+#[derive(Debug)]
+struct ValidatedOpenConfig {
+	generation_i64: i64,
+	token_bucket_config: token_bucket::Config,
+}
 
-	fn decode(bytes: &[u8]) -> Result<Self, PgRateLimiterError> {
-		let raw: &[u8; GROUP_RECORD_LEN] = bytes
-			.try_into()
-			.map_err(|_| PgRateLimiterError::InvalidRecord)?;
-		if raw[0] != RECORD_FORMAT {
-			return Err(PgRateLimiterError::InvalidRecord);
+fn excessive_cost() -> ParanoidError {
+	ParanoidError::invalid_input("cost", "token cost exceeds bucket capacity")
+}
+
+fn rate_limit_config_mismatch() -> ParanoidError {
+	ParanoidError::config_mismatch("keyed rate-limit group configuration does not match")
+}
+
+fn invalid_rate_limit_record() -> ParanoidError {
+	ParanoidError::invalid_state("invalid or missing keyed rate-limit record")
+}
+
+fn validate_open_config(
+	config: &PgRateLimiterConfig,
+) -> Result<ValidatedOpenConfig, ParanoidError> {
+	if config.group.is_empty()
+		|| config.group.len() > MAX_RATE_LIMIT_GROUP_NAME_LEN
+		|| config.group.contains('\0')
+	{
+		return Err(ParanoidError::invalid_input(
+			"group",
+			format!(
+				"rate limit group must contain 1 to {MAX_RATE_LIMIT_GROUP_NAME_LEN} UTF-8 bytes without NUL"
+			),
+		));
+	}
+	let generation_i64 = i64::try_from(config.generation.get()).map_err(|_| {
+		ParanoidError::invalid_input("generation", "rate limit generation exceeds i64::MAX")
+	})?;
+	let (token_bucket_config, refill) = config.rate.bucket()?;
+	Ttl::expires_after(refill.max(MIN_TTL)).map_err(|_| {
+		ParanoidError::invalid_input(
+			"rate.interval",
+			"full refill time exceeds the supported bucket lifetime",
+		)
+	})?;
+
+	Ok(ValidatedOpenConfig {
+		generation_i64,
+		token_bucket_config,
+	})
+}
+
+async fn open_group_v2(
+	tx: &mut Tx<'_, Write>,
+	layout: &PgLayout,
+	group: &str,
+	generation: i64,
+	token_bucket_config: token_bucket::Config,
+) -> Result<(), ParanoidError> {
+	let format_version = write_format_version();
+	let capacity = token_bucket_config.capacity.get() as i32;
+	let tokens_per_interval = token_bucket_config.refill_tokens.get() as i32;
+	let interval_nanos = token_bucket_config.refill_period.as_nanos().to_be_bytes();
+
+	loop {
+		let select_sql = audited_sql!(
+			"SELECT format_version, generation, capacity, tokens_per_interval, interval_nanos \
+			 FROM {table} \
+			 WHERE group_name COLLATE pg_catalog.\"C\" OPERATOR(pg_catalog.=) $1::pg_catalog.text COLLATE pg_catalog.\"C\" \
+			 ORDER BY generation USING OPERATOR(pg_catalog.>) \
+			 LIMIT 1 \
+			 FOR UPDATE",
+			table = &layout.rate_limit_groups,
+		);
+		if let Some((
+			stored_format_version,
+			stored_gen,
+			stored_cap,
+			stored_tpi,
+			Bytea(stored_interval),
+		)) = tx
+			.fetch_optional_as::<(i16, i64, i32, i32, Bytea)>(
+				c::RATE_LIMITER_OPEN_GROUP_LABEL,
+				owned_portable_query(select_sql).bind_validated(group),
+			)
+			.await?
+		{
+			check_row_format_version(stored_format_version)?;
+			let stored_interval = decode_u128_be(&stored_interval)?;
+
+			if stored_gen > generation {
+				return Err(rate_limit_config_mismatch());
+			}
+			if stored_gen == generation {
+				if stored_cap != capacity
+					|| stored_tpi != tokens_per_interval
+					|| stored_interval != token_bucket_config.refill_period.as_nanos()
+				{
+					return Err(rate_limit_config_mismatch());
+				}
+				return Ok(());
+			}
 		}
-		let generation = NonZeroU64::new(u64::from_be_bytes(
-			raw[1..9].try_into().expect("slice matches u64 length"),
-		))
-		.ok_or(PgRateLimiterError::InvalidRecord)?;
-		let capacity = u32::from_be_bytes(raw[9..13].try_into().expect("slice matches u32 length"));
-		let refill_tokens =
-			u32::from_be_bytes(raw[13..17].try_into().expect("slice matches u32 length"));
-		let period_nanos =
-			u128::from_be_bytes(raw[17..33].try_into().expect("slice matches u128 length"));
+
+		// Preserve earlier configurations for credit conversion. Recheck the
+		// latest generation after any lock wait, including concurrent first opens.
+		let insert_sql = audited_sql!(
+			"INSERT INTO {table} ( \
+				group_name, generation, format_version, capacity, \
+				tokens_per_interval, interval_nanos, updated_at \
+			 ) \
+			 SELECT \
+				$1::pg_catalog.text COLLATE pg_catalog.\"C\", $2, {format_version}, $3, $4, $5, {clock} \
+			 WHERE NOT EXISTS ( \
+				SELECT 1 FROM {table} \
+				WHERE group_name COLLATE pg_catalog.\"C\" OPERATOR(pg_catalog.=) $1::pg_catalog.text COLLATE pg_catalog.\"C\" \
+				  AND generation OPERATOR(pg_catalog.>=) $2 \
+			 ) \
+			 ON CONFLICT (group_name, generation) DO NOTHING",
+			table = &layout.rate_limit_groups,
+			clock = &PgStatementMicrosSql,
+			format_version = &format_version,
+		);
+		let result = tx
+			.exec(
+				c::RATE_LIMITER_OPEN_GROUP_LABEL,
+				owned_portable_query(insert_sql)
+					.bind_validated(group)
+					.bind_validated(generation)
+					.bind_validated(capacity)
+					.bind_validated(tokens_per_interval)
+					.bind_validated(interval_nanos.as_slice()),
+			)
+			.await?;
+		if result.rows_affected() == 1 {
+			return Ok(());
+		}
+	}
+}
+
+// Both paths select the current group, database time, locked bucket and source generation.
+struct BucketRow {
+	group_format: i16,
+	generation: i64,
+	capacity: i32,
+	refill: i32,
+	interval: Bytea,
+	now_micros: i64,
+	stored: StoredBucket,
+}
+
+struct StoredBucket {
+	format: i16,
+	generation: i64,
+	credit: Bytea,
+	last: i64,
+	expiry: i64,
+	source: Option<SourceRate>,
+}
+
+struct SourceRate {
+	format: i16,
+	capacity: i32,
+	refill: i32,
+	interval: Bytea,
+}
+
+impl sqlx::FromRow<'_, PgRow> for BucketRow {
+	fn from_row(row: &PgRow) -> Result<Self, sqlx::Error> {
+		let source = if let Some(format) = row.try_get(11)? {
+			Some(SourceRate {
+				format,
+				capacity: row.try_get(12)?,
+				refill: row.try_get(13)?,
+				interval: row.try_get(14)?,
+			})
+		} else {
+			None
+		};
+		let stored = StoredBucket {
+			format: row.try_get(6)?,
+			generation: row.try_get(7)?,
+			credit: row.try_get(8)?,
+			last: row.try_get(9)?,
+			expiry: row.try_get(10)?,
+			source,
+		};
 		Ok(Self {
-			generation,
-			rate: RateRecord {
-				capacity,
-				refill_tokens,
-				period_nanos,
-			},
+			group_format: row.try_get(0)?,
+			generation: row.try_get(1)?,
+			capacity: row.try_get(2)?,
+			refill: row.try_get(3)?,
+			interval: row.try_get(4)?,
+			now_micros: row.try_get(5)?,
+			stored,
 		})
 	}
 }
 
-impl BucketRecord {
-	fn encode(&self) -> [u8; BUCKET_RECORD_LEN] {
-		let mut out = [0u8; BUCKET_RECORD_LEN];
-		let header = GroupRecord {
-			generation: self.generation,
-			rate: self.rate.clone(),
-		};
-		out[..GROUP_RECORD_LEN].copy_from_slice(&header.encode());
-		out[33..49].copy_from_slice(&self.credit_units.to_be_bytes());
-		out[49..57].copy_from_slice(&self.last_time_micros.to_be_bytes());
-		out
-	}
+struct BucketWrite {
+	credit_units: [u8; 16],
+	refilled_at: i64,
+	expires_at: i64,
+}
 
-	fn decode(bytes: &[u8]) -> Result<Self, PgRateLimiterError> {
-		let raw: &[u8; BUCKET_RECORD_LEN] = bytes
-			.try_into()
-			.map_err(|_| PgRateLimiterError::InvalidRecord)?;
-		let header = GroupRecord::decode(&raw[..GROUP_RECORD_LEN])?;
-		let credit_units =
-			u128::from_be_bytes(raw[33..49].try_into().expect("slice matches u128 length"));
-		let last_time_micros =
-			u64::from_be_bytes(raw[49..57].try_into().expect("slice matches u64 length"));
+impl BucketWrite {
+	fn from_bucket(
+		bucket: &token_bucket::TokenBucket,
+		now_micros: i64,
+	) -> Result<Self, ParanoidError> {
+		let snapshot = bucket.snapshot();
+		let refilled_at = biased_duration_to_pg_micros(snapshot.last_time)?;
+		let full_ttl = Ttl::expires_after(bucket.time_until_full().max(MIN_TTL))
+			.map_err(|_| invalid_rate_limit_record())?;
+		let full_ttl_micros = full_ttl
+			.positive_micros()
+			.ok_or_else(invalid_rate_limit_record)?;
+		let min_ttl_micros = Ttl::expires_after(MIN_TTL)
+			.map_err(|_| invalid_rate_limit_record())?
+			.positive_micros()
+			.ok_or_else(invalid_rate_limit_record)?;
+		let full_expiry = refilled_at
+			.checked_add(full_ttl_micros)
+			.ok_or_else(invalid_rate_limit_record)?;
+		let min_expiry = now_micros
+			.checked_add(min_ttl_micros)
+			.ok_or_else(invalid_rate_limit_record)?;
 		Ok(Self {
-			generation: header.generation,
-			rate: header.rate,
-			credit_units,
-			last_time_micros,
+			credit_units: snapshot.credit_units.to_be_bytes(),
+			refilled_at,
+			expires_at: full_expiry.max(min_expiry),
 		})
 	}
 }
 
-fn build_group_key_parts(group: &str) -> Result<(RecordKey, Vec<u8>), PgRateLimiterError> {
-	let group_bytes = group.as_bytes();
-	let group_len =
-		u8::try_from(group_bytes.len()).map_err(|_| PgRateLimiterError::InvalidInput)?;
-	let base_len = KEY_PREFIX.len() + 1 + group_bytes.len() + 1;
-	let mut config_bytes = Vec::with_capacity(base_len);
-	config_bytes.extend_from_slice(KEY_PREFIX);
-	config_bytes.push(group_len);
-	config_bytes.extend_from_slice(group_bytes);
-	config_bytes.push(KEY_KIND_CONFIG);
-
-	let mut bucket_prefix = config_bytes.clone();
-	*bucket_prefix
-		.last_mut()
-		.expect("bucket prefix includes kind byte") = KEY_KIND_BUCKET;
-
-	Ok((RecordKey::new(config_bytes), bucket_prefix))
+enum Admission {
+	Allowed(BucketWrite),
+	RetryAfter(Duration),
 }
 
-fn build_bucket_key(bucket_key_prefix: &[u8], key: &[u8]) -> RecordKey {
-	let mut hasher = blake3::Hasher::new_derive_key(KEY_HASH_CONTEXT);
-	hasher.update(key);
-	let digest = hasher.finalize();
-	let mut key_bytes = Vec::with_capacity(bucket_key_prefix.len() + digest.as_bytes().len());
-	key_bytes.extend_from_slice(bucket_key_prefix);
-	key_bytes.extend_from_slice(digest.as_bytes());
-	RecordKey::new(key_bytes)
+struct Decision {
+	admission: Admission,
+	// Conversion persists even when a different bucket denies the request.
+	conversion: Option<BucketWrite>,
 }
 
-fn storage_error(error: impl std::error::Error + Send + Sync + 'static) -> PgRateLimiterError {
-	PgRateLimiterError::Storage(Box::new(error))
-}
-
-fn mutation_error(error: crate::kv::PgRawError<PgRateLimiterError>) -> PgRateLimiterError {
-	match error.into_point_error() {
-		Ok(point_error) => native_mutation_error(point_error),
-		Err(other) => storage_error(other),
+fn decide(
+	row: BucketRow,
+	limiter: &PgRateLimiter,
+	cost: NonZeroU32,
+) -> Result<Decision, ParanoidError> {
+	let generation = limiter.generation_i64;
+	let config = limiter.config;
+	check_row_format_version(row.group_format)?;
+	if row.generation != generation
+		|| decode_stored_rate_config(row.capacity, row.refill, &row.interval.0)? != config
+	{
+		return Err(rate_limit_config_mismatch());
 	}
+	let now_micros = row.now_micros;
+	let now = pg_micros_to_biased_duration(now_micros);
+	let fresh =
+		|| token_bucket::TokenBucket::new(config, now).map_err(|_| invalid_rate_limit_record());
+	let stored = row.stored;
+	check_row_format_version(stored.format)?;
+	if stored.generation > generation {
+		return Err(rate_limit_config_mismatch());
+	}
+	if let Some(source) = &stored.source {
+		check_row_format_version(source.format)?;
+	}
+	let mut bucket = if stored.expiry <= now_micros && stored.last <= now_micros {
+		fresh()?
+	} else {
+		let snapshot = token_bucket::Snapshot {
+			credit_units: decode_u128_be(&stored.credit.0)?,
+			last_time: pg_micros_to_biased_duration(stored.last),
+		};
+		if stored.generation == generation {
+			token_bucket::TokenBucket::from_snapshot(config, snapshot)
+				.map_err(|_| invalid_rate_limit_record())?
+		} else {
+			let source = stored.source.ok_or_else(invalid_rate_limit_record)?;
+			let old =
+				decode_stored_rate_config(source.capacity, source.refill, &source.interval.0)?;
+			convert_bucket_to_config(old, snapshot, config, now)?
+		}
+	};
+	let conversion = if stored.generation != generation {
+		bucket.refill(now);
+		Some(BucketWrite::from_bucket(&bucket, now_micros)?)
+	} else {
+		None
+	};
+	let admission = match bucket.try_take(token_bucket::TakeInput { tokens: cost, now }) {
+		token_bucket::Admission::Allowed => {
+			Admission::Allowed(BucketWrite::from_bucket(&bucket, now_micros)?)
+		}
+		token_bucket::Admission::RetryAfter(delay) => {
+			let rounded = Duration::from_micros(
+				primitives_rs::time::duration_to_ceil_micros_u64(delay)
+					.map_err(|_| invalid_rate_limit_record())?,
+			);
+			let clock_delay = bucket.snapshot().last_time.saturating_sub(now);
+			Admission::RetryAfter(
+				clock_delay
+					.checked_add(rounded)
+					.ok_or_else(invalid_rate_limit_record)?,
+			)
+		}
+		token_bucket::Admission::ExceedsCapacity => return Err(excessive_cost()),
+	};
+	Ok(Decision {
+		admission,
+		conversion,
+	})
 }
 
-fn native_mutation_error(
-	error: crate::kv::raw::engine::store::NativeRawKvError<PgRateLimiterError>,
-) -> PgRateLimiterError {
-	match error {
-		crate::kv::raw::engine::store::NativeRawKvError::Database(error) => {
-			PgRateLimiterError::Database(error)
-		}
-		crate::kv::raw::engine::store::NativeRawKvError::Protocol(error) => {
-			PgRateLimiterError::Protocol(error)
-		}
-		crate::kv::raw::engine::store::NativeRawKvError::RollbackFailed {
-			operation_error,
-			rollback_error,
-		} => PgRateLimiterError::RollbackFailed {
-			operation_error: Box::new(native_mutation_error(*operation_error)),
-			rollback_error,
+fn derive_bucket_key(key: &[u8]) -> [u8; 32] {
+	blake3::derive_key(c::RATE_LIMITER_KEY_HASH_CONTEXT, key)
+}
+
+fn biased_duration_to_pg_micros(duration: Duration) -> Result<i64, ParanoidError> {
+	gates_biased_duration_to_pg_micros(duration).ok_or_else(invalid_rate_limit_record)
+}
+
+fn decode_u128_be(bytes: &[u8]) -> Result<u128, ParanoidError> {
+	gates_decode_u128_be(bytes).ok_or_else(invalid_rate_limit_record)
+}
+
+fn decode_stored_rate_config(
+	capacity: i32,
+	tokens_per_interval: i32,
+	interval_nanos_bytes: &[u8],
+) -> Result<token_bucket::Config, ParanoidError> {
+	let capacity = u32::try_from(capacity)
+		.ok()
+		.and_then(NonZeroU32::new)
+		.ok_or_else(invalid_rate_limit_record)?;
+	let refill_tokens = u32::try_from(tokens_per_interval)
+		.ok()
+		.and_then(NonZeroU32::new)
+		.ok_or_else(invalid_rate_limit_record)?;
+	let interval_nanos = decode_u128_be(interval_nanos_bytes)?;
+	let refill_period =
+		duration_from_nanos_u128(interval_nanos).map_err(|_| invalid_rate_limit_record())?;
+	if refill_period.is_zero() {
+		return Err(invalid_rate_limit_record());
+	}
+	Ok(token_bucket::Config {
+		capacity,
+		refill_tokens,
+		refill_period,
+	})
+}
+
+/// Converts a live bucket from an older configuration generation into `new_config`.
+///
+/// Advances refill under `old_config` up to `now` (never moving time backwards), then rescales
+/// remaining credit monotonically with floor rounding and clamps to `new_config.capacity`. This
+/// never creates credit on a generation upgrade.
+fn convert_bucket_to_config(
+	old_config: token_bucket::Config,
+	old_snapshot: token_bucket::Snapshot,
+	new_config: token_bucket::Config,
+	now: Duration,
+) -> Result<token_bucket::TokenBucket, ParanoidError> {
+	let mut old_bucket = token_bucket::TokenBucket::from_snapshot(old_config, old_snapshot)
+		.map_err(|_| invalid_rate_limit_record())?;
+	if old_config == new_config {
+		return Ok(old_bucket);
+	}
+	old_bucket.refill(now);
+	let refilled = old_bucket.snapshot();
+	let new_credit_units = rescale_credit_units_floor(
+		refilled.credit_units,
+		old_config.refill_period.as_nanos(),
+		new_config.capacity,
+		new_config.refill_period.as_nanos(),
+	);
+	token_bucket::TokenBucket::from_snapshot(
+		new_config,
+		token_bucket::Snapshot {
+			credit_units: new_credit_units,
+			last_time: refilled.last_time,
 		},
-		crate::kv::raw::engine::store::NativeRawKvError::Mutation(
-			crate::kv::raw::state::RecordMutationError::Callback(error),
-		) => error,
-		error => storage_error(error),
+	)
+	.map_err(|_| invalid_rate_limit_record())
+}
+
+fn rescale_credit_units_floor(
+	old_credit_units: u128,
+	old_period_nanos: u128,
+	new_capacity: NonZeroU32,
+	new_period_nanos: u128,
+) -> u128 {
+	debug_assert!(old_period_nanos > 0);
+	debug_assert!(new_period_nanos > 0);
+	let whole_tokens = old_credit_units / old_period_nanos;
+	let cap_tokens = u128::from(new_capacity.get());
+	if whole_tokens >= cap_tokens {
+		return cap_tokens * new_period_nanos;
 	}
+	if old_period_nanos == new_period_nanos {
+		return old_credit_units;
+	}
+	let fractional_token_credit_units = old_credit_units % old_period_nanos;
+	whole_tokens * new_period_nanos
+		+ mul_div_floor_u128(
+			fractional_token_credit_units,
+			new_period_nanos,
+			old_period_nanos,
+		)
+}
+
+/// Computes `floor(a * b / d)` exactly without overflow for `0 <= a < d` and `d > 0`.
+fn mul_div_floor_u128(a: u128, b: u128, d: u128) -> u128 {
+	debug_assert!(d > 0);
+	debug_assert!(a < d);
+	if a == 0 || b == 0 {
+		return 0;
+	}
+	if let Some(prod) = a.checked_mul(b) {
+		return prod / d;
+	}
+	let (lo, hi) = a.carrying_mul(b, 0);
+	debug_assert!(hi < d);
+	let mut remainder = hi;
+	let mut quotient = 0u128;
+	for shift in (0..128).rev() {
+		let carry = remainder >> 127;
+		remainder = (remainder << 1) | ((lo >> shift) & 1);
+		if carry != 0 || remainder >= d {
+			remainder = remainder.wrapping_sub(d);
+			quotient |= 1u128 << shift;
+		}
+	}
+	quotient
 }

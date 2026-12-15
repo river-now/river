@@ -16,10 +16,12 @@ import type {
 	HostUnsettledTraversal,
 	NavigationHost,
 } from "../engine/host.ts";
+import { checkHistoryDelta } from "../engine/host.ts";
+import { stripTransportKeys } from "../engine/read-page.ts";
 import { DEFAULT_BASE_HREF, readDestination } from "../engine/targets.ts";
 import type { PendingNav, TransitionMode } from "../engine/types.ts";
 import type { RendererNeutralViewDef } from "../engine/views.ts";
-import { HTTP_PROTOCOL } from "../protocol/contract.ts";
+import { HTTP_PROTOCOL, PATTERN_PROTOCOL } from "../protocol/contract.ts";
 import type {
 	AssetPreloadPayload,
 	BootstrapPayload,
@@ -54,15 +56,15 @@ export type MemoryWireRoute = {
 	/** Static styles in this view’s cascade order. */
 	readonly cssBundles?: ReadonlyArray<string>;
 	/** Server loader output serialized into the wire route record. */
-	readonly loaderOutput?: unknown;
-	/** Forces `loaderOutput` to be serialized as present even when its value is `undefined`. */
-	readonly hasLoaderOutput?: boolean;
+	readonly serverOutput?: unknown;
 	/** Server-parsed search input serialized into the wire route record. */
 	readonly searchInput?: unknown;
 	/** The browser parses these fields from the live URL during reconciliation. */
 	readonly clientOnlySearchShape?: RouteRecord["clientOnlySearchShape"];
-	/** Forces `searchInput` to be serialized as present even when its value is `undefined`. */
-	readonly hasSearchInput?: boolean;
+	/** Server search contract used to prestart learned client loaders. */
+	readonly searchShape?: RouteRecord["searchShape"];
+	/** Assets of the independently loaded error component for this route. */
+	readonly errorView?: RouteRecord["errorView"];
 	/** Route transition mode; defaults to `"blocking"`. */
 	readonly transitionMode?: TransitionMode;
 	/** Whether this route declares a server loader on the server. */
@@ -108,7 +110,7 @@ export type MemoryRoutePayload = {
 				/** HTTP failure status code (`400`–`599`). */
 				readonly status: number;
 		  };
-	/** HTTP response status code; defaults to `200`. */
+	/** HTTP response status, inferred from the failure or not-found view when omitted. */
 	readonly status?: number;
 	/** Optional extra HTTP headers merged onto the synthesized response. */
 	readonly headers?: HeadersInit;
@@ -263,8 +265,8 @@ export type MemoryHost<MountTarget = unknown> = NavigationHost<MountTarget> & {
 		readonly userState?: unknown;
 		readonly entryKey?: string;
 	}) => void;
-	/** Moves the history stack by `delta` and fires `onTraversal` synchronously when in bounds. */
-	readonly traverse: (delta: number) => void;
+	/** Moves history by a nonzero signed 32-bit delta and fires `onTraversal` synchronously when in bounds. */
+	readonly traverse: (delta: number) => Result.Result<void, RangeError>;
 	/** Fires a host focus/visibility revalidation signal. */
 	readonly triggerFocusRevalidate: () => void;
 	/** Fires the registered dev-mode revalidation hook (no-op when not in dev mode). */
@@ -321,31 +323,7 @@ function resolveOrigin(options?: {
 }
 
 function serializeWireRoute(route: MemoryWireRoute): Record<string, unknown> {
-	const encoded: Record<string, unknown> = {
-		pattern: route.pattern,
-		params: route.params ?? {},
-		splatValues: route.splatValues ?? [],
-		importUrl: route.importUrl ?? null,
-	};
-	if (route.hasLoaderOutput === true || route.loaderOutput !== undefined) {
-		encoded["loaderOutput"] = route.loaderOutput;
-	}
-	if (route.hasSearchInput === true || route.searchInput !== undefined) {
-		encoded["searchInput"] = route.searchInput;
-	}
-	if (route.clientOnlySearchShape !== undefined) {
-		encoded["clientOnlySearchShape"] = route.clientOnlySearchShape;
-	}
-	if (route.transitionMode !== undefined) {
-		encoded["transitionMode"] = route.transitionMode;
-	}
-	if (route.hasServerLoader !== undefined) {
-		encoded["hasServerLoader"] = route.hasServerLoader;
-	}
-	if (route.cssBundles?.length) {
-		encoded["cssBundles"] = route.cssBundles;
-	}
-	return encoded;
+	return { ...route, importUrl: route.importUrl ?? null };
 }
 
 /** Builds a valid Vorma JSON page response matching the server navigation wire protocol. */
@@ -379,7 +357,12 @@ export function buildMemoryPageResponse(
 		body["immediatePacks"] = payload.immediatePacks;
 	}
 	return new Response(JSON.stringify(body), {
-		status: payload.status ?? 200,
+		status:
+			payload.status ??
+			payload.failure?.status ??
+			(payload.routes.at(-1)?.pattern === PATTERN_PROTOCOL.notFoundPattern
+				? 404
+				: 200),
 		headers,
 	});
 }
@@ -439,7 +422,7 @@ function buildDefaultBootstrap(input: {
  * Creates a pure in-memory `NavigationHost` with zero browser DOM dependencies
  * for testing the real `@vorma/client` engine in Node or custom environments.
  *
- * Use `createMemoryHost` directly with `createClientDefinitionWithAdapter` (or
+ * Use `createMemoryHost` directly with `createClientDefinitionWithUiAdapter` (or
  * as `options.host` on `@vorma/client/react` / `@vorma/client/effect-ui`) when
  * testing full navigation, history rollback, `immediate_pack` transitions,
  * stylesheets, and focus or dev triggers without browser globals. For simpler
@@ -546,21 +529,20 @@ export function createMemoryHost<MountTarget = unknown>(
 
 	function defaultFetch(request: Request): Promise<Response> {
 		const url = new URL(request.url);
-		if (url.searchParams.has(HTTP_PROTOCOL.queryKeys.assetPreload)) {
-			return answerAssetPreload(url, request);
-		}
-		if (url.searchParams.has(HTTP_PROTOCOL.queryKeys.viewPayload)) {
-			const cleanUrl = new URL(url.href);
-			cleanUrl.searchParams.delete(HTTP_PROTOCOL.queryKeys.viewPayload);
+		const assets = url.searchParams.has(
+			HTTP_PROTOCOL.queryKeys.assetPreload,
+		);
+		if (
+			assets ||
+			url.searchParams.has(HTTP_PROTOCOL.queryKeys.viewPayload)
+		) {
+			const cleanUrl = stripTransportKeys(url);
 			const destination = readDestination(cleanUrl);
-			const routeHandler =
-				options?.routes?.[destination] ??
+			const routeHandler = options?.routes?.[destination] ??
 				options?.routes?.[cleanUrl.pathname] ??
-				options?.routes?.["*"];
-			if (routeHandler === undefined) {
-				return Promise.resolve(
-					buildMemoryPageResponse({ routes: [] }, clientBuildId),
-				);
+				options?.routes?.["*"] ?? { routes: [] };
+			if (routeHandler instanceof Response) {
+				return Promise.resolve(routeHandler.clone());
 			}
 			const produced =
 				typeof routeHandler === "function"
@@ -569,7 +551,9 @@ export function createMemoryHost<MountTarget = unknown>(
 			return Promise.resolve(produced).then((value) => {
 				return value instanceof Response
 					? value
-					: buildMemoryPageResponse(value, clientBuildId);
+					: assets
+						? answerAssetPreload(value)
+						: buildMemoryPageResponse(value, clientBuildId);
 			});
 		}
 		const keyWithMethod = `${request.method.toUpperCase()} ${url.pathname}`;
@@ -583,6 +567,9 @@ export function createMemoryHost<MountTarget = unknown>(
 					`No memory host endpoint handler configured for ${keyWithMethod}.`,
 				),
 			);
+		}
+		if (endpointHandler instanceof Response) {
+			return Promise.resolve(endpointHandler.clone());
 		}
 		const produced =
 			typeof endpointHandler === "function"
@@ -599,53 +586,59 @@ export function createMemoryHost<MountTarget = unknown>(
 	 * page's static dependencies, and its stylesheets. A handler that answers
 	 * with a `Response` answers the asset preload request with it too.
 	 */
-	function answerAssetPreload(url: URL, request: Request): Promise<Response> {
-		const cleanUrl = new URL(url.href);
-		cleanUrl.searchParams.delete(HTTP_PROTOCOL.queryKeys.assetPreload);
-		const destination = readDestination(cleanUrl);
-		const routeHandler =
-			options?.routes?.[destination] ??
-			options?.routes?.[cleanUrl.pathname] ??
-			options?.routes?.["*"];
-		const produced =
-			routeHandler === undefined
-				? { routes: [] }
-				: typeof routeHandler === "function"
-					? routeHandler(cleanUrl, request)
-					: routeHandler;
-		return Promise.resolve(produced).then((value) => {
-			if (value instanceof Response) {
-				return value;
-			}
-			const moduleUrls = [
-				...value.routes.flatMap((route) => {
-					return typeof route.importUrl === "string"
-						? [route.importUrl]
-						: [];
-				}),
-				...(value.deps ?? []),
-			];
-			return new Response(
-				JSON.stringify({
-					modules: [...new Set(moduleUrls)],
-					cssBundles: [
-						...new Set(
-							value.routes.flatMap(
-								(route) => route.cssBundles ?? [],
-							),
-						),
-					],
-				}),
-				{
-					headers: {
-						[HTTP_PROTOCOL.responseHeaders.contentType]:
-							HTTP_PROTOCOL.mediaTypes.json,
-						[HTTP_PROTOCOL.responseHeaders.clientBuildId]:
-							clientBuildId,
-					},
+	function answerAssetPreload(value: MemoryRoutePayload): Response {
+		const moduleUrls = [
+			...value.routes.flatMap((route) => {
+				return typeof route.importUrl === "string"
+					? [route.importUrl]
+					: [];
+			}),
+			...(value.deps ?? []),
+		];
+		return Response.json(
+			{
+				modules: [...new Set(moduleUrls)],
+				cssBundles: [
+					...new Set(
+						value.routes.flatMap((route) => route.cssBundles ?? []),
+					),
+				],
+			},
+			{
+				headers: {
+					[HTTP_PROTOCOL.responseHeaders.clientBuildId]:
+						clientBuildId,
 				},
+			},
+		);
+	}
+
+	function traverse(
+		delta: number,
+		delivery: "queued" | "synchronous",
+	): Result.Result<void, RangeError> {
+		if (!checkHistoryDelta(delta) || delta === 0) {
+			return Result.fail(
+				new RangeError(
+					"A history move requires a nonzero signed 32-bit integer.",
+				),
 			);
-		});
+		}
+		const target = historyIndex + delta;
+		if (target >= 0 && target < entries.length) {
+			historyIndex = target;
+			const listener = activeListeners;
+			if (delivery === "queued") {
+				queueMicrotask(() => {
+					if (listener === activeListeners) {
+						listener?.onTraversal();
+					}
+				});
+			} else {
+				listener?.onTraversal();
+			}
+		}
+		return Result.succeed(undefined);
 	}
 
 	function findDepartedIndex(departed: HostHistoryEntry): number {
@@ -768,17 +761,7 @@ export function createMemoryHost<MountTarget = unknown>(
 			return Result.succeed(replaced);
 		},
 
-		moveHistory: (delta) => {
-			const targetIndex = historyIndex + delta;
-			if (targetIndex < 0 || targetIndex >= entries.length) {
-				return Result.succeed(undefined);
-			}
-			historyIndex = targetIndex;
-			queueMicrotask(() => {
-				activeListeners?.onTraversal();
-			});
-			return Result.succeed(undefined);
-		},
+		traverseHistory: (delta) => traverse(delta, "queued"),
 
 		cancelTraversal: (traversal): CancelTraversalResult => {
 			const departedIndex = findDepartedIndex(traversal.departed);
@@ -1081,14 +1064,7 @@ export function createMemoryHost<MountTarget = unknown>(
 			activeListeners?.onTraversal();
 		},
 
-		traverse: (delta) => {
-			const targetIndex = historyIndex + delta;
-			if (targetIndex < 0 || targetIndex >= entries.length) {
-				return;
-			}
-			historyIndex = targetIndex;
-			activeListeners?.onTraversal();
-		},
+		traverse: (delta) => traverse(delta, "synchronous"),
 
 		triggerFocusRevalidate: () => {
 			activeListeners?.onFocusRevalidate();

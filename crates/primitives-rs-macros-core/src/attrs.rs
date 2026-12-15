@@ -4,7 +4,7 @@ use proc_macro2::Span;
 use syn::PathArguments;
 use syn::spanned::Spanned;
 
-use crate::codegen::Phase;
+use crate::codegen::TypeGenerationPhase;
 use crate::contract::{
 	ATTR_DOC, ATTR_SERDE, ATTR_TSGEN, SERDE_CONTENT, SERDE_DEFAULT, SERDE_DENY_UNKNOWN_FIELDS,
 	SERDE_DESERIALIZE, SERDE_DESERIALIZE_WITH, SERDE_FLATTEN, SERDE_RENAME, SERDE_RENAME_ALL,
@@ -401,11 +401,11 @@ impl Skips {
 
 	/// Returns `true` when no skip attribute removes the field or variant
 	/// from `phase`.
-	pub(crate) fn retains(&self, phase: Phase) -> bool {
+	pub(crate) fn retains(&self, phase: TypeGenerationPhase) -> bool {
 		!self.skip
 			&& match phase {
-				Phase::Serialize => !self.skip_serializing,
-				Phase::Deserialize => !self.skip_deserializing,
+				TypeGenerationPhase::Serialize => !self.skip_serializing,
+				TypeGenerationPhase::Deserialize => !self.skip_deserializing,
 			}
 	}
 }
@@ -454,10 +454,10 @@ impl<T> PhasePair<T> {
 		Ok(())
 	}
 
-	pub(crate) fn for_phase(self, phase: Phase) -> Option<T> {
+	pub(crate) fn for_phase(self, phase: TypeGenerationPhase) -> Option<T> {
 		match phase {
-			Phase::Serialize => self.serialize,
-			Phase::Deserialize => self.deserialize,
+			TypeGenerationPhase::Serialize => self.serialize,
+			TypeGenerationPhase::Deserialize => self.deserialize,
 		}
 	}
 
@@ -479,14 +479,14 @@ impl PhaseNames {
 	/// `rule` applied by `apply`.
 	pub(crate) fn resolve(
 		&self,
-		phase: Phase,
+		phase: TypeGenerationPhase,
 		rust_name: &str,
 		rule: Option<RenameRule>,
 		apply: fn(RenameRule, &str) -> String,
 	) -> String {
 		let name = match phase {
-			Phase::Serialize => &self.serialize,
-			Phase::Deserialize => &self.deserialize,
+			TypeGenerationPhase::Serialize => &self.serialize,
+			TypeGenerationPhase::Deserialize => &self.deserialize,
 		};
 		name.clone().unwrap_or_else(|| {
 			rule.map_or_else(|| rust_name.to_owned(), |rule| apply(rule, rust_name))

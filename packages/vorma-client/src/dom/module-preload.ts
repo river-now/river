@@ -1,3 +1,4 @@
+import { DOCUMENT_PROTOCOL } from "../protocol/contract.ts";
 /**
  * The request priority of a module preload: the browser's default for a
  * navigation's modules, or low for an asset preload.
@@ -19,7 +20,7 @@ export function preloadModules(
 	const existing = new Set(
 		[
 			...document.head.querySelectorAll<HTMLLinkElement>(
-				'link[rel="modulepreload"]',
+				`link[rel="${DOCUMENT_PROTOCOL.linkRelations.modulePreload}"]`,
 			),
 		].map((link) => link.getAttribute("href")),
 	);
@@ -28,7 +29,7 @@ export function preloadModules(
 			continue;
 		}
 		const link = document.createElement("link");
-		link.rel = "modulepreload";
+		link.rel = DOCUMENT_PROTOCOL.linkRelations.modulePreload;
 		link.href = path;
 		if (priority === "low") {
 			link.fetchPriority = "low";

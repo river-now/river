@@ -14,8 +14,8 @@ use super::super::{
 };
 use super::{
 	BackupCopyError, BackupError, BackupOptions, BackupOutcome, BackupProgress, StagingDir,
-	create_private_staged_file, find_unconsumed_companion, open_staged_sqlite_connection,
-	prepare_destination, publish_staged_file,
+	create_private_staged_file, has_companion, open_staged_sqlite_connection, prepare_destination,
+	publish_staged_file,
 };
 use crate::contract::{
 	SQLITE_IN_MEMORY_PATH, SQLITE_JOURNAL_MODE_DELETE, SQLITE_PRAGMA_JOURNAL_MODE,
@@ -187,7 +187,7 @@ impl Connection {
 			.close()
 			.map_err(|(_, error)| BackupError::Sqlite(error))?;
 
-		if find_unconsumed_companion(&staging.dir, SQLITE_STAGED_BACKUP_FILE_NAME)? {
+		if has_companion(&staging.dir, SQLITE_STAGED_BACKUP_FILE_NAME)? {
 			return Err(io::Error::other("SQLite backup left an unconsumed companion file").into());
 		}
 		let staged_name =

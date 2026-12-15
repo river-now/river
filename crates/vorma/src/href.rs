@@ -6,7 +6,6 @@
 //! pattern; the redirect's follow-up request must reach an endpoint with the
 //! redirecting endpoint's types.
 
-use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
@@ -17,7 +16,7 @@ use vorma_contract::contract::TRANSPORT_QUERY_KEYS;
 use vorma_contract::encode_path_segment;
 
 use crate::outcome::{RedirectingApiEndpoint, ResolveTarget};
-use crate::plan::{ApiEndpointNode, ClassifiedRequest, CurrentPlan, Plan, ViewNode};
+use crate::plan::{ApiEndpointNode, ClassifiedRequest, CurrentServingPlan, ServingPlan, ViewNode};
 use crate::result::{ApiEndpointTarget, PageTarget, RedirectStatus};
 use crate::search::{QueryIndex, SearchShape, serialize_search_params, value_matches_field_shape};
 
@@ -51,22 +50,15 @@ impl PageHrefs {
 
 	/// Returns the page's path, search, and hash as a relative href.
 	///
-	/// The target's pattern must be a page in the current build, and the
-	/// search input must fit the input of every loader at or above the
-	/// pattern. Each loader reads its own part of the search input: the
-	/// fields of its input struct, or every key of the search input when its
-	/// input is a map. Every key of the search input must belong to one of
-	/// those loaders, and each loader must accept what it parses from the
-	/// href's query, as it does for a request: a map of strings reads the
-	/// number `2` as the text `"2"`. Every entry of the href's query must
-	/// reach the input of one of those loaders: a string field reads only the
-	/// first value of `y=first&y=second`, and a number field named `page`
-	/// reads no key below `page`, such as `page.x`, so search input that
-	/// spells such entries is invalid. An array in the search input can hold
-	/// only scalars and null, because the href repeats the array's key for each
-	/// item and has no key for an item's own items or fields. The search input
-	/// must omit `vorma-json` and `vorma-assets` because the server removes
-	/// both keys from page queries. Path segments and search parameters get Vorma's encoding, and
+	/// Each search key must belong to a view at or above the target pattern.
+	/// Vorma checks each view's input before and after encoding the query.
+	/// A scalar field accepts a single value. An array of non-null scalars
+	/// repeats its key for each item. Objects and arrays of objects, arrays,
+	/// or null use compact JSON. A top-level array cannot mix scalars with
+	/// objects, arrays, or null. Vorma omits top-level nulls and empty arrays.
+	/// The input must omit the reserved keys `vorma-json` and `vorma-assets`.
+	///
+	/// Vorma encodes path segments and search parameters, and
 	/// the hash gets the URL standard's fragment encoding. The path that the
 	/// target builds must reach the target's own page: when another page
 	/// pattern or a `GET` API endpoint is more specific for that path, such as
@@ -110,12 +102,7 @@ impl fmt::Debug for PageHrefs {
 	}
 }
 
-/// A [`PageTarget`] that cannot become an href: its pattern is not a page in
-/// the current build, a parameter is missing, the search input does not fit
-/// the loaders at or above the pattern, has a key that none of them accepts,
-/// spells a query entry that none of them receives, or holds an array or an
-/// object inside an array, or the path that the target builds belongs to a
-/// different page or to a `GET` API endpoint.
+/// A [`PageTarget`] that fails the checks in [`PageHrefs::to_href`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HrefError {
 	message: String,
@@ -129,7 +116,7 @@ impl fmt::Display for HrefError {
 
 impl std::error::Error for HrefError {}
 
-impl<State: Send + Sync + 'static> ResolvePageTarget for CurrentPlan<State> {
+impl<State: Send + Sync + 'static> ResolvePageTarget for CurrentServingPlan<State> {
 	fn resolve_page_target(&self, target: &PageTarget) -> Result<String, String> {
 		self.read_serving_plan()
 			.map_err(|error| error.to_string())?
@@ -137,12 +124,12 @@ impl<State: Send + Sync + 'static> ResolvePageTarget for CurrentPlan<State> {
 	}
 }
 
-impl<State: Send + Sync + 'static> ResolvePageTarget for Plan<State> {
+impl<State: Send + Sync + 'static> ResolvePageTarget for ServingPlan<State> {
 	/// The href of a page target.
 	fn resolve_page_target(&self, target: &PageTarget) -> Result<String, String> {
 		let node = self
 			.find_page_target_view_node(target.pattern)
-			.ok_or_else(|| "no view loader or view declares this pattern".to_owned())?;
+			.ok_or_else(|| "no server view loader or view declares this pattern".to_owned())?;
 		let search_entries = resolve_search(node, target)?;
 		let parts = HrefParts {
 			kind: PatternKind::View,
@@ -160,7 +147,7 @@ impl<State: Send + Sync + 'static> ResolvePageTarget for Plan<State> {
 	}
 }
 
-impl<State: Send + Sync + 'static> ResolveTarget for Plan<State> {
+impl<State: Send + Sync + 'static> ResolveTarget for ServingPlan<State> {
 	/// The href of an endpoint target.
 	fn resolve_api_endpoint_target(
 		&self,
@@ -219,7 +206,7 @@ impl<State: Send + Sync + 'static> ResolveTarget for Plan<State> {
 	}
 }
 
-impl<State> Plan<State> {
+impl<State> ServingPlan<State> {
 	/// Checks that a request with the follow-up method for `path` reaches
 	/// `node`. A path that the target's params and splat values build can
 	/// belong to a more specific endpoint pattern, such as `/api/files/recent`
@@ -239,17 +226,15 @@ impl<State> Plan<State> {
 				Ok(())
 			}
 			Ok(Some(ClassifiedRequest::ApiEndpoint { node: reached, .. })) => Err(format!(
-				"the path {path:?} belongs to the {method} API endpoint {:?}",
+				"the target path belongs to the {method} API endpoint {:?}",
 				reached.declaration.pattern
 			)),
 			Ok(Some(ClassifiedRequest::View { positions })) => Err(format!(
-				"the path {path:?} belongs to the view pattern {:?}",
+				"the target path belongs to the view pattern {:?}",
 				positions.last().map_or("", |leaf| leaf.node.pattern)
 			)),
-			Ok(None) => Err(format!(
-				"the path {path:?} matches no {method} API endpoint"
-			)),
-			Err(error) => Err(format!("the path {path:?} is not a valid path: {error}")),
+			Ok(None) => Err(format!("the target path matches no {method} API endpoint")),
+			Err(error) => Err(format!("the target path is not a valid path: {error}")),
 		}
 	}
 
@@ -267,15 +252,15 @@ impl<State> Plan<State> {
 				Ok(())
 			}
 			Ok(Some(ClassifiedRequest::View { positions })) => Err(format!(
-				"the path {path:?} belongs to the view pattern {:?}",
+				"the target path belongs to the view pattern {:?}",
 				positions.last().map_or("", |leaf| leaf.node.pattern)
 			)),
 			Ok(Some(ClassifiedRequest::ApiEndpoint { node, .. })) => Err(format!(
-				"the path {path:?} belongs to the GET API endpoint {:?}",
+				"the target path belongs to the GET API endpoint {:?}",
 				node.declaration.pattern
 			)),
-			Ok(None) => Err(format!("the path {path:?} matches no view pattern")),
-			Err(error) => Err(format!("the path {path:?} is not a valid path: {error}")),
+			Ok(None) => Err("the target path matches no view pattern".to_owned()),
+			Err(error) => Err(format!("the target path is not a valid path: {error}")),
 		}
 	}
 }
@@ -303,7 +288,6 @@ struct SearchOwner<'a> {
 struct ResolveSearchMessages<'a> {
 	no_owner: &'a str,
 	unread_by: &'a str,
-	missed_by: &'a str,
 }
 
 /// Validates and spells a target's search input across one or more search owners.
@@ -340,11 +324,9 @@ fn resolve_target_search(
 			unread_by: messages.unread_by,
 		},
 	)?;
-	let mut search = Map::new();
-	for owner in owners {
-		search.extend(project_search(owner.shape, object));
-	}
-	let entries = spell_search(&Value::Object(search))?;
+	let entries = input.map(spell_search).transpose()?.unwrap_or_default();
+	let query = QueryIndex::new(&entries);
+	let mut received = Map::new();
 	for owner in owners {
 		let projected = project_search(owner.shape, object);
 		if !input_matches_search_shape(owner.shape, &projected)
@@ -354,18 +336,22 @@ fn resolve_target_search(
 			))) {
 			return Err(owner.invalid_message.clone());
 		}
-	}
-	let query = QueryIndex::new(&entries);
-	let mut received = Vec::with_capacity(owners.len());
-	for owner in owners {
 		let parsed = query
 			.parse_search(owner.shape)
-			.ok()
-			.filter(|value| (owner.validate_fn)(value.clone()))
-			.ok_or_else(|| owner.invalid_message.clone())?;
-		received.push(spell_search(&parsed)?);
+			.map_err(|_| owner.invalid_message.clone())?;
+		if !(owner.validate_fn)(parsed.clone()) {
+			return Err(owner.invalid_message.clone());
+		}
+		let Value::Object(fields) = parsed else {
+			unreachable!("search shapes always decode to objects");
+		};
+		// Vorma rejects overlapping owners. Reassembling the object
+		// lets us check repeated values in order without logging query values.
+		received.extend(fields);
 	}
-	check_entries_received(&entries, &received, messages.missed_by)?;
+	if spell_search(&Value::Object(received))? != entries {
+		return Err("the search input does not round-trip through the target query".to_owned());
+	}
 	Ok(entries)
 }
 
@@ -392,18 +378,8 @@ fn resolve_api_endpoint_search<State>(
 		ResolveSearchMessages {
 			no_owner: "the endpoint takes no search input",
 			unread_by: "the endpoint's input type does not read",
-			missed_by: "the endpoint does not receive in its input",
 		},
 	)
-}
-
-/// How many times each entry appears.
-fn count_entries(entries: &[(String, String)]) -> HashMap<&(String, String), usize> {
-	let mut counts = HashMap::new();
-	for entry in entries {
-		*counts.entry(entry).or_insert(0) += 1;
-	}
-	counts
 }
 
 /// The query entries that a search value spells. An empty object spells no
@@ -416,47 +392,6 @@ fn spell_search(search: &Value) -> Result<Vec<(String, String)>, String> {
 		search => serialize_search_params(search)
 			.map_err(|error| format!("the search input has no query spelling: {error}")),
 	}
-}
-
-/// Fails when the owners of a search do not receive every entry of the query
-/// that an href spells, and names every such entry. `received` holds the
-/// entries that each owner's parsed input spells, so an owner receives an
-/// entry when its input spells the entry at least as many times as the query
-/// does.
-fn check_entries_received(
-	entries: &[(String, String)],
-	received: &[Vec<(String, String)>],
-	missed_by: &str,
-) -> Result<(), String> {
-	let wanted = count_entries(entries);
-	let received: Vec<HashMap<&(String, String), usize>> = received
-		.iter()
-		.map(|entries| count_entries(entries))
-		.collect();
-	let mut checked = HashSet::new();
-	let mut missed = Vec::new();
-	for entry in entries {
-		if !checked.insert(entry) {
-			continue;
-		}
-		let is_received = received
-			.iter()
-			.any(|counts| counts.get(entry).copied().unwrap_or(0) >= wanted[entry]);
-		if !is_received {
-			missed.push(entry);
-		}
-	}
-	if missed.is_empty() {
-		return Ok(());
-	}
-	Err(format!(
-		"the href's query has entries that {missed_by}: {}",
-		missed
-			.iter()
-			.map(|(key, value)| format!("{key:?} = {value:?}"))
-			.collect::<Vec<_>>()
-			.join(", ")
-	))
 }
 
 /// Fills absent non-optional array fields with `[]` to match query decoding
@@ -472,7 +407,8 @@ fn fill_absent_required_arrays(
 					field.shape,
 					crate::search::SearchFieldShape::ScalarArray { .. }
 						| crate::search::SearchFieldShape::Json {
-							value: crate::search::SearchJsonKind::Array
+							value: crate::search::SearchJsonKind::Array,
+							..
 						}
 				)
 				&& !projected.contains_key(name)
@@ -593,7 +529,7 @@ fn resolve_search<State>(
 				shape,
 				validate_fn: owner.server.is_search_input_valid_fn,
 				invalid_message: format!(
-					"the search input does not satisfy the input of the view loader {:?}",
+					"the search input does not satisfy the input of the server view loader {:?}",
 					owner.pattern
 				),
 			})
@@ -616,7 +552,6 @@ fn resolve_search<State>(
 		ResolveSearchMessages {
 			no_owner: "no view at or above this pattern declares search input",
 			unread_by: "no view at or above this pattern reads",
-			missed_by: "no view at or above this pattern receives in its input",
 		},
 	)
 }

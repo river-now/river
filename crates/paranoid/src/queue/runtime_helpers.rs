@@ -1,650 +1,268 @@
-use super::engine::{OwnedJobMutation, RequiredExecutionState};
-use super::error::FromNativeQueueError;
-use super::{
-	ClaimedJob, DatabaseOperationKind, DeadLetterReason, Duration, HeartbeatError, JobId,
-	JobTimeout, MAX_RETRY_BACKOFF, MAX_WORKER_CONCURRENCY, MIN_RETRY_BACKOFF, OwnedJobUpdate,
-	PersistedRowError, QUEUE_SET_LOCAL_STATEMENT_TIMEOUT_LABEL, RetryClassification, RetryPolicy,
-	RetryPolicyError, StoredJobTimeout, TaskError, TaskName, UndeliveredClaimRelease,
-	WorkerClaimError, WorkerClaimToken, WorkerConfigError, WorkerOwnerId, WorkerPersistenceError,
-	WorkerQueue, WorkerRequeueError, WorkerStepError, WorkerStepFailure, WritePool, WriteTx,
-	finish_pool_owned_write_transaction_and_preserve_rollback_error,
-	finish_pool_owned_write_transaction_rolled_back_and_preserve_rollback_error,
-	is_error_msg_storable, owned_portable_query, validate_retry_schedule, worker,
+//! Worker step wrappers and pure retry backoff and timing validation helpers.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use primitives_rs::random::jitter::{JitterFraction, SymmetricJitter, jitter_duration_symmetric};
+use primitives_rs::time::duration_from_clamped_secs_f64;
+
+use crate::contract::constants as c;
+use crate::db::{run_bounded_write_transaction, run_bounded_write_transaction_or_stop};
+use crate::error::ParanoidError;
+use crate::installation::context::RuntimeContext;
+use crate::invalid_input::InvalidInputError;
+
+use super::claim_token::WorkerClaimToken;
+use super::constants::{
+	MAX_CLAIM_BATCH, MAX_RETRY_BACKOFF, MAX_WORKER_CONCURRENCY, MIN_RETRY_BACKOFF,
 };
-use primitives_rs::random::jitter::{SymmetricJitter, generate_random_unit_f64};
-use primitives_rs::random::secure_bytes as random;
-use primitives_rs::time::{Deadline, duration_from_clamped_secs_f64};
+use super::job_model::{ClaimReceipt, ClaimedJob, DeadLetterId, DeadLetterReason, OwnedJobUpdate};
+use super::names::{TaskName, WorkerOwnerId};
+use super::storage::{RetryConsumption, ReturnPendingFilter};
+use super::validation::{is_error_msg_storable, validate_retry_schedule};
+use super::worker::job::UndeliveredClaimRelease;
+use super::worker::model::{JobFailure, RetryPolicy, RuntimeCancellationSignal};
 
-pub(in crate::queue) use crate::contract::constants::QUEUE_SET_LOCAL_STATEMENT_TIMEOUT_SQL;
-
-pub(super) struct OwnedRunningJobRetryPersistence<'a> {
-	pub(super) claimed_job: &'a ClaimedJob,
-	pub(super) new_retry_count: u32,
-	pub(super) retry_after: Duration,
-	pub(super) error_msg: &'a str,
+pub(in crate::queue) struct OwnedRunningJobRetryPersistence<'a> {
+	pub(in crate::queue) claimed_job: &'a ClaimedJob,
+	pub(in crate::queue) new_retry_count: u32,
+	pub(in crate::queue) retry_after: Duration,
+	pub(in crate::queue) error_msg: &'a str,
 }
 
-pub(super) struct OwnedRunningJobDeadLetterPersistence<'a> {
-	pub(super) claimed_job: &'a ClaimedJob,
-	pub(super) error_msg: &'a str,
-	pub(super) increment_retry_count: bool,
-	pub(super) reason: DeadLetterReason,
+pub(in crate::queue) struct OwnedRunningJobFailPersistence<'a> {
+	pub(in crate::queue) claimed_job: &'a ClaimedJob,
+	pub(in crate::queue) error_msg: &'a str,
+	pub(in crate::queue) increment_retry_count: bool,
+	pub(in crate::queue) reason: DeadLetterReason,
 }
 
-pub(super) fn parse_timeout_from_persisted_nanos(
-	timeout_nanos: i64,
-) -> Result<StoredJobTimeout, PersistedRowError> {
-	match timeout_nanos {
-		-1 => Ok(StoredJobTimeout::NoTimeout),
-		0 => Ok(StoredJobTimeout::RegisteredDef),
-		value if value > 0 => Ok(StoredJobTimeout::ExpiresAfter(Duration::from_nanos(
-			value as u64,
-		))),
-		value => Err(PersistedRowError::InvalidTimeout {
-			timeout_nanos: value,
-		}),
-	}
-}
+/// Batch-claims up to `claim_limit` due pending jobs in a single SQL statement and arms an
+/// [`UndeliveredClaimRelease`] guard in case `COMMIT` outcome is unknown or cancelled.
+pub(in crate::queue) async fn claim_available_jobs_for_worker(
+	ctx: &Arc<RuntimeContext>,
 
-pub(super) fn parse_retry_count_from_persisted_i32(
-	retry_count: i32,
-) -> Result<u32, PersistedRowError> {
-	retry_count
-		.try_into()
-		.map_err(|_| PersistedRowError::InvalidRetryCount { retry_count })
-}
-
-pub(super) fn parse_max_retries_from_persisted_i32(
-	max_retries: i32,
-) -> Result<u32, PersistedRowError> {
-	max_retries
-		.try_into()
-		.map_err(|_| PersistedRowError::InvalidMaxRetries { max_retries })
-}
-
-/// The timeout that a worker applies to a job, given the timeout that the job's row stores and
-/// the timeout of the definition that is registered for the job's task.
-pub fn resolve_queue_job_timeout(
-	stored_timeout: StoredJobTimeout,
-	registered_timeout: JobTimeout,
-) -> Option<Duration> {
-	match stored_timeout {
-		StoredJobTimeout::NoTimeout => None,
-		StoredJobTimeout::RegisteredDef => match registered_timeout {
-			JobTimeout::NoTimeout => None,
-			JobTimeout::ExpiresAfter(timeout) => Some(timeout),
-		},
-		StoredJobTimeout::ExpiresAfter(timeout) => Some(timeout),
-	}
-}
-
-/// Runs `work` in a transaction that the pool supplies, under the worker's database operation
-/// timeout. Both `work` and transaction completion run under a client-side deadline so that a
-/// stalled network connection cannot hold the worker step past `timeout`.
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum WorkerTransactionEnding {
-	CommitOnOk,
-	AlwaysRollback,
-}
-
-pub(super) async fn run_worker_step<T, Failure: WorkerStepFailure>(
-	pool: &WritePool,
-	operation: &'static str,
-	timeout: Duration,
-	work: impl AsyncFnOnce(&mut WriteTx<'_>) -> Result<T, Failure>,
-) -> Result<T, Failure> {
-	run_worker_step_with_ending(
-		pool,
-		operation,
-		timeout,
-		WorkerTransactionEnding::CommitOnOk,
-		std::future::pending(),
-		work,
-	)
-	.await
-}
-
-/// A stop can interrupt acquisition or statements. Once the worker starts ending the
-/// transaction, it observes the outcome under the same database operation deadline.
-/// When `ending` is [`WorkerTransactionEnding::AlwaysRollback`], the transaction always rolls
-/// back on completion so that `FOR UPDATE ... SKIP LOCKED` candidate locks end cleanly without
-/// `SAVEPOINT` subtransactions.
-async fn run_worker_step_with_ending<T, Failure: WorkerStepFailure>(
-	pool: &WritePool,
-	operation: &'static str,
-	timeout: Duration,
-	ending: WorkerTransactionEnding,
-	on_stop: impl Future<Output = T>,
-	work: impl AsyncFnOnce(&mut WriteTx<'_>) -> Result<T, Failure>,
-) -> Result<T, Failure> {
-	if Deadline::new_after(timeout).is_err() {
-		return Err(Failure::timed_out(operation, timeout));
-	}
-	let Some(tokio_deadline) = tokio::time::Instant::now().checked_add(timeout) else {
-		return Err(Failure::timed_out(operation, timeout));
-	};
-	let prepare = async {
-		let mut tx =
-			begin_worker_database_operation(pool, operation, timeout, tokio_deadline).await?;
-		let mut guard = tx.track_statement_interruption();
-		let result = tokio::time::timeout_at(tokio_deadline, work(&mut tx))
-			.await
-			.map_err(|_| Failure::timed_out(operation, timeout))?;
-		guard.complete();
-		Ok::<_, Failure>((tx, result))
-	};
-	let (mut tx, result) = tokio::select! {
-		biased;
-		stopped = on_stop => return Ok(stopped),
-		prepared = prepare => prepared?,
-	};
-	let marker = tx.statement_interruption_marker();
-	let committing = ending == WorkerTransactionEnding::CommitOnOk && result.is_ok();
-	let finish = async {
-		match ending {
-			WorkerTransactionEnding::CommitOnOk => {
-				finish_worker_database_operation(tx, operation, timeout, result).await
-			}
-			WorkerTransactionEnding::AlwaysRollback => {
-				finish_worker_rollback_operation(tx, operation, timeout, result).await
-			}
-		}
-	};
-	match tokio::time::timeout_at(tokio_deadline, finish).await {
-		Ok(finished) => finished,
-		Err(_) => {
-			marker.mark_interrupted();
-			if committing {
-				Err(Failure::commit_timed_out(operation, timeout))
-			} else {
-				Err(Failure::timed_out(operation, timeout))
-			}
-		}
-	}
-}
-
-/// Claims due pending jobs in one worker step. Candidate selection runs in a rolled-back
-/// transaction so that `FOR UPDATE SKIP LOCKED` locks release cleanly without `SAVEPOINT`
-/// subtransaction XIDs before claiming in canonical order. When the claim step ends without a
-/// delivered result and its `COMMIT` may have succeeded (the caller drops the future, or the
-/// `COMMIT` fails or its answer is lost), the claim is released by its token in the background
-/// and on a best-effort basis.
-pub(super) async fn claim_available_jobs_for_worker_with_database_operation_timeout(
-	queue: &WorkerQueue,
-	pool: &WritePool,
 	registered_task_names: &[TaskName],
 	claim_limit: u32,
 	worker_owner_id: &WorkerOwnerId,
-	timeout: Duration,
-	shutdown: &worker::model::RuntimeCancellationSignal,
-) -> Result<Vec<ClaimedJob>, WorkerClaimError> {
-	use crate::contract::constants as c;
-	let names: Vec<&str> = registered_task_names.iter().map(TaskName::as_str).collect();
-	let candidates: Vec<JobId> = run_worker_step_with_ending(
-		pool,
-		c::QUEUE_WORKER_SELECT_DUE_JOBS_LABEL,
-		timeout,
-		WorkerTransactionEnding::AlwaysRollback,
-		async {
-			shutdown.wait_until_cancellation_requested().await;
-			Vec::new()
-		},
-		async |tx| {
-			queue
-				.select_due(tx, &names, claim_limit)
-				.await
-				.map_err(WorkerClaimError::from_native_queue_error)
-		},
-	)
-	.await?;
-	if candidates.is_empty() {
+	timeout: Option<Duration>,
+	shutdown: &RuntimeCancellationSignal,
+) -> Result<Vec<ClaimedJob>, ParanoidError> {
+	let effective_limit = claim_limit.min(MAX_CLAIM_BATCH);
+	if registered_task_names.is_empty() || effective_limit == 0 {
 		return Ok(Vec::new());
 	}
-	let worker_claim_token = WorkerClaimToken::generate()?;
-	let mut undelivered_claim =
-		UndeliveredClaimRelease::arm(queue, pool, worker_owner_id, &worker_claim_token, timeout);
-	let result: Result<Vec<ClaimedJob>, WorkerClaimError> = run_worker_step_with_ending(
-		pool,
-		c::QUEUE_WORKER_CLAIM_AVAILABLE_JOBS_LABEL,
+	let mut tokens = Vec::with_capacity(effective_limit as usize);
+	for _ in 0..effective_limit {
+		tokens.push(WorkerClaimToken::generate()?);
+	}
+	let mut undelivered_claim = None;
+	let result = run_bounded_write_transaction_or_stop(
+		&ctx.app_pool,
+		c::QUEUE_CLAIM_DUE_LABEL,
 		timeout,
-		WorkerTransactionEnding::CommitOnOk,
 		async {
 			shutdown.wait_until_cancellation_requested().await;
 			Vec::new()
 		},
 		async |tx| {
-			queue
-				.worker_claim_candidates(
-					tx,
-					&candidates,
-					worker_owner_id,
-					worker_claim_token.clone(),
-				)
-				.await
+			ctx.admit(tx).await?;
+			let jobs = super::storage::write::claim_due(
+				tx,
+				ctx,
+				registered_task_names,
+				worker_owner_id,
+				&tokens,
+			)
+			.await?;
+			if !jobs.is_empty() {
+				undelivered_claim = Some(UndeliveredClaimRelease::arm(tx, ctx, &jobs, timeout));
+			}
+			Ok(jobs)
 		},
 	)
 	.await;
 	let commit_outcome_unknown = result
 		.as_ref()
 		.err()
-		.is_some_and(|error| error.commit_outcome_is_unknown());
-	if result.is_ok() || !commit_outcome_unknown {
-		undelivered_claim.disarm();
+		.is_some_and(ParanoidError::commit_outcome_is_unknown);
+	if !commit_outcome_unknown && let Some(mut release) = undelivered_claim {
+		release.disarm();
 	}
 	result
 }
 
-pub(super) async fn return_jobs_claimed_with_token_with_database_operation_timeout(
-	queue: &WorkerQueue,
-	pool: &WritePool,
-	worker_owner_id: &WorkerOwnerId,
-	worker_claim_token: &WorkerClaimToken,
-	timeout: Duration,
-) -> Result<(), WorkerStepError> {
-	run_worker_step(
-		pool,
-		crate::contract::constants::QUEUE_WORKER_RETURN_JOBS_CLAIMED_WITH_TOKEN_LABEL,
-		timeout,
-		async |tx| {
-			queue
-				.worker_return_jobs_of_token(tx, worker_owner_id, worker_claim_token)
-				.await
-		},
-	)
-	.await
-}
+pub(in crate::queue) async fn mark_owned_running_job_started(
+	ctx: &RuntimeContext,
 
-pub(super) async fn mark_owned_running_job_started_with_database_operation_timeout(
-	queue: &WorkerQueue,
-	pool: &WritePool,
 	claimed_job: &ClaimedJob,
-	timeout: Duration,
-) -> Result<OwnedJobUpdate<()>, WorkerStepError> {
-	run_worker_step(
-		pool,
-		crate::contract::constants::QUEUE_WORKER_MARK_OWNED_RUNNING_JOB_STARTED_LABEL,
+	timeout: Option<Duration>,
+) -> Result<OwnedJobUpdate<()>, ParanoidError> {
+	run_bounded_write_transaction(
+		&ctx.app_pool,
+		c::QUEUE_START_EXECUTION_LABEL,
 		timeout,
 		async |tx| {
-			queue
-				.worker_owned(tx, claimed_job, OwnedJobMutation::StartExecution)
-				.await
+			ctx.admit(tx).await?;
+			super::storage::write::start_execution(tx, ctx, claimed_job).await
 		},
 	)
 	.await
 }
 
-pub(super) async fn mark_owned_running_job_completed_with_database_operation_timeout(
-	queue: &WorkerQueue,
-	pool: &WritePool,
+pub(in crate::queue) async fn touch_owned_running_job_execution_heartbeat(
+	ctx: &RuntimeContext,
+
 	claimed_job: &ClaimedJob,
-	timeout: Duration,
-) -> Result<OwnedJobUpdate<()>, WorkerPersistenceError> {
-	run_worker_step(
-		pool,
-		crate::contract::constants::QUEUE_WORKER_MARK_OWNED_RUNNING_JOB_COMPLETED_LABEL,
+	timeout: Option<Duration>,
+) -> Result<(), ParanoidError> {
+	run_bounded_write_transaction(
+		&ctx.background_pool,
+		c::QUEUE_HEARTBEAT_LABEL,
 		timeout,
 		async |tx| {
-			queue
-				.worker_owned(tx, claimed_job, OwnedJobMutation::Complete)
-				.await
-		},
-	)
-	.await
-}
-
-pub(super) async fn touch_owned_running_job_execution_heartbeat_with_database_operation_timeout(
-	queue: &WorkerQueue,
-	pool: &WritePool,
-	claimed_job: &ClaimedJob,
-	timeout: Duration,
-) -> Result<(), HeartbeatError> {
-	run_worker_step(
-		pool,
-		crate::contract::constants::QUEUE_WORKER_TOUCH_OWNED_RUNNING_JOB_HEARTBEAT_LABEL,
-		timeout,
-		async |tx| {
-			queue
-				.worker_owned::<HeartbeatError>(tx, claimed_job, OwnedJobMutation::Heartbeat)
-				.await?
-				.into_result()
-		},
-	)
-	.await
-}
-
-pub(super) async fn schedule_owned_running_job_retry_with_database_operation_timeout(
-	queue: &WorkerQueue,
-	pool: &WritePool,
-	retry_persistence: OwnedRunningJobRetryPersistence<'_>,
-	timeout: Duration,
-) -> Result<OwnedJobUpdate<()>, WorkerPersistenceError> {
-	let OwnedRunningJobRetryPersistence {
-		claimed_job,
-		new_retry_count,
-		retry_after,
-		error_msg,
-	} = retry_persistence;
-	run_worker_step(
-		pool,
-		crate::contract::constants::QUEUE_WORKER_SCHEDULE_OWNED_RUNNING_JOB_RETRY_LABEL,
-		timeout,
-		async |tx| {
-			validate_retry_schedule(retry_after, error_msg)?;
-			queue
-				.worker_owned(
-					tx,
-					claimed_job,
-					OwnedJobMutation::ScheduleRetry {
-						new_retry_count,
-						retry_after,
-						error_msg: error_msg.to_owned(),
-					},
-				)
-				.await
-		},
-	)
-	.await
-}
-
-pub(super) async fn move_owned_running_job_to_dead_letter_with_database_operation_timeout(
-	queue: &WorkerQueue,
-	pool: &WritePool,
-	dead_letter_persistence: OwnedRunningJobDeadLetterPersistence<'_>,
-	timeout: Duration,
-) -> Result<OwnedJobUpdate<JobId>, WorkerPersistenceError> {
-	let OwnedRunningJobDeadLetterPersistence {
-		claimed_job,
-		error_msg,
-		increment_retry_count,
-		reason,
-	} = dead_letter_persistence;
-	run_worker_step(
-		pool,
-		crate::contract::constants::QUEUE_WORKER_MOVE_OWNED_RUNNING_JOB_TO_DEAD_LETTER_LABEL,
-		timeout,
-		async |tx| {
-			if !is_error_msg_storable(error_msg) {
-				return Err(WorkerPersistenceError::ErrorMsgContainsNullByte);
-			}
-			{
-				queue
-					.worker_move_to_dead_letter(
-						tx,
-						claimed_job,
-						error_msg,
-						increment_retry_count,
-						reason,
-					)
-					.await
+			ctx.admit(tx).await?;
+			match super::storage::write::heartbeat(tx, ctx, claimed_job).await? {
+				OwnedJobUpdate::Applied(()) => Ok(()),
+				OwnedJobUpdate::NotRunning => Err(ParanoidError::claim_lost(
+					"claimed queue job is no longer running",
+				)),
 			}
 		},
 	)
 	.await
 }
 
-pub(super) async fn mark_owned_running_job_failed_with_database_operation_timeout(
-	queue: &WorkerQueue,
-	pool: &WritePool,
-	claimed_job: &ClaimedJob,
-	error_msg: &str,
-	increment_retry_count: bool,
-	timeout: Duration,
-) -> Result<OwnedJobUpdate<()>, WorkerPersistenceError> {
-	run_worker_step(
-		pool,
-		crate::contract::constants::QUEUE_WORKER_MARK_OWNED_RUNNING_JOB_FAILED_LABEL,
+pub(in crate::queue) async fn schedule_owned_running_job_retry(
+	ctx: &RuntimeContext,
+
+	retry: OwnedRunningJobRetryPersistence<'_>,
+	timeout: Option<Duration>,
+) -> Result<OwnedJobUpdate<()>, ParanoidError> {
+	let delay_micros = validate_retry_schedule(retry.retry_after, retry.error_msg)?;
+	run_bounded_write_transaction(
+		&ctx.app_pool,
+		c::QUEUE_SCHEDULE_RETRY_LABEL,
 		timeout,
 		async |tx| {
-			if !is_error_msg_storable(error_msg) {
-				return Err(WorkerPersistenceError::ErrorMsgContainsNullByte);
-			}
-			{
-				queue
-					.worker_owned(
-						tx,
-						claimed_job,
-						OwnedJobMutation::Fail {
-							error_msg: error_msg.to_owned(),
-							retry_consumption: worker::steps::retry_consumption(
-								increment_retry_count,
-							),
-						},
-					)
-					.await
-			}
+			ctx.admit(tx).await?;
+			super::storage::write::schedule_retry(
+				tx,
+				ctx,
+				retry.claimed_job,
+				retry.new_retry_count,
+				delay_micros,
+				retry.error_msg,
+			)
+			.await
 		},
 	)
 	.await
 }
 
-pub(super) async fn return_owned_started_running_job_to_pending_with_database_operation_timeout(
-	queue: &WorkerQueue,
-	pool: &WritePool,
-	claimed_job: &ClaimedJob,
-	timeout: Duration,
-) -> Result<OwnedJobUpdate<()>, WorkerRequeueError> {
-	run_worker_step(
-		pool,
-		crate::contract::constants::QUEUE_WORKER_RETURN_OWNED_STARTED_RUNNING_JOB_TO_PENDING_LABEL,
-		timeout,
-		async |tx| {
-			queue
-				.worker_owned(
-					tx,
-					claimed_job,
-					OwnedJobMutation::ReturnPending(RequiredExecutionState::Started),
-				)
-				.await
-		},
-	)
-	.await
-}
+pub(in crate::queue) async fn fail_or_dead_letter_owned_running_job(
+	ctx: &RuntimeContext,
 
-pub(super) async fn return_available_owned_unstarted_running_jobs_to_pending_with_database_operation_timeout(
-	queue: &WorkerQueue,
-	pool: &WritePool,
-	claimed_jobs: &[ClaimedJob],
-	timeout: Duration,
-) -> Result<u64, WorkerStepError> {
-	run_worker_step(
-		pool,
-		crate::contract::constants::QUEUE_WORKER_RETURN_AVAILABLE_OWNED_UNSTARTED_JOBS_LABEL,
-		timeout,
-		async |tx| {
-			queue
-				.worker_return_claims(tx, claimed_jobs, RequiredExecutionState::Unstarted)
-				.await
-		},
-	)
-	.await
-}
-
-pub(super) async fn return_available_owned_started_running_jobs_to_pending_with_database_operation_timeout(
-	queue: &WorkerQueue,
-	pool: &WritePool,
-	claimed_jobs: &[ClaimedJob],
-	timeout: Duration,
-) -> Result<u64, WorkerStepError> {
-	run_worker_step(
-		pool,
-		crate::contract::constants::QUEUE_WORKER_RETURN_AVAILABLE_OWNED_STARTED_JOBS_LABEL,
-		timeout,
-		async |tx| {
-			queue
-				.worker_return_claims(tx, claimed_jobs, RequiredExecutionState::Started)
-				.await
-		},
-	)
-	.await
-}
-
-/// Runs `run_operation` with the operation timeout. `None` reports that the job is no longer
-/// running under the claim.
-pub async fn run_owned_job_worker_database_operation<T, Failure, Fut, F>(
-	timeout: Duration,
-	run_operation: F,
-) -> Result<Option<T>, Failure>
-where
-	F: FnOnce(Duration) -> Fut,
-	Fut: Future<Output = Result<OwnedJobUpdate<T>, Failure>>,
-{
-	match run_operation(timeout).await? {
-		OwnedJobUpdate::Applied(value) => Ok(Some(value)),
-		OwnedJobUpdate::NotRunning => Ok(None),
+	persistence: OwnedRunningJobFailPersistence<'_>,
+	timeout: Option<Duration>,
+) -> Result<OwnedJobUpdate<Option<DeadLetterId>>, ParanoidError> {
+	if !is_error_msg_storable(persistence.error_msg) {
+		return Err(ParanoidError::invalid_input(
+			"error_msg",
+			"queue error message must not contain null bytes",
+		));
 	}
-}
-
-async fn begin_worker_database_operation<'a, Failure: WorkerStepFailure>(
-	pool: &'a WritePool,
-	operation: &'static str,
-	operation_timeout: Duration,
-	tokio_deadline: tokio::time::Instant,
-) -> Result<WriteTx<'a>, Failure> {
-	let mut tx = tokio::time::timeout_at(tokio_deadline, pool.begin_labeled_transaction(operation))
+	let retry_consumption = if persistence.increment_retry_count {
+		RetryConsumption::ConsumeAttempt
+	} else {
+		RetryConsumption::KeepCount
+	};
+	run_bounded_write_transaction(&ctx.app_pool, c::QUEUE_FAIL_LABEL, timeout, async |tx| {
+		ctx.admit(tx).await?;
+		super::storage::write::fail(
+			tx,
+			ctx,
+			persistence.claimed_job,
+			persistence.error_msg,
+			retry_consumption,
+			persistence.reason,
+			None,
+		)
 		.await
-		.map_err(|_| Failure::timed_out(operation, operation_timeout))?
-		.map_err(Failure::from_database_error)?;
+	})
+	.await
+}
 
-	let remaining_timeout = tokio_deadline
-		.checked_duration_since(tokio::time::Instant::now())
-		.filter(|remaining| !remaining.is_zero())
-		.ok_or_else(|| {
-			tx.statement_interruption_marker().mark_interrupted();
-			Failure::timed_out(operation, operation_timeout)
-		})?;
-	let timeout_value = pg_statement_timeout_value(remaining_timeout);
-	tx.record_database_operation(
-		DatabaseOperationKind::Execute,
-		QUEUE_SET_LOCAL_STATEMENT_TIMEOUT_LABEL,
-		Some(QUEUE_SET_LOCAL_STATEMENT_TIMEOUT_SQL),
-	);
-	let marker = tx.statement_interruption_marker();
-	match tokio::time::timeout_at(
-		tokio_deadline,
-		owned_portable_query(QUEUE_SET_LOCAL_STATEMENT_TIMEOUT_SQL)
-			.bind_validated(timeout_value)
-			.execute(tx.inner.as_mut()),
+pub(in crate::queue) async fn return_owned_started_running_job_to_pending(
+	ctx: &RuntimeContext,
+
+	claimed_job: &ClaimedJob,
+	timeout: Option<Duration>,
+) -> Result<OwnedJobUpdate<()>, ParanoidError> {
+	run_bounded_write_transaction(
+		&ctx.background_pool,
+		c::QUEUE_RETURN_PENDING_LABEL,
+		timeout,
+		async |tx| {
+			ctx.admit(tx).await?;
+			super::storage::write::return_pending(
+				tx,
+				ctx,
+				claimed_job,
+				ReturnPendingFilter::Started,
+			)
+			.await
+		},
 	)
 	.await
-	{
-		Ok(Ok(_)) => Ok(tx),
-		Ok(Err(error)) => Err(Failure::from_database_error(
-			error.with_operation_label(QUEUE_SET_LOCAL_STATEMENT_TIMEOUT_LABEL),
-		)),
-		Err(_) => {
-			marker.mark_interrupted();
-			drop(tx);
-			Err(Failure::timed_out(operation, operation_timeout))
-		}
+}
+
+pub(in crate::queue) async fn return_available_owned_jobs_to_pending_batch(
+	ctx: &RuntimeContext,
+
+	claimed_jobs: &[ClaimReceipt],
+	filter: ReturnPendingFilter,
+	timeout: Option<Duration>,
+) -> Result<u64, ParanoidError> {
+	if claimed_jobs.is_empty() {
+		return Ok(0);
 	}
-}
-
-async fn finish_worker_database_operation<T, Failure: WorkerStepFailure>(
-	tx: WriteTx<'_>,
-	operation: &'static str,
-	timeout: Duration,
-	result: Result<T, Failure>,
-) -> Result<T, Failure> {
-	let result = result.map_err(|error| {
-		if is_error_pg_statement_timeout(&error) {
-			Failure::timed_out(operation, timeout)
-		} else {
-			error
-		}
-	});
-
-	finish_pool_owned_write_transaction_and_preserve_rollback_error(
-		operation,
-		tx,
-		result,
-		Failure::from_database_error,
-		Failure::from_rollback_failure,
+	run_bounded_write_transaction(
+		&ctx.background_pool,
+		c::QUEUE_RETURN_PENDING_LABEL,
+		timeout,
+		async |tx| {
+			ctx.admit(tx).await?;
+			super::storage::write::return_claims_batch(tx, ctx, claimed_jobs, filter).await
+		},
 	)
 	.await
 }
 
-async fn finish_worker_rollback_operation<T, Failure: WorkerStepFailure>(
-	tx: WriteTx<'_>,
-	operation: &'static str,
-	timeout: Duration,
-	result: Result<T, Failure>,
-) -> Result<T, Failure> {
-	let result = result.map_err(|error| {
-		if is_error_pg_statement_timeout(&error) {
-			Failure::timed_out(operation, timeout)
-		} else {
-			error
-		}
-	});
-
-	finish_pool_owned_write_transaction_rolled_back_and_preserve_rollback_error(
-		operation,
-		tx,
-		result,
-		Failure::from_database_error,
-		Failure::from_rollback_failure,
-	)
-	.await
-}
-
-/// The `statement_timeout` text for `timeout`: its whole milliseconds, and at least one, because
-/// zero disables the timeout. The worker configuration keeps `timeout` at most
-/// [`MAX_WORKER_DATABASE_OPERATION_TIMEOUT`](crate::queue::MAX_WORKER_DATABASE_OPERATION_TIMEOUT),
-/// which PostgreSQL accepts.
-pub fn pg_statement_timeout_value(timeout: Duration) -> String {
-	let millis = timeout.as_millis().max(1);
-	format!("{millis}ms")
-}
-
-fn is_error_pg_statement_timeout(error: &impl WorkerStepFailure) -> bool {
-	error
-		.database_error()
-		.is_some_and(|error| error.retry() == RetryClassification::QueryCanceled)
-}
-
-pub(super) fn resolve_queue_worker_concurrency(concurrency: u32) -> Result<u32, WorkerConfigError> {
+pub(in crate::queue) fn resolve_queue_worker_concurrency(
+	concurrency: u32,
+) -> Result<u32, InvalidInputError> {
 	if concurrency == 0 {
-		return Err(WorkerConfigError::ConcurrencyIsZero);
+		return Err(InvalidInputError::new(
+			"concurrency",
+			"queue worker concurrency must be positive",
+		));
 	}
 	if concurrency > MAX_WORKER_CONCURRENCY {
-		return Err(WorkerConfigError::ConcurrencyTooLarge {
-			actual: concurrency,
-			max: MAX_WORKER_CONCURRENCY,
-		});
+		return Err(InvalidInputError::new(
+			"concurrency",
+			format!(
+				"queue worker concurrency is {concurrency}, maximum is {MAX_WORKER_CONCURRENCY}"
+			),
+		));
 	}
 	Ok(concurrency)
 }
 
-pub(super) fn validate_positive_worker_duration(
-	duration: Duration,
-	zero_error: WorkerConfigError,
-) -> Result<Duration, WorkerConfigError> {
-	if duration.is_zero() {
-		return Err(zero_error);
-	}
-	Ok(duration)
-}
-
-pub(super) fn validate_worker_timing(
-	stale_threshold: Duration,
-	execution_heartbeat_interval: Duration,
-) -> Result<(), WorkerConfigError> {
-	if stale_threshold.is_zero() {
-		return Err(WorkerConfigError::StaleThresholdIsZero);
-	}
-	if execution_heartbeat_interval.is_zero() {
-		return Err(WorkerConfigError::ExecutionHeartbeatIntervalIsZero);
-	}
-	if execution_heartbeat_interval >= stale_threshold {
-		return Err(WorkerConfigError::ExecutionHeartbeatIntervalNotBelowStaleThreshold);
-	}
-	Ok(())
-}
-
-pub(in crate::queue) fn resolve_queue_retry_policy(
-	retry_policy: RetryPolicy,
-) -> Result<RetryPolicy, RetryPolicyError> {
-	let jitter_fraction = match &retry_policy {
+pub(in crate::queue) fn validate_queue_retry_policy(
+	retry_policy: &RetryPolicy,
+) -> Result<JitterFraction, InvalidInputError> {
+	let jitter_fraction = match retry_policy {
 		RetryPolicy::Fixed {
 			jitter_fraction, ..
 		}
@@ -655,24 +273,30 @@ pub(in crate::queue) fn resolve_queue_retry_policy(
 			jitter_fraction, ..
 		} => *jitter_fraction,
 	};
-	if !jitter_fraction.is_finite() || jitter_fraction < 0.0 {
-		return Err(RetryPolicyError::JitterFractionInvalid);
-	}
+	let fraction = JitterFraction::new(jitter_fraction).map_err(|error| {
+		InvalidInputError::new("jitter_fraction", format!("queue retry {error}"))
+	})?;
 
-	match &retry_policy {
+	match retry_policy {
 		RetryPolicy::Fixed { delay, .. } => {
 			if delay.is_zero() {
-				return Err(RetryPolicyError::FixedDelayIsZero);
+				return Err(InvalidInputError::new(
+					"delay",
+					"queue retry fixed delay must be positive",
+				));
 			}
-			// Jitter lengthens a wait by up to `jitter_fraction` of the delay.
-			if *delay > MAX_RETRY_BACKOFF
-				|| delay.as_secs_f64() * (1.0 + jitter_fraction) > MAX_RETRY_BACKOFF.as_secs_f64()
-			{
-				return Err(RetryPolicyError::FixedDelayTooLarge {
-					delay: *delay,
-					jitter_fraction,
-					max: MAX_RETRY_BACKOFF,
-				});
+			let jitter = SymmetricJitter {
+				base: *delay,
+				fraction,
+				max: Duration::MAX,
+			};
+			if jitter.upper_bound() > MAX_RETRY_BACKOFF {
+				return Err(InvalidInputError::new(
+					"delay",
+					format!(
+						"queue retry fixed delay {delay:?} with jitter fraction {jitter_fraction} can exceed the maximum backoff {MAX_RETRY_BACKOFF:?}"
+					),
+				));
 			}
 		}
 		RetryPolicy::Exponential {
@@ -682,119 +306,96 @@ pub(in crate::queue) fn resolve_queue_retry_policy(
 			..
 		} => {
 			if !multiplier.is_finite() || *multiplier <= 1.0 {
-				return Err(RetryPolicyError::MultiplierInvalid);
+				return Err(InvalidInputError::new(
+					"multiplier",
+					"queue retry exponential multiplier must be finite and greater than one",
+				));
 			}
 			if initial.is_zero() {
-				return Err(RetryPolicyError::InitialBackoffIsZero);
+				return Err(InvalidInputError::new(
+					"initial",
+					"queue retry initial backoff must be positive",
+				));
 			}
 			validate_retry_max_backoff(*max)?;
 			if initial > max {
-				return Err(RetryPolicyError::InitialBackoffAboveMax);
+				return Err(InvalidInputError::new(
+					"initial",
+					"queue retry initial backoff must not exceed the max backoff",
+				));
 			}
 		}
 		RetryPolicy::Custom { max, .. } => validate_retry_max_backoff(*max)?,
 	}
 
-	Ok(retry_policy)
+	Ok(fraction)
 }
 
-fn validate_retry_max_backoff(max: Duration) -> Result<(), RetryPolicyError> {
+fn validate_retry_max_backoff(max: Duration) -> Result<(), InvalidInputError> {
 	if max.is_zero() {
-		return Err(RetryPolicyError::MaxBackoffIsZero);
+		return Err(InvalidInputError::new(
+			"max",
+			"queue retry max backoff must be positive",
+		));
 	}
 	if max < MIN_RETRY_BACKOFF {
-		return Err(RetryPolicyError::MaxBackoffBelowMinimum);
+		return Err(InvalidInputError::new(
+			"max",
+			format!("queue retry max backoff must be at least {MIN_RETRY_BACKOFF:?}"),
+		));
 	}
 	if max > MAX_RETRY_BACKOFF {
-		return Err(RetryPolicyError::MaxBackoffTooLarge {
-			actual: max,
-			max: MAX_RETRY_BACKOFF,
-		});
+		return Err(InvalidInputError::new(
+			"max",
+			format!("queue retry max backoff is {max:?}, maximum is {MAX_RETRY_BACKOFF:?}"),
+		));
 	}
 	Ok(())
 }
 
-/// The wait before the retry with the given count, which is 1 for the first retry.
+/// Computes the retry delay for attempt `retry_count` (`1` for the first retry).
+///
+/// Validates the policy as task registration does, before calling a custom
+/// backoff function or requesting randomness.
 pub fn compute_queue_retry_backoff(
 	retry_policy: &RetryPolicy,
 	retry_count: u32,
-	error: &TaskError,
-) -> Result<Duration, random::RandomError> {
-	match retry_policy {
-		RetryPolicy::Fixed {
-			delay,
-			jitter_fraction,
-		} => {
-			let jittered = apply_symmetric_duration_jitter(*delay, *jitter_fraction)?;
-			Ok(normalize_queue_retry_backoff(jittered, None))
-		}
+	error: &JobFailure,
+) -> Result<Duration, ParanoidError> {
+	let fraction = validate_queue_retry_policy(retry_policy)?;
+	let (base, max) = match retry_policy {
+		RetryPolicy::Fixed { delay, .. } => (*delay, MAX_RETRY_BACKOFF),
 		RetryPolicy::Custom {
-			backoff_fn,
-			max,
-			jitter_fraction,
-		} => {
-			let normalized =
-				normalize_queue_retry_backoff(backoff_fn(retry_count, error), Some(*max));
-			let jittered = apply_symmetric_duration_jitter(normalized, *jitter_fraction)?;
-			Ok(normalize_queue_retry_backoff(jittered, Some(*max)))
-		}
+			backoff_fn, max, ..
+		} => (
+			backoff_fn(retry_count, error).clamp(MIN_RETRY_BACKOFF, *max),
+			*max,
+		),
 		RetryPolicy::Exponential {
 			initial,
 			multiplier,
 			max,
-			jitter_fraction,
+			..
 		} => {
-			let max_backoff_secs = max.as_secs_f64();
-			let mut backoff_secs =
-				initial.as_secs_f64() * multiplier.powf(f64::from(retry_count.saturating_sub(1)));
-			if !backoff_secs.is_finite() || backoff_secs > max_backoff_secs {
-				backoff_secs = max_backoff_secs;
-			}
-			if *jitter_fraction > 0.0 {
-				backoff_secs = apply_symmetric_f64_jitter(backoff_secs, *jitter_fraction)?;
-			}
-			Ok(normalize_queue_retry_backoff(
-				duration_from_clamped_secs_f64(backoff_secs, *max),
-				Some(*max),
-			))
+			let base = if retry_count <= 1 || initial == max {
+				*initial
+			} else {
+				let secs = initial.as_secs_f64() * multiplier.powf(f64::from(retry_count - 1));
+				duration_from_clamped_secs_f64(secs, *max)
+			};
+			(base, *max)
 		}
+	};
+	let jitter = SymmetricJitter {
+		base,
+		fraction,
+		max,
+	};
+	if jitter.upper_bound() <= MIN_RETRY_BACKOFF {
+		return Ok(MIN_RETRY_BACKOFF);
 	}
-}
-
-pub(in crate::queue) fn normalize_queue_retry_backoff(
-	backoff: Duration,
-	max_backoff: Option<Duration>,
-) -> Duration {
-	let backoff = backoff.max(MIN_RETRY_BACKOFF);
-	if let Some(max_backoff) = max_backoff
-		&& !max_backoff.is_zero()
-	{
-		return backoff.min(max_backoff);
-	}
-	backoff
-}
-
-pub(super) fn apply_symmetric_duration_jitter(
-	duration: Duration,
-	jitter_fraction: f64,
-) -> Result<Duration, random::RandomError> {
-	if jitter_fraction == 0.0 {
-		return Ok(duration);
-	}
-	primitives_rs::random::jitter::jitter_duration_symmetric(SymmetricJitter {
-		base: duration,
-		ratio: jitter_fraction,
-		max: Duration::MAX,
-	})
-}
-
-pub(super) fn apply_symmetric_f64_jitter(
-	value: f64,
-	jitter_fraction: f64,
-) -> Result<f64, random::RandomError> {
-	if jitter_fraction == 0.0 {
-		return Ok(value);
-	}
-	let unit = generate_random_unit_f64()?;
-	Ok(value + (value * jitter_fraction * ((2.0 * unit) - 1.0)))
+	let delay = jitter_duration_symmetric(jitter).map_err(|error| {
+		ParanoidError::internal_with_source("queue retry jitter randomness failed", error)
+	})?;
+	Ok(delay.max(MIN_RETRY_BACKOFF))
 }

@@ -8,7 +8,12 @@
 		"sourceMap": true
 	},
 	"include": ["src"],
-	"exclude": ["src/react", "src/effect-ui", "src/protocol"],
+	"exclude": [
+		"src/ambient.d.ts",
+		"src/react",
+		"src/effect-ui",
+		"src/protocol"
+	],
 	"references": [
 		{
 			"path": "./tsconfig.protocol.json"

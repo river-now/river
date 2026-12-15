@@ -2,8 +2,8 @@
 //! its transaction, and a pool must not keep a transaction open on a connection that it reuses.
 //! This checks statement boundaries and lifetime-control heads, not business SQL validity.
 
-use super::pg_lexer::{
-	PgLexeme, PgLexer, PgLexerOptions, PgLiteralMode, is_identifier_byte, is_pg_ascii_whitespace,
+use super::sql_lexer::{
+	PgLexError, PgLexeme, PgLexer, PgLiteralMode, is_identifier_byte, is_pg_ascii_whitespace,
 };
 
 /// These errors contain no SQL text, bound values, or database credentials.
@@ -21,51 +21,77 @@ pub(super) enum TransactionSqlError {
 	UnresolvedBoundary,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum LockEffect {
+	Preserved,
+	MayRelease,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum InterpretationError {
+	/// A prohibited statement or version-dependent lexing ambiguity (`AmbiguousDollarAfterNumber`)
+	/// that can execute on a supported PostgreSQL server version and must fail closed immediately.
+	Terminal(TransactionSqlError),
+	/// Syntax that cannot execute under this `standard_conforming_strings` mode (unterminated
+	/// literals/comments or unbalanced parentheses/routine bodies).
+	SyntaxImpossible,
+}
+
 /// Checks the exact materialized SQL before any part of its request is sent.
 /// An impossible literal interpretation cannot execute the batch, so it does not invalidate
-/// another valid interpretation. A possible lifetime transition always rejects the request.
-pub(super) fn check_transaction_lifetime(sql: &str) -> Result<(), TransactionSqlError> {
-	let standard = check_interpretation(sql, false);
-	let escaped = check_interpretation(sql, true);
-	match (standard, escaped) {
-		(
-			Err(
-				error @ (TransactionSqlError::LifetimeControl
-				| TransactionSqlError::PreparedExecution),
-			),
-			_,
-		)
-		| (
-			_,
-			Err(
-				error @ (TransactionSqlError::LifetimeControl
-				| TransactionSqlError::PreparedExecution),
-			),
-		) => Err(error),
-		(Ok(()), _) | (_, Ok(())) => Ok(()),
-		(Err(error), Err(_)) => Err(error),
+/// another valid interpretation. A possible lifetime transition or version-dependent lexing
+/// ambiguity always rejects the request.
+///
+/// The second scan under `standard_conforming_strings = off` runs only when the first scan
+/// observed a backslash inside an ordinary single-quoted string literal, because all other
+/// tokens lex identically under both interpretations.
+pub(super) fn check_transaction_lifetime(sql: &str) -> Result<LockEffect, TransactionSqlError> {
+	let (standard, saw_ordinary_string_backslash) = check_interpretation(sql, false);
+	match standard {
+		Err(InterpretationError::Terminal(error)) => Err(error),
+		Ok(effect) if !saw_ordinary_string_backslash => Ok(effect),
+		Err(InterpretationError::SyntaxImpossible) if !saw_ordinary_string_backslash => {
+			Err(TransactionSqlError::UnresolvedBoundary)
+		}
+		standard => {
+			let (escaped, _) = check_interpretation(sql, true);
+			match (standard, escaped) {
+				(_, Err(InterpretationError::Terminal(error))) => Err(error),
+				(Ok(LockEffect::MayRelease), _) | (_, Ok(LockEffect::MayRelease)) => {
+					Ok(LockEffect::MayRelease)
+				}
+				(Ok(LockEffect::Preserved), _) | (_, Ok(LockEffect::Preserved)) => {
+					Ok(LockEffect::Preserved)
+				}
+				(Err(_), Err(_)) => Err(TransactionSqlError::UnresolvedBoundary),
+			}
+		}
 	}
 }
 
 fn check_interpretation(
 	sql: &str,
 	ordinary_backslash_escapes: bool,
-) -> Result<(), TransactionSqlError> {
+) -> (Result<LockEffect, InterpretationError>, bool) {
 	let mut boundary = StatementBoundary::new();
-	for lexeme in PgLexer::new(
+	let mut lexer = PgLexer::new(
 		sql,
-		PgLexerOptions {
-			literal_mode: PgLiteralMode::Execution {
-				ordinary_backslash_escapes,
-			},
+		PgLiteralMode::Execution {
+			ordinary_backslash_escapes,
 		},
-	) {
-		match lexeme.map_err(|_| TransactionSqlError::UnresolvedBoundary)? {
-			PgLexeme::Protected(text) if text.starts_with("--") || text.starts_with("/*") => {}
-			PgLexeme::Protected(_) => boundary.accept_other_token()?,
-			PgLexeme::Code(code) => {
+	);
+	for lexeme in &mut lexer {
+		let result = match lexeme {
+			Ok(PgLexeme::Protected(text)) if text.starts_with("--") || text.starts_with("/*") => {
+				Ok(())
+			}
+			Ok(PgLexeme::Protected(_)) => boundary
+				.accept_other_token()
+				.map_err(InterpretationError::Terminal),
+			Ok(PgLexeme::Code(code)) => {
 				let mut index = 0;
 				let bytes = code.as_bytes();
+				let mut code_result = Ok(());
 				while index < bytes.len() {
 					let start = index;
 					let byte = bytes[index];
@@ -74,19 +100,47 @@ fn check_interpretation(
 						while index < bytes.len() && is_identifier_byte(bytes[index]) {
 							index += 1;
 						}
-						boundary.accept_word(&code[start..index])?;
-					} else if !is_pg_ascii_whitespace(byte) {
-						boundary.accept_symbol(byte)?;
+						if let Err(error) = boundary.accept_word(&code[start..index]) {
+							code_result = Err(InterpretationError::Terminal(error));
+							break;
+						}
+					} else if !is_pg_ascii_whitespace(byte)
+						&& let Err(error) = boundary.accept_symbol(byte)
+					{
+						code_result = Err(match error {
+							TransactionSqlError::UnresolvedBoundary => {
+								InterpretationError::SyntaxImpossible
+							}
+							other => InterpretationError::Terminal(other),
+						});
+						break;
 					}
 				}
+				code_result
 			}
+			Err(PgLexError::AmbiguousDollarAfterNumber) => Err(InterpretationError::Terminal(
+				TransactionSqlError::UnresolvedBoundary,
+			)),
+			Err(_) => Err(InterpretationError::SyntaxImpossible),
+		};
+		if let Err(error) = result {
+			return (Err(error), lexer.saw_ordinary_string_backslash());
 		}
 	}
-	boundary.finish_statement()?;
-	if boundary.atomic_bodies != 0 || boundary.parentheses != 0 {
-		return Err(TransactionSqlError::UnresolvedBoundary);
-	}
-	Ok(())
+	let result = boundary
+		.finish_statement()
+		.map_err(InterpretationError::Terminal)
+		.and(
+			if boundary.atomic_bodies != 0 || boundary.parentheses != 0 {
+				Err(InterpretationError::SyntaxImpossible)
+			} else {
+				Ok(())
+			},
+		);
+	(
+		result.map(|()| boundary.effect),
+		lexer.saw_ordinary_string_backslash(),
+	)
 }
 
 #[derive(Clone, Copy)]
@@ -105,6 +159,7 @@ enum StatementHead {
 }
 
 struct StatementBoundary {
+	effect: LockEffect,
 	head: StatementHead,
 	parentheses: usize,
 	atomic_bodies: usize,
@@ -113,6 +168,7 @@ struct StatementBoundary {
 impl StatementBoundary {
 	fn new() -> Self {
 		Self {
+			effect: LockEffect::Preserved,
 			head: StatementHead::Empty,
 			parentheses: 0,
 			atomic_bodies: 0,
@@ -151,6 +207,9 @@ impl StatementBoundary {
 					} else if word.eq_ignore_ascii_case("PREPARE") {
 						StatementHead::Prepare
 					} else if word.eq_ignore_ascii_case("ROLLBACK") {
+						// The only allowed form rolls back to a savepoint. It can release
+						// locks even if subsequent statements in this batch succeed.
+						self.effect = LockEffect::MayRelease;
 						StatementHead::Rollback
 					} else {
 						StatementHead::Other

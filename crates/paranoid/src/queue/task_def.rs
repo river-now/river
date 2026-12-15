@@ -1,17 +1,64 @@
-//! The definition of a task, which producers and workers share.
+//! Shared Queue task definitions and execution policy types.
 
-use super::{Duration, JobPolicyError, MAX_RETRIES, PhantomData, TaskName, fmt};
+use std::fmt;
+use std::marker::PhantomData;
+use std::time::Duration;
 
-/// How long a worker lets a job run.
+use crate::contract::constants::{QUEUE_TIMEOUT_KIND_DURATION, QUEUE_TIMEOUT_KIND_NONE};
+use crate::invalid_input::InvalidInputError;
+
+use super::constants::MAX_RETRIES;
+use super::names::TaskName;
+
+/// Execution timeout behavior recorded on a queued job.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum JobTimeout {
-	/// Run without a queue-enforced timeout.
+	/// Run without a queue-enforced execution timeout.
 	NoTimeout,
-	/// Stop the job after this duration. The duration must be positive.
+	/// Stop the job handler after this positive duration. Stored in whole microseconds (rounding
+	/// fractional microseconds up to the next microsecond).
 	ExpiresAfter(Duration),
 }
 
-/// The attempt budget and the timeout that every job of a task records when it is enqueued.
+impl JobTimeout {
+	/// Encodes this timeout into its PostgreSQL `(timeout_kind, timeout_micros)` column pair.
+	pub(crate) fn to_columns(self) -> Result<(i16, Option<i64>), InvalidInputError> {
+		match self {
+			Self::NoTimeout => Ok((QUEUE_TIMEOUT_KIND_NONE, None)),
+			Self::ExpiresAfter(duration) => {
+				let micros =
+					primitives_rs::time::duration_to_ceil_micros_i64(duration).map_err(|_| {
+						InvalidInputError::new(
+							"timeout",
+							"queue job timeout must be positive and fit in signed 64-bit microseconds",
+						)
+					})?;
+				Ok((QUEUE_TIMEOUT_KIND_DURATION, Some(micros)))
+			}
+		}
+	}
+
+	/// Decodes a PostgreSQL `(timeout_kind, timeout_micros)` column pair.
+	pub(crate) fn from_columns(kind: i16, micros: Option<i64>) -> Option<Self> {
+		match (kind, micros) {
+			(QUEUE_TIMEOUT_KIND_NONE, None) => Some(Self::NoTimeout),
+			(QUEUE_TIMEOUT_KIND_DURATION, Some(value)) if value > 0 => Some(Self::ExpiresAfter(
+				Duration::from_micros(value.cast_unsigned()),
+			)),
+			_ => None,
+		}
+	}
+
+	/// Returns the timeout duration when an execution timeout is configured.
+	pub const fn as_duration(self) -> Option<Duration> {
+		match self {
+			Self::NoTimeout => None,
+			Self::ExpiresAfter(duration) => Some(duration),
+		}
+	}
+}
+
+/// Attempt budget and execution timeout recorded when a job is enqueued.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct JobPolicy {
 	/// Maximum number of retries after the first attempt.
@@ -21,32 +68,50 @@ pub struct JobPolicy {
 }
 
 impl JobPolicy {
-	/// Checks that a stored job can hold the policy: the retry count as a 32-bit integer and a
-	/// nonzero timeout as 64-bit nanoseconds.
-	pub(super) fn require_storable(self) -> Result<(), JobPolicyError> {
+	/// Validates that a stored job row can represent this policy.
+	pub(in crate::queue) fn require_storable(self) -> Result<(), InvalidInputError> {
 		if self.max_retries > MAX_RETRIES {
-			return Err(JobPolicyError::MaxRetriesTooLarge);
+			return Err(InvalidInputError::new(
+				"max_retries",
+				"queue max retries must fit into a non-negative PostgreSQL int4",
+			));
 		}
-		if let JobTimeout::ExpiresAfter(duration) = self.timeout
-			&& (duration.is_zero() || i64::try_from(duration.as_nanos()).is_err())
-		{
-			return Err(JobPolicyError::InvalidTimeout);
-		}
+		let _ = self.timeout.to_columns()?;
 		Ok(())
 	}
 }
 
-/// The name, the payload type, and the [`JobPolicy`] of one task.
+/// Name, payload type, and [`JobPolicy`] of one queue task shared by producers and workers.
 ///
-/// A producer enqueues jobs with a definition and a worker registers its handler with the same
-/// definition, so both agree on the task's name, on its payload type, and on the attempt budget
-/// and timeout that each job records. A definition can be a `const`:
+/// Workers claim jobs by task name. Each job retains its original retry budget and timeout.
+/// Before writing a new JSON format under the same name, make sure that every eligible
+/// worker, including any rollback version, can process both formats correctly. An older
+/// decoder might ignore new fields. Keep support for the old format until no old jobs
+/// can run or be requeued from dead letters. A decode error causes a permanent failure.
+/// The worker skips the handler and schedules no retry.
+///
+/// Use a distinct task name when the two formats require separate workers. Each name has its
+/// own deduplication and pause state.
 ///
 /// ```rust
 /// use paranoid::queue::{JobPolicy, JobTimeout, TaskDef, TaskName};
 /// use std::time::Duration;
 ///
-/// struct SendEmail;
+/// // Jobs without a revision use the original format. Unknown revisions fail to decode.
+/// #[derive(serde::Serialize, serde::Deserialize)]
+/// #[serde(deny_unknown_fields)]
+/// struct SendEmail {
+///     message_id: u64,
+///     #[serde(default)]
+///     revision: Revision,
+/// }
+///
+/// #[derive(Default, serde::Serialize, serde::Deserialize)]
+/// enum Revision {
+///     #[default]
+///     Original,
+///     V2 { template_id: u64 },
+/// }
 ///
 /// const SEND_EMAIL: TaskDef<SendEmail> = TaskDef::new(
 ///     TaskName::from_static("send-email"),

@@ -6,7 +6,6 @@ import * as Result from "effect/Result";
 import * as Scope from "effect/Scope";
 import { getErrorMsg } from "primitives-ts/error-msgs";
 import { compareValuesForStructuralEquality } from "primitives-ts/value-comparison";
-import type { AnyPatternMatch } from "../protocol/generated-types.ts";
 import {
 	checkOnlyClientOnlySearchChanged,
 	mergeSearchInput,
@@ -32,6 +31,8 @@ import {
 	satisfyDemand,
 	transferAttempt,
 } from "./freshness.ts";
+import type { RuntimeApp } from "./generated-types.ts";
+import type { AnyPatternMatch } from "./generated-types.ts";
 import type {
 	CancelTraversalResult,
 	HostDocumentLoad,
@@ -136,7 +137,7 @@ function selectNavSource(role: CandidateRole): NavSource {
 
 function selectCommitReason(
 	role: CandidateRole,
-): Exclude<BeforePageCommitCtx["reason"], "revalidation"> {
+): Exclude<BeforePageCommitCtx<RuntimeApp>["reason"], "revalidation"> {
 	switch (role.kind) {
 		case "push":
 		case "replace":
@@ -251,9 +252,9 @@ function createCandidate(
 /** Projects the public `nav` state slice from the navigation machine and host leaving state, keeping identity when unchanged. */
 function deriveNavSlice(input: {
 	readonly ctx: ClientCtx;
-	readonly current: ClientState["nav"];
+	readonly current: ClientState<RuntimeApp>["nav"];
 	readonly fallbackLeaving?: PendingNav | undefined;
-}): ClientState["nav"] {
+}): ClientState<RuntimeApp>["nav"] {
 	const { ctx, current } = input;
 	if (ctx.navMachine.kind === "running") {
 		const source = selectNavSource(ctx.navMachine.candidate.role);
@@ -386,9 +387,9 @@ function vacateSlot(
 	}
 }
 
-function notifyNavStart(ctx: ClientCtx, source: NavSource): void {
+function notifyNavStart(ctx: ClientCtx, syncOwner?: symbol): void {
 	for (const listener of Array.from(ctx.navStartListeners)) {
-		listener(source);
+		listener(syncOwner);
 	}
 }
 
@@ -459,6 +460,17 @@ function decideScrollIntent(input: {
 	return intent.scrollToTop === false ? undefined : { x: 0, y: 0 };
 }
 
+/** A new sync target can withdraw its own pending navigation before its debounce expires. */
+export function cancelSyncNav(ctx: ClientCtx, owner: symbol): void {
+	const candidate = getActiveCandidate(ctx);
+	if (
+		candidate?.intent.syncOwner === owner &&
+		candidate.completion.kind === "pending"
+	) {
+		finishCandidate(ctx, candidate, { kind: "cancelled" });
+	}
+}
+
 // Navigating
 
 /**
@@ -498,7 +510,7 @@ export function startNav(
 		);
 	}
 	if (!checkNavigableOrigin(url, baseHref)) {
-		notifyNavStart(ctx, input.source);
+		notifyNavStart(ctx, input.syncOwner);
 		const unsettledTraversal = readActiveUnsettledTraversal(ctx);
 		const leavingNav: PendingNav | undefined =
 			unsettledTraversal === undefined
@@ -550,8 +562,9 @@ export function startNav(
 			}),
 		);
 	}
-	notifyNavStart(ctx, input.source);
+	notifyNavStart(ctx, input.syncOwner);
 	const intent: NavIntent = {
+		syncOwner: input.syncOwner,
 		href: url.href,
 		historyState: cloned.success,
 		scrollToTop: input.scrollToTop,
@@ -761,7 +774,7 @@ function commitToCommittedDestination(
 						match: {
 							...entry.match,
 							input: nextInput,
-						} as AnyPatternMatch,
+						} as AnyPatternMatch<RuntimeApp>,
 					};
 				}),
 			}
@@ -805,9 +818,8 @@ function commitToCommittedDestination(
 }
 
 /**
- * Commits a local immediate transition synchronously at `t = 0 ms` when
- * no `beforeLeave`, `beforePageCommit`, or `commitPageFn` interceptor applies,
- * then launches concurrent `clientLoader`s and background server reconciliation.
+ * A resident pack has settled its styles and resolved the destination.
+ * Without interceptors the page can commit before its loaders run.
  */
 function commitImmediateTransitionNow(
 	ctx: ClientCtx,
@@ -917,11 +929,15 @@ export function handleTraversal(ctx: ClientCtx): void {
 			ctx.host.getLeavingNav() !== undefined
 		) {
 			vacateSlot(ctx);
+		} else if (occupant !== undefined) {
+			// Back or Forward already restored the committed entry. Keep the
+			// pending link, but a later failure must no longer undo the traversal.
+			occupant.unsettledTraversal = undefined;
 		}
 		maybeStartAttempt(ctx);
 		return;
 	}
-	notifyNavStart(ctx, "popstate");
+	notifyNavStart(ctx);
 	if (frame.entryKey !== undefined && frame.entryKey !== arrived.entryKey) {
 		ctx.host.rememberScroll(frame.entryKey, ctx.host.readScrollPosition());
 	}
@@ -1161,7 +1177,7 @@ function obtainPreparationOutcome(
 						url,
 						requestKind: "nav",
 						historyState: candidate.intent.historyState,
-						mayPrestartLoaders: true,
+						mayPrestartClientLoaders: true,
 					});
 		candidate.preparation = { kind: "owned", preparation };
 		if (checkScopeClosed(candidate.scope)) {
@@ -1274,7 +1290,7 @@ const runCandidate = Effect.fnUntraced(function* (
 		if (
 			outcome.kind === "prepared" &&
 			!compareValuesForStructuralEquality({
-				left: outcome.loaderLocation,
+				left: outcome.clientLoaderLocation,
 				right: {
 					href: url.href,
 					historyState: candidate.intent.historyState,

@@ -13,7 +13,7 @@ use rusqlite::limits::Limit;
 
 use super::{
 	BackupOutcome, OfflineRecoveryError, OfflineRecoveryOptions, OfflineRecoveryPaths,
-	OfflineRecoveryProgress, StagingDir, create_private_staged_file, find_unconsumed_companion,
+	OfflineRecoveryProgress, StagingDir, create_private_staged_file, has_companion,
 	open_staged_sqlite_connection, prepare_destination, publish_staged_file,
 };
 use crate::contract::{
@@ -31,8 +31,10 @@ use crate::fs::{Dir, RelativePath, WriteError, WriteMode, WriteOptions};
 /// and atomically publishes a standalone rollback-journal database at `paths.destination`.
 ///
 /// The source database and its companion journals must form a stable offline
-/// snapshot with no active writer and no multi-database transaction across attached
-/// files. This function verifies that the source files' identities, byte lengths,
+/// snapshot with all SQLite handles closed and no multi-database transaction
+/// across attached files. On Unix, closing another file descriptor for a database
+/// can release SQLite's process-wide locks. This function verifies that the
+/// source files' identities, byte lengths,
 /// and modification timestamps remain unchanged across the staging copy, and it
 /// leaves the source database and its companion files unmodified.
 /// Rollback journals with a possible super-journal footer are rejected before
@@ -277,7 +279,7 @@ pub fn recover_offline_to_file(
 		.close()
 		.map_err(|(_, error)| OfflineRecoveryError::Sqlite(error))?;
 
-	if find_unconsumed_companion(&staging.dir, SQLITE_STAGED_RECOVERED_FILE_NAME)? {
+	if has_companion(&staging.dir, SQLITE_STAGED_RECOVERED_FILE_NAME)? {
 		return Err(OfflineRecoveryError::UnconsumedCompanion);
 	}
 

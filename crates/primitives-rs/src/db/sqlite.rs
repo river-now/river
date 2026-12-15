@@ -75,6 +75,7 @@ pub use error::{
 	BeginError, FailureCompletion, FailureOutcome, OpenError, OperationError, TransactionError,
 };
 
+use rusqlite::fallible_iterator::FallibleIterator;
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::{OpenFlags, Params, Row};
 use std::convert::Infallible;
@@ -183,7 +184,7 @@ enum RollbackCertainty {
 }
 
 impl Connection {
-	/// Opens a local database, configures durable journaling, and installs
+	/// Opens a writable local database, configures durable journaling, and installs
 	/// transaction-control restrictions. Empty paths and `:memory:` are rejected,
 	/// and the final path component cannot be a symlink. Parent directory symlinks
 	/// are resolved before opening; this does not confine access against concurrent
@@ -195,6 +196,9 @@ impl Connection {
 			flags |= OpenFlags::SQLITE_OPEN_CREATE;
 		}
 		let (connection, path) = open_database(path.as_ref(), flags, options.busy_timeout)?;
+		if connection.is_readonly(rusqlite::MAIN_DB)? {
+			return Err(OpenError::ReadOnlyFallback);
+		}
 		let (journal_mode, synchronization) = match options.journal_mode {
 			JournalMode::Wal => (crate::contract::SQLITE_JOURNAL_MODE_WAL, 2i32),
 			JournalMode::Rollback => (crate::contract::SQLITE_JOURNAL_MODE_DELETE, 3i32),
@@ -660,6 +664,23 @@ enum TransactionState {
 	Finished,
 }
 
+fn prepare_one<'a>(
+	connection: &'a rusqlite::Connection,
+	sql: &str,
+) -> Result<rusqlite::Statement<'a>, OperationError> {
+	if sql.as_bytes().contains(&0) {
+		return Err(OperationError::SqlContainsNul);
+	}
+	// Stop at a second statement. Preparing the entire trailing batch recursively
+	// can exhaust the stack before rejecting the input.
+	let mut batch = rusqlite::Batch::new(connection, sql);
+	let statement = batch.next()?.ok_or(rusqlite::Error::Empty)?;
+	if batch.next()?.is_some() {
+		return Err(rusqlite::Error::MultipleStatement.into());
+	}
+	Ok(statement)
+}
+
 impl Transaction<'_> {
 	/// Returns whether this callback was opened through `Connection::read`.
 	pub fn is_read_only(&self) -> bool {
@@ -711,11 +732,8 @@ impl Transaction<'_> {
 	pub fn execute(&mut self, sql: &str, params: impl Params) -> Result<usize, OperationError> {
 		self.require_active()?;
 		self.state = TransactionState::ExecutingStatement;
-		let result = self
-			.owner
-			.raw()
-			.execute(sql, params)
-			.map_err(OperationError::from);
+		let result = prepare_one(self.owner.raw(), sql)
+			.and_then(|mut statement| statement.execute(params).map_err(OperationError::from));
 		self.finish_operation(result)
 	}
 
@@ -776,7 +794,7 @@ impl Transaction<'_> {
 		self.require_active()?;
 		self.state = TransactionState::ExecutingStatement;
 		let result = (|| {
-			let mut statement = self.owner.raw().prepare(sql)?;
+			let mut statement = prepare_one(self.owner.raw(), sql)?;
 			if read_only && !statement.readonly() {
 				return Err(OperationError::ReadOnlyStatementRequired);
 			}

@@ -1,4 +1,5 @@
 import * as Cause from "effect/Cause";
+import * as Data from "effect/Data";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -6,22 +7,24 @@ import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Scope from "effect/Scope";
+import {
+	FETCH_MODE_NO_CORS,
+	withRequestFields,
+} from "primitives-ts/__internal";
 import { getErrorMsg } from "primitives-ts/error-msgs";
 import type { FormFields } from "primitives-ts/http/form-data";
 import { createFormData } from "primitives-ts/http/form-data";
 import type { RedirectStatus } from "../protocol/contract.ts";
 import { HTTP_PROTOCOL } from "../protocol/contract.ts";
-import type {
-	ApiEndpointRequestOptions,
-	RawApiEndpointCall,
-} from "../protocol/generated-types.ts";
 import type { HrefSearch } from "../protocol/href.ts";
 import { buildHref } from "../protocol/href.ts";
+import { checkWellFormedUnicode } from "../protocol/path.ts";
+import { checkPlainObject } from "../protocol/search.ts";
 import { readEndpointFailureEnvelope } from "../protocol/wire.ts";
 import { createRandomId } from "../random-id.ts";
 import {
-	awaitBoot,
 	awaitBootMetadata,
+	awaitReady,
 	getBootMetadata,
 } from "./boot-metadata.ts";
 import type { ClientCtx, EndpointInterruption, EndpointRun } from "./ctx.ts";
@@ -41,11 +44,15 @@ import {
 	UndeclaredEndpointError,
 } from "./errors.ts";
 import { publishEvent } from "./events.ts";
+import type { RuntimeApp } from "./generated-types.ts";
+import type { RawApiEndpointCall } from "./generated-types.ts";
 import {
 	readClientRedirect,
 	readResponseText,
+	responseMediaType,
 	sendPreparedRequest,
 } from "./http-transport.ts";
+import { evictQueryCache } from "./queries.ts";
 import { registerRevalidationDemand } from "./revalidation.ts";
 import { retireAllRouteCache } from "./route-cache.ts";
 import { checkScopeClosed, closeScope } from "./runtime.ts";
@@ -57,6 +64,7 @@ import {
 } from "./targets.ts";
 import type {
 	ApiEndpointCallId,
+	ApiEndpointSettlement,
 	ApiEndpointSuccess,
 	BuildSkew,
 	NavResult,
@@ -65,9 +73,9 @@ import type {
 
 /*
 The generated types restrict endpoint calls to declared combinations of kind,
-method, and pattern. After the first commit, a successful mutation or an
-in-app mutation redirect schedules revalidation unless the application sets
-`skipAutoRevalidate`. This applies across builds. If the server refuses the
+method, and pattern. A successful mutation started after the first
+commit schedules revalidation unless the application sets `skipAutoRevalidate`.
+This applies across builds. If the server refuses the
 call for build skew, the mutation fails.
 
 An initial client loader can await an endpoint call, so calls can start as
@@ -78,8 +86,43 @@ no page to revalidate. An in-app redirect waits until that commit.
 const REQUEST_HEADERS = HTTP_PROTOCOL.requestHeaders;
 const RESPONSE_HEADERS = HTTP_PROTOCOL.responseHeaders;
 
-type EndpointExit = Exit.Exit<ApiEndpointSuccess, ApiEndpointError>;
+type MutationRefresh =
+	| { readonly kind: "none" }
+	| { readonly kind: "evict" }
+	| {
+			readonly kind: "revalidate";
+			readonly register: (afterSequence?: number) => RevalidationEffect;
+	  };
+
+type EndpointExit = Exit.Exit<
+	ApiEndpointSuccess<RuntimeApp>,
+	ApiEndpointError<RuntimeApp>
+>;
 type RevalidationEffect = Effect.Effect<RevalidationResult, RevalidationError>;
+
+function describeSettlement(exit: EndpointExit): ApiEndpointSettlement {
+	if (Exit.isSuccess(exit)) {
+		return exit.value.kind === "redirect"
+			? { outcome: "redirect", status: exit.value.redirectStatus }
+			: { outcome: "success", status: exit.value.status };
+	}
+	// The endpoint pipeline converts defects into typed transport failures.
+	const failure = Cause.findError(exit.cause);
+	if (Result.isFailure(failure)) {
+		return { outcome: "interrupted" };
+	}
+	const error = failure.success;
+	return {
+		outcome: "failure",
+		errorTag: error._tag,
+		status:
+			"status" in error
+				? error.status
+				: "redirectStatus" in error
+					? error.redirectStatus
+					: undefined,
+	};
+}
 
 /**
  * Writes a form's string entries directly as query pairs for a `GET` or `HEAD`
@@ -103,11 +146,45 @@ function writeFormQuery(input: {
 
 export type BuiltRequest = {
 	readonly request: Request;
-	readonly options: Omit<ApiEndpointRequestOptions, "headers">;
+	readonly options: Readonly<Record<string, unknown>>;
 	readonly href: string;
 	/** A text that identifies the request's body, for sharing; undefined when the body cannot be compared. */
 	readonly bodyKey: string | undefined;
 };
+
+// Preserve JSON.stringify's property order and explicit toJSON conversions.
+// A missing optional property may be omitted. Silently sending null for a
+// malformed number or array item could change what a mutation writes.
+class InvalidJsonField extends TypeError {}
+
+function validateJsonField(
+	this: unknown,
+	key: string,
+	value: unknown,
+): unknown {
+	if (
+		Result.isFailure(checkWellFormedUnicode(key)) ||
+		(typeof value === "string" &&
+			Result.isFailure(checkWellFormedUnicode(value))) ||
+		(typeof value === "number" && !Number.isFinite(value)) ||
+		(value === undefined && Array.isArray(this)) ||
+		typeof value === "function" ||
+		typeof value === "symbol" ||
+		typeof value === "bigint" ||
+		(typeof value === "object" &&
+			value !== null &&
+			!Array.isArray(value) &&
+			!checkPlainObject(value) &&
+			!(value instanceof Data.Class))
+	) {
+		throw new InvalidJsonField(
+			key === ""
+				? "Invalid JSON value at the input root."
+				: `Invalid JSON value for field ${JSON.stringify(key)}.`,
+		);
+	}
+	return value;
+}
 
 /** Builds the request for a call, or says why its input cannot be sent. */
 export function buildEndpointRequest(
@@ -121,7 +198,10 @@ export function buildEndpointRequest(
 	let body: BodyInit | undefined;
 	let bodyKey: string | undefined;
 	let jsonBody = false;
-	const { formInput } = call;
+	const { formInput, input: explicitInput } = call;
+	if (explicitInput !== undefined && formInput !== undefined) {
+		return Result.fail("Supply either input or formInput, never both.");
+	}
 	if (
 		formInput !== undefined &&
 		(typeof formInput !== "object" || formInput === null)
@@ -130,7 +210,7 @@ export function buildEndpointRequest(
 			"The form input must be an object of the form's fields or a FormData.",
 		);
 	}
-	let input = formInput === undefined ? call.input : formInput;
+	let input = formInput === undefined ? explicitInput : formInput;
 	if (formInput !== undefined && !(formInput instanceof FormData)) {
 		const converted = createFormData(formInput as FormFields);
 		if (Result.isFailure(converted)) {
@@ -153,9 +233,17 @@ export function buildEndpointRequest(
 	} else if (shouldCarryInputInSearch) {
 		search = { kind: "input", input };
 	} else if (input !== undefined) {
-		const text = Result.try(() => JSON.stringify(input));
-		if (Result.isFailure(text) || typeof text.success !== "string") {
-			return Result.fail("The input cannot be written as JSON.");
+		const generic = "The input cannot be written as JSON.";
+		const text = Result.try({
+			try: () => JSON.stringify(input, validateJsonField),
+			catch: (error) =>
+				error instanceof InvalidJsonField ? error.message : generic,
+		});
+		if (Result.isFailure(text)) {
+			return Result.fail(text.failure);
+		}
+		if (typeof text.success !== "string") {
+			return Result.fail(generic);
 		}
 		body = text.success;
 		bodyKey = text.success;
@@ -172,15 +260,27 @@ export function buildEndpointRequest(
 		return Result.fail(href.failure.msg);
 	}
 	const url = new URL(href.success, ctx.host.getCurrentHref());
-	const { headers: headerInit, ...rest } = call.requestOptions ?? {};
-	const parsedHeaders = Result.try(() => new Headers(headerInit));
-	if (Result.isFailure(parsedHeaders)) {
+	const parsed = Result.try(() => {
+		const options: RequestInit | undefined = call.requestOptions;
+		if (
+			options !== undefined &&
+			(options.method !== undefined ||
+				options.body !== undefined ||
+				options.signal !== undefined)
+		) {
+			throw new TypeError(
+				"Endpoint requestOptions must omit method, body, and signal.",
+			);
+		}
+		return { options, headers: new Headers(options?.headers) };
+	});
+	if (Result.isFailure(parsed)) {
 		return Result.fail(
-			getErrorMsg(parsedHeaders.failure) ??
-				"The request headers cannot be built.",
+			getErrorMsg(parsed.failure) ??
+				"The request options cannot be read.",
 		);
 	}
-	const headers = parsedHeaders.success;
+	const { headers, options } = parsed.success;
 	if (body instanceof FormData && headers.has(REQUEST_HEADERS.contentType)) {
 		return Result.fail(
 			"A call with form input must not set the content-type header because the browser writes that header with the boundary of the form's parts.",
@@ -195,22 +295,41 @@ export function buildEndpointRequest(
 	if (jsonBody && !headers.has(REQUEST_HEADERS.contentType)) {
 		headers.set(REQUEST_HEADERS.contentType, HTTP_PROTOCOL.mediaTypes.json);
 	}
+	// Cache the same option values that Fetch receives, even for inherited
+	// getters. Reading them again can produce a different request identity.
+	const observed: Record<string, unknown> = Object.create(null);
 	const built = Result.try(() => {
-		return new Request(url, {
-			...rest,
-			method,
-			headers,
-			...(body === undefined ? {} : { body }),
-		});
+		return new Request(
+			url,
+			withRequestFields({
+				options,
+				fields: {
+					method,
+					headers,
+					body: body ?? null,
+					signal: null,
+				},
+				onOptionReadFn(key, value) {
+					if (typeof key === "string" && value !== undefined) {
+						observed[key] = value;
+					}
+				},
+			}),
+		);
 	});
 	if (Result.isFailure(built)) {
 		return Result.fail(
 			getErrorMsg(built.failure) ?? "The request cannot be built.",
 		);
 	}
+	if (built.success.mode === FETCH_MODE_NO_CORS) {
+		return Result.fail(
+			"The endpoint request mode prevents Fetch from sending Vorma headers.",
+		);
+	}
 	return Result.succeed({
 		request: built.success,
-		options: rest,
+		options: observed,
 		href: url.href,
 		bodyKey,
 	});
@@ -254,8 +373,11 @@ export function callApiEndpointEffect(
 		readonly onStart?: (callId: ApiEndpointCallId) => void;
 		readonly builtRequest?: Result.Result<BuiltRequest, string>;
 	},
-): Effect.Effect<ApiEndpointSuccess, ApiEndpointError> {
-	return Effect.callback<ApiEndpointSuccess, ApiEndpointError>((resume) => {
+): Effect.Effect<ApiEndpointSuccess<RuntimeApp>, ApiEndpointError<RuntimeApp>> {
+	return Effect.callback<
+		ApiEndpointSuccess<RuntimeApp>,
+		ApiEndpointError<RuntimeApp>
+	>((resume) => {
 		const lifecycleAtCall = getCoreState(ctx).lifecycle;
 		if (
 			lifecycleAtCall !== "ready" &&
@@ -297,6 +419,7 @@ export function callApiEndpointEffect(
 					return Exit.fail(
 						new EndpointSupersededError({
 							callId,
+							phase: callState.dispatched ? "sent" : "preparing",
 							supersedeKey: call.supersedeKey ?? "",
 						}),
 					);
@@ -361,10 +484,15 @@ export function callApiEndpointEffect(
 				deferSettle: true,
 			});
 		}
-		const shouldRegisterRevalidationDemand =
-			lifecycleAtCall === "ready" &&
-			call.kind === "mutation" &&
-			call.skipAutoRevalidate !== true;
+		const refresh: MutationRefresh =
+			call.kind !== "mutation" || call.skipAutoRevalidate === true
+				? { kind: "none" }
+				: lifecycleAtCall === "ready"
+					? {
+							kind: "revalidate",
+							register: registerCallRevalidationDemand,
+						}
+					: { kind: "evict" };
 		updateState(ctx, (state) => {
 			if (checkScopeClosed(scope)) {
 				return state;
@@ -434,8 +562,7 @@ export function callApiEndpointEffect(
 			if (
 				Exit.isSuccess(exit) &&
 				wasDispatched &&
-				shouldRegisterRevalidationDemand &&
-				getCoreState(ctx).lifecycle === "ready"
+				refresh.kind !== "none"
 			) {
 				const isLeavingApplication =
 					exit.value.kind === "redirect" &&
@@ -443,13 +570,28 @@ export function callApiEndpointEffect(
 						new URL(exit.value.href),
 						ctx.host.getCurrentHref(),
 					);
-				const revalidationEffect = isLeavingApplication
-					? Effect.succeed<RevalidationResult>({ kind: "cancelled" })
-					: registerCallRevalidationDemand();
-				settled = Exit.succeed({
-					...exit.value,
-					revalidation: Option.some(revalidationEffect),
-				} as ApiEndpointSuccess);
+				if (refresh.kind === "evict") {
+					// Startup calls must not automatically run initial loaders again.
+					// Still discard answers read before the mutation settled. A local
+					// redirect already retired route caches before its own page read.
+					evictQueryCache(ctx);
+					if (
+						exit.value.kind !== "redirect" ||
+						isLeavingApplication
+					) {
+						retireAllRouteCache(ctx);
+					}
+				} else if (getCoreState(ctx).lifecycle === "ready") {
+					const revalidationEffect = isLeavingApplication
+						? Effect.succeed<RevalidationResult>({
+								kind: "cancelled",
+							})
+						: refresh.register();
+					settled = Exit.succeed({
+						...exit.value,
+						revalidation: Option.some(revalidationEffect),
+					} as ApiEndpointSuccess<RuntimeApp>);
+				}
 			}
 			removeCallState(ctx, callId);
 			callState = { kind: "settled", exit: settled };
@@ -457,7 +599,10 @@ export function callApiEndpointEffect(
 			publishEvent(ctx, {
 				kind: "api-endpoint-call-settled",
 				callId,
-				exit: settled,
+				method: call.method,
+				pattern: call.pattern,
+				phase: wasDispatched ? "sent" : "preparing",
+				...describeSettlement(settled),
 			});
 			resume(settled);
 			return settled;
@@ -467,6 +612,8 @@ export function callApiEndpointEffect(
 			return Exit.fail(
 				new EndpointTransportError({
 					callId,
+					phase:
+						callState.kind === "preparing" ? "preparing" : "sent",
 					msg: getErrorMsg(cause) ?? "The request failed.",
 					cause,
 				}),
@@ -523,10 +670,7 @@ export function callApiEndpointEffect(
 					sentRequestUrl: sent.request.url,
 					scope,
 					getInterruptedExitFn: getInterruptedExit,
-					registerCallRevalidationDemandFn:
-						shouldRegisterRevalidationDemand
-							? registerCallRevalidationDemand
-							: undefined,
+					refresh,
 				});
 			}),
 		);
@@ -580,7 +724,7 @@ function createSuccessExit(input: {
 			status: input.status,
 			headers: input.headers,
 			revalidation: Option.none(),
-		} as ApiEndpointSuccess);
+		} as ApiEndpointSuccess<RuntimeApp>);
 	}
 	return Exit.succeed({
 		kind: "success",
@@ -588,7 +732,7 @@ function createSuccessExit(input: {
 		output: input.output,
 		status: input.status,
 		headers: input.headers,
-	} as ApiEndpointSuccess);
+	} as ApiEndpointSuccess<RuntimeApp>);
 }
 
 function classifyResponse(
@@ -601,9 +745,7 @@ function classifyResponse(
 		readonly sentRequestUrl: string;
 		readonly scope: Scope.Closeable;
 		readonly getInterruptedExitFn: () => EndpointExit | undefined;
-		readonly registerCallRevalidationDemandFn:
-			| ((afterSequence?: number) => unknown)
-			| undefined;
+		readonly refresh: MutationRefresh;
 	},
 ): Effect.Effect<EndpointExit> {
 	return Effect.gen(function* () {
@@ -623,6 +765,7 @@ function classifyResponse(
 		if (response.status === 304) {
 			return Exit.fail(
 				new EndpointTransportError({
+					phase: "sent",
 					callId,
 					msg: "The endpoint answered 304 Not Modified to a conditional request header, such as If-None-Match, that application code set. Endpoint calls do not support conditional request headers.",
 					cause: new Error("The endpoint answered 304 Not Modified."),
@@ -632,17 +775,15 @@ function classifyResponse(
 		if (
 			response.redirected &&
 			(serverBuildId === null ||
-				(
-					response.headers.get(RESPONSE_HEADERS.contentType) ?? ""
-				).includes(HTTP_PROTOCOL.mediaTypes.html))
+				responseMediaType(response.headers) ===
+					HTTP_PROTOCOL.mediaTypes.html)
 		) {
 			return startRedirect(ctx, {
 				callId,
 				href: responseUrl,
 				redirectStatus: undefined,
 				call,
-				registerCallRevalidationDemandFn:
-					input.registerCallRevalidationDemandFn,
+				refresh: input.refresh,
 			});
 		}
 		if (response.headers.get(RESPONSE_HEADERS.buildSkew) !== null) {
@@ -664,6 +805,7 @@ function classifyResponse(
 		if (serverBuildId === null) {
 			return Exit.fail(
 				new EndpointTransportError({
+					phase: "sent",
 					callId,
 					msg: "The response is not Vorma's.",
 					cause: new Error("The response names no Vorma build."),
@@ -683,6 +825,7 @@ function classifyResponse(
 		if (redirect.kind === "invalid") {
 			return Exit.fail(
 				new EndpointTransportError({
+					phase: "sent",
 					callId,
 					msg: "The redirect response is malformed.",
 					cause: redirect.error,
@@ -698,6 +841,7 @@ function classifyResponse(
 			if (Result.isFailure(target)) {
 				return Exit.fail(
 					new EndpointTransportError({
+						phase: "sent",
 						callId,
 						msg: "The redirect response is malformed.",
 						cause: target.failure,
@@ -709,8 +853,7 @@ function classifyResponse(
 				href: target.success.href,
 				redirectStatus: redirect.status,
 				call,
-				registerCallRevalidationDemandFn:
-					input.registerCallRevalidationDemandFn,
+				refresh: input.refresh,
 			});
 		}
 		const body = yield* readResponseText(response);
@@ -719,6 +862,7 @@ function classifyResponse(
 				input.getInterruptedExitFn() ??
 				Exit.fail(
 					new EndpointTransportError({
+						phase: "sent",
 						callId,
 						msg: "The response body could not be read.",
 						cause: body.cause,
@@ -737,6 +881,7 @@ function classifyResponse(
 			) {
 				return Exit.fail(
 					new EndpointTransportError({
+						phase: "sent",
 						callId,
 						msg: "The failure response does not match its status.",
 						cause: Result.isFailure(envelope)
@@ -782,6 +927,7 @@ function classifyResponse(
 					})
 				: Exit.fail(
 						new EndpointTransportError({
+							phase: "sent",
 							callId,
 							msg: "A response without output has a body.",
 							cause: new Error(
@@ -800,6 +946,7 @@ function classifyResponse(
 				})
 			: Exit.fail(
 					new EndpointTransportError({
+						phase: "sent",
 						callId,
 						msg: "The response body is not JSON.",
 						cause: output.failure,
@@ -815,21 +962,19 @@ function startRedirect(
 		readonly href: string;
 		readonly redirectStatus: RedirectStatus | undefined;
 		readonly call: RawApiEndpointCall;
-		readonly registerCallRevalidationDemandFn:
-			| ((afterSequence?: number) => unknown)
-			| undefined;
+		readonly refresh: MutationRefresh;
 	},
 ): EndpointExit {
 	const sequenceBeforeRead = ctx.lastSequence;
-	const owesRevalidation =
-		input.registerCallRevalidationDemandFn !== undefined &&
+	const needsFreshRead =
+		input.refresh.kind !== "none" &&
 		checkNavigableOrigin(new URL(input.href), ctx.host.getCurrentHref());
 	const redirectInput = {
 		href: input.href,
 		skipWorkIndicator: input.call.skipWorkIndicator === true,
-		read: owesRevalidation ? ("own" as const) : ("shared" as const),
+		read: needsFreshRead ? ("own" as const) : ("shared" as const),
 	};
-	if (owesRevalidation) {
+	if (needsFreshRead) {
 		retireAllRouteCache(ctx);
 	}
 	const lifecycle = getCoreState(ctx).lifecycle;
@@ -837,18 +982,16 @@ function startRedirect(
 	if (lifecycle === "pre-boot" || lifecycle === "booting") {
 		const redirect = ctx.runtime.forkInScope(
 			ctx.scope,
-			Effect.flatMap(awaitBoot(ctx), (committed) => {
-				return committed
-					? ctx.startRedirectNav(redirectInput)
-					: Effect.interrupt;
-			}),
+			Effect.andThen(awaitReady(ctx), () =>
+				ctx.startRedirectNav(redirectInput),
+			),
 		);
 		nav = redirect === undefined ? Effect.interrupt : Fiber.join(redirect);
 	} else {
 		nav = ctx.startRedirectNav(redirectInput);
 	}
-	if (owesRevalidation) {
-		input.registerCallRevalidationDemandFn?.(sequenceBeforeRead);
+	if (needsFreshRead && input.refresh.kind === "revalidate") {
+		input.refresh.register(sequenceBeforeRead);
 	}
 	if (input.call.kind === "query") {
 		return Exit.fail(
@@ -867,5 +1010,5 @@ function startRedirect(
 		redirectStatus: input.redirectStatus,
 		nav,
 		revalidation: Option.none(),
-	} as ApiEndpointSuccess);
+	} as ApiEndpointSuccess<RuntimeApp>);
 }

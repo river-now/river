@@ -1,12 +1,15 @@
 import * as Data from "effect/Data";
 import type * as Effect from "effect/Effect";
 import type { RedirectStatus } from "../protocol/contract.ts";
+import type { AppContract } from "./generated-types.ts";
 import type {
 	AnyApiEndpointCall,
 	ApiEndpointDeclaredErrorOf,
 	MutationApiEndpointCall,
-} from "../protocol/generated-types.ts";
+	QueryApiEndpointCall,
+} from "./generated-types.ts";
 import type {
+	ActiveApiEndpointCall,
 	ApiEndpointCallId,
 	BuildSkew,
 	NavResult,
@@ -21,8 +24,16 @@ export class ClientUnavailableError extends Data.TaggedError(
 	readonly msg: string;
 }> {}
 
+export function clientUnavailableError(): ClientUnavailableError {
+	return new ClientUnavailableError({
+		msg: "No mounted Vorma client is available in this AtomRegistry.",
+	});
+}
+
 /** Raised when booting a Vorma client fails. */
 export class ClientBootError extends Data.TaggedError("ClientBootError")<{
+	/** Whether startup failed, the client closed, or the browser started a document navigation. */
+	readonly reason: "failure" | "disposed" | "leaving-document";
 	/** Human-readable summary of the boot failure. */
 	readonly msg: string;
 	/** Underlying cause of the boot failure. */
@@ -133,6 +144,8 @@ export class EndpointSupersededError extends Data.TaggedError(
 )<{
 	/** Opaque identifier assigned to the superseded call. */
 	readonly callId: ApiEndpointCallId;
+	/** Vorma did not dispatch a preparing call. A sent mutation can still commit after its replacement. */
+	readonly phase: ActiveApiEndpointCall["phase"];
 	/** Supersede key shared by the replaced call and its replacement. */
 	readonly supersedeKey: string;
 }> {}
@@ -149,6 +162,8 @@ export class InvalidEndpointInputError extends Data.TaggedError(
 export class EndpointTransportError extends Data.TaggedError(
 	"EndpointTransportError",
 )<{
+	/** Vorma did not dispatch a preparing call. For a sent mutation, failure does not imply rollback. */
+	readonly phase: ActiveApiEndpointCall["phase"];
 	/** Opaque identifier assigned to the failed call. */
 	readonly callId: ApiEndpointCallId;
 	/** Human-readable summary of the transport or decoding failure. */
@@ -167,9 +182,10 @@ export class BuildSkewError extends Data.TaggedError("BuildSkewError")<{
 
 /** Union of all typed errors that a query endpoint call can fail with. */
 export type QueryEndpointError<
-	Call extends AnyApiEndpointCall = AnyApiEndpointCall,
+	App extends AppContract,
+	Call extends QueryApiEndpointCall<App> = QueryApiEndpointCall<App>,
 > =
-	| DeclaredEndpointError<ApiEndpointDeclaredErrorOf<Call>>
+	| DeclaredEndpointError<ApiEndpointDeclaredErrorOf<App, Call>>
 	| EndpointRejectedError
 	| UndeclaredEndpointError
 	| QueryRedirectedError
@@ -180,9 +196,10 @@ export type QueryEndpointError<
 
 /** Union of all typed errors that a mutation endpoint call can fail with. */
 export type MutationEndpointError<
-	Call extends AnyApiEndpointCall = AnyApiEndpointCall,
+	App extends AppContract,
+	Call extends MutationApiEndpointCall<App> = MutationApiEndpointCall<App>,
 > =
-	| DeclaredEndpointError<ApiEndpointDeclaredErrorOf<Call>>
+	| DeclaredEndpointError<ApiEndpointDeclaredErrorOf<App, Call>>
 	| EndpointRejectedError
 	| UndeclaredEndpointError
 	| EndpointSupersededError
@@ -192,7 +209,11 @@ export type MutationEndpointError<
 
 /** Typed error union for an API endpoint call, narrowed by query versus mutation. */
 export type ApiEndpointError<
-	Call extends AnyApiEndpointCall = AnyApiEndpointCall,
-> = Call extends MutationApiEndpointCall
-	? MutationEndpointError<Call>
-	: QueryEndpointError<Call>;
+	App extends AppContract,
+	Call extends AnyApiEndpointCall<App> = AnyApiEndpointCall<App>,
+> =
+	Call extends MutationApiEndpointCall<App>
+		? MutationEndpointError<App, Call>
+		: Call extends QueryApiEndpointCall<App>
+			? QueryEndpointError<App, Call>
+			: never;

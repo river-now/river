@@ -1,6 +1,6 @@
-import { createVormaClient } from "@vorma/client/effect-ui";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import { createVormaClient } from "./vorma.gen.ts";
 
 const client = createVormaClient({
 	defaultErrorComponent: (h) =>

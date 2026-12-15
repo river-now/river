@@ -7,18 +7,18 @@ import * as Option from "effect/Option";
 import * as RcMap from "effect/RcMap";
 import type * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import * as Scope from "effect/Scope";
-import type { ClientServices } from "../protocol/generated-types.ts";
 import type { VormaClient } from "./coordinator.ts";
+import type { AppContract, RuntimeApp } from "./generated-types.ts";
+import type { ClientServices } from "./generated-types.ts";
 import { checkScopeClosed } from "./runtime.ts";
 
 const borrow = Symbol();
 declare const requires: unique symbol;
 
-type ClientEnvironment =
+type ClientEnvironment<App extends AppContract> =
 	| VormaClient
 	| AtomRegistry.AtomRegistry
-	// oxlint-disable-next-line typescript/no-redundant-type-constituents -- Generated applications supply the client service types.
-	| ClientServices;
+	| ClientServices<App>;
 
 /** The generation scope cancels pending reads. Displayed outputs keep their holds until the renderer releases them. */
 export type ClientGeneration = {
@@ -48,12 +48,18 @@ export type Resource<
  * reads share a hold. The final view or cache release closes the resource.
  * Closing the layer interrupts pending reads.
  */
-export type RetainResourceFn = <Args extends [] | [key: unknown], Value, E>(
-	resource: Resource<Args, Value, E, ClientEnvironment>,
+export type RetainResourceFn<App extends AppContract> = <
+	Args extends [] | [key: unknown],
+	Value,
+	E,
+>(
+	resource: Resource<Args, Value, E, ClientEnvironment<App>>,
 	...args: NoInfer<Args>
 ) => Effect.Effect<Value, E>;
 
-export function createResourceRetainer(layer: Borrower): RetainResourceFn {
+export function createResourceRetainer(
+	layer: Borrower,
+): RetainResourceFn<RuntimeApp> {
 	return (resource, ...args) => resource[borrow](layer, args);
 }
 

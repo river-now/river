@@ -1,8 +1,8 @@
 /**
  * `@vorma/client/react/testing` provides React component testing helpers
  * (`VormaTestProvider` and `createVormaTestClient`) backed by a real scoped
- * `AtomRegistry` and React adapter context.
- * Applications importing this entry must declare `effect` 4.2 or later,
+ * `AtomRegistry` and React UI adapter context.
+ * Applications importing this entry must declare `effect` 4.2.1 or later,
  * `@effect/atom-react` 4.2 or later, `react` 19 or later, and `@types/react`
  * 19 or later.
  */
@@ -10,11 +10,8 @@
 import { RegistryContext } from "@effect/atom-react/RegistryContext";
 import { useEffect, useMemo } from "react";
 import type { ComponentType, ReactElement, ReactNode } from "react";
-import type {
-	PageError,
-	ErrorViewDeclaredErrorOf,
-	ErrorViewPattern,
-} from "../../engine/public-client.ts";
+import type { AppContract, RuntimeApp } from "../../engine/generated-types.ts";
+import type { DefaultErrorProps } from "../../engine/public-client.ts";
 import {
 	buildMemoryPageResponse,
 	createMemoryHost,
@@ -41,10 +38,10 @@ import type {
 	VormaTestRenderFailure,
 	VormaTestStateSeed,
 } from "../../testing/index.ts";
-import { AdapterContext } from "../runtime.tsx";
+import { UiAdapterContext } from "../runtime.tsx";
 import type {
 	DefaultLinkProps,
-	ReactAdapterCtx,
+	ReactUiAdapterCtx,
 	ReactErrorComponent,
 } from "../runtime.tsx";
 
@@ -53,29 +50,30 @@ function defaultTestErrorComponent(): ReactElement | null {
 }
 
 /** Props accepted by `VormaTestProvider`. */
-export type VormaTestProviderProps = {
+export type VormaTestProviderProps<App extends AppContract> = {
 	/** Pre-created `VormaTestClient`; mutually exclusive with `state` and `handlers`. */
-	readonly client?: VormaTestClient;
+	readonly client?: VormaTestClient<App>;
 	/** Initial state seed used to create an internal `VormaTestClient` when `client` is omitted. */
 	readonly state?: VormaTestStateSeed;
 	/** Optional operation overrides used to create an internal `VormaTestClient` when `client` is omitted. */
-	readonly handlers?: VormaTestClientHandlers;
+	readonly handlers?: VormaTestClientHandlers<App>;
 	/** Default link props supplied to every React `Link` inside this provider. */
 	readonly defaultLinkProps?: DefaultLinkProps;
-	/** Default error component supplied to the React adapter context. */
-	readonly defaultErrorComponent?: ComponentType<{
-		readonly error: PageError<ErrorViewDeclaredErrorOf<ErrorViewPattern>>;
-	}>;
-	/** React subtree rendered inside the Vorma React adapter and `AtomRegistry` providers. */
+	/** Default error component supplied to the React UI adapter context. */
+	readonly defaultErrorComponent?: ComponentType<DefaultErrorProps<App>>;
+	/** React subtree rendered inside the Vorma React UI adapter and `AtomRegistry` providers. */
 	readonly children?: ReactNode;
 };
 
 /**
- * Provides Vorma's `AtomRegistry` and React adapter context so that components
+ * Provides Vorma's `AtomRegistry` and React UI adapter context so that components
  * using `<Link>`, `useVormaClient`, `useLinkState`, `useUrlSync`, or Vorma
  * atoms render and interact in tests without booting a full browser client.
  */
-export function VormaTestProvider(props: VormaTestProviderProps): ReactElement {
+export function VormaTestProvider<App extends AppContract>(
+	input: VormaTestProviderProps<App>,
+): ReactElement {
+	const props = input as unknown as VormaTestProviderProps<RuntimeApp>;
 	if (
 		props.client !== undefined &&
 		(props.state !== undefined || props.handlers !== undefined)
@@ -89,7 +87,7 @@ export function VormaTestProvider(props: VormaTestProviderProps): ReactElement {
 			return undefined;
 		}
 		return {
-			client: createVormaTestClient({
+			client: createVormaTestClient<RuntimeApp>({
 				...(props.state === undefined ? {} : { state: props.state }),
 				...(props.handlers === undefined
 					? {}
@@ -116,7 +114,7 @@ export function VormaTestProvider(props: VormaTestProviderProps): ReactElement {
 	}, [fallbackEntry]);
 
 	const activeClient = props.client ?? fallbackEntry!.client;
-	const adapterCtx = useMemo<ReactAdapterCtx>(() => {
+	const uiAdapterCtx = useMemo<ReactUiAdapterCtx>(() => {
 		return {
 			host: activeClient.host,
 			defaultErrorComponent:
@@ -133,9 +131,9 @@ export function VormaTestProvider(props: VormaTestProviderProps): ReactElement {
 
 	return (
 		<RegistryContext.Provider value={activeClient.registry}>
-			<AdapterContext.Provider value={adapterCtx}>
+			<UiAdapterContext.Provider value={uiAdapterCtx}>
 				{props.children}
-			</AdapterContext.Provider>
+			</UiAdapterContext.Provider>
 		</RegistryContext.Provider>
 	);
 }

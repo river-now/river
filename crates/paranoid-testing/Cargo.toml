@@ -1,8 +1,8 @@
 [package]
 name = "paranoid-testing"
-version = "0.0.1-pre.14"
+version = "0.0.1-pre.15"
 edition = "2024"
-rust-version = "1.94"
+rust-version = "1.95"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/samueljcook/osh"
 description = "PostgreSQL and PgBouncer containers for testing applications that use paranoid."
@@ -17,8 +17,8 @@ bollard = { version = "0.22.0", default-features = false, features = [
 futures-util = { version = "0.3.34", default-features = false, features = [
 	"std",
 ] }
-paranoid = { path = "../paranoid", version = "0.0.1-pre.14", default-features = false }
-primitives-rs = { version = "0.0.1-pre.14", default-features = false, features = [
+paranoid = { path = "../paranoid", version = "0.0.1-pre.15", default-features = false }
+primitives-rs = { version = "0.0.1-pre.17", default-features = false, features = [
 	"byte-encoding",
 	"child-process",
 	"json",
@@ -26,8 +26,7 @@ primitives-rs = { version = "0.0.1-pre.14", default-features = false, features =
 ] }
 secrecy = "0.10.3"
 serde = { version = "1.0.228", features = ["derive"] }
-tar = { version = "0.4.46", default-features = false }
-tokio = { version = "1.52.3", default-features = false, features = [
+tokio = { version = "1.54.2", default-features = false, features = [
 	"rt",
 	"fs",
 	"time",

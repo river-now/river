@@ -1,15 +1,16 @@
-import { createQueryAtom } from "@vorma/client";
-import {
-	callApiEndpointCommand,
-	createView,
-	viewPropsSchema,
-} from "@vorma/client/effect-ui";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Schema from "effect/Schema";
 import * as Command from "effect/ui/Command";
 import * as Html from "effect/ui/html/Html";
 import * as UiAtom from "effect/ui/UiAtom";
 import * as UiSchema from "effect/ui/UiSchema";
+import { unconfirmedNoteMessage } from "../../../contract.ts";
+import {
+	createQueryAtom,
+	callApiEndpointCommand,
+	createView,
+	viewPropsSchema,
+} from "../vorma.gen.ts";
 
 const PingQuery = UiAtom.share(
 	createQueryAtom({
@@ -21,29 +22,37 @@ const PingQuery = UiAtom.share(
 );
 
 const HomeMessage = UiSchema.TaggedEnum({
-	ClickedSaveNote: {},
-	NoteSaved: { saved: Schema.String },
-	NoteFailed: {},
+	ClickedSendNote: {},
+	NoteReceived: { received: Schema.String },
+	NoteUnconfirmed: {},
+});
+
+const NoteState = UiSchema.TaggedEnum({
+	Idle: {},
+	Sending: {},
+	Unconfirmed: {},
+	Received: { text: Schema.String },
 });
 
 const HomeView = Html.component({
 	name: "HomeView",
 	props: viewPropsSchema("/_index"),
-	model: Schema.Struct({
-		savedNote: Schema.UndefinedOr(Schema.String),
-	}),
+	model: NoteState,
 	message: HomeMessage,
 	reads: {
 		ping: PingQuery,
 	},
 }).make({
 	init: () => {
-		return { savedNote: undefined };
+		return NoteState.Idle();
 	},
 	update: ($, message) => {
 		return HomeMessage.match(message, {
-			ClickedSaveNote: () => {
-				return $.run(
+			ClickedSendNote: () => {
+				if ($.model._tag === "Sending") {
+					return $.model;
+				}
+				return $.set(NoteState.Sending()).run(
 					callApiEndpointCommand({
 						kind: "mutation",
 						method: "POST",
@@ -53,36 +62,41 @@ const HomeView = Html.component({
 						Command.match({
 							onSuccess: (result) => {
 								return result.kind === "success"
-									? HomeMessage.NoteSaved({
-											saved: result.output.saved,
+									? HomeMessage.NoteReceived({
+											received: result.output.received,
 										})
-									: HomeMessage.NoteFailed();
+									: HomeMessage.NoteUnconfirmed();
 							},
-							onFailure: () => HomeMessage.NoteFailed(),
+							onFailure: () => HomeMessage.NoteUnconfirmed(),
 						}),
 					),
 				);
 			},
-			NoteSaved: ({ saved }) => {
-				return { savedNote: saved };
+			NoteReceived: ({ received }) => {
+				return NoteState.Received({ text: received });
 			},
-			NoteFailed: () => $.model,
+			NoteUnconfirmed: () => NoteState.Unconfirmed(),
 		});
 	},
 	view: (h, model) => {
 		const pingText = AsyncResult.isSuccess(h.reads.ping)
 			? h.reads.ping.value.output.status
-			: "loading";
+			: AsyncResult.isFailure(h.reads.ping)
+				? "failed"
+				: "loading";
+		const button = h.button
+			.attr("type", "button")
+			.on("click", HomeMessage.ClickedSendNote());
 		return h.section(
 			h.p(h.props.serverOutput),
 			h.p(`Ping: ${pingText}`),
-			h.button
-				.attr("type", "button")
-				.on("click", HomeMessage.ClickedSaveNote())
-				.children("Save note"),
-			model.savedNote === undefined
-				? null
-				: h.p(`Saved: ${model.savedNote}`),
+			model._tag === "Sending"
+				? button.attr("disabled", "").children("Sending...")
+				: button.children("Send note"),
+			model._tag === "Received" ? h.p(`Received: ${model.text}`) : null,
+			model._tag === "Unconfirmed"
+				? h.p.attr("role", "alert").children(unconfirmedNoteMessage)
+				: null,
 		);
 	},
 });

@@ -10,9 +10,8 @@ use http::{Request, Response};
 use tower_layer::Layer;
 use tower_service::Service;
 
-use super::{
-	CsrfProtector, CsrfVerificationFailure, Error, append_set_cookie_headers, is_csrf_safe_method,
-};
+use super::header_helpers::renewal_headers;
+use super::{CsrfProtector, Error, append_set_cookie_headers, is_csrf_safe_method};
 
 type CsrfFailureResponseFn<ResponseBody> =
 	dyn Fn(Error) -> Response<ResponseBody> + Send + Sync + 'static;
@@ -113,17 +112,19 @@ where
 		if is_csrf_safe_method(request.method()) {
 			return self.call_safe_request(request);
 		}
-		if let Err(error) = self
-			.protector
-			.validate_development_request_host_is_localhost(&request)
-		{
-			let response = (self.failure_response_fn)(error);
-			return Box::pin(ready(Ok(response)));
-		}
-		match self.protector.verify_unsafe_request(&request) {
+		match self.protector.verify_request_with_renewal(&request) {
 			Ok(()) => Box::pin(self.inner.call(request)),
-			Err(failure) => {
-				let response = self.response_for_failure(failure);
+			Err(rejection) => {
+				let (error, values) = match renewal_headers(&rejection.renewal_cookies) {
+					Ok(values) => (rejection.error, values),
+					Err(error) => (error, Vec::new()),
+				};
+				let mut response = (self.failure_response_fn)(error);
+				append_set_cookie_headers(
+					response.headers_mut(),
+					self.protector.cookie_name(),
+					values,
+				);
 				Box::pin(ready(Ok(response)))
 			}
 		}
@@ -142,38 +143,25 @@ impl<S, ResponseBody> CsrfService<S, ResponseBody> {
 		RequestBody: 'static,
 		ResponseBody: Send + 'static,
 	{
-		let cookies = match self
+		let values = match self
 			.protector
 			.token_renewal_for_safe_request(&request)
 			.and_then(|renewal| self.protector.token_cookies(renewal))
+			.and_then(|cookies| renewal_headers(&cookies))
 		{
-			Ok(cookies) => cookies,
+			Ok(values) => values,
 			Err(error) => {
 				let response = (self.failure_response_fn)(error);
 				return Box::pin(ready(Ok(response)));
 			}
 		};
 		let future = self.inner.call(request);
-		let failure_response_fn = self.failure_response_fn.clone();
+		let protector = self.protector.clone();
 		Box::pin(async move {
 			let mut response = future.await?;
-			if let Err(error) = append_set_cookie_headers(response.headers_mut(), &cookies) {
-				return Ok((failure_response_fn)(error));
-			}
+			append_set_cookie_headers(response.headers_mut(), protector.cookie_name(), values);
 			Ok(response)
 		})
-	}
-
-	fn response_for_failure(&self, failure: CsrfVerificationFailure) -> Response<ResponseBody> {
-		let mut response = (self.failure_response_fn)(failure.error);
-		let cookies = match self.protector.token_cookies(failure.renewal) {
-			Ok(cookies) => cookies,
-			Err(error) => return (self.failure_response_fn)(error),
-		};
-		if let Err(error) = append_set_cookie_headers(response.headers_mut(), &cookies) {
-			return (self.failure_response_fn)(error);
-		}
-		response
 	}
 }
 

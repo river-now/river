@@ -13,4 +13,4 @@ node_modules/
 dist/
 *.tsbuildinfo
 vorma.gen.ts
-vorma.gen.ambient.d.ts
+vorma.gen.assets.ts

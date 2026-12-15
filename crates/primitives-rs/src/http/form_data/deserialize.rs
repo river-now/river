@@ -189,8 +189,8 @@ impl<'de> Deserializer<'de> for FieldParts {
 		let Self::Parts(values) = self else {
 			return Err(FormDeserializeError::InvalidValue);
 		};
-		let els = values.into_iter().map(Self::Single);
-		visitor.visit_seq(SeqDeserializer::new(els))
+		let elements = values.into_iter().map(Self::Single);
+		visitor.visit_seq(SeqDeserializer::new(elements))
 	}
 
 	fn deserialize_newtype_struct<V: Visitor<'de>>(

@@ -1,20 +1,18 @@
-//! The durable Queue's handle [`PgQueue`], which a [`PgRuntime`](crate::runtime::PgRuntime)
-//! builds, and the Queue's task definitions, registries, jobs, and workers.
+//! Durable PostgreSQL-backed Queue handle ([`PgQueue`]), read-only observer handle
+//! ([`PgQueueReader`]), task definitions, job models, and workers.
 //!
-//! A [`TaskDef`] specifies the name, the payload type, and the [`JobPolicy`] of one task.
-//! Producers enqueue jobs with the definition, and workers register their handlers with the
-//! same definition, so both sides agree on the task. Pass a pool to enqueue in a transaction of
-//! its own, or pass a transaction when enqueueing must commit with app-owned state changes.
-//! Scheduled `run_at_or_after` timestamps and retry due times are evaluated against the PostgreSQL
-//! database clock so that clock skew between application processes does not advance or delay job
-//! eligibility.
+//! A [`TaskDef`] specifies the task name, payload type, and [`JobPolicy`] shared by producers and
+//! workers. Pass a [`&Pool<Write>`](crate::db::Pool) to run Queue operations in their own
+//! transaction, or pass a [`&mut Tx<Write>`](crate::db::Tx) to commit Queue writes atomically
+//! with application state. Scheduled `run_at_or_after` timestamps, retry delays, stale-claim
+//! thresholds, and cleanup retention ages are evaluated against PostgreSQL's database clock.
 //!
 //! ```rust,no_run
 //! # async fn example(
-//! #     runtime: &paranoid::runtime::PgRuntime,
-//! #     pool: &paranoid::db::WritePool,
+//! #     runtime: &paranoid::runtime::Paranoid,
+//! #     pool: &paranoid::db::Pool<paranoid::db::Write>,
 //! # ) -> Result<(), Box<dyn std::error::Error>> {
-//! use paranoid::queue::{EnqueueOptions, JobPolicy, JobTimeout, PgQueueFields, TaskDef, TaskName};
+//! use paranoid::queue::{EnqueueOptions, JobPolicy, JobTimeout, TaskDef, TaskName};
 //!
 //! const BILLING_ROLLUP: TaskDef<String> = TaskDef::new(
 //!     TaskName::from_static("billing.rollup.v1"),
@@ -24,9 +22,7 @@
 //!     },
 //! );
 //!
-//! let queue = runtime.queue(PgQueueFields {
-//!     payload_json_size_limit: 1 << 20,
-//! })?;
+//! let queue = runtime.queue(1 << 20)?;
 //! let result = queue
 //!     .enqueue(
 //!         pool,
@@ -42,119 +38,45 @@
 //! # Ok(())
 //! # }
 //! ```
-//!
-//! # Workers commit on their own
-//!
-//! A worker ([`PgQueue::start_worker`]) commits its claims,
-//! heartbeats, job outcomes, and maintenance in transactions of its own. If the application
-//! rolls back a transaction that it holds, that committed work stays, and so do the effects that
-//! a handler had outside the database. The writes of a handler through
-//! [`JobExecutionCtx::pool`] also commit apart from the completion of the job. A worker needs
-//! pool connections in addition to the connections that the application's transactions hold;
-//! see [`PoolConfig::max_connections`](crate::db::PoolConfig::max_connections).
-
-use crate::db::{
-	DatabaseOperationKind, RetryClassification, WritePool, WriteTx,
-	finish_pool_owned_write_transaction_and_preserve_rollback_error,
-	finish_pool_owned_write_transaction_rolled_back_and_preserve_rollback_error,
-	owned_portable_query,
-};
-use crate::installation::ComponentSchemaMigrationVersion;
-use primitives_rs::id::time_sortable as id;
-use serde::Serialize;
-use std::fmt;
-use std::marker::PhantomData;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub(crate) mod claim_token;
 pub(crate) mod constants;
+mod handle;
 pub(crate) mod job_model;
-pub(crate) mod operations;
-pub(crate) mod pause;
-mod preparation;
+mod names;
+pub(crate) mod preparation;
 pub(crate) mod runtime_helpers;
-pub(crate) mod v10;
+pub(crate) mod storage;
+mod task_def;
 pub(crate) mod validation;
 pub(crate) mod worker;
-pub(crate) use v10::source_schema::{
-	PublishedV10QueueLayout, QueueSourceSchemaTables, queue_source_schema_instance_key,
-	read_published_v10_layout_in_current_transaction,
-	validate_published_v10_physical_in_current_transaction,
-};
-mod auxiliary_state;
-pub(crate) mod engine;
-mod handle;
-mod names;
-pub(crate) mod postgres;
-pub(crate) use auxiliary_state::QueuePauseScope;
-mod group_state;
-pub(crate) use group_state::{QueueAuxiliaryComponent, QueueGroupError};
-pub(crate) use v10::source_auxiliary_bridge::{
-	QueueAuxiliarySourceBridge, QueueAuxiliarySourceImportError, parse_source_pause_scope,
-	source_pause_key,
-};
-pub(crate) use v10::source_bridge::QueueSourceBridge;
-pub(crate) use v10::source_imports::QueueSourceImportDefs;
-pub(crate) use v10::source_imports::{
-	QueueInitialSourcePoliciesFields, QueueInitialSourcePolicyError, QueueInitialSourceSelection,
-	QueueSourceImportBindingError,
-};
-mod state;
-pub(crate) use state::{NativePayloadEncoding, QueueJobComponent, QueueJobInitialPolicyFields};
-mod record_transitions;
-pub use record_transitions::{
-	QueueDeadLetterPolicy, QueueRecoveryPolicy, QueueRecoveryPolicyError, QueueRecoveryPolicyFields,
-};
-mod recovery_settings;
-mod task_def;
-use worker::steps::{
-	NativeFinishedDeletion, NativeWorkerCleanup, NativeWorkerRecovery, start_native_worker,
-};
 
-use operations::*;
-use pause::*;
-use preparation::native_enqueue_request;
-use runtime_helpers::*;
-pub(crate) use v10::{QueueColumn, QueueSchemaLayout};
-use validation::*;
-use worker::job::*;
-use worker::model::*;
-
-use claim_token::{WORKER_CLAIM_TOKEN_LEN, WorkerClaimToken};
-
-mod error;
-
-pub use constants::*;
-pub use error::{
-	DedupeKeyError, DeleteFinishedJobsError, EnqueueRequestError, GenerateWorkerOwnerIdError,
-	HeartbeatError, JobPolicyError, PersistedRowError, QueueRuntimeError, QueueRuntimeErrorKind,
-	RecoverStaleClaimsError, RegisterTaskError, RetryPolicyError, RunAtOrAfterMicrosError,
-	RunAtOrAfterSystemTimeError, StartWorkerError, TaskNameError, WorkerClaimError,
-	WorkerConfigError, WorkerJobError, WorkerNameError, WorkerOwnerIdError, WorkerPersistenceError,
-	WorkerRequeueError, WorkerRunError, WorkerStepError,
+pub use crate::error::{ParanoidError, ParanoidErrorKind};
+pub use crate::installation::{QueueDeadLetterPolicy, QueueRecoveryPolicy};
+pub use crate::invalid_input::InvalidInputError;
+pub use claim_token::{WORKER_CLAIM_TOKEN_LEN, WorkerClaimToken};
+pub use constants::{
+	JOB_ID_LEN, MAX_CLAIM_BATCH, MAX_DEDUPE_KEY_LEN, MAX_PAYLOAD_JSON_CONTAINER_DEPTH,
+	MAX_PAYLOAD_JSON_SIZE_LIMIT, MAX_QUEUE_WORKER_NAME_LEN, MAX_RETRIES, MAX_RETRY_BACKOFF,
+	MAX_RUN_AT_OR_AFTER_UNIX_MICROS, MAX_TASK_NAME_LEN, MAX_WORKER_CONCURRENCY,
+	MAX_WORKER_DATABASE_OPERATION_TIMEOUT, MAX_WORKER_OWNER_ID_LEN, MIN_RETRY_BACKOFF,
 };
-use error::{FromNativeQueueError, JobNotRunningCause, WorkerStepFailure};
 pub use handle::{
-	PgClaimDueFields, PgClaimedJob, PgCleanupOptions, PgCleanupResult, PgDeleteDeadLetterResult,
-	PgJobChangeResult, PgJobTaskFilter, PgListDeadLettersOptions, PgListDeadLettersResult,
-	PgListJobsOptions, PgListJobsResult, PgQueue, PgQueueError, PgQueueErrorKind, PgQueueFields,
-	PgQueuePauseFields, PgQueuePauseTarget, PgQueueReader, PgReclaimOptions,
-	PgRequeueDeadLetterResult, PgRequeueOptions, PgWorkerCleanup, PgWorkerCleanupFields,
-	PgWorkerConfig, PgWorkerFields,
+	PgClaimDueRequest, PgClaimedJob, PgDeleteDeadLetterResult, PgJobChangeResult, PgJobTaskFilter,
+	PgListDeadLettersOptions, PgListDeadLettersResult, PgListJobsOptions, PgListJobsResult,
+	PgQueue, PgQueueCleanupOptions, PgQueueCleanupResult, PgQueuePause, PgQueuePauseTarget,
+	PgQueueReader, PgRequeueDeadLetterResult, PgWorkerCleanup, PgWorkerCleanupConfig,
+	PgWorkerConfig, PgWorkerReclaimConfig,
 };
-pub use job_model::*;
-use names::check_worker_owner_id;
-pub use names::{DedupeKey, TaskName, WorkerName};
+pub use job_model::{
+	DeadLetterId, DeadLetterJob, DeadLetterReason, EnqueueOptions, EnqueueResult, Job,
+	JobExecution, JobId, JobLifecycle, JobRunAtOrAfter, JobStatus, OwnedJobUpdate,
+};
+pub use names::{DedupeKey, TaskName, WorkerName, WorkerOwnerId};
+pub use runtime_helpers::compute_queue_retry_backoff;
 pub use task_def::{JobPolicy, JobTimeout, TaskDef};
+pub use validation::is_error_msg_storable;
 pub use worker::model::{
-	JobExecutionCtx, RetryBackoffFn, RetryPolicy, TaskError, TaskRegistry, WorkerHandle,
-	WorkerOwnerId, WorkerRunLoopSummary, WorkerShutdownOutcome,
+	JobExecutionCtx, JobFailure, RetryBackoffFn, RetryPolicy, TaskRegistry, WorkerHandle,
+	WorkerRunLoopSummary, WorkerShutdownOutcome,
 };
-
-use crate::contract::constants::{
-	QUEUE_SCHEMA_VALIDATE_NAMED_INDEX_LABEL, QUEUE_SCHEMA_VALIDATE_PRIMARY_KEY_LABEL,
-	QUEUE_SCHEMA_VALIDATE_TABLE_CHECKS_LABEL, QUEUE_SCHEMA_VALIDATE_TABLE_COLUMNS_LABEL,
-	QUEUE_SET_LOCAL_STATEMENT_TIMEOUT_LABEL,
-};
-
-pub(crate) use state::upgrade;

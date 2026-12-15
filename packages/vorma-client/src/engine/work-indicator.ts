@@ -11,14 +11,14 @@ import type { ClientCtx } from "./ctx.ts";
 import { reportFailure } from "./events.ts";
 import { getCoreState, patchState } from "./state.ts";
 
-/** Default delay before showing the global work indicator, in milliseconds. */
+/** Default delay in milliseconds before the global work indicator starts. */
 export const DEFAULT_WORK_INDICATOR_START_DELAY_MILLIS = 12;
 
-/** Default delay after work finishes before hiding the global work indicator, in milliseconds. */
+/** Default delay in milliseconds between the end of work and the indicator stopping. */
 export const DEFAULT_WORK_INDICATOR_STOP_DELAY_MILLIS = 12;
 
-/** Default minimum visible duration once the global work indicator is shown, in milliseconds. */
-export const DEFAULT_WORK_INDICATOR_MIN_VISIBLE_MILLIS = 0;
+/** Default minimum time in milliseconds that the global work indicator stays active. */
+export const DEFAULT_WORK_INDICATOR_MIN_ACTIVE_MILLIS = 0;
 
 /** Includes any Effect in `ctx`'s work indicator until it succeeds, fails, or is interrupted. */
 export function trackWorkOnCtx<A, E, R>(
@@ -43,7 +43,7 @@ function checkClientWorkActive(ctx: ClientCtx, state: CoreState): boolean {
 	);
 }
 
-/** Starts the scoped work indicator for `ctx`, driving visibility through `primitives-ts/async-work/activity-indicator`. */
+/** Combines application and client activity in one scoped work indicator. */
 export function startWorkIndicator(
 	ctx: ClientCtx,
 ): Effect.Effect<void, ActivityIndicatorConfigError, Scope.Scope> {
@@ -59,18 +59,23 @@ export function startWorkIndicator(
 	};
 	return createActivityIndicator({
 		sources: [ctx.applicationActivity, clientWorkSource],
-		showDelayMillis:
+		startDelayMillis:
 			options?.startDelayMillis ??
 			DEFAULT_WORK_INDICATOR_START_DELAY_MILLIS,
-		hideDelayMillis:
+		stopDelayMillis:
 			options?.stopDelayMillis ??
 			DEFAULT_WORK_INDICATOR_STOP_DELAY_MILLIS,
-		minVisibleMillis:
-			options?.minVisibleMillis ??
-			DEFAULT_WORK_INDICATOR_MIN_VISIBLE_MILLIS,
+		minActiveMillis:
+			options?.minActiveMillis ??
+			DEFAULT_WORK_INDICATOR_MIN_ACTIVE_MILLIS,
 		onChangeFn: (state) => {
-			if (getCoreState(ctx).workIndicatorVisible !== state.isVisible) {
-				patchState(ctx, { workIndicatorVisible: state.isVisible });
+			if (
+				getCoreState(ctx).workIndicatorActive !==
+				state.isIndicatorActive
+			) {
+				patchState(ctx, {
+					workIndicatorActive: state.isIndicatorActive,
+				});
 			}
 		},
 		onSourceErrorFn: (cause) => reportFailure(ctx, "listener", cause),

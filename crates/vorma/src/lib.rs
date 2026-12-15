@@ -1,4 +1,4 @@
-//! Vorma's server runtime: an application's view loaders, API endpoints, and
+//! Vorma's server runtime: an application's server view loaders, API endpoints, and
 //! task middleware, served to Vorma's TypeScript browser client through an
 //! application-owned HTTP server.
 //!
@@ -17,7 +17,7 @@
 //! TypeScript generation is [`tsgen`] with the [`TsGen`] derive.
 //!
 //! Every handler returns `Result<Success, TerminalOutcome<DeclaredError>>`. The
-//! success value is a builder: [`Render`] for a view loader,
+//! success value is a builder: [`Render`] for a server view loader,
 //! [`ApiEndpointResult`] for an API endpoint (from [`Respond`],
 //! [`ApiEndpointRedirect`], or [`NotModified`], with `.into()`), and [`Continue`]
 //! for task middleware. A [`Redirect`] or a [`Failure`] ends a handler through
@@ -30,7 +30,7 @@
 //! - **Blocking and immediate transitions:** View routes default to
 //!   [`TransitionMode::Blocking`], waiting for server loaders, `clientLoader`s,
 //!   view modules, and managed stylesheets before committing. Use
-//!   [`ViewLoader::immediate`] for routes that can render pending loader
+//!   [`View::immediate`] for routes that can render pending loader
 //!   results. [`AppBuilder::immediate_pack`] lets the client resolve a bounded
 //!   set of destinations locally once the shell's pack is ready.
 //! - **Typed URL search parameters:** Top-level search fields use three
@@ -78,20 +78,21 @@ mod static_public_asset;
 mod theme;
 
 pub use app::{
-	App, AppBuilder, LoadedApp, StartupError, StartupErrorKind, is_dev, server_port_from_env,
+	ApiApp, ApiAppBuilder, App, AppBuilder, LoadedApiApp, LoadedApp, StartupError,
+	StartupErrorKind, is_dev, server_port_from_env,
 };
 pub use build_output::{CspSources, StaticPublicAssets, TestBuild};
 pub use csp::{CspPolicy, CspPolicyError, DefaultCsp};
 pub use ctx::{
-	ApiEndpointCtx, MatchedApiEndpoint, MatchedPage, NotFoundLoaderCtx, PageRenderMode,
-	PageRequestMode, PatternMatch, RequestMatch, RequestedBuild, TaskMiddlewareCtx, ViewLoaderCtx,
+	ApiEndpointCtx, MatchedApiEndpoint, MatchedPage, PageRenderMode, PageRequestMode, PatternMatch,
+	RequestMatch, RequestedBuild, ServerNotFoundLoaderCtx, ServerViewLoaderCtx, TaskMiddlewareCtx,
 };
 pub use declarations::{
 	ApiEndpoint, ApiEndpointInput, ApiEndpointKind, FormInputLimits, ImmediatePackDeclaration,
-	NotFoundView, TaskMiddleware, UploadDir, ViewLoader,
+	ImmediatePackId, NotFoundView, TaskMiddleware, UploadDir, View,
 };
 pub use document::{
-	AttrMatch, AttrValue, HeadChild, HeadDedupeRule, HeadEl, HeadItem, HeadReplacement,
+	AttrMatch, AttrValue, HeadChild, HeadDedupeRule, HeadElement, HeadItem, HeadReplacement,
 };
 pub use finalize::VormaBody;
 pub use form::{FormInput, UploadedFile};
@@ -160,9 +161,9 @@ pub mod __internal {
 	/// Search parameter contract and parsing internals for workspace tests.
 	pub mod search {
 		pub use crate::search::{
-			PermittedStrings, QueryIndex, SearchField, SearchFieldShape, SearchJsonKind,
-			SearchParamsError, SearchScalar, SearchSerializeError, SearchShape, SearchShapeError,
-			derive_search_shape, serialize_search_params,
+			PermittedStrings, QueryIndex, SearchField, SearchFieldShape, SearchJsonField,
+			SearchJsonKind, SearchJsonNode, SearchParamsError, SearchScalar, SearchSerializeError,
+			SearchShape, SearchShapeError, derive_search_shape, serialize_search_params,
 		};
 	}
 }

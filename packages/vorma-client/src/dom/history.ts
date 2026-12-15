@@ -1,4 +1,5 @@
 import * as Result from "effect/Result";
+import { checkHistoryDelta } from "../engine/host.ts";
 import { BROWSER_STATE_PROTOCOL } from "../protocol/contract.ts";
 import { createRandomId } from "../random-id.ts";
 import type { ScrollPosition } from "./scroll.ts";
@@ -176,6 +177,7 @@ export function writeBrowserHistoryEntry(input: {
 				input.href,
 			);
 		}
+		return position;
 	});
 	if (Result.isFailure(written)) {
 		return Result.fail({
@@ -184,7 +186,28 @@ export function writeBrowserHistoryEntry(input: {
 			cause: written.failure,
 		});
 	}
-	return readBrowserHistoryEntry();
+	// Browsers can silently rate-limit history writes. Check the key and
+	// position too, since boot and same-URL writes can preserve the address.
+	const entry = readBrowserHistoryEntry();
+	if (Result.isFailure(entry)) {
+		return entry;
+	}
+	const { href, entryKey, position } = entry.success;
+	if (
+		href !== input.href ||
+		entryKey !== input.entryKey ||
+		position?.epoch !== written.success.epoch ||
+		position.index !== written.success.index
+	) {
+		return Result.fail({
+			kind: "history-state-error",
+			msg: "The browser did not apply the history write",
+			cause: new Error(
+				"The current history entry differs from the requested entry.",
+			),
+		});
+	}
+	return entry;
 }
 
 type RememberedScroll = ReadonlyArray<readonly [string, ScrollPosition]>;
@@ -277,10 +300,16 @@ export function loadDocument(load: DocumentLoad): Result.Result<void, unknown> {
 			}
 			return;
 		}
-		if (load.kind === "push") {
-			window.history.pushState(null, "", target.href);
-		} else {
-			window.history.replaceState(null, "", target.href);
+		// A fresh key distinguishes an applied write from a rate-limited one
+		// even when the current entry already has the requested fragment.
+		const written = writeBrowserHistoryEntry({
+			href: target.href,
+			placement: load.kind,
+			entryKey: createRandomId(),
+			userState: undefined,
+		});
+		if (Result.isFailure(written)) {
+			throw written.failure.cause;
 		}
 		window.location.reload();
 	});
@@ -290,6 +319,13 @@ export function loadDocument(load: DocumentLoad): Result.Result<void, unknown> {
  * Moves the browser by a nonzero number of entries; the move completes later,
  * with a `popstate` event. A distance of zero would reload the document.
  */
-export function moveHistory(delta: number): Result.Result<void, unknown> {
+export function traverseHistory(delta: number): Result.Result<void, unknown> {
+	if (!checkHistoryDelta(delta) || delta === 0) {
+		return Result.fail(
+			new RangeError(
+				"A browser history move requires a nonzero signed 32-bit integer.",
+			),
+		);
+	}
 	return Result.try(() => window.history.go(delta));
 }

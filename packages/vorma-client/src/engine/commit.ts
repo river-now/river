@@ -1,8 +1,8 @@
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Result from "effect/Result";
 import { compareValuesForStructuralEquality } from "primitives-ts/value-comparison";
-import type { AnyPatternMatch } from "../protocol/generated-types.ts";
 import type { SearchObjectShape } from "../protocol/search.ts";
 import type { DocumentAttrs } from "../protocol/wire.ts";
 import type {
@@ -13,6 +13,8 @@ import type {
 } from "./core-state.ts";
 import type { ClientCtx } from "./ctx.ts";
 import { reportFailure } from "./events.ts";
+import type { RuntimeApp } from "./generated-types.ts";
+import type { AnyPatternMatch } from "./generated-types.ts";
 import type {
 	HostStylesheetSet,
 	HostDocumentPlan,
@@ -82,7 +84,7 @@ type CommitInput = {
 	readonly scrollIntent: HostScrollTarget | undefined;
 	/** Fields that change in the same update that sets the frame. */
 	readonly stateFields: Partial<CoreSlices> & {
-		readonly lifecycle?: "ready" | "boot-failed";
+		readonly lifecycle?: "ready";
 	};
 	/** Finalizes operation ownership before synchronous frame and state subscribers run, optionally supplying additional state fields for the atomic publication. */
 	readonly beforePublishFn?: () => Partial<CoreSlices> | void;
@@ -173,7 +175,7 @@ function reuseEntry(entries: {
 			input,
 			serverOutput,
 			clientOutput,
-		} as AnyPatternMatch,
+		} as AnyPatternMatch<RuntimeApp>,
 		view: next.view,
 		layerResources,
 	};
@@ -182,10 +184,14 @@ function reuseEntry(entries: {
 function registerFrameCommitWaiter(
 	ctx: ClientCtx,
 	revision: number,
-	callbackFn: () => void,
+	callbackFn: (outcome: "confirmed" | "disposed") => void,
 ): () => void {
 	if (ctx.acknowledgedRevision >= revision) {
-		callbackFn();
+		callbackFn("confirmed");
+		return () => undefined;
+	}
+	if (getCoreState(ctx).lifecycle === "disposed") {
+		callbackFn("disposed");
 		return () => undefined;
 	}
 	let waiters = ctx.frameCommitWaiters.get(revision);
@@ -210,9 +216,10 @@ function applyScrollAndFocusForRevision(
 	ctx: ClientCtx,
 	revision: number,
 ): void {
-	const frame = getCoreState(ctx).frame;
+	const { frame, lifecycle } = getCoreState(ctx);
 	const scroll = ctx.scrollApplication;
 	if (
+		lifecycle !== "ready" ||
 		frame === undefined ||
 		frame.revision !== revision ||
 		frame.scrollIntent === undefined ||
@@ -234,25 +241,38 @@ function applyScrollAndFocusForRevision(
 
 /**
  * Returns an Effect that completes once `confirmFrameCommit` has been called
- * for `revision` (or a newer revision). Asynchronous adapters return this from
- * `RendererAdapter.awaitCommit`.
+ * for `revision` (or a newer revision). Asynchronous UI adapters return this from
+ * `UiAdapter.awaitCommit`.
  */
 export function awaitFrameCommit(
 	ctx: ClientCtx,
 	revision: number,
 ): Effect.Effect<void> {
 	const effect = Effect.callback<void>((resume) => {
-		if (ctx.acknowledgedRevision >= revision) {
-			resume(Effect.void);
-			return;
-		}
-		const unregister = registerFrameCommitWaiter(ctx, revision, () => {
-			resume(Effect.void);
-		});
+		const unregister = registerFrameCommitWaiter(
+			ctx,
+			revision,
+			(outcome) => {
+				resume(
+					outcome === "confirmed" ? Effect.void : Effect.interrupt,
+				);
+			},
+		);
 		return Effect.sync(unregister);
 	});
 	awaitCommitTargets.set(effect, { ctx, revision });
 	return effect;
+}
+
+/** Waiting for presentation cannot block unmount. Departing outputs stay
+ * owned by the client until the renderer has finished unmounting. */
+export function interruptFrameCommitWaiters(ctx: ClientCtx): void {
+	for (const waiters of ctx.frameCommitWaiters.values()) {
+		for (const notify of waiters) {
+			notify("disposed");
+		}
+	}
+	ctx.frameCommitWaiters.clear();
 }
 
 /**
@@ -260,8 +280,7 @@ export function awaitFrameCommit(
  * confirmation during client teardown strictly after the renderer unmounts.
  */
 export function releaseAllUnreleasedOutputs(ctx: ClientCtx): void {
-	ctx.frameCommitWaiters.clear();
-	const pending = Array.from(ctx.unreleasedDepartingOutputs);
+	const pending = Array.from(ctx.unreleasedDepartingOutputs.values());
 	ctx.unreleasedDepartingOutputs.clear();
 	for (const release of pending) {
 		release();
@@ -275,8 +294,21 @@ export function releaseAllUnreleasedOutputs(ctx: ClientCtx): void {
  * for `revision`.
  */
 export function confirmFrameCommit(ctx: ClientCtx, revision: number): void {
-	if (revision > ctx.acknowledgedRevision) {
-		ctx.acknowledgedRevision = revision;
+	if (
+		getCoreState(ctx).lifecycle !== "ready" ||
+		!Number.isSafeInteger(revision) ||
+		revision > ctx.frameRevision ||
+		revision <= ctx.acknowledgedRevision
+	) {
+		return;
+	}
+	ctx.acknowledgedRevision = revision;
+	for (const [rev, release] of ctx.unreleasedDepartingOutputs) {
+		if (rev > revision) {
+			break;
+		}
+		ctx.unreleasedDepartingOutputs.delete(rev);
+		release();
 	}
 	const readyRevisions = [...ctx.frameCommitWaiters.keys()]
 		.filter((rev) => rev <= ctx.acknowledgedRevision)
@@ -288,7 +320,7 @@ export function confirmFrameCommit(ctx: ClientCtx, revision: number): void {
 		}
 		ctx.frameCommitWaiters.delete(rev);
 		for (const notify of Array.from(waiters)) {
-			notify();
+			notify("confirmed");
 		}
 	}
 	applyScrollAndFocusForRevision(ctx, revision);
@@ -298,7 +330,7 @@ export function confirmFrameCommit(ctx: ClientCtx, revision: number): void {
  * Two-phase atomic commit: first validate and plan head, document attributes,
  * and stylesheets with zero side effects; then write host history; then apply
  * the pre-planned document changes and publish the frame into `coreStateAtom`.
- * Departing output scopes are released once `RendererAdapter.awaitCommit`
+ * Departing output scopes are released once `UiAdapter.awaitCommit`
  * confirms (synchronously when omitted or returning `void`, or asynchronously
  * after departing views unmount).
  */
@@ -452,25 +484,21 @@ function publishFrame(
 			? { kind: "unavailable" }
 			: { kind: "pending", revision: frame.revision };
 
-	let releasedDeparting = false;
-	function releaseDepartingOnce(): void {
-		if (releasedDeparting) {
-			return;
-		}
-		releasedDeparting = true;
-		ctx.unreleasedDepartingOutputs.delete(releaseDepartingOnce);
-		releasePreviousOutputs();
+	// Any later presentation also confirms these views have departed.
+	// A failed renderer acknowledgment alone never proves unmount.
+	if (input.stateFields.lifecycle !== "ready") {
+		ctx.unreleasedDepartingOutputs.set(
+			frame.revision,
+			releasePreviousOutputs,
+		);
 	}
-	ctx.unreleasedDepartingOutputs.add(releaseDepartingOnce);
 
 	const published = Result.try(() => {
 		const extraFields = input.beforePublishFn?.();
 		updateState(ctx, (state) => {
 			const lifecycle = input.stateFields.lifecycle ?? state.lifecycle;
 			if (lifecycle === "pre-boot" || lifecycle === "booting") {
-				throw new Error(
-					"A boot commit must select its ready or failed lifecycle.",
-				);
+				throw new Error("A boot commit must mark the client ready.");
 			}
 			return {
 				...state,
@@ -482,7 +510,6 @@ function publishFrame(
 		});
 	});
 	if (Result.isFailure(published)) {
-		releaseDepartingOnce();
 		return Result.fail({
 			stage: "document",
 			historyWritten: true,
@@ -497,9 +524,23 @@ function publishFrame(
 		}
 	}
 
+	if (input.stateFields.lifecycle === "ready") {
+		// The first frame has no departing views. The renderer can confirm
+		// its initial presentation only after its root has mounted.
+		return Result.succeed(frame);
+	}
+	return requestFrameConfirmation(ctx, frame);
+}
+
+export function requestFrameConfirmation(
+	ctx: ClientCtx,
+	frame: CommittedFrame,
+): Result.Result<CommittedFrame, CommitFailure> {
+	if (getCoreState(ctx).lifecycle === "disposed") {
+		return Result.succeed(frame);
+	}
 	const ackResult = Result.try(() => ctx.renderer.awaitCommit?.(frame));
 	if (Result.isFailure(ackResult)) {
-		releaseDepartingOnce();
 		return Result.fail({
 			stage: "document",
 			historyWritten: true,
@@ -507,49 +548,33 @@ function publishFrame(
 		});
 	}
 	const ack = ackResult.success;
+	const revision = frame.revision;
 	if (ack === undefined) {
-		releaseDepartingOnce();
+		confirmFrameCommit(ctx, revision);
 	} else if (Effect.isEffect(ack)) {
 		const target = awaitCommitTargets.get(ack);
-		if (target !== undefined && target.ctx === ctx) {
-			registerFrameCommitWaiter(ctx, target.revision, () => {
-				releaseDepartingOnce();
+		if (target?.ctx !== ctx || target.revision !== revision) {
+			const fiber = ctx.runtime.forkInScope(ctx.scope, ack, {
+				onExit: (exit) => {
+					if (Exit.isSuccess(exit)) {
+						confirmFrameCommit(ctx, revision);
+					} else if (!Cause.hasInterruptsOnly(exit.cause)) {
+						reportFailure(ctx, "render", Cause.squash(exit.cause));
+					}
+				},
 			});
-		} else {
-			ctx.runtime.forkInScope(
-				ctx.scope,
-				ack.pipe(
-					Effect.matchCause({
-						onSuccess: () => {
-							releaseDepartingOnce();
-							applyScrollAndFocusForRevision(ctx, frame.revision);
-						},
-						onFailure: (cause) => {
-							if (!Cause.hasInterruptsOnly(cause)) {
-								reportFailure(
-									ctx,
-									"render",
-									Cause.squash(cause),
-								);
-								releaseDepartingOnce();
-							}
-						},
-					}),
-				),
-			);
+			if (fiber !== undefined && fiber.pollUnsafe() === undefined) {
+				registerFrameCommitWaiter(ctx, revision, () =>
+					fiber.interruptUnsafe(),
+				);
+			}
 		}
 	} else {
 		void ack.then(
-			() => {
-				if (!checkScopeClosed(ctx.scope)) {
-					releaseDepartingOnce();
-					applyScrollAndFocusForRevision(ctx, frame.revision);
-				}
-			},
+			() => confirmFrameCommit(ctx, revision),
 			(cause) => {
 				if (!checkScopeClosed(ctx.scope)) {
 					reportFailure(ctx, "render", cause);
-					releaseDepartingOnce();
 				}
 			},
 		);

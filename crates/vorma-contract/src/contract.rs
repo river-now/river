@@ -1,10 +1,31 @@
 //! Shared protocol constants, filename validation, and wire types for Vorma crates.
 
 /// Format version of the declaration contract exported by `vorma` and read by `vorma-build`.
-pub const CONTRACT_FORMAT_VERSION: u32 = 4;
+pub const CONTRACT_FORMAT_VERSION: u32 = 6;
 
 /// Format version of `metadata.json` written by `vorma-build` and read by `vorma`.
 pub const BUILD_METADATA_FORMAT_VERSION: u32 = 3;
+
+/// The generated module that exposes one application's typed API.
+pub const CLIENT_MODULE_FILE_NAME: &str = "vorma.gen.ts";
+
+/// Application-specific URL exports for static public assets.
+pub const ASSET_MODULE_FILE_NAME: &str = "vorma.gen.assets.ts";
+
+/// CLI subcommand that generates `vorma.gen.ts` and `vorma.gen.assets.ts`.
+pub const CLI_TSGEN_SUBCOMMAND: &str = "tsgen";
+
+/// CLI subcommand that runs a production build and promotes it into `<dist_dir>/prod`.
+pub const CLI_BUILD_SUBCOMMAND: &str = "build";
+
+/// CLI subcommand that runs the development build and server supervisor.
+pub const CLI_DEV_SUBCOMMAND: &str = "dev";
+
+/// Default build output directory when `dist_dir` is omitted from `vorma.toml`.
+pub const DEFAULT_DIST_DIR: &str = "dist";
+
+/// Line prefix written to stdout when `vorma dev` is ready to accept connections.
+pub const DEV_READY_STDOUT_PREFIX: &str = "Vorma development: ";
 
 /// Environment variable that `vorma dev` sets to the configured build output directory.
 /// Its presence identifies a process started by `vorma dev`.
@@ -50,6 +71,9 @@ pub const DEFAULT_ASSET_URL_PREFIX: &str = "/_vorma/";
 /// Development readiness probe path answered by `vorma` with HTTP 200 and its build ID.
 pub const DEV_READINESS_PATH: &str = "/.vorma/healthz";
 
+/// Development readiness response header identifying the event server.
+pub const DEV_EVENTS_ORIGIN_HEADER: &str = "x-vorma-dev-events-origin";
+
 /// Development critical CSS stylesheet path served by `vorma` for live CSS reloads.
 pub const DEV_CRITICAL_CSS_PATH: &str = "/.vorma/critical.css";
 
@@ -61,6 +85,9 @@ pub const DEV_OVERLAY_CSS_PATH: &str = "/.vorma/dev-overlay.css";
 
 /// Loopback SSE path served by `vorma dev` for browser live updates.
 pub const DEV_EVENTS_PATH: &str = "/.vorma/events";
+
+/// A new SSE connection receives the latest development state under this event name.
+pub const DEV_SNAPSHOT_EVENT: &str = "snapshot";
 
 /// SSE event `kind` sent while `vorma dev` is rebuilding.
 pub const DEV_EVENT_REBUILDING: &str = "rebuilding";
@@ -94,6 +121,9 @@ pub const ASSET_PRELOAD_QUERY_KEY: &str = "vorma-assets";
 /// from application search parameters and removes them from the URI that
 /// handlers see.
 pub const TRANSPORT_QUERY_KEYS: [&str; 2] = [VIEW_PAYLOAD_QUERY_KEY, ASSET_PRELOAD_QUERY_KEY];
+
+/// Serde JSON accepts 127 nested containers. The enclosing query object uses one.
+pub const MAX_JSON_FIELD_DEPTH: usize = 126;
 
 /// Value of a [`TRANSPORT_QUERY_KEYS`] key that requests the page's answer
 /// without naming a build.
@@ -134,6 +164,9 @@ pub const IMMUTABLE_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
 /// `Cache-Control` header value disabling caching for non-cacheable framework responses.
 pub const NO_STORE_CACHE_CONTROL: &str = "no-store";
 
+/// Bare JSON media type for script elements and client requests.
+pub const JSON_MEDIA_TYPE: &str = "application/json";
+
 /// `Content-Type` header value for UTF-8 JSON framework responses.
 pub const JSON_CONTENT_TYPE: &str = "application/json; charset=utf-8";
 
@@ -167,8 +200,8 @@ pub const DEV_READINESS_BODY: &str = "ok";
 /// Tracing span and report handler name for task middleware execution.
 pub const SPAN_TASK_MIDDLEWARE: &str = "vorma.task_middleware";
 
-/// Tracing span and report handler name for view loader execution.
-pub const SPAN_VIEW_LOADER: &str = "vorma.view_loader";
+/// Tracing span and report handler name for server view loader execution.
+pub const SPAN_SERVER_VIEW_LOADER: &str = "vorma.server_view_loader";
 
 /// Tracing span and report handler name for API endpoint execution.
 pub const SPAN_API_ENDPOINT: &str = "vorma.api_endpoint";
@@ -181,6 +214,9 @@ pub const ROOT_ELEMENT_ID: &str = "vorma-root";
 
 /// Element `id` of the JSON bootstrap script element in the initial HTML document.
 pub const DATA_ELEMENT_ID: &str = "vorma-data-json";
+
+/// The attribute that lists class names on HTML elements.
+pub const HTML_CLASS_ATTR: &str = "class";
 
 /// The document startup script carries the theme storage key and initial preference.
 pub const THEME_CONFIG_ATTR: &str = "data-vorma-theme";
@@ -280,16 +316,13 @@ pub const DEV_REVALIDATE_EVENT: &str = "vorma:revalidate";
 /// elements so that the client retires cached route outputs referencing pre-edit CSS URLs.
 pub const DEV_CSS_LINKS_EVENT: &str = "vorma:css-links";
 
-/// Module specifier augmented in generated `vorma.gen.ts` files.
+/// Module specifier imported by generated `vorma.gen.ts` files.
 pub const GENERATED_TYPES_MODULE_SPECIFIER: &str = "@vorma/client";
 
-/// Interface name augmented inside [`GENERATED_TYPES_MODULE_SPECIFIER`].
-pub const GENERATED_TYPES_INTERFACE_NAME: &str = "VormaGeneratedTypes";
+/// Module specifier for the first-party React UI adapter.
+pub const REACT_UI_ADAPTER_MODULE_SPECIFIER: &str = "@vorma/client/react";
 
-/// Module specifier for the first-party React renderer adapter.
-pub const REACT_ADAPTER_MODULE_SPECIFIER: &str = "@vorma/client/react";
-
-/// Module specifier for the first-party Effect UI renderer adapter.
+/// Module specifier for the first-party Effect UI adapter.
 pub const EFFECT_UI_ADAPTER_MODULE_SPECIFIER: &str = "@vorma/client/effect-ui";
 
 /// Build-time import and CSS `url(...)` specifier prefix for static public assets.
@@ -353,19 +386,13 @@ mod wire_types {
 
 	/// Navigation transition mode declared for a view route.
 	///
-	/// Choose [`Self::Blocking`] (the default) for document-style routes where
-	/// views should render only after all loader data and managed stylesheets
-	/// are ready, with zero loading boilerplate and zero layout shift.
-	///
-	/// Choose [`Self::Immediate`] for interactive screens that should commit
-	/// synchronously at `t = 0 ms` on revisits and (when bundled into an
-	/// `immediate_pack` on the web or registered as a bundled view on desktop
-	/// or mobile) on unprepared cold first visits.
+	/// Both modes wait for managed stylesheets to load or fail before
+	/// switching views. A stylesheet failure does not cancel navigation.
 	#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 	#[serde(rename_all = "lowercase")]
 	pub enum TransitionMode {
-		/// Waits for server loaders, client loaders, view modules, and managed
-		/// stylesheets before committing the next route.
+		/// Vorma waits for server loaders, client loaders, and view modules
+		/// before committing the next route.
 		///
 		/// In TypeScript, blocking views receive ready `serverOutput` and
 		/// `clientOutput` values directly. To skip the server round trip on a
@@ -373,13 +400,14 @@ mod wire_types {
 		/// `staleTimeMillis` (Vorma uses the minimum window across the chain).
 		#[default]
 		Blocking,
-		/// Commits the route synchronously at `t = 0 ms` whenever its view
-		/// module is resident and reconciles server and client loader data
-		/// asynchronously in place.
+		/// When the client can resolve and render the destination locally,
+		/// Vorma can commit the route while server or client loaders are
+		/// still running. The view receives updates as results arrive.
 		///
 		/// In TypeScript, immediate views receive `LayerDataState<T, E>`
 		/// (`pending`, `ready` with `revalidating`, or `error` with `retryFn`)
-		/// for their `serverOutput` and `clientOutput` props. A client-only
+		/// for each of `serverOutput` and `clientOutput` that has a corresponding
+		/// server or client loader. A client-only
 		/// immediate route can work offline when a resident pack resolves the
 		/// destination locally. The server resolves declared exceptions,
 		/// delegated members, and strict routes with unknown query keys.
@@ -550,7 +578,7 @@ mod wire_types {
 	/// One server view loader declaration in the declaration contract.
 	#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 	#[serde(rename_all = "camelCase")]
-	pub struct ViewLoaderContract {
+	pub struct ServerViewLoaderContract {
 		/// Source location string for diagnostics.
 		#[serde(default, skip_serializing_if = "Option::is_none")]
 		pub location: Option<String>,
@@ -665,7 +693,7 @@ mod wire_types {
 		pub type_declarations: Vec<TypeDeclarationContract>,
 		/// Server view loader declarations sorted by pattern.
 		#[serde(default)]
-		pub view_loaders: Vec<ViewLoaderContract>,
+		pub server_view_loaders: Vec<ServerViewLoaderContract>,
 		/// Client-only view declarations sorted by pattern.
 		#[serde(default)]
 		pub client_views: Vec<ClientViewContract>,
@@ -691,12 +719,12 @@ mod wire_types {
 				theme_enabled: self.theme_enabled,
 				format_version: self.format_version,
 				type_declarations: self.type_declarations.clone(),
-				view_loaders: self
-					.view_loaders
+				server_view_loaders: self
+					.server_view_loaders
 					.iter()
-					.map(|loader| ViewLoaderContract {
+					.map(|server_loader| ServerViewLoaderContract {
 						location: None,
-						..loader.clone()
+						..server_loader.clone()
 					})
 					.collect(),
 				error_views: self.error_views.clone(),
@@ -746,6 +774,6 @@ pub use wire_types::{
 	ApiEndpointContract, ApiEndpointInputKind, ApiEndpointKind, BuildMetadataDocument,
 	ClientModuleMetadata, ClientViewContract, DeclarationContract, DeclarationContractBody,
 	DeclarationContractFile, DevCspMetadata, ImmediatePackContract, ImmediatePackMetadata,
-	NotFoundViewContract, RuntimeMode, TransitionMode, TypeDeclarationContract, TypeTextContract,
-	TypesContract, ViewLoaderContract,
+	NotFoundViewContract, RuntimeMode, ServerViewLoaderContract, TransitionMode,
+	TypeDeclarationContract, TypeTextContract, TypesContract,
 };

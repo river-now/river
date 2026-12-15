@@ -1,18 +1,21 @@
 use crate::client::{
 	ConnectionTarget, HarnessClient, Login, PGOPTIONS_REJECTION, is_pgoptions_set,
 };
-use crate::config::{ParsedConfig, PgTestHarnessConfig};
+use crate::config::{ParsedConfig, ParsedPgBouncerConfig, ParsedPoolers, PgTestHarnessConfig};
 use crate::containers::{
 	ContainerCleanup, ContainerLifecycle, ContainerRemoval, ContainerRuntime, ContainerStartup,
-	DATABASE_NAME, Deadline, HarnessContainers, PgBouncerPorts, READ_ONLY_ROLE_NAME,
-	RECORDED_CREATION_SETTLE_BUDGET, STATEMENT_TIMEOUT_ROLE_NAME,
-	SUBJECT_TO_ROW_SECURITY_ROLE_NAME, UNLOGGED_SESSION_SQL, WRITER_ROLE_NAME, container_name,
-	create_role_provisioning_sql, ensure_image, remove_container,
-	remove_uncertain_container_by_name, start_pg, start_pgbouncer, until,
+	Deadline, HarnessContainers, PgBouncerPorts, RECORDED_CREATION_SETTLE_BUDGET, container_name,
+	ensure_image, remove_container, remove_uncertain_container_by_name, start_pg, start_pgbouncer,
+	until,
 };
 use crate::contract::{
-	LOOPBACK_HOST, PGBOUNCER_CONFIG_KEY_DEFAULT_POOL_SIZE, PGBOUNCER_CONFIG_KEY_MAX_CLIENT_CONN,
-	PGBOUNCER_CONFIG_KEY_MAX_PREPARED_STATEMENTS, PGBOUNCER_CONFIG_KEY_POOL_MODE,
+	DATABASE_NAME, LOOPBACK_HOST, PASSWORD_RANDOM_BYTES, PGBOUNCER_CONFIG_KEY_DEFAULT_POOL_SIZE,
+	PGBOUNCER_CONFIG_KEY_MAX_CLIENT_CONN, PGBOUNCER_CONFIG_KEY_MAX_PREPARED_STATEMENTS,
+	PGBOUNCER_CONFIG_KEY_POOL_MODE, PGBOUNCER_SHOW_CONFIG_COLUMN_KEY,
+	PGBOUNCER_SHOW_CONFIG_COLUMN_VALUE, PGBOUNCER_SHOW_CONFIG_SQL,
+	PGBOUNCER_SHOW_VERSION_COLUMN_VERSION, PGBOUNCER_SHOW_VERSION_SQL, READ_ONLY_ROLE_NAME,
+	STATEMENT_TIMEOUT_ROLE_NAME, SUBJECT_TO_ROW_SECURITY_ROLE_NAME, UNLOGGED_SESSION_SQL,
+	WRITER_ROLE_NAME, create_role_provisioning_sql,
 };
 use crate::database::PgTestHarnessDatabase;
 use crate::error::{PgTestHarnessError, PgTestHarnessPhase, PgTestHarnessShutdownError};
@@ -133,8 +136,7 @@ pub(crate) fn create_pool_config(
 	}
 }
 
-/// A running PostgreSQL container and two running PgBouncer containers, one in transaction
-/// pooling and one in statement pooling.
+/// A running PostgreSQL container and any PgBouncer containers that the configuration enables.
 ///
 /// Each PgBouncer forwards a connection to the PostgreSQL database that the connection names,
 /// so the harness's own database, `test`, and every database that
@@ -162,7 +164,7 @@ pub(crate) fn create_pool_config(
 /// and when the test process ends without running destructors or before the cleanup thread
 /// finishes, for example after a kill signal, an abort, or a call to `std::process::exit`.
 /// The harness installs no signal handler and runs no separate cleanup process.
-/// In each of these cases all three port reservations stay in the system's temporary
+/// In each of these cases all port reservations stay in the system's temporary
 /// directory. The PostgreSQL reservation names the harness and records which of its containers
 /// can exist, and the PgBouncer reservations refer to it. The ports stay reserved. The next
 /// harness that starts removes the containers that the file names and then the file, before it
@@ -207,14 +209,14 @@ pub struct PgTestHarness {
 }
 
 /// What the harness owns until it has removed its containers: the client of the container
-/// runtime, the reservations of its three ports, and the lifecycle of each container. Dropping
+/// runtime, the reservations of its loopback ports, and the lifecycle of each container. Dropping
 /// it ends the reservations as [`end_reservations`](Self::end_reservations) does.
 struct HarnessResources {
 	run_id: String,
 	runtime: ContainerRuntime,
 	/// The reservation of the PostgreSQL port, which records the harness and its containers.
 	pg_reservation: PortReservation,
-	pgbouncer_reservations: [PortReservation; 2],
+	pgbouncer_reservations: Vec<PortReservation>,
 	containers: HarnessContainers,
 	cleanup_timeout: Duration,
 	container_stop_timeout_secs: i32,
@@ -267,7 +269,7 @@ impl HarnessResources {
 		failures
 	}
 
-	/// Releases the three reservations when no container of the harness can exist, and
+	/// Releases the reservations when no container of the harness can exist, and
 	/// otherwise leaves them to the next harness that starts, which removes the containers that
 	/// the record names. Returns the release failures.
 	fn end_reservations(&mut self) -> Vec<PgTestHarnessError> {
@@ -366,11 +368,6 @@ impl Drop for HarnessOwnership {
 	}
 }
 
-/// How many random bytes each password of a harness has. The harness writes them as lowercase
-/// hexadecimal digits, which need no quoting in a URL, in SQL, in PgBouncer's user list, or in
-/// a file.
-const PASSWORD_RANDOM_BYTES: usize = 16;
-
 fn create_password() -> Result<SecretString, PgTestHarnessError> {
 	let bytes: [u8; PASSWORD_RANDOM_BYTES] = generate_random_byte_array().map_err(|error| {
 		PgTestHarnessError::with_source(
@@ -399,7 +396,7 @@ async fn run_reservation<T: Send + 'static>(
 }
 
 impl PgTestHarness {
-	/// Starts PostgreSQL, creates the harness's roles, starts both PgBouncer servers, and
+	/// Starts PostgreSQL, creates the harness's roles, starts the configured PgBouncer servers, and
 	/// checks that each one reports the configured version, its pooling mode, the bounds, and
 	/// the prepared statement limit.
 	///
@@ -483,18 +480,20 @@ impl PgTestHarness {
 		})
 		.await?;
 		let runtime_url = runtime.address.url().to_owned();
+		let pooler_count = config.poolers.count();
 		// The reservations, the identifier, and the records are file and socket work.
-		let (pg_port, [transaction_port, statement_port], run_id) = until(
+		let (pg_port, pgbouncer_reservations, run_id) = until(
 			end,
 			PgTestHarnessPhase::PortReserve,
 			run_reservation(PgTestHarnessPhase::PortReserve, move || {
-				let mut pgbouncer_ports = [
-					PortReservation::reserve(attempts)?,
-					PortReservation::reserve(attempts)?,
-				];
+				let mut pgbouncer_ports = Vec::with_capacity(pooler_count);
+				for _ in 0..pooler_count {
+					pgbouncer_ports.push(PortReservation::reserve(attempts)?);
+				}
+				let first_pgbouncer_port = pgbouncer_ports.first().map_or(0, PortReservation::port);
 				let run_id = create_harness_identifier(IdentifierPorts {
 					pg_port: pg_port.port(),
-					first_pgbouncer_port: pgbouncer_ports[0].port(),
+					first_pgbouncer_port,
 				})
 				.map_err(|error| {
 					PgTestHarnessError::with_source(
@@ -516,12 +515,16 @@ impl PgTestHarness {
 			}),
 		)
 		.await?;
+		let pgbouncer_ports = [
+			pgbouncer_reservations.first().map(PortReservation::port),
+			pgbouncer_reservations.get(1).map(PortReservation::port),
+		];
 		let client = HarnessClient {
 			harness_identity: Arc::new(()),
 			role_password,
 			superuser_password,
 			pg_port: pg_port.port(),
-			pgbouncer_ports: [transaction_port.port(), statement_port.port()],
+			pgbouncer_ports,
 			connect_timeout: config.client_connect_timeout,
 			query_timeout: config.client_query_timeout,
 		};
@@ -533,7 +536,7 @@ impl PgTestHarness {
 					run_id,
 					runtime,
 					pg_reservation: pg_port,
-					pgbouncer_reservations: [transaction_port, statement_port],
+					pgbouncer_reservations,
 					containers: HarnessContainers::not_created(),
 					cleanup_timeout: config.cleanup_timeout,
 					container_stop_timeout_secs: config.container_stop_timeout_secs,
@@ -562,7 +565,7 @@ impl PgTestHarness {
 	}
 
 	/// Stops and removes the containers and releases the reserved ports. Every step runs even
-	/// when an earlier one fails. When a container could not be removed, the three port
+	/// when an earlier one fails. When a container could not be removed, the port
 	/// reservations stay in place, and the next harness that starts tries the removal again
 	/// and then removes the reservations. The complete operation is bounded by
 	/// `cleanup_timeout`; a stop or removal beyond that deadline is reported as unresolved.
@@ -577,36 +580,43 @@ impl PgTestHarness {
 		}
 	}
 
-	/// The connection URL for a role on an endpoint. It contains the password.
+	/// The connection URL for a role on an endpoint, or `None` when that endpoint's pooler was not
+	/// enabled in [`PgTestHarnessConfig::poolers`]. It contains the password.
 	pub fn connection_url(
 		&self,
 		endpoint: PgTestHarnessEndpoint,
 		role: PgTestHarnessRole,
-	) -> SecretString {
-		self.client.connection_url(ConnectionTarget {
-			port: self.client.port(endpoint),
+	) -> Option<SecretString> {
+		Some(self.client.connection_url(ConnectionTarget {
+			port: self.client.port(endpoint)?,
 			login: Login::Role(role),
 			database: DATABASE_NAME,
-		})
+		}))
 	}
 
 	/// The URL of a PgBouncer's admin console as the writer role, for a process that runs
-	/// beside the harness and issues console commands such as `RECONNECT`. It contains the
-	/// password.
-	pub fn pgbouncer_admin_url(&self, pooler: PgTestHarnessPooler) -> SecretString {
-		self.client
-			.connection_url(self.client.pgbouncer_admin_target(pooler))
+	/// beside the harness and issues console commands such as `RECONNECT`, or `None` when that
+	/// pooler was not enabled in [`PgTestHarnessConfig::poolers`]. It contains the password.
+	pub fn pgbouncer_admin_url(&self, pooler: PgTestHarnessPooler) -> Option<SecretString> {
+		Some(
+			self.client
+				.connection_url(self.client.pgbouncer_admin_target(pooler)?),
+		)
 	}
 
-	/// A complete pool configuration for a role on an endpoint, with TLS disabled. The harness
+	/// A complete pool configuration for a role on an endpoint, with TLS disabled, or `None` when
+	/// that endpoint's pooler was not enabled in [`PgTestHarnessConfig::poolers`]. The harness
 	/// chooses the URL and the application chooses `settings`.
 	pub fn pool_config(
 		&self,
 		endpoint: PgTestHarnessEndpoint,
 		role: PgTestHarnessRole,
 		settings: PgTestHarnessPoolSettings,
-	) -> PoolConfig {
-		create_pool_config(self.connection_url(endpoint, role), settings)
+	) -> Option<PoolConfig> {
+		Some(create_pool_config(
+			self.connection_url(endpoint, role)?,
+			settings,
+		))
 	}
 
 	/// Opens a connection to PostgreSQL itself, for tests that inspect the server. The caller
@@ -630,16 +640,24 @@ impl PgTestHarness {
 	}
 
 	/// Opens a connection to a PgBouncer's admin console as the writer role, for tests that
-	/// inspect the pooler. The caller owns the connection and its queries.
+	/// inspect the pooler. Fails in [`PgTestHarnessPhase::ClientConnect`] when that pooler was
+	/// not enabled in [`PgTestHarnessConfig::poolers`]. The caller owns the connection and its
+	/// queries.
 	pub async fn connect_pgbouncer_admin(
 		&self,
 		pooler: PgTestHarnessPooler,
 	) -> Result<PgConnection, PgTestHarnessError> {
-		self.client
-			.connect(
-				self.client.pgbouncer_admin_target(pooler),
-				"could not connect to the PgBouncer admin console",
+		let target = self.client.pgbouncer_admin_target(pooler).ok_or_else(|| {
+			PgTestHarnessError::new(
+				PgTestHarnessPhase::ClientConnect,
+				format!(
+					"the {} PgBouncer pooler is not enabled in this harness",
+					pooler.pool_mode()
+				),
 			)
+		})?;
+		self.client
+			.connect(target, "could not connect to the PgBouncer admin console")
 			.await
 	}
 
@@ -672,53 +690,79 @@ impl PgTestHarness {
 			provision_roles(config, client),
 		)
 		.await?;
-		// Pre-pull the shared PgBouncer image once before starting both poolers concurrently.
-		ensure_image(
-			&runtime.docker,
-			&config.pgbouncer_image,
-			end,
-			PgTestHarnessPhase::PgBouncerStart,
-		)
-		.await?;
-		// Join both PgBouncer starts and verifications without cancelling a sibling mid-create.
-		let (transaction_result, statement_result) = futures_util::future::join(
-			start_and_verify_pgbouncer(
-				config,
-				client,
-				PgTestHarnessPooler::Transaction,
-				&startup,
-				&mut containers.pgbouncer_transaction,
-				end,
-			),
-			start_and_verify_pgbouncer(
-				config,
-				client,
-				PgTestHarnessPooler::Statement,
-				&startup,
-				&mut containers.pgbouncer_statement,
-				end,
-			),
-		)
-		.await;
-		transaction_result?;
-		statement_result?;
-		Ok(())
+		match &config.poolers {
+			ParsedPoolers::None => Ok(()),
+			ParsedPoolers::TransactionOnly(pgbouncer) => {
+				ensure_image(
+					&runtime.docker,
+					&pgbouncer.image,
+					end,
+					PgTestHarnessPhase::PgBouncerStart,
+				)
+				.await?;
+				start_and_verify_pgbouncer(
+					pgbouncer,
+					client,
+					PgTestHarnessPooler::Transaction,
+					&startup,
+					&mut containers.pgbouncer_transaction,
+					end,
+				)
+				.await
+			}
+			ParsedPoolers::TransactionAndStatement(pgbouncer) => {
+				// Pre-pull the shared PgBouncer image once before starting both poolers concurrently.
+				ensure_image(
+					&runtime.docker,
+					&pgbouncer.image,
+					end,
+					PgTestHarnessPhase::PgBouncerStart,
+				)
+				.await?;
+				// Join both PgBouncer starts and verifications without cancelling a sibling mid-create.
+				let (transaction_result, statement_result) = futures_util::future::join(
+					start_and_verify_pgbouncer(
+						pgbouncer,
+						client,
+						PgTestHarnessPooler::Transaction,
+						&startup,
+						&mut containers.pgbouncer_transaction,
+						end,
+					),
+					start_and_verify_pgbouncer(
+						pgbouncer,
+						client,
+						PgTestHarnessPooler::Statement,
+						&startup,
+						&mut containers.pgbouncer_statement,
+						end,
+					),
+				)
+				.await;
+				transaction_result?;
+				statement_result?;
+				Ok(())
+			}
+		}
 	}
 }
 
 async fn start_and_verify_pgbouncer(
-	config: &ParsedConfig,
+	config: &ParsedPgBouncerConfig,
 	client: &HarnessClient,
 	pooler: PgTestHarnessPooler,
 	startup: &ContainerStartup<'_>,
 	lifecycle: &mut ContainerLifecycle,
 	end: Deadline,
 ) -> Result<(), PgTestHarnessError> {
+	let pgbouncer_port = client
+		.pgbouncer_port(pooler)
+		.expect("enabled pooler must have a reserved loopback port");
 	start_pgbouncer(
 		config,
 		PgBouncerPorts {
 			pg_port: client.pg_port,
-			pgbouncer_port: client.pgbouncer_port(pooler),
+			pgbouncer_port,
 		},
 		pooler,
 		startup,
@@ -776,22 +820,22 @@ async fn provision_roles(
 }
 
 async fn verify_pgbouncer(
-	config: &ParsedConfig,
+	config: &ParsedPgBouncerConfig,
 	client: &HarnessClient,
 	pooler: PgTestHarnessPooler,
 ) -> Result<(), PgTestHarnessError> {
+	let target = client
+		.pgbouncer_admin_target(pooler)
+		.expect("enabled pooler must have an admin target");
 	let mut connection = client
-		.connect(
-			client.pgbouncer_admin_target(pooler),
-			"could not connect to the PgBouncer admin console",
-		)
+		.connect(target, "could not connect to the PgBouncer admin console")
 		.await?;
 	let verified = inspect_pgbouncer(config, client, &mut connection, pooler).await;
 	client.close(connection, verified).await
 }
 
 async fn inspect_pgbouncer(
-	config: &ParsedConfig,
+	config: &ParsedPgBouncerConfig,
 	client: &HarnessClient,
 	connection: &mut PgConnection,
 	pooler: PgTestHarnessPooler,
@@ -799,32 +843,42 @@ async fn inspect_pgbouncer(
 	let phase = PgTestHarnessPhase::PgBouncerVerify;
 	let version = client
 		.run_query(phase, "could not inspect the PgBouncer version", async {
-			raw_sql("SHOW VERSION").fetch_all(&mut *connection).await
+			raw_sql(PGBOUNCER_SHOW_VERSION_SQL)
+				.fetch_all(&mut *connection)
+				.await
 		})
 		.await?;
 	let settings = client
 		.run_query(
 			phase,
 			"could not inspect the PgBouncer configuration",
-			async { raw_sql("SHOW CONFIG").fetch_all(&mut *connection).await },
+			async {
+				raw_sql(PGBOUNCER_SHOW_CONFIG_SQL)
+					.fetch_all(&mut *connection)
+					.await
+			},
 		)
 		.await?;
 	let setting = |key: &str| {
 		settings
 			.iter()
 			.find(|row: &&PgRow| {
-				row.try_get::<String, _>("key")
+				row.try_get::<String, _>(PGBOUNCER_SHOW_CONFIG_COLUMN_KEY)
 					.is_ok_and(|name| name == key)
 			})
-			.and_then(|row| row.try_get::<String, _>("value").ok())
+			.and_then(|row| {
+				row.try_get::<String, _>(PGBOUNCER_SHOW_CONFIG_COLUMN_VALUE)
+					.ok()
+			})
 	};
 	let reported_and_expected = [
 		(
-			"version",
-			version
-				.first()
-				.and_then(|row| row.try_get::<String, _>("version").ok()),
-			format!("PgBouncer {}", config.expected_pgbouncer_version),
+			PGBOUNCER_SHOW_VERSION_COLUMN_VERSION,
+			version.first().and_then(|row| {
+				row.try_get::<String, _>(PGBOUNCER_SHOW_VERSION_COLUMN_VERSION)
+					.ok()
+			}),
+			format!("PgBouncer {}", config.expected_version),
 		),
 		(
 			PGBOUNCER_CONFIG_KEY_POOL_MODE,
@@ -834,17 +888,17 @@ async fn inspect_pgbouncer(
 		(
 			PGBOUNCER_CONFIG_KEY_MAX_CLIENT_CONN,
 			setting(PGBOUNCER_CONFIG_KEY_MAX_CLIENT_CONN),
-			config.pgbouncer_max_clients.to_string(),
+			config.max_clients.to_string(),
 		),
 		(
 			PGBOUNCER_CONFIG_KEY_DEFAULT_POOL_SIZE,
 			setting(PGBOUNCER_CONFIG_KEY_DEFAULT_POOL_SIZE),
-			config.pgbouncer_pool_size.to_string(),
+			config.pool_size.to_string(),
 		),
 		(
 			PGBOUNCER_CONFIG_KEY_MAX_PREPARED_STATEMENTS,
 			setting(PGBOUNCER_CONFIG_KEY_MAX_PREPARED_STATEMENTS),
-			config.pgbouncer_max_prepared_statements.to_string(),
+			config.max_prepared_statements.to_string(),
 		),
 	];
 	let mismatches: Vec<String> = reported_and_expected

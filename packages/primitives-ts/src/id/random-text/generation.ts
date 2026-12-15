@@ -22,10 +22,12 @@ export type RandomTextIdAlphabetError =
 			readonly index: number;
 	  };
 
-/** A malformed identifier length or a secure-randomness failure. */
+/** A malformed alphabet, identifier length or a secure-randomness failure. */
 export type RandomTextIdError =
 	/** Requested identifier length is not a positive integer up to `MAX_RANDOM_TEXT_LENGTH`. */
-	{ readonly kind: "invalid-length" } | RandomBytesError;
+	| { readonly kind: "invalid-length" }
+	| RandomTextIdAlphabetError
+	| RandomBytesError;
 
 /** Explicit alphabet and character count for a random text identifier. */
 export type RandomTextIdOptions = {
@@ -34,6 +36,40 @@ export type RandomTextIdOptions = {
 	/** A positive integer up to 268,435,455. ASCII character and byte counts are equal. */
 	readonly length: number;
 };
+
+/**
+ * Parses distinct ASCII characters without normalization or case conversion.
+ * Explicit whitespace and control characters are allowed. Duplicate characters
+ * are rejected so that each character has the same sampling probability.
+ */
+export function parseRandomTextIdAlphabet(
+	symbols: string,
+): Result.Result<RandomTextIdAlphabet, RandomTextIdAlphabetError> {
+	if (
+		typeof symbols !== "string" ||
+		symbols.length < 2 ||
+		symbols.length > 128
+	) {
+		return Result.fail({ kind: "invalid-alphabet-length" });
+	}
+	const seen = new Uint32Array(4);
+	for (let index = 0; index < symbols.length; index += 1) {
+		const code = symbols.charCodeAt(index);
+		if (code > 127) {
+			return Result.fail({ kind: "non-ascii-alphabet", index });
+		}
+		const group = code >>> 5;
+		const mask = 1 << (code & 31);
+		if ((seen[group]! & mask) !== 0) {
+			return Result.fail({
+				kind: "duplicate-alphabet-character",
+				index,
+			});
+		}
+		seen[group]! |= mask;
+	}
+	return Result.succeed(symbols as RandomTextIdAlphabet);
+}
 
 let asciiDecoder: TextDecoder | undefined;
 
@@ -49,6 +85,11 @@ export function generateRandomTextIdWithSource(
 		length > MAX_RANDOM_TEXT_LENGTH
 	) {
 		return Result.fail({ kind: "invalid-length" });
+	}
+	// The brand disappears at runtime. Invalid alphabets can otherwise stall rejection sampling.
+	const validated = parseRandomTextIdAlphabet(alphabet);
+	if (Result.isFailure(validated)) {
+		return Result.fail(validated.failure);
 	}
 	const output = new Uint8Array(length);
 	const random = new Uint8Array(Math.min(length, 256));

@@ -38,6 +38,8 @@ pub enum CookieError {
 	InvalidMaxAge,
 	/// SameSite=None requires Secure.
 	SameSiteRequiresSecure,
+	/// Partitioned storage requires Secure.
+	PartitionedRequiresSecure,
 	/// Serialized output exceeds the managed cookie's size bound.
 	OutputTooLarge,
 	/// A cookie value supplied for decoding exceeds the decoder's size bound.
@@ -73,6 +75,7 @@ impl fmt::Display for CookieError {
 			}
 			Self::InvalidMaxAge => "cookie max-age must be a positive signed whole-second count",
 			Self::SameSiteRequiresSecure => "SameSite=None requires Secure",
+			Self::PartitionedRequiresSecure => "Partitioned requires Secure",
 			Self::OutputTooLarge => "serialized cookie exceeds the size limit",
 			Self::ValueTooLarge => "cookie value exceeds the size limit for decoding",
 			Self::HeaderTooLarge => "request cookies exceed the parser size limit",
@@ -90,7 +93,8 @@ impl std::error::Error for CookieError {}
 ///
 /// The name must be an HTTP token and the value must satisfy the cookie value
 /// grammar. Path and Domain must contain no `;` or control character and must
-/// have at most 1024 bytes. A name that starts
+/// have at most 1024 bytes. A Path must not have leading or trailing spaces,
+/// which the browser would strip. A name that starts
 /// with `__Secure-` or `__Host-`, compared without regard to ASCII case,
 /// requires Secure, and `__Host-` also requires `Path=/` and no Domain.
 /// `SameSite=None` requires Secure. A cookie has Secure when the `cookie` crate
@@ -114,7 +118,10 @@ fn validate_and_render_set_cookie(cookie: &Cookie<'_>) -> Result<HeaderValue, Co
 		return Err(CookieError::InvalidValue);
 	}
 	if cookie.path().is_some_and(|text| {
-		text.len() > MAX_ATTRIBUTE_VALUE_SIZE || !text.bytes().all(is_attribute_byte)
+		text.len() > MAX_ATTRIBUTE_VALUE_SIZE
+			|| text.starts_with(' ')
+			|| text.ends_with(' ')
+			|| !text.bytes().all(is_attribute_byte)
 	}) {
 		return Err(CookieError::InvalidPath);
 	}

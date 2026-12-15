@@ -1,90 +1,81 @@
-//! Key-value storage in the installation's records: byte values and typed documents.
+//! Key-value storage in `paranoid_kv`: byte values and key-addressed typed documents.
 //!
-//! [`PgRaw`] reads and writes byte values without interpreting them, in the installation's core
-//! Raw namespace ([`PgRuntime::core_raw`](crate::runtime::PgRuntime::core_raw)) or in one
-//! declared Raw scope ([`PgRuntime::raw`](crate::runtime::PgRuntime::raw)). [`PgRaw::encrypted`]
-//! returns a [`PgEncryptedRaw`] view that encrypts each value with associated data that contains
-//! the handle's Raw domain (either the core Raw namespace or the declared
-//! [`ScopeIdentity`](crate::scope::ScopeIdentity)) and the key. [`PgDocument`]
-//! ([`PgRuntime::document`](crate::runtime::PgRuntime::document)) stores
-//! the typed documents of one declared document scope, keeps their index entries, and runs index
-//! queries.
+//! [`PgRaw`] reads and writes uninterpreted byte values in either [`Namespace::Core`] or a named
+//! application namespace ([`Namespace::Named`]) obtained via
+//! [`Paranoid::raw`](crate::runtime::Paranoid::raw). [`PgRaw::encrypted`] returns a
+//! [`PgEncryptedRaw`] view that encrypts each value with associated data binding the handle's Raw
+//! namespace and the record key. [`PgDocument`]
+//! ([`Paranoid::document`](crate::runtime::Paranoid::document)) stores versioned typed documents
+//! for one [`DocumentScope`] with automatic schema upcasting and round-trip encode validation.
 //!
-//! Every handle addresses a value by a [`RecordKey`] of bytes. While a namespace is still in
-//! 0.0.0-pre.10 storage, and always for `PgEncryptedRaw`, the key must be the text of a valid
-//! 0.0.0-pre.10 key. [`Key`] builds that text from parts, and `RecordKey::from(&key)` is also the
-//! record key of a value that Paranoid 0.0.0-pre.10 stored under that key. A [`KeyPrefix`] builds
-//! the prefix of such keys.
+//! Every handle addresses values by a [`RecordKey`] of arbitrary bytes. Applications can construct
+//! structured text keys with [`Key`], convert a [`Key`] into a [`RecordKey`] with
+//! `RecordKey::from(&key)`, and build structured key prefixes with [`KeyPrefix`].
 //!
-//! A [`Ttl`] counts from the database clock reading that a write takes after it locks its
-//! records, and every time in a result comes from the database clock. An operation on a pool
-//! runs in its own transaction. A change in the caller's transaction becomes durable only when
-//! the caller commits.
-//!
-//! # Document code
-//!
-//! A [`DocumentCode`] holds a document's [`StateSchema`], its [`IndexContract`]s, and, for each
-//! JSON stored format version, at most one [`IndexProjector`] for each index. A version can have
-//! a reader and no encoder so that the code can still read values that an earlier release
-//! stored. The installation's recorded policy, not the order of the versions, selects the
-//! version that Paranoid writes and records when an index is ready for queries. Paranoid chooses
-//! the stored field names and the database index names. A declaration grants no database access
-//! and does not change an installation.
+//! A [`Ttl`] counts from PostgreSQL's database clock, and every timestamp in a result comes from
+//! PostgreSQL's database clock. An operation on a pool runs in its own transaction, while an
+//! operation on a caller's transaction commits or rolls back with that transaction.
+//! Expiration counts from the operation's clock reading. Lock waits, application work and
+//! commit latency can consume part or all of the TTL before another transaction sees the value.
+//! Use a Fleet lease when work requires exclusive ownership and renewal.
 
 use std::time::Duration;
 
-pub use crate::records::v10_key::{KEY_SEPARATOR, Key, KeyError, KeyPrefix, MAX_KEY_LEN};
+pub use crate::error::{ParanoidError, ParanoidErrorKind, TaskError};
+pub use crate::invalid_input::InvalidInputError;
+pub use crate::records::key_parts::{KEY_SEPARATOR, Key, KeyPrefix, MAX_KEY_LEN};
 
 /// Minimum accepted positive KV TTL.
 pub const MIN_TTL: Duration = Duration::from_secs(1);
+/// Largest TTL that Paranoid can add to every supported database timestamp.
+pub const MAX_TTL: Duration = crate::contract::constants::MAX_DATABASE_DELAY;
 
-/// Maximum accepted number of rows deleted by one batch-delete statement.
-pub const MAX_DELETE_BATCH_SIZE: u32 = 10_000;
+pub use crate::installation::expiry::MAX_DELETE_BATCH_SIZE;
 
-/// The largest page limit of a Raw page request or a document query.
+/// Largest page limit of a Raw page request or a document query.
 pub const MAX_PAGE_LIMIT: u32 = 10_000;
 
 /// Maximum number of candidate keys accepted by one slot acquisition.
-const MAX_ACQUIRE_SLOT_CANDIDATES: usize = 10_000;
+pub(crate) const MAX_ACQUIRE_SLOT_CANDIDATES: usize = 10_000;
 
 /// Validated KV TTL.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Ttl {
-	positive_duration: Option<Duration>,
+	micros: Option<std::num::NonZeroI64>,
 }
 
-/// A `KeyLifetime` is the remaining lifetime of a live KV key at the database clock reading of
-/// the statement that read the key.
+/// Remaining lifetime of a live KV key at the database clock reading of the statement that read
+/// the key.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum KeyLifetime {
 	/// The key has no expiration.
 	NoExpiration,
-	/// The key expires after this duration, which is the time from the statement's database
-	/// clock reading to the key's stored expiration.
+	/// The key expires after this duration, measured from the statement's database clock reading
+	/// to the key's stored expiration.
 	ExpiresIn(Duration),
 }
 
 pub use crate::records::StateTimestampMicros;
 
 /// Current live value presented to an atomic mutation decision.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub struct AtomicMutationCurrent<'a> {
 	live_value: Option<&'a [u8]>,
 	observed_at: StateTimestampMicros,
 }
 
 /// Current live value presented to an existing-key atomic mutation decision.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub struct AtomicLiveMutationCurrent<'a> {
 	live_value: &'a [u8],
 	observed_at: StateTimestampMicros,
 }
 
-/// Mutation to apply after a key has been locked.
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// Mutation to apply after locking a Raw key.
+#[derive(Clone, Eq, PartialEq)]
 pub enum AtomicMutation {
-	/// Keep the loaded live value, or keep absence if no live value exists. After
-	/// `mutate_live_or_init` initialized the value, Paranoid stores the initial value with the
+	/// Keep the loaded live value, or keep absence when no live value exists. After
+	/// `mutate_live_or_init` initializes a value, Paranoid stores the initial value with the
 	/// initial TTL.
 	KeepExisting,
 	/// Store replacement bytes with the supplied TTL.
@@ -95,17 +86,17 @@ pub enum AtomicMutation {
 		ttl: Ttl,
 	},
 	/// Store replacement bytes while preserving the locked row's current expiration. After
-	/// `mutate_live_or_init` initialized the value, Paranoid uses the initial TTL. When the
-	/// record is absent or expired, `mutate` fails with the kind `NotLive`.
+	/// `mutate_live_or_init` initializes a value, Paranoid uses the initial TTL. When the record
+	/// is absent or expired, `mutate` fails with [`ParanoidErrorKind::NotFound`].
 	SetBytesPreservingExpiration {
 		/// Replacement value bytes.
 		value: Vec<u8>,
 	},
-	/// Physically delete the key row, even if the existing row is expired.
+	/// Physically delete the key row, including an expired stored row.
 	Delete,
 }
 
-/// Outcome of an atomic mutation.
+/// Outcome of an atomic Raw mutation.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AtomicMutationOutcome {
 	/// A live value existed and was kept.
@@ -122,8 +113,8 @@ pub enum AtomicMutationOutcome {
 	DeletedAbsent,
 }
 
-/// Result returned after an atomic mutation is applied.
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// Result returned after applying an atomic Raw mutation.
+#[derive(Clone, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct AtomicMutationResult {
 	/// Live value observed while the key lock was held.
@@ -133,90 +124,47 @@ pub struct AtomicMutationResult {
 }
 
 pub(crate) mod document;
-mod error;
+pub(crate) mod entries;
 mod mutation;
 pub(crate) mod raw;
+mod scan;
 
-pub use error::{PageLimitError, TtlError};
-
-pub use crate::kv::raw::postgres::slot::RawRejectionSettlement;
 pub use crate::records::state_schema::{
 	StateDecoder, StateEncoder, StateRepresentationFormat, StateSchema, StateSchemaError,
 	StateSchemaFields, StateVersion,
 };
 pub use crate::records::{
-	IndexScalar, MAX_MANY_RECORD_ENTRIES, ManyRecordRequestError, RecordHeaderObservation,
-	RecordIdentity, RecordIdentityError, RecordKey, RecordMetadata, RecordNamespace,
+	MAX_MANY_RECORD_ENTRIES, RawExpiredCleanupCommitted, RecordHeaderObservation, RecordIdentity,
+	RecordIdentityError, RecordKey, RecordMetadata, RecordNamespace,
 };
-pub use crate::runtime::{PgScopeHandleError, PgScopeHandleErrorKind};
-pub use document::handle::{
-	DocumentSelectFields, DocumentSelectionEntry, DocumentSelectionPage, PgDocument,
-	PgDocumentError, PgDocumentErrorKind, PgDocumentManyError, PgDocumentManyErrorKind,
-	PgDocumentNamespaceError, PgDocumentNamespaceErrorKind, PgDocumentProjectionReason,
-	PgDocumentSelectionError, PgDocumentSelectionErrorKind, PgDocumentSelectionProjectionReason,
-};
-pub use document::query::{
-	DocumentQueryCursor, DocumentQueryDirection, DocumentQueryError, DocumentQueryErrorKind,
-	DocumentQueryFields, DocumentQueryRange, DocumentQuerySelectionFields,
-	ScopedDocumentIndexQuery,
-};
-pub use document::schema::owned::{
-	DocumentCode, DocumentCodeFields, IndexProjectorEntry, RepresentationProjectors,
-};
-pub use document::schema::{
-	DocumentDeclarationError, IndexContract, IndexContractIdentity, IndexFieldDef, IndexProjection,
-	IndexProjector, IndexScalarType,
-};
+
+pub use document::PgDocument;
+pub use document::schema::{DocumentReader, DocumentScope, DocumentWriter};
 pub use document::state::{
 	DocumentConditionalWriteResult, DocumentLiveMutationCurrent, DocumentLiveOrInitMutationResult,
 	DocumentLiveOrInitValue, DocumentManyObservation, DocumentManyReadEntry,
-	DocumentManyReadRequest, DocumentManyReadRequestFields, DocumentManyReadResult,
-	DocumentManySetRequest, DocumentManySetRequestFields, DocumentManyWriteResult,
-	DocumentMutation, DocumentMutationCurrent, DocumentMutationOutcome, DocumentMutationResult,
-	DocumentRead, DocumentSetEntry, DocumentSlotRequest, DocumentSlotRequestFields,
-	DocumentSlotResult, SlotRequestError,
+	DocumentManyReadRequest, DocumentManyReadResult, DocumentManySetRequest,
+	DocumentManyWriteResult, DocumentMutation, DocumentMutationCurrent, DocumentMutationOutcome,
+	DocumentMutationResult, DocumentRead, DocumentSetEntry, DocumentSlotRequest,
+	DocumentSlotResult,
 };
-pub use raw::handle::{
-	PgEncryptedRaw, PgEncryptedRawError, PgEncryptedRawErrorKind, PgEncryptedRawFields,
-	PgEncryptedRawMutationError, PgEncryptedRawMutationErrorKind, PgRaw, PgRawError,
-	PgRawErrorKind, PgRawFields,
-};
-pub use raw::model::aggregate::RecordLiveCount;
-pub use raw::model::cleanup::{
-	RawCleanupTimingError, RawExpiredCleanupCommitted, RawExpiredCleanupRunRequest,
-	RawExpiredCleanupRunRequestFields, RawExpiredCleanupRunResult,
-};
-pub use raw::model::delete::{
-	RecordDeleteBatchLimits, RecordDeleteBatchLimitsFields, RecordDeleteBatchRequest,
-	RecordDeleteBatchRequestFields, RecordDeleteBatchResult, RecordDeleteContention,
-	RecordDeleteKind, RecordDeleteRequestError, RecordDeleteRetained, RecordDeleteRetainedReason,
-};
+pub use entries::revision::{RecordChange, RecordRevision, RecordSnapshot, RevisionOutcome};
+
+pub use raw::PgRaw;
+pub use raw::encrypted::PgEncryptedRaw;
 pub use raw::model::encryption::{
 	DecryptedRawLiveMutationCurrent, DecryptedRawLiveOrInitMutationResult,
 	DecryptedRawMutationCurrent, DecryptedRawMutationResult, DecryptedRawObservation,
-	DecryptedRawValue, EncryptedRawMutation,
+	DecryptedRawValue, EncryptedRawMutation, Namespace,
 };
-pub use raw::model::many::{
-	RawManyObservation, RawManyReadEntry, RawManyReadRequest, RawManyReadRequestFields,
-	RawManyReadResult, RawManySetRequest, RawManySetRequestFields, RawManyWriteResult, RawSetEntry,
-};
-pub use raw::model::namespace::{
-	RecordSelectionDeleteRequest, RecordSelectionDeleteRequestFields, RecordSelectionDeleteResult,
-};
-pub use raw::model::page::{
-	RawValuePage, RawValuePageEntry, RecordKeyEntry, RecordKeyPage, RecordKeyPrefix,
-	RecordKeySelection, RecordPageCursor, RecordPageRequest, RecordPageRequestError,
-	RecordPageRequestFields, RecordPageVisibility,
-};
-pub use raw::model::slot::{
-	RawSlotRequest, RawSlotRequestFields, RawSlotResult, RawSlotSelectionRequest,
-	RawSlotSelectionRequestFields,
-};
-pub use raw::model::slot_preparation::{
-	EncryptedRawSlotInputError, EncryptedRawSlotRequest, EncryptedRawSlotRequestFields,
-	RawSlotAssociatedData,
-};
-pub use raw::state::{
-	ConditionalRawWriteResult, ObservedRawValue, RawLiveOrInitMutationResult, RawLiveOrInitValue,
-	RawValueObservation, RawWriteResult,
+pub use raw::model::types::{
+	ConditionalRawWriteResult, ObservedRawValue, RawExpiredCleanupRunRequest,
+	RawExpiredCleanupRunResult, RawLiveOrInitMutationResult, RawLiveOrInitValue,
+	RawManyObservation, RawManyReadEntry, RawManyReadRequest, RawManyReadResult, RawManySetRequest,
+	RawManyWriteResult, RawSetEntry, RawSlotRequest, RawSlotResult, RawSlotSelectionRequest,
+	RawValueObservation, RawValuePageEntry, RawWriteResult, RecordDeleteBatchRequest,
+	RecordDeleteBatchResult, RecordDeleteContention, RecordDeleteKind, RecordKeyEntry,
+	RecordKeyPrefix, RecordKeySelection, RecordLiveCount, RecordPage, RecordPageCursor,
+	RecordPageOutcome, RecordPageRequest, RecordPageVisibility, RecordSelectionDeleteRequest,
+	RecordSelectionDeleteResult,
 };

@@ -7,7 +7,7 @@
 //!
 //! The version 3 record is `PSVL || 0x03 || additional_secret_present:u8 ||
 //! password_parameters:57 || envelope`. The shared hedged password derivation
-//! stretches the password through Argon2id and Balloon(SHA3-512) in parallel.
+//! stretches the password through Argon2id and Balloon(SHA3-512).
 //! The keyset purpose is `primitives-rs.password-encrypted-value.v3`. Associated
 //! data is the shared hedged hash of the complete header and application context
 //! under `primitives-rs/password-encrypted-value/v3`. Every header byte is

@@ -16,7 +16,8 @@
 //! exit observation neither installs a process-wide `SIGCHLD` handler nor
 //! depends on Unix signal wakeup sockets, and a reused process ID cannot
 //! receive the final group signal. Applications must not reap these children
-//! themselves. A thread or process limit can make spawning fail with an I/O
+//! themselves, ignore `SIGCHLD` explicitly, or enable automatic reaping with
+//! `SA_NOCLDWAIT`. A thread or process limit can make spawning fail with an I/O
 //! error before the child starts.
 //!
 //! Native arguments are passed without shell parsing. To run a shell program,
@@ -275,6 +276,17 @@ enum ChildLifecycle {
 }
 
 impl ChildLifecycle {
+	fn exit_result(&self) -> Option<Result<ExitStatus, ProcessError>> {
+		match self {
+			Self::Running => None,
+			Self::Exited(status)
+			| Self::Completed(status)
+			| Self::Failed {
+				exit: Some(status), ..
+			} => Some(Ok(*status)),
+			Self::Failed { exit: None, error } => Some(Err(error.clone())),
+		}
+	}
 	fn is_terminal(&self) -> bool {
 		matches!(self, Self::Completed(_) | Self::Failed { .. })
 	}
@@ -331,6 +343,57 @@ enum SupervisorAction {
 	Force,
 }
 
+async fn supervise(
+	backend: &mut platform::Backend,
+	requests: &mut watch::Receiver<TerminationRequest>,
+	publisher: &LifecyclePublisher,
+	options: ChildProcessOptions,
+) -> Result<ExitStatus, ProcessError> {
+	let action = tokio::select! {
+		biased;
+		request = requests.wait_for(|request| !matches!(request, TerminationRequest::None)) => {
+			match *request.map_err(|_| ProcessError::SupervisorStopped)? {
+				TerminationRequest::Graceful => SupervisorAction::Graceful,
+				TerminationRequest::Immediate => SupervisorAction::Force,
+				TerminationRequest::None => unreachable!("termination waits require a request"),
+			}
+		},
+		status = backend.wait_for_exit() => {
+			publisher.publish_exit(status?);
+			SupervisorAction::Force
+		},
+	};
+	if matches!(action, SupervisorAction::Graceful) && !options.termination.grace_period.is_zero() {
+		// Windows job objects have no cooperative termination signal, so
+		// Windows termination is immediate.
+		#[cfg(unix)]
+		{
+			backend.request_termination()?;
+			let grace_sleep = crate::time::sleep_for(options.termination.grace_period);
+			tokio::select! {
+				biased;
+				request = requests.wait_for(|request| matches!(request, TerminationRequest::Immediate)) => { request.map_err(|_| ProcessError::SupervisorStopped)?; },
+				_ = grace_sleep => {},
+				status = async {
+					publisher.publish_exit(backend.wait_for_exit().await?);
+					// A group can still have running descendants. Publish
+					// the leader's exit without shortening their grace.
+					if options.termination_scope == TerminationScope::ProcessGroup {
+						std::future::pending::<()>().await;
+					}
+					Ok::<(), io::Error>(())
+				} => status?,
+			}
+		}
+	}
+	backend.force_termination()?;
+	tokio::select! {
+		biased;
+		status = backend.reap() => status.map_err(ProcessError::from),
+		_ = crate::time::sleep_for(options.termination.reap_timeout) => Err(ProcessError::ReapTimeout),
+	}
+}
+
 /// Owns a subprocess and requests immediate cleanup when dropped.
 ///
 /// Pipe handles may be taken for streaming. Callers must drain piped output while
@@ -380,51 +443,9 @@ impl ChildProcess {
 			lifecycle,
 		};
 		runtime.spawn(async move {
-            let result = async {
-                let action = tokio::select! {
-                    biased;
-                    request = requests.wait_for(|request| !matches!(request, TerminationRequest::None)) => {
-                        match *request.map_err(|_| ProcessError::SupervisorStopped)? {
-                            TerminationRequest::Graceful => SupervisorAction::Graceful,
-                            TerminationRequest::Immediate => SupervisorAction::Force,
-                            TerminationRequest::None => unreachable!("termination waits require a request"),
-                        }
-                    },
-                    status = backend.wait_for_exit() => {
-                        publisher.publish_exit(status?);
-                        SupervisorAction::Force
-                    },
-                };
-                if matches!(action, SupervisorAction::Graceful) && !options.termination.grace_period.is_zero() {
-                    // Windows job objects have no cooperative termination signal, so
-                    // Windows termination is immediate.
-                    #[cfg(unix)]
-                    {
-                        backend.request_termination()?;
-                        let grace_sleep = async {
-                            match tokio::time::Instant::now().checked_add(options.termination.grace_period) {
-                                Some(deadline) => tokio::time::sleep_until(deadline).await,
-                                None => tokio::time::sleep(options.termination.grace_period).await,
-                            }
-                        };
-                        tokio::select! {
-                            biased;
-                            request = requests.wait_for(|request| matches!(request, TerminationRequest::Immediate)) => { request.map_err(|_| ProcessError::SupervisorStopped)?; },
-                            _ = grace_sleep => {},
-                            status = backend.wait_for_exit(), if options.termination_scope == TerminationScope::ChildOnly => { publisher.publish_exit(status?); },
-                        }
-                    }
-                }
-                backend.force_termination()?;
-                let reaped = match tokio::time::Instant::now().checked_add(options.termination.reap_timeout) {
-                    Some(deadline) => tokio::time::timeout_at(deadline, backend.reap()).await,
-                    None => tokio::time::timeout(options.termination.reap_timeout, backend.reap()).await,
-                };
-                let status = reaped.map_err(|_| ProcessError::ReapTimeout)??;
-                Ok(status)
-            }.await;
+			let result = supervise(&mut backend, &mut requests, &publisher, options).await;
 			publisher.finish(result);
-        });
+		});
 		Ok(process)
 	}
 
@@ -463,17 +484,9 @@ impl ChildProcess {
 			.wait_for(|state| !matches!(state, ChildLifecycle::Running))
 			.await
 			.map_err(|_| ProcessError::SupervisorStopped)?;
-		match &*observed {
-			ChildLifecycle::Exited(status)
-			| ChildLifecycle::Completed(status)
-			| ChildLifecycle::Failed {
-				exit: Some(status), ..
-			} => Ok(*status),
-			ChildLifecycle::Failed { exit: None, error } => Err(error.clone()),
-			ChildLifecycle::Running => {
-				unreachable!("exit observation waits for an exit or a terminal result")
-			}
-		}
+		observed
+			.exit_result()
+			.expect("an exit or supervisor failure was observed")
 	}
 	/// Waits for completion. Cancelling this wait preserves process ownership.
 	pub async fn wait_for_completion(&self) -> Result<ExitStatus, ProcessError> {

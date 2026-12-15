@@ -9,7 +9,7 @@
 //! | `text::unicode` | Versioned normalization, full case folding, caseless keys, and character properties | `unicode` |
 //! | `email` | Parsed mailboxes, hashed email identities, and application-selected normalization policies | `email` |
 //! | `bytes` | Length-prefixed byte framing, lexicographic prefix bounds, and deterministic content-defined chunks | unconditional (framing), `byte-prefix-range`, `fastcdc` |
-//! | `time` | Ceiling duration conversions, clamped float-second conversions, and monotonic deadlines | unconditional |
+//! | `time` | Ceiling duration conversions, clamped float-second conversions, monotonic deadlines, and full-duration sleeps | unconditional, `tokio-time` (sleeps) |
 //! | `future` | Panic-catching polling wrapper for `Unpin` futures | unconditional |
 //! | `db::sqlite` | Owned synchronous SQLite transactions | `sqlite-transactions` |
 //! | `db::sqlite::backup` | Consistent database snapshots and offline recovery with atomic file publication | `sqlite-backup` |
@@ -24,6 +24,7 @@
 //! | `http` | Form data, cookies, CSRF, CSP hashes, conditional responses, and security headers | `form-data`, `form-data-multipart`, `cookie-headers`, `cookies`, `csrf`, `csp`, `conditional-responses`, `security-headers` |
 //! | `http::media_types` | Media type parsing and the media type of a file name's extension | `media-types`, `media-types-by-extension` |
 //! | `http::range_requests`, `http::file_bodies` | Byte range requests and response bodies that read a file's byte range | `range-requests`, `file-bodies` |
+//! | `http::cross_origin_protection` | Cross-origin request checks | `cross-origin-protection` |
 //! | `http::sse` | Bounded framing, incremental decoding, and owned server streams | `sse` |
 //! | `serialization::json` | Bounded JSON encoding, decoding, and type-guided object-position validation | `json`, `json-secret`, `tsgen` |
 //! | `serialization::versioned_state` | Explicit versioned codecs and JSON state documents | `versioned-state` |

@@ -122,7 +122,9 @@ impl CspPolicy {
 	/// attributes (including `setAttribute("style", ...)`) are blocked, while
 	/// direct JavaScript CSSOM style property updates (such as React's
 	/// `style={{ ... }}`) continue to work and surviving structured `<style>`
-	/// head elements (`HeadEl`) are hashed automatically with `SHA-512`.
+	/// head elements (`HeadElement`) are hashed automatically with `SHA-512`.
+	/// The empty stylesheet hash lets the client create a sheet and insert
+	/// new structured rules during navigation. Raw HTML receives no such handling.
 	/// External image URLs, `data:` URLs, external fonts, external API or
 	/// WebSocket origins, `<video>`/`<audio>` media, embedded iframes, web
 	/// workers, and third-party scripts are blocked until you extend the policy
@@ -296,7 +298,7 @@ impl CspSources {
 }
 
 /// Default `Content-Security-Policy` header policy for HTML document responses
-/// when no task middleware or view loader explicitly sets a
+/// when no task middleware or server view loader explicitly sets a
 /// `Content-Security-Policy` response header.
 ///
 /// [`App::builder`](crate::App::builder) defaults to [`Self::Strict`]. Start
@@ -309,7 +311,7 @@ pub enum DefaultCsp {
 	/// Emit [`CspPolicy::strict_defaults`] computed from each HTML document
 	/// response's [`CspSources`], which combines build-derived sources with
 	/// SHA-512 hashes of surviving framework-managed structured `<style>` head
-	/// elements (`HeadEl`; `DangerousRawHtml` entries are never hashed).
+	/// elements (`HeadElement`; `DangerousRawHtml` entries are never hashed).
 	///
 	/// Development and production emit identical `script-src` and `style-src`
 	/// policies because development browser scripts and overlay styles are
@@ -358,10 +360,10 @@ pub(crate) fn csp_sources_for_head<'a>(
 ) -> Cow<'a, CspSources> {
 	let mut extended: Option<CspSources> = None;
 	for item in &head.items {
-		if let PreparedHeadItem::El(el) = item
-			&& el.tag() == "style"
+		if let PreparedHeadItem::Element(element) = item
+			&& element.tag() == "style"
 		{
-			let hash = to_csp_hash(el.inner_html());
+			let hash = to_csp_hash(element.inner_html());
 			let sources = extended.get_or_insert_with(|| base.clone());
 			push_unique_csp_source(&mut sources.style_src, hash);
 		}

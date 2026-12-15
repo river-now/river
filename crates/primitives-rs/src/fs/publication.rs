@@ -318,13 +318,6 @@ fn open_existing_for_if_changed(
 	match open_regular_file(parent, name, file_sync(durability)) {
 		Ok(file) => Ok(Some(file)),
 		Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-		#[cfg(windows)]
-		Err(error)
-			if durability != Durability::None
-				&& error.kind() == io::ErrorKind::PermissionDenied =>
-		{
-			Ok(None)
-		}
 		Err(error) => Err(error),
 	}
 }

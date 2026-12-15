@@ -3,11 +3,12 @@
 //! The 64-byte digest is `SHA512("primitives-rs/hedged-work/v1" || challenge[128]
 //! || nonce:u64be) XOR SHA3-512("primitives-rs/hedged-work/v1" || challenge[128]
 //! || nonce:u64be)`, where `challenge` is a complete 128-byte digest from the
-//! hedged [`hash`] protocol. Every challenge byte affects both hash branches, so
-//! the binding between a solution and the challenge inputs holds while either
-//! component of the hedged digest resists second preimages, and forging work
-//! requires defeating both SHA-512 and SHA3-512. A solution has at least the
-//! required number of leading zero bits. A consuming protocol must authenticate
+//! hedged [`hash`] protocol. Both branches process the complete challenge.
+//! A solution has at least the required number of leading zero bits. The
+//! expected work assumes those bits of one branch remain unpredictable given
+//! the other branch. A single nonce can satisfy different challenges by chance,
+//! and a challenge can have no satisfying 64-bit nonce, particularly at
+//! difficulties of 64 bits or more. A consuming protocol must authenticate
 //! the challenge and difficulty, bind its exact operation and payload, and
 //! enforce expiry and replay policy. Computational work is an admission cost, not
 //! authentication or a standalone rate limit.

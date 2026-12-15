@@ -11,7 +11,7 @@ fn is_false(value: &bool) -> bool {
 	!*value
 }
 
-/// Top-level URL search parameter shape for a view loader, client-only search
+/// Top-level URL search parameter shape for a server view loader, client-only search
 /// declaration, or `GET` API endpoint.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
@@ -89,7 +89,55 @@ pub enum SearchFieldShape {
 	Json {
 		/// Required outer JSON value kind.
 		value: SearchJsonKind,
+		/// Nested types for browser validation. Node zero describes the entire field.
+		schema: Vec<SearchJsonNode>,
 	},
+}
+
+/// A node in a JSON field's type graph. Indices refer to nodes in the same
+/// field so recursive and shared types need only one definition.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "kebab-case")]
+pub enum SearchJsonNode {
+	/// A JSON string.
+	String,
+	/// A specific string, including an enum tag.
+	Literal(String),
+	/// A finite number.
+	Number,
+	/// A boolean.
+	Boolean,
+	/// A null value.
+	Null,
+	/// A nullable value.
+	Nullable(usize),
+	/// A homogeneous array.
+	Array(usize),
+	/// A fixed sequence of values.
+	Tuple(Vec<usize>),
+	/// At least one member must match.
+	Union(Vec<usize>),
+	/// Every member must match.
+	Intersection(Vec<usize>),
+	/// A struct with named fields.
+	Object(BTreeMap<String, SearchJsonField>),
+	/// A map with string keys.
+	Record {
+		/// Allowed keys.
+		key: PermittedStrings,
+		/// Type of each value.
+		item: usize,
+	},
+}
+
+/// A field of a nested JSON object.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchJsonField {
+	/// Index of the field's type.
+	pub node: usize,
+	/// Whether the property may be absent.
+	#[serde(default, skip_serializing_if = "is_false")]
+	pub optional: bool,
 }
 
 /// Scalar type of a Form 1 value or a Form 2 repeated array item.
@@ -261,11 +309,11 @@ impl fmt::Display for ChainSearchCollision {
 				match other_kind {
 					SearchOwnerKind::Server => write!(
 						f,
-						"{prefix}view_loaders {record_pattern:?}: its search input is a map, which reads every key of a query, and the view loader {other_pattern:?} reads search input for the same page {page_pattern:?}; make the map a named field of a struct, so that each loader reads only its own keys"
+						"{prefix}views {record_pattern:?}: its search input is a map, which reads every key of a query, and the server view loader {other_pattern:?} reads search input for the same page {page_pattern:?}; make the map a named field of a struct, so that each loader reads only its own keys"
 					),
 					SearchOwnerKind::ClientOnly => write!(
 						f,
-						"view {other_pattern:?}: its client-only search input collides with the server search input of view loader {record_pattern:?} on page {page_pattern:?}; the server search input is a map, which reads every key of a query; make the map a named field of a struct"
+						"view {other_pattern:?}: its client-only search input collides with the server search input of server view loader {record_pattern:?} on page {page_pattern:?}; the server search input is a map, which reads every key of a query; make the map a named field of a struct"
 					),
 				}
 			}
@@ -284,16 +332,16 @@ impl fmt::Display for ChainSearchCollision {
 						.map_or_else(String::new, |location| format!("{location} "));
 					write!(
 						f,
-						"{prefix}view_loaders {second_pattern:?}: search field {field:?} collides with the server search input of view loader {first_pattern:?} on page {page_pattern:?}; rename one of the fields so every search owner on a route chain owns distinct top-level keys"
+						"{prefix}views {second_pattern:?}: search field {field:?} collides with the server search input of server view loader {first_pattern:?} on page {page_pattern:?}; rename one of the fields so every search owner on a route chain owns distinct top-level keys"
 					)
 				}
 				(SearchOwnerKind::Server, SearchOwnerKind::ClientOnly) => write!(
 					f,
-					"view {second_pattern:?}: client-only search field {field:?} collides with the server search input of view loader {first_pattern:?} on page {page_pattern:?}"
+					"view {second_pattern:?}: client-only search field {field:?} collides with the server search input of server view loader {first_pattern:?} on page {page_pattern:?}"
 				),
 				(SearchOwnerKind::ClientOnly, SearchOwnerKind::Server) => write!(
 					f,
-					"view {first_pattern:?}: client-only search field {field:?} collides with the server search input of view loader {second_pattern:?} on page {page_pattern:?}"
+					"view {first_pattern:?}: client-only search field {field:?} collides with the server search input of server view loader {second_pattern:?} on page {page_pattern:?}"
 				),
 				(SearchOwnerKind::ClientOnly, SearchOwnerKind::ClientOnly) => write!(
 					f,

@@ -14,10 +14,9 @@
 //!
 //! [`password_derivation`], [`password_encryption`], and
 //! [`password_encrypted_key`] hedge Argon2id (BLAKE2b) and Balloon(SHA3-512)
-//! (Keccak sponge) in parallel with explicit resource limits, combining both
+//! (Keccak sponge) with explicit resource limits, combining both
 //! outputs through the shared hedged KDF, and seal payloads and keys through
-//! the shared envelope. Password-stretching cost holds while either memory-hard
-//! family remains hard.
+//! the shared envelope. The branches run sequentially with separate workspaces.
 //!
 //! [`signature`] provides the owned, versioned composite signature protocol,
 //! which requires both SLH-DSA-SHA2-256f and ML-DSA-87, and [`algorithms`]
@@ -119,8 +118,8 @@
 //! derive(K, salt, purpose, fields, L) = A XOR B
 //! ```
 //!
-//! The output limit is 16,320 bytes, which is HKDF-SHA512's limit. The output length
-//! is authenticated context, so shorter outputs are not prefixes of longer ones.
+//! The output ranges from 32 bytes (256 bits) through 16,320 bytes (HKDF-SHA512's
+//! limit). The transcript binds the output length to separate derivations by size.
 //! The component outputs remain internal. `derive_key` selects `L=32` and returns
 //! `Key32`; `derive_bytes` returns a zeroizing buffer.
 //!
@@ -368,14 +367,16 @@
 //! [Combiners for AEAD](https://d-nb.info/1220864994/34) explains this condition;
 //! substituting an algorithm or implementation requires reassessing it.
 //!
-//! The outer 128-byte Encrypt-then-MAC (`HMAC-SHA512 || KMAC256`) provides both
-//! non-polynomial ciphertext integrity (independent of Poly1305 and POLYVAL) and
-//! full CMT-4 key commitment binding the purpose key, both nonces, caller-associated
-//! data, and outer ciphertext. Each untruncated 512-bit component targets 256-bit
-//! classical collision resistance (and Category-5 quantum collision resistance).
-//! The complete map from a purpose key through derivation and that component must
-//! remain collision resistant. Authentic replays remain authentic; consuming
-//! protocols assign replay semantics.
+//! The outer 128-byte Encrypt-then-MAC (`HMAC-SHA512 || KMAC256`) authenticates
+//! both nonces, caller-associated data, and outer ciphertext independently of
+//! Poly1305 and POLYVAL. Each 512-bit component targets 256-bit classical
+//! collision resistance for messages under a fixed key. Commitment across
+//! different keys also depends on the entire key schedule. Both MAC components
+//! share a 256-bit outer MAC key. The 256-bit purpose key determines all
+//! downstream keys, so two master-key and purpose pairs that collide there
+//! are indistinguishable to decryption. The tag lengths alone cannot establish
+//! a 256-bit collision bound across such pairs. Authentic replays remain
+//! authentic; consuming protocols assign replay semantics.
 //! [Key-commitment constructions](https://www.usenix.org/system/files/sec22-albertini.pdf)
 //! explain why ordinary AEAD authenticity alone does not establish key binding.
 //!

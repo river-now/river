@@ -1,7 +1,8 @@
 //! PostgreSQL and PgBouncer containers for testing applications that use `paranoid`.
 //!
-//! [`PgTestHarness::start`] runs a PostgreSQL container and two PgBouncer containers, one in
-//! transaction pooling and one in statement pooling, through the local Docker or Podman
+//! [`PgTestHarness::start`] runs a PostgreSQL container and any PgBouncer pooler containers
+//! selected in [`PgTestHarnessConfig::poolers`] (none, transaction pooling only, or both
+//! transaction and statement pooling) through the local Docker or Podman
 //! runtime at the address that `DOCKER_HOST` or a default socket gives (see
 //! [`PgTestHarnessConfig`]). The harness downloads no database binaries and builds nothing. The
 //! containers use the host's network and listen on reserved loopback ports. On Linux the harness
@@ -62,7 +63,7 @@
 //! #     harness: &paranoid_testing::PgTestHarness,
 //! #     settings: paranoid_testing::PgTestHarnessPoolSettings,
 //! # ) -> Result<(), Box<dyn std::error::Error>> {
-//! use paranoid::db::{PgIdentifier, WritePool};
+//! use paranoid::db::{PgIdentifier, Pool};
 //! use paranoid_testing::{
 //!     PgTestHarnessDatabaseLocale, PgTestHarnessDatabaseTemplate, PgTestHarnessEndpoint,
 //!     PgTestHarnessRole,
@@ -82,11 +83,15 @@
 //! database
 //!     .create(PgTestHarnessDatabaseTemplate::Database(&template))
 //!     .await?;
-//! let pool = WritePool::connect(database.pool_config(
-//!     PgTestHarnessEndpoint::PgBouncerTransaction,
-//!     PgTestHarnessRole::Writer,
-//!     settings,
-//! ))
+//! let pool = Pool::connect_write(
+//!     database
+//!         .pool_config(
+//!             PgTestHarnessEndpoint::PgBouncerTransaction,
+//!             PgTestHarnessRole::Writer,
+//!             settings,
+//!         )
+//!         .ok_or("transaction pooler is not enabled")?,
+//! )
 //! .await?;
 //! // ... run the test ...
 //! pool.close().await;
@@ -99,44 +104,50 @@
 //! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
 //! use paranoid::db::Pool;
 //! use paranoid_testing::{
-//!     PgTestHarness, PgTestHarnessConfig, PgTestHarnessEndpoint,
-//!     PgTestHarnessPoolSettings, PgTestHarnessRole,
+//!     PgBouncerConfig, PgTestHarness, PgTestHarnessConfig, PgTestHarnessEndpoint,
+//!     PgTestHarnessPoolSettings, PgTestHarnessPoolers, PgTestHarnessRole,
 //! };
 //! use std::time::Duration;
 //!
 //! let harness = PgTestHarness::start(PgTestHarnessConfig {
 //!     pg_image: "docker.io/library/postgres@sha256:07abc3f43c9395b0bdbbab36bc25ddb0e8d83cd4fcafb5fb7d6abe14ff156dd8".to_owned(),
-//!     pgbouncer_image: "ghcr.io/cloudnative-pg/pgbouncer@sha256:2fa259d22b8ffc0218a2421298909fb36bf45ceff7652f36bcf7b63197103fb0".to_owned(),
-//!     expected_pgbouncer_version: "1.26.1".to_owned(),
+//!     poolers: PgTestHarnessPoolers::TransactionAndStatement(PgBouncerConfig {
+//!         image: "ghcr.io/cloudnative-pg/pgbouncer@sha256:2fa259d22b8ffc0218a2421298909fb36bf45ceff7652f36bcf7b63197103fb0".to_owned(),
+//!         expected_version: "1.26.1".to_owned(),
+//!         startup_timeout: Duration::from_secs(30),
+//!         max_clients: 300,
+//!         pool_size: 20,
+//!         max_prepared_statements: 200,
+//!     }),
 //!     startup_timeout: Duration::from_secs(300),
 //!     cleanup_timeout: Duration::from_secs(60),
 //!     pg_startup_timeout: Duration::from_secs(60),
-//!     pgbouncer_startup_timeout: Duration::from_secs(30),
 //!     container_stop_timeout: Duration::from_secs(10),
 //!     client_connect_timeout: Duration::from_secs(10),
 //!     client_query_timeout: Duration::from_secs(10),
 //!     statement_timeout: Duration::from_millis(50),
 //!     pg_max_connections: 300,
-//!     pgbouncer_max_clients: 300,
-//!     pgbouncer_pool_size: 20,
-//!     pgbouncer_max_prepared_statements: 200,
 //!     port_reservation_attempts: 100,
 //! })
 //! .await?;
 //!
-//! let pool = Pool::connect(harness.pool_config(
-//!     PgTestHarnessEndpoint::PgBouncerTransaction,
-//!     PgTestHarnessRole::Writer,
-//!     PgTestHarnessPoolSettings {
-//!         application_name: "my-tests".to_owned(),
-//!         max_connections: 10,
-//!         min_connections: 0,
-//!         acquire_timeout: Duration::from_secs(10),
-//!         idle_timeout: None,
-//!         max_lifetime: None,
-//!         client_connection_check_interval: Duration::from_millis(500),
-//!     },
-//! ))
+//! let pool = Pool::connect_read(
+//!     harness
+//!         .pool_config(
+//!             PgTestHarnessEndpoint::PgBouncerTransaction,
+//!             PgTestHarnessRole::Writer,
+//!             PgTestHarnessPoolSettings {
+//!                 application_name: "my-tests".to_owned(),
+//!                 max_connections: 10,
+//!                 min_connections: 0,
+//!                 acquire_timeout: Duration::from_secs(10),
+//!                 idle_timeout: None,
+//!                 max_lifetime: None,
+//!                 client_connection_check_interval: Duration::from_millis(500),
+//!             },
+//!         )
+//!         .ok_or("transaction pooler is not enabled")?,
+//! )
 //! .await?;
 //! // ... run the test ...
 //! pool.close().await;
@@ -145,6 +156,7 @@
 //! # }
 //! ```
 #![deny(missing_docs)]
+#![forbid(unsafe_code)]
 
 mod client;
 mod config;
@@ -190,7 +202,7 @@ pub mod __internal {
 	}
 }
 
-pub use config::PgTestHarnessConfig;
+pub use config::{PgBouncerConfig, PgTestHarnessConfig, PgTestHarnessPoolers};
 pub use database::{
 	PgTestHarnessDatabase, PgTestHarnessDatabaseLocale, PgTestHarnessDatabaseTemplate,
 };

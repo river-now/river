@@ -1,8 +1,10 @@
 //! Explicit configuration types and declarative `vorma.toml` loading for `vorma-build`.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use rolldown_plugin::__inner::SharedPluginable;
 use serde::Deserialize;
@@ -73,6 +75,8 @@ pub enum ProdSourcemapMode {
 pub struct StaticPublicAssetsConfig {
 	/// Optional directory of additional files to publish alongside the client
 	/// bundles. Relative paths resolve against [`VormaBuildConfig::root_dir`].
+	/// Keep build outputs outside this directory. Import URLs by name from
+	/// `vorma.gen.assets.ts`, e.g. `import { "logo.svg" as logo } from "./vorma.gen.assets.ts"`.
 	pub src_dir: Option<PathBuf>,
 	/// Absolute URL path for local assets, such as `"/static/"`. Start with
 	/// one slash, end with a slash, and percent-encode spaces and Unicode text.
@@ -116,15 +120,56 @@ pub struct CommandHook {
 	pub watch_paths: Vec<PathBuf>,
 }
 
+/// UI adapter for the application's generated TypeScript API.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UiAdapter {
+	/// Include React bindings and enable React JSX by default.
+	React,
+	/// Include Effect UI bindings without JSX by default.
+	EffectUi,
+	/// Generate the renderer-neutral API for a custom UI adapter.
+	Custom,
+}
+
+/// Callback that maps each server-declared view, error-view, or not-found view
+/// file path to the file bundled for this client build.
+#[derive(Clone)]
+pub struct ViewFileMapFn {
+	map_fn: Arc<dyn Fn(&Path) -> PathBuf + Send + Sync>,
+}
+
+impl ViewFileMapFn {
+	/// Wraps a path-mapping function or closure for [`ClientConfig::map_view_file_fn`].
+	pub fn new(map_fn: impl Fn(&Path) -> PathBuf + Send + Sync + 'static) -> Self {
+		Self {
+			map_fn: Arc::new(map_fn),
+		}
+	}
+
+	/// Applies this mapper to a server-declared client view path.
+	pub fn map(&self, path: &Path) -> PathBuf {
+		(self.map_fn)(path)
+	}
+}
+
+impl fmt::Debug for ViewFileMapFn {
+	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+		formatter.write_str("ViewFileMapFn(..)")
+	}
+}
+
 /// Client bundling, JSX, CSS, and generated TypeScript configuration.
 #[derive(Clone, Debug)]
 pub struct ClientConfig {
 	/// Browser entry module (for example `"client/main.tsx"`).
 	pub entry_file: PathBuf,
-	/// Destination path for generated TypeScript contracts (for example
-	/// `"client/vorma.gen.ts"`). Must not lie inside `dist_dir` or
-	/// `static_public_assets.src_dir`.
-	pub ts_gen_out_file: PathBuf,
+	/// Vorma writes both generated files beside the entry by default.
+	/// Choose another directory for read-only sources or for clients that share
+	/// an entry directory. Each application needs its own generated files.
+	pub tsgen_out_dir: Option<PathBuf>,
+	/// Selects the typed UI adapter exports and the default JSX transform.
+	pub ui_adapter: UiAdapter,
 	/// Optional critical CSS entrypoint bundled and inlined into `<head>`.
 	pub critical_css_file: Option<PathBuf>,
 	/// Optional explicit client view mapping (`pattern -> file path`) merged
@@ -133,17 +178,21 @@ pub struct ClientConfig {
 	/// Explicit entries override contract entries for the same pattern, which
 	/// allows one shared Rust server to build multiple renderer clients.
 	pub client_views: BTreeMap<String, PathBuf>,
+	/// Maps each server-declared view, error, and not-found file on every
+	/// build. Explicit per-pattern [`Self::client_views`] entries take
+	/// precedence for page views.
+	pub map_view_file_fn: Option<ViewFileMapFn>,
 	/// Native OXC JSX mode (`React`, `Automatic`, `Classic`, or `None`).
-	pub jsx: JsxMode,
+	pub jsx_mode: Option<JsxMode>,
 	/// Production source map emission mode. Development builds always emit external `.js.map`
 	/// files regardless of this setting.
-	pub prod_sourcemap: ProdSourcemapMode,
+	pub prod_sourcemap_mode: ProdSourcemapMode,
 	/// Optional ES/browser target string for OXC lowering (for example `"es2022"`).
-	pub target: Option<String>,
+	pub js_target: Option<String>,
 	/// Compile-time constant replacements passed to Rolldown's `define`.
-	pub define: BTreeMap<String, String>,
+	pub compile_time_defines: BTreeMap<String, String>,
 	/// Module specifiers treated as external by Rolldown.
-	pub external: Vec<String>,
+	pub external_modules: Vec<String>,
 	/// Optional additional Rust Rolldown plugins for advanced build customization.
 	pub extra_rolldown_plugins: Vec<SharedPluginable>,
 }
@@ -156,7 +205,9 @@ pub enum DevAction {
 	RevalidateClientData,
 	/// Ask connected browsers to perform a full document reload.
 	HardBrowserReload,
-	/// Rebuild and restart the application's Rust server process.
+	/// Run Cargo and start the application with the resulting executable.
+	RebuildServer,
+	/// Restart the existing executable without recompiling it.
 	RestartServer,
 }
 
@@ -200,6 +251,15 @@ pub struct DevServerConfig {
 /// Development orchestration settings used by [`crate::dev`].
 #[derive(Clone, Debug)]
 pub struct DevConfig {
+	/// When this file changes, the runner rereads all TOML settings. It keeps
+	/// the Rust view mapper and Rolldown plugins. The running development
+	/// server supplies the contract. Use None for in-memory configuration.
+	pub config_file: Option<PathBuf>,
+	/// Revalidate the page when only view module URLs change. The browser
+	/// evaluates edited modules again and may remount edited views. Enable
+	/// this only if modules have no persistent side effects outside their
+	/// component lifetimes. Other script changes reload the document.
+	pub live_view_updates: bool,
 	/// Rust server compilation and supervision settings.
 	pub server: DevServerConfig,
 	/// Optional extra file-change rules for non-Rust, non-client assets read at runtime.
@@ -209,7 +269,7 @@ pub struct DevConfig {
 /// Top-level explicit configuration for `vorma-build`.
 #[derive(Clone, Debug)]
 pub struct VormaBuildConfig {
-	/// Base directory against which every relative path in this configuration resolves.
+	/// The build resolves relative paths against this existing directory.
 	pub root_dir: PathBuf,
 	/// Directory containing `prod/` and `dev/` build outputs.
 	pub dist_dir: PathBuf,
@@ -242,11 +302,47 @@ pub(crate) struct ResolvedLayout {
 	pub(crate) static_public_assets_src_dir: Option<PathBuf>,
 	pub(crate) serve_url_path_prefix: String,
 	pub(crate) entry_file: PathBuf,
-	pub(crate) ts_gen_out_file: PathBuf,
+	pub(crate) client_module_out_file: PathBuf,
 	pub(crate) critical_css_file: Option<PathBuf>,
+	pub(crate) dev_config_file: Option<PathBuf>,
+}
+
+impl ClientConfig {
+	/// An explicit transform supports custom JSX runtimes independently of the UI adapter.
+	pub fn resolved_jsx_mode(&self) -> &JsxMode {
+		self.jsx_mode.as_ref().unwrap_or(match self.ui_adapter {
+			UiAdapter::React => &JsxMode::React,
+			UiAdapter::EffectUi | UiAdapter::Custom => &JsxMode::None,
+		})
+	}
 }
 
 impl VormaBuildConfig {
+	/// Reads the standard configuration in the selected directory without searching ancestors.
+	pub fn from_dir(dir: impl AsRef<Path>) -> Result<Self, BuildError> {
+		let dir = dir.as_ref();
+		if dir.as_os_str().is_empty() {
+			return Err(BuildError::InvalidConfig(
+				"Vorma configuration directory path must not be empty".to_owned(),
+			));
+		}
+		Self::from_toml_file(dir.join(crate::contract::BUILD_CONFIG_FILE))
+	}
+
+	/// Loads the standard configuration with a contract supplied by the application.
+	pub fn from_dir_with_contract(
+		dir: impl AsRef<Path>,
+		contract: ContractSource,
+	) -> Result<Self, BuildError> {
+		let dir = dir.as_ref();
+		if dir.as_os_str().is_empty() {
+			return Err(BuildError::InvalidConfig(
+				"Vorma configuration directory path must not be empty".to_owned(),
+			));
+		}
+		Self::from_toml_file_with_contract(dir.join(crate::contract::BUILD_CONFIG_FILE), contract)
+	}
+
 	/// Replaces [`VormaBuildConfig::contract`] with an in-process typed
 	/// declaration contract (for example from `vorma::App::export_contract`).
 	pub fn with_inline_contract(mut self, contract: DeclarationContract) -> Self {
@@ -290,7 +386,19 @@ impl VormaBuildConfig {
 			.filter(|parent| !parent.as_os_str().is_empty())
 			.unwrap_or_else(|| Path::new("."))
 			.to_path_buf();
-		Self::from_toml_str_inner(&raw, base_dir, override_contract)
+		let mut config = Self::from_toml_str_inner(&raw, base_dir, override_contract).map_err(
+			|err| match err {
+				BuildError::InvalidConfig(msg) => {
+					BuildError::InvalidConfig(format!("{}: {msg}", path.display()))
+				}
+				other => other,
+			},
+		)?;
+		if let Some(dev) = &mut config.dev {
+			dev.config_file =
+				Some(std::path::absolute(path).map_err(|err| BuildError::io(path, err))?);
+		}
+		Ok(config)
 	}
 
 	fn from_toml_str_inner(
@@ -299,10 +407,15 @@ impl VormaBuildConfig {
 		override_contract: Option<ContractSource>,
 	) -> Result<Self, BuildError> {
 		let doc: TomlConfigDoc = toml::from_str(toml_str).map_err(|err| {
-			BuildError::InvalidConfig(format!("failed to parse vorma.toml: {err}"))
+			BuildError::InvalidConfig(format!("failed to parse Vorma configuration: {err}"))
 		})?;
 		let root_dir = match doc.root_dir {
-			Some(dir) => resolve_path(&default_root_dir, &dir),
+			Some(dir) if dir.as_os_str().is_empty() => {
+				return Err(BuildError::InvalidConfig(
+					"root_dir must not be empty".to_owned(),
+				));
+			}
+			Some(dir) => default_root_dir.join(dir),
 			None => default_root_dir,
 		};
 		let contract = match override_contract {
@@ -310,14 +423,14 @@ impl VormaBuildConfig {
 			None => {
 				let Some(contract_doc) = doc.contract else {
 					return Err(BuildError::InvalidConfig(
-						"vorma.toml must define [contract] with server_cmd unless a ContractSource is supplied in Rust"
+						"Vorma configuration must define [contract] with server_cmd unless a ContractSource is supplied in Rust"
 							.to_owned(),
 					));
 				};
 				ContractSource::ServerCommand(contract_doc.server_cmd)
 			}
 		};
-		let jsx = match doc.client.jsx {
+		let jsx_mode = doc.client.jsx_mode.map(|mode| match mode {
 			TomlJsx::Short(TomlShortJsx::React) => JsxMode::React,
 			TomlJsx::Short(TomlShortJsx::None) => JsxMode::None,
 			TomlJsx::Custom(TomlCustomJsx::Automatic { import_source }) => {
@@ -330,9 +443,11 @@ impl VormaBuildConfig {
 				pragma,
 				pragma_frag,
 			},
-		};
-		let prod_sourcemap = doc.client.prod_sourcemap.unwrap_or_default();
+		});
+		let prod_sourcemap_mode = doc.client.prod_sourcemap_mode.unwrap_or_default();
 		let dev = doc.dev.map(|dev_doc| DevConfig {
+			config_file: None,
+			live_view_updates: dev_doc.live_view_updates,
 			server: DevServerConfig {
 				cargo_manifest_file: dev_doc.server.cargo_manifest_file,
 				cargo_bin: dev_doc.server.cargo_bin,
@@ -371,14 +486,16 @@ impl VormaBuildConfig {
 			verify_server_cmd: doc.verify_server_cmd,
 			client: ClientConfig {
 				entry_file: doc.client.entry_file,
-				ts_gen_out_file: doc.client.ts_gen_out_file,
+				tsgen_out_dir: doc.client.tsgen_out_dir,
+				ui_adapter: doc.client.ui_adapter,
 				critical_css_file: doc.client.critical_css_file,
 				client_views: doc.client.client_views,
-				jsx,
-				prod_sourcemap,
-				target: doc.client.target,
-				define: doc.client.define,
-				external: doc.client.external,
+				map_view_file_fn: None,
+				jsx_mode,
+				prod_sourcemap_mode,
+				js_target: doc.client.js_target,
+				compile_time_defines: doc.client.compile_time_defines,
+				external_modules: doc.client.external_modules,
 				extra_rolldown_plugins: Vec::new(),
 			},
 			pre_build_hooks: doc
@@ -395,6 +512,15 @@ impl VormaBuildConfig {
 		})
 	}
 
+	pub(crate) fn reload_dev_file(&self, file: &Path) -> Result<Self, BuildError> {
+		let mut next = Self::from_toml_file_with_contract(file, self.contract.clone())?;
+		next.client.map_view_file_fn = self.client.map_view_file_fn.clone();
+		next.client
+			.extra_rolldown_plugins
+			.clone_from(&self.client.extra_rolldown_plugins);
+		Ok(next)
+	}
+
 	/// Resolves and validates configured paths for the given [`RuntimeMode`].
 	///
 	/// Pure path resolution does not require `entry_file` or `critical_css_file`
@@ -407,26 +533,53 @@ impl VormaBuildConfig {
 				"root_dir must not be empty".to_owned(),
 			));
 		}
-		let raw_root_dir = if self.root_dir.is_absolute() {
-			self.root_dir.clone()
-		} else {
-			std::env::current_dir()
-				.map_err(|err| BuildError::io(".", err))?
-				.join(&self.root_dir)
-		};
-		let root_dir = fs::canonicalize(&raw_root_dir)
-			.unwrap_or_else(|_| normalize_lexical_path(&raw_root_dir));
-		let dist_dir = resolve_path(&root_dir, &self.dist_dir);
-		let static_src = match self.static_public_assets.src_dir.as_deref() {
-			Some(path) if path.as_os_str().is_empty() => {
-				return Err(BuildError::InvalidConfig(
-					"static_public_assets.src_dir must not be empty".to_owned(),
-				));
+		for (name, path) in [
+			("dist_dir", Some(&self.dist_dir)),
+			(
+				"static_public_assets.src_dir",
+				self.static_public_assets.src_dir.as_ref(),
+			),
+			("client.entry_file", Some(&self.client.entry_file)),
+			("client.tsgen_out_dir", self.client.tsgen_out_dir.as_ref()),
+			(
+				"client.critical_css_file",
+				self.client.critical_css_file.as_ref(),
+			),
+		] {
+			if path.is_some_and(|path| path.as_os_str().is_empty()) {
+				return Err(BuildError::InvalidConfig(format!(
+					"{name} must not be empty"
+				)));
 			}
-			path => path.map(|path| resolve_path(&root_dir, path)),
-		};
+		}
+		let root_dir = fs::canonicalize(&self.root_dir)
+			.map_err(|error| BuildError::io(&self.root_dir, error))?;
+		if !fs::metadata(&root_dir)
+			.map_err(|error| BuildError::io(&root_dir, error))?
+			.is_dir()
+		{
+			return Err(BuildError::InvalidConfig(format!(
+				"root_dir must be a directory: {}",
+				root_dir.display()
+			)));
+		}
+		let dist_dir = resolve_path(&root_dir, &self.dist_dir);
+		let static_src = self
+			.static_public_assets
+			.src_dir
+			.as_deref()
+			.map(|path| resolve_path(&root_dir, path));
 		let entry_file = resolve_path(&root_dir, &self.client.entry_file);
-		let ts_gen_out_file = resolve_path(&root_dir, &self.client.ts_gen_out_file);
+		let tsgen_out_dir = match &self.client.tsgen_out_dir {
+			Some(dir) => resolve_path(&root_dir, dir),
+			None => entry_file
+				.parent()
+				.ok_or_else(|| {
+					BuildError::InvalidConfig("client.entry_file must name a file".into())
+				})?
+				.to_owned(),
+		};
+		let client_module_out_file = tsgen_out_dir.join(crate::contract::CLIENT_MODULE_FILE_NAME);
 		let critical_css_file = self
 			.client
 			.critical_css_file
@@ -440,40 +593,59 @@ impl VormaBuildConfig {
 			)));
 		}
 
-		if is_path_inside_dir(&ts_gen_out_file, &dist_dir) {
-			return Err(BuildError::InvalidConfig(format!(
-				"client.ts_gen_out_file ({}) must not be inside dist_dir ({})",
-				ts_gen_out_file.display(),
-				dist_dir.display()
-			)));
+		for (pattern, path) in &self.client.client_views {
+			if path.as_os_str().is_empty() {
+				return Err(BuildError::InvalidConfig(format!(
+					"client.client_views path for {pattern:?} must not be empty"
+				)));
+			}
 		}
-		if let Some(dir) = &static_src
-			&& is_path_inside_dir(&ts_gen_out_file, dir)
-		{
-			return Err(BuildError::InvalidConfig(format!(
-				"client.ts_gen_out_file ({}) must not be inside static_public_assets.src_dir ({})",
-				ts_gen_out_file.display(),
-				dir.display()
-			)));
+		let check_command = |name: &str, cmd: &[String]| {
+			if cmd.first().is_none_or(String::is_empty) {
+				return Err(BuildError::InvalidConfig(format!(
+					"{name} must contain a non-empty executable"
+				)));
+			}
+			Ok(())
+		};
+		if let ContractSource::ServerCommand(cmd) = &self.contract {
+			check_command("contract.server_cmd", cmd)?;
 		}
-		if let Some(critical) = &critical_css_file
-			&& let Some(dir) = &static_src
-			&& is_path_inside_dir(critical, dir)
-		{
-			return Err(BuildError::InvalidConfig(format!(
-				"client.critical_css_file ({}) must not be inside static_public_assets.src_dir ({})",
-				critical.display(),
-				dir.display()
-			)));
+		if let Some(cmd) = &self.verify_server_cmd {
+			check_command("verify_server_cmd", cmd)?;
 		}
 		for hook in &self.pre_build_hooks {
-			if hook.cmd.is_empty() || hook.cmd[0].is_empty() {
+			check_command("pre_build_hooks command", &hook.cmd)?;
+			if hook
+				.watch_paths
+				.iter()
+				.any(|path| path.as_os_str().is_empty())
+			{
 				return Err(BuildError::InvalidConfig(
-					"pre_build_hooks command must contain a non-empty executable".to_owned(),
+					"pre_build_hooks watch_paths must not contain an empty path".to_owned(),
+				));
+			}
+			if hook
+				.cwd
+				.as_ref()
+				.is_some_and(|path| path.as_os_str().is_empty())
+			{
+				return Err(BuildError::InvalidConfig(
+					"pre_build_hooks cwd must not be empty".to_owned(),
 				));
 			}
 		}
 		if let Some(dev) = &self.dev {
+			if dev.server.cargo_bin.is_empty() {
+				return Err(BuildError::InvalidConfig(
+					"dev.server.cargo_bin must not be empty".to_owned(),
+				));
+			}
+			if dev.server.cargo_manifest_file.as_os_str().is_empty() {
+				return Err(BuildError::InvalidConfig(
+					"dev.server.cargo_manifest_file must not be empty".to_owned(),
+				));
+			}
 			if dev.server.env.contains_key(DEV_SERVER_PORT_ENV_VAR) {
 				return Err(BuildError::InvalidConfig(format!(
 					"dev.server.env must not set {DEV_SERVER_PORT_ENV_VAR}; vorma dev sets {DEV_SERVER_PORT_ENV_VAR} from dev.server.preferred_port"
@@ -515,6 +687,21 @@ impl VormaBuildConfig {
 			}
 		}
 
+		let dev_config_file = if let Some(dev) = &self.dev {
+			if let Some(config_file) = &dev.config_file {
+				if config_file.as_os_str().is_empty() {
+					return Err(BuildError::InvalidConfig(
+						"dev.config_file must not be empty".to_owned(),
+					));
+				}
+				Some(resolve_path(&root_dir, config_file))
+			} else {
+				None
+			}
+		} else {
+			None
+		};
+
 		let build_dir_name = match mode {
 			RuntimeMode::Prod => PROD_BUILD_DIR_NAME,
 			RuntimeMode::Dev => DEV_BUILD_DIR_NAME,
@@ -523,7 +710,7 @@ impl VormaBuildConfig {
 		let public_dir = build_dir.join(BUILD_PUBLIC_DIR_NAME);
 		let metadata_path = build_dir.join(BUILD_METADATA_FILE_NAME);
 
-		Ok(ResolvedLayout {
+		let layout = ResolvedLayout {
 			root_dir,
 			dist_dir,
 			build_dir,
@@ -532,14 +719,138 @@ impl VormaBuildConfig {
 			static_public_assets_src_dir: static_src,
 			serve_url_path_prefix: prefix.clone(),
 			entry_file,
-			ts_gen_out_file,
+			client_module_out_file,
 			critical_css_file,
-		})
+			dev_config_file,
+		};
+		layout.verify_separation()?;
+		Ok(layout)
+	}
+}
+
+pub(crate) struct AssetBoundary {
+	pub(crate) root_dir: PathBuf,
+	pub(crate) dist_dir: PathBuf,
+	pub(crate) client_module_out_file: PathBuf,
+	pub(crate) asset_module_out_file: PathBuf,
+	pub(crate) critical_css_file: Option<PathBuf>,
+}
+
+impl AssetBoundary {
+	pub(crate) fn verify_asset_path(&self, src: &Path) -> Result<(), BuildError> {
+		if self.dist_dir.starts_with(src)
+			|| [
+				DEV_BUILD_DIR_NAME,
+				PROD_BUILD_DIR_NAME,
+				crate::contract::STAGING_DIR_NAME,
+			]
+			.iter()
+			.any(|name| src.starts_with(self.dist_dir.join(name)))
+		{
+			return Err(BuildError::InvalidConfig(format!(
+				"static_public_assets.src_dir ({}) overlaps Vorma build outputs in dist_dir ({})",
+				src.display(),
+				self.dist_dir.display()
+			)));
+		}
+		for (name, path) in [
+			(
+				"generated client module in client.tsgen_out_dir",
+				Some(&self.client_module_out_file),
+			),
+			(
+				"generated asset module in client.tsgen_out_dir",
+				Some(&self.asset_module_out_file),
+			),
+			("client.critical_css_file", self.critical_css_file.as_ref()),
+		] {
+			if let Some(path) = path
+				&& path.starts_with(src)
+			{
+				return Err(BuildError::InvalidConfig(format!(
+					"{name} at {} must not be inside static_public_assets.src_dir ({})",
+					path.display(),
+					src.display()
+				)));
+			}
+		}
+		Ok(())
 	}
 }
 
 impl ResolvedLayout {
+	// A hook can change a directory or symlink before generation. Check both the
+	// configured path and its target because atomic writes replace the final link.
+	fn verify_separation(&self) -> Result<(), BuildError> {
+		let asset_module_out_file = crate::tsgen::asset_module_path(&self.client_module_out_file);
+		for output in [&self.client_module_out_file, &asset_module_out_file] {
+			match fs::symlink_metadata(output) {
+				Ok(meta) if !meta.is_file() => {
+					return Err(BuildError::InvalidConfig(format!(
+						"generated output {} must be a regular file",
+						output.display()
+					)));
+				}
+				Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+					return Err(BuildError::io(output, err));
+				}
+				_ => {}
+			}
+		}
+		if let Some(src) = &self.static_public_assets_src_dir {
+			AssetBoundary {
+				root_dir: self.root_dir.clone(),
+				dist_dir: self.dist_dir.clone(),
+				client_module_out_file: self.client_module_out_file.clone(),
+				asset_module_out_file: asset_module_out_file.clone(),
+				critical_css_file: self.critical_css_file.clone(),
+			}
+			.verify_asset_path(src)?;
+		}
+		let boundary = self.asset_boundary()?;
+		for (label, lexical, resolved) in [
+			(
+				"generated client module",
+				&self.client_module_out_file,
+				&boundary.client_module_out_file,
+			),
+			(
+				"generated asset module",
+				&asset_module_out_file,
+				&boundary.asset_module_out_file,
+			),
+		] {
+			if lexical.starts_with(&self.dist_dir) || resolved.starts_with(&boundary.dist_dir) {
+				return Err(BuildError::InvalidConfig(format!(
+					"{label} in client.tsgen_out_dir at {} must not be inside dist_dir ({})",
+					lexical.display(),
+					self.dist_dir.display()
+				)));
+			}
+		}
+		if let Some(src) = &self.static_public_assets_src_dir {
+			boundary.verify_asset_path(&resolve_existing_prefix(src)?)?;
+		}
+		Ok(())
+	}
+
+	pub(crate) fn asset_boundary(&self) -> Result<AssetBoundary, BuildError> {
+		let asset_module_out_file = crate::tsgen::asset_module_path(&self.client_module_out_file);
+		Ok(AssetBoundary {
+			root_dir: self.root_dir.clone(),
+			dist_dir: resolve_existing_prefix(&self.dist_dir)?,
+			client_module_out_file: resolve_existing_prefix(&self.client_module_out_file)?,
+			asset_module_out_file: resolve_existing_prefix(&asset_module_out_file)?,
+			critical_css_file: self
+				.critical_css_file
+				.as_deref()
+				.map(resolve_existing_prefix)
+				.transpose()?,
+		})
+	}
+
 	pub(crate) fn verify_entry_file_exists(&self) -> Result<(), BuildError> {
+		self.verify_separation()?;
 		if !self.entry_file.is_file() {
 			return Err(BuildError::InvalidConfig(format!(
 				"client.entry_file does not exist: {}",
@@ -598,14 +909,25 @@ pub(crate) fn normalize_lexical_path(path: &Path) -> PathBuf {
 	normalized
 }
 
-fn is_path_inside_dir(path: &Path, dir: &Path) -> bool {
-	if normalize_lexical_path(path).starts_with(normalize_lexical_path(dir)) {
-		return true;
+fn resolve_existing_prefix(path: &Path) -> Result<PathBuf, BuildError> {
+	for ancestor in path.ancestors() {
+		match fs::symlink_metadata(ancestor) {
+			Ok(_) => {
+				let resolved =
+					fs::canonicalize(ancestor).map_err(|err| BuildError::io(ancestor, err))?;
+				let suffix = path
+					.strip_prefix(ancestor)
+					.expect("ancestor is a path prefix");
+				return Ok(resolved.join(suffix));
+			}
+			Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+			Err(err) => return Err(BuildError::io(ancestor, err)),
+		}
 	}
-	if let (Ok(canon_path), Ok(canon_dir)) = (fs::canonicalize(path), fs::canonicalize(dir)) {
-		return canon_path.starts_with(canon_dir);
-	}
-	false
+	Err(BuildError::InvalidConfig(format!(
+		"cannot resolve {}",
+		path.display()
+	)))
 }
 
 #[derive(Deserialize)]
@@ -666,17 +988,18 @@ enum TomlJsx {
 #[serde(deny_unknown_fields)]
 struct TomlClient {
 	entry_file: PathBuf,
-	ts_gen_out_file: PathBuf,
+	tsgen_out_dir: Option<PathBuf>,
+	ui_adapter: UiAdapter,
 	critical_css_file: Option<PathBuf>,
 	#[serde(default)]
 	client_views: BTreeMap<String, PathBuf>,
-	jsx: TomlJsx,
-	prod_sourcemap: Option<ProdSourcemapMode>,
-	target: Option<String>,
+	jsx_mode: Option<TomlJsx>,
+	prod_sourcemap_mode: Option<ProdSourcemapMode>,
+	js_target: Option<String>,
 	#[serde(default)]
-	define: BTreeMap<String, String>,
+	compile_time_defines: BTreeMap<String, String>,
 	#[serde(default)]
-	external: Vec<String>,
+	external_modules: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -693,6 +1016,8 @@ struct TomlCommandHook {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TomlDev {
+	#[serde(default)]
+	live_view_updates: bool,
 	server: TomlDevServer,
 	#[serde(default)]
 	on_change: Vec<TomlDevOnChangeRule>,

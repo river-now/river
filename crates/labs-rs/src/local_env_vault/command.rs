@@ -15,7 +15,6 @@ use std::{
 	process::{ExitStatus, Stdio},
 };
 use tokio_util::sync::CancellationToken;
-use zeroize::Zeroizing;
 
 /// Which ambient variables may enter a command before vault values are applied.
 #[derive(Clone, Debug)]
@@ -421,7 +420,7 @@ fn configure_value(
 		.iter()
 		.map(|name| ValueMenuItem::Variable {
 			name,
-			is_stored: editor.record.checked().contains_entry(name),
+			is_stored: editor.record.contains_entry(name),
 			profile_count: vault
 				.profiles
 				.values()
@@ -523,17 +522,13 @@ fn remove_unused_values(
 	}
 }
 fn prompt_secret(prompt: &str, prompt_style: PromptStyle) -> Result<SecretBytes, VaultError> {
-	let mut text = Zeroizing::new(
-		Password::new(prompt)
-			.without_confirmation()
-			.with_display_mode(PasswordDisplayMode::Hidden)
-			.with_render_config(terminal_render_config(prompt_style))
-			.prompt()
-			.map_err(prompt_error)?,
-	);
-	Ok(SecretBytes::from_vec(
-		std::mem::take(&mut *text).into_bytes(),
-	))
+	let text = Password::new(prompt)
+		.without_confirmation()
+		.with_display_mode(PasswordDisplayMode::Hidden)
+		.with_render_config(terminal_render_config(prompt_style))
+		.prompt()
+		.map_err(prompt_error)?;
+	Ok(SecretBytes::from_vec(text.into_bytes()))
 }
 fn prompt_new_password(
 	options: &VaultPasswordOptions,

@@ -12,12 +12,12 @@ use crate::shape::Shape;
 use crate::type_analysis::{ConcreteBounds, StaticLifetimeRewriter, SymbolicTypeRewriter};
 
 #[derive(Clone, Copy)]
-pub(crate) enum Phase {
+pub(crate) enum TypeGenerationPhase {
 	Serialize,
 	Deserialize,
 }
 
-impl Phase {
+impl TypeGenerationPhase {
 	pub(crate) fn type_phase_tokens(self) -> TokenStream {
 		match self {
 			Self::Serialize => quote! { __ts_gen::TypePhase::Serialize },
@@ -27,7 +27,7 @@ impl Phase {
 }
 
 /// The TypeScript expression of one phase of a shape and its validation checks.
-pub(crate) struct PhaseTokens {
+pub(crate) struct TypeGenerationTokens {
 	pub(crate) type_ref: TokenStream,
 	pub(crate) checks: Vec<TokenStream>,
 }
@@ -127,8 +127,8 @@ fn expand_ts_gen_input(
 			.map(|ty| collect_type_defs_tokens(ty, phase))
 			.collect::<Vec<_>>()
 	};
-	let serialize_collect = dependencies(Phase::Serialize);
-	let deserialize_collect = dependencies(Phase::Deserialize);
+	let serialize_collect = dependencies(TypeGenerationPhase::Serialize);
+	let deserialize_collect = dependencies(TypeGenerationPhase::Deserialize);
 	// Transparent deserialization forwards even Serde's missing-field
 	// deserializer to the concrete inner type. Ordinary newtypes do not.
 	let field_presence = match &shape {
@@ -173,21 +173,21 @@ fn expand_ts_gen_input(
 			.predicates
 			.push(syn::parse_quote!(Self: ::std::marker::Send + ::std::marker::Sync + 'static));
 	}
-	let serialize = shape.phase_tokens(Phase::Serialize, &type_name);
-	let deserialize = shape.phase_tokens(Phase::Deserialize, &type_name);
+	let serialize = shape.phase_tokens(TypeGenerationPhase::Serialize, &type_name);
+	let deserialize = shape.phase_tokens(TypeGenerationPhase::Deserialize, &type_name);
 	let (impl_generics, _, where_clause) = generics.split_for_impl();
 	let self_type = if self_type_args.is_empty() {
 		quote! { #ident }
 	} else {
 		quote! { #ident<#(#self_type_args),*> }
 	};
-	let serialize_phase = Phase::Serialize.type_phase_tokens();
-	let deserialize_phase = Phase::Deserialize.type_phase_tokens();
-	let PhaseTokens {
+	let serialize_phase = TypeGenerationPhase::Serialize.type_phase_tokens();
+	let deserialize_phase = TypeGenerationPhase::Deserialize.type_phase_tokens();
+	let TypeGenerationTokens {
 		type_ref: serialize_type_ref,
 		checks: serialize_checks,
 	} = serialize;
-	let PhaseTokens {
+	let TypeGenerationTokens {
 		type_ref: deserialize_type_ref,
 		checks: deserialize_checks,
 	} = deserialize;
@@ -317,13 +317,13 @@ fn expand_ts_gen_input(
 			#field_presence
 
 			fn type_ref() -> __ts_gen::TypeRef {
-				Self::type_ref_for(#serialize_phase)
+				<Self as __ts_gen::TsGen>::type_ref_for(#serialize_phase)
 			}
 
 			fn collect_type_defs(
 				registry: &mut __ts_gen::TypeRegistry,
 			) -> ::std::result::Result<(), __ts_gen::Error> {
-				Self::collect_type_defs_for(#serialize_phase, registry)
+				<Self as __ts_gen::TsGen>::collect_type_defs_for(#serialize_phase, registry)
 			}
 
 			#type_ref_for
@@ -334,12 +334,12 @@ fn expand_ts_gen_input(
 	})
 }
 
-pub(crate) fn type_ref_tokens(ty: &Type, phase: Phase) -> TokenStream {
+pub(crate) fn type_ref_tokens(ty: &Type, phase: TypeGenerationPhase) -> TokenStream {
 	let phase = phase.type_phase_tokens();
 	quote! { <#ty as __ts_gen::TsGen>::type_ref_for(#phase) }
 }
 
-pub(crate) fn collect_type_defs_tokens(ty: &Type, phase: Phase) -> TokenStream {
+pub(crate) fn collect_type_defs_tokens(ty: &Type, phase: TypeGenerationPhase) -> TokenStream {
 	let phase = phase.type_phase_tokens();
 	quote! {
 		<#ty as __ts_gen::TsGen>::collect_type_defs_for(#phase, registry)?;
@@ -360,9 +360,12 @@ pub(crate) fn required_field_tokens(name: &str, type_ref: &TokenStream) -> Token
 	}
 }
 
-pub(crate) fn tuple_tokens(tys: &[Type], phase: Phase) -> PhaseTokens {
-	let items = tys.iter().map(|ty| type_ref_tokens(ty, phase));
-	PhaseTokens {
+pub(crate) fn tuple_tokens(
+	field_types: &[Type],
+	phase: TypeGenerationPhase,
+) -> TypeGenerationTokens {
+	let items = field_types.iter().map(|ty| type_ref_tokens(ty, phase));
+	TypeGenerationTokens {
 		type_ref: quote! { __ts_gen::TypeRef::Tuple(::std::vec![#(#items),*]) },
 		checks: Vec::new(),
 	}
@@ -371,7 +374,7 @@ pub(crate) fn tuple_tokens(tys: &[Type], phase: Phase) -> PhaseTokens {
 /// A flattened field contributes its type's object to an intersection.
 /// `serde` writes nothing for a flattened `None`, so a nullable type
 /// contributes either its non-null type or an empty object.
-pub(crate) fn flattened_type_ref_tokens(ty: &Type, phase: Phase) -> TokenStream {
+pub(crate) fn flattened_type_ref_tokens(ty: &Type, phase: TypeGenerationPhase) -> TokenStream {
 	let type_ref = type_ref_tokens(ty, phase);
 	quote! {
 		__ts_gen::declarations::__internal::flatten_type_ref(#type_ref)
@@ -381,7 +384,7 @@ pub(crate) fn flattened_type_ref_tokens(ty: &Type, phase: Phase) -> TokenStream 
 pub(crate) fn merged_content_check_tokens(
 	template_ty: &Type,
 	concrete_ty: &Type,
-	phase: Phase,
+	phase: TypeGenerationPhase,
 	messages: MergedContentMessages<'_>,
 ) -> TokenStream {
 	let template_ref = type_ref_tokens(template_ty, phase);

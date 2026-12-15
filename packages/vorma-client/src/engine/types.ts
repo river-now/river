@@ -9,18 +9,6 @@ import type * as Schedule from "effect/Schedule";
 import type * as Scope from "effect/Scope";
 import type * as Stream from "effect/Stream";
 import type { RedirectStatus } from "../protocol/contract.ts";
-import type {
-	AnyApiEndpointCall,
-	AnyPatternMatch,
-	ApiEndpointOutputOf,
-	LayerDataState,
-	MutationApiEndpointCall,
-	NavTarget,
-	PageError,
-	PageTarget,
-	RejectUndeclaredOptions,
-	TransitionMode,
-} from "../protocol/generated-types.ts";
 import type { VormaClient } from "./coordinator.ts";
 import type {
 	ApiEndpointError,
@@ -31,6 +19,20 @@ import type {
 	PrefetchError,
 	RevalidationError,
 } from "./errors.ts";
+import type { AppContract, RuntimeApp } from "./generated-types.ts";
+import type {
+	AnyApiEndpointCall,
+	AnyPatternMatch,
+	ApiEndpointOutputOf,
+	LayerDataState,
+	MutationApiEndpointCall,
+	NavTarget,
+	PageError,
+	PageTarget,
+	QueryApiEndpointCall,
+	RejectUndeclaredOptions,
+	TransitionMode,
+} from "./generated-types.ts";
 import type { NavigationHost } from "./host.ts";
 import type { BeforeLeaveFn, CancelPageCommit } from "./views.ts";
 
@@ -54,7 +56,7 @@ export type { LayerDataState, PageError, TransitionMode };
 export type CommitReason = "boot" | "nav" | "popstate" | "revalidation";
 
 /** The committed page. */
-export type PageState = {
+export type PageState<App extends AppContract> = {
 	/** Canonical URL of the committed page. */
 	readonly href: string;
 	/** Stable cross-browser key identifying this history entry, or `undefined` when unavailable. */
@@ -62,7 +64,7 @@ export type PageState = {
 	/** History state of the committed entry, or `undefined` when the entry has none. */
 	readonly historyState: unknown;
 	/** Matched views from the root down, ending before any failed position. */
-	readonly matches: ReadonlyArray<AnyPatternMatch>;
+	readonly matches: ReadonlyArray<AnyPatternMatch<App>>;
 	/** Active page error if the page failed at a view position, or `undefined` on success. */
 	readonly error: PageError | undefined;
 	/** Reason this page state was committed. */
@@ -163,22 +165,24 @@ type ApiEndpointSuccessCommon = {
 
 /** Successful result of a query API endpoint call. */
 export type QueryEndpointSuccess<
-	Call extends AnyApiEndpointCall = AnyApiEndpointCall,
+	App extends AppContract,
+	Call extends QueryApiEndpointCall<App> = QueryApiEndpointCall<App>,
 > = ApiEndpointSuccessCommon & {
 	readonly kind: "success";
 	/** Decoded output payload returned by the query endpoint. */
-	readonly output: ApiEndpointOutputOf<Call>;
+	readonly output: ApiEndpointOutputOf<App, Call>;
 };
 
 /** Successful result of a mutation API endpoint call. */
 export type MutationEndpointSuccess<
-	Call extends AnyApiEndpointCall = AnyApiEndpointCall,
+	App extends AppContract,
+	Call extends MutationApiEndpointCall<App> = MutationApiEndpointCall<App>,
 > =
 	/** The mutation completed and returned an output payload. */
 	| (ApiEndpointSuccessCommon & {
 			readonly kind: "success";
 			/** Decoded output payload returned by the mutation endpoint. */
-			readonly output: ApiEndpointOutputOf<Call>;
+			readonly output: ApiEndpointOutputOf<App, Call>;
 			/** Present when the mutation scheduled post-dispatch revalidation. */
 			readonly revalidation: Option.Option<
 				Effect.Effect<RevalidationResult, RevalidationError>
@@ -203,10 +207,14 @@ export type MutationEndpointSuccess<
 
 /** Successful result type for an API endpoint call, narrowed by query versus mutation. */
 export type ApiEndpointSuccess<
-	Call extends AnyApiEndpointCall = AnyApiEndpointCall,
-> = Call extends MutationApiEndpointCall
-	? MutationEndpointSuccess<Call>
-	: QueryEndpointSuccess<Call>;
+	App extends AppContract,
+	Call extends AnyApiEndpointCall<App> = AnyApiEndpointCall<App>,
+> =
+	Call extends MutationApiEndpointCall<App>
+		? MutationEndpointSuccess<App, Call>
+		: Call extends QueryApiEndpointCall<App>
+			? QueryEndpointSuccess<App, Call>
+			: never;
 
 // Reactive state snapshots
 
@@ -311,14 +319,14 @@ export type WorkState = {
 	readonly prefetches: ReadonlyArray<{ readonly href: string }>;
 	/** Active query and mutation endpoint calls. */
 	readonly apiEndpointCalls: ReadonlyArray<ActiveApiEndpointCall>;
-	/** True while the debounced global work indicator should be visible. */
-	readonly workIndicatorVisible: boolean;
+	/** True while the global work indicator is active after its timing rules apply. */
+	readonly workIndicatorActive: boolean;
 };
 
 /** Point-in-time aggregate snapshot of all Vorma client state. */
-export type ClientState = {
+export type ClientState<App extends AppContract> = {
 	/** Committed page state. */
-	readonly page: PageState;
+	readonly page: PageState<App>;
 	/** Pending navigation, or `undefined` when no navigation is in flight. */
 	readonly nav: PendingNav | undefined;
 	/** Exit of the most recently settled navigation, or `undefined` before any navigation finishes. */
@@ -329,8 +337,8 @@ export type ClientState = {
 	readonly prefetches: ReadonlyArray<{ readonly href: string }>;
 	/** Active query and mutation endpoint calls. */
 	readonly apiEndpointCalls: ReadonlyArray<ActiveApiEndpointCall>;
-	/** Visibility state of the global work indicator. */
-	readonly workIndicator: { readonly visible: boolean };
+	/** State of the global work indicator after its timing rules apply. */
+	readonly workIndicator: { readonly active: boolean };
 	/** The latest build mismatch, or `undefined` if the client has observed none. */
 	readonly buildSkew: BuildSkew | undefined;
 };
@@ -345,20 +353,51 @@ export type FailureSource =
 	| "error-view"
 	| "client-output-cleanup"
 	| "pattern-matching"
+	| "immediate-pack"
 	| "render"
 	| "link"
 	| "listener";
 
+/** Diagnostic fields from an endpoint call, without payloads, headers, or executable effects. */
+export type ApiEndpointSettlement =
+	| {
+			/** The endpoint returned a successful response. */
+			readonly outcome: "success";
+			/** HTTP response status. */
+			readonly status: number;
+	  }
+	| {
+			/** The mutation returned a redirect. */
+			readonly outcome: "redirect";
+			/** Redirect status when the server supplied it. */
+			readonly status: RedirectStatus | undefined;
+	  }
+	| {
+			/** The call failed with a typed error. */
+			readonly outcome: "failure";
+			/** Tag of the typed endpoint error. */
+			readonly errorTag: ApiEndpointError<RuntimeApp>["_tag"];
+			/** HTTP status when the endpoint error includes one. */
+			readonly status: number | undefined;
+	  }
+	| {
+			/** Vorma stopped waiting for the call before it returned a result. */
+			readonly outcome: "interrupted";
+	  };
+
 /** Event emitted on `VormaClientService.events`. */
 export type ClientEvent =
-	/** An API endpoint call finished with either a success value or a typed error. */
+	/** The subscriber missed events. The next event is the oldest one still available. */
 	| {
-			readonly kind: "api-endpoint-call-settled";
-			/** Opaque identifier of the settled API endpoint call. */
-			readonly callId: ApiEndpointCallId;
-			/** Final Effect `Exit` of the settled API endpoint call. */
-			readonly exit: Exit.Exit<ApiEndpointSuccess, ApiEndpointError>;
+			readonly kind: "events-missed";
+			/** Number of events that this subscriber missed. */
+			readonly count: number;
 	  }
+	/** An API endpoint call finished. The direct caller receives the full result. */
+	| (Pick<ActiveApiEndpointCall, "callId" | "method" | "pattern" | "phase"> &
+			ApiEndpointSettlement & {
+				readonly kind: "api-endpoint-call-settled";
+			})
 	/** A client subsystem reported a failure for observability. */
 	| {
 			readonly kind: "failure-reported";
@@ -389,13 +428,13 @@ export type PrepareRequestFn<R = never> = (
 ) => Effect.Effect<Request, unknown, R>;
 
 /** Context passed to `CommitPageFn` when committing a prepared page transition. */
-export type CommitPageCtx = {
+export type CommitPageCtx<App extends AppContract> = {
 	/** Cause of the pending page commit. */
 	readonly reason: Exclude<CommitReason, "boot">;
 	/** Page state committed before this transition. */
-	readonly current: PageState;
+	readonly current: PageState<App>;
 	/** Prepared page state that will commit when `commit()` is called. */
-	readonly next: PageState;
+	readonly next: PageState<App>;
 	/** Writes history, applies the document, and swaps the page, synchronously. */
 	readonly commit: () => void;
 };
@@ -404,18 +443,18 @@ export type CommitPageCtx = {
  * Decides how each page commit happens. It must call `commit` or return
  * `CancelPageCommit` before it succeeds; otherwise the commit fails.
  */
-export type CommitPageFn<R = never> = (
-	ctx: CommitPageCtx,
+export type CommitPageFn<App extends AppContract, R = never> = (
+	ctx: CommitPageCtx<App>,
 ) => Effect.Effect<void | CancelPageCommit, unknown, R>;
 
-/** Timing and filtering configuration for the global work indicator. */
+/** Timing and filtering for the global work indicator. Durations must be finite numbers from 0 through 2,147,483,647 milliseconds. */
 export type WorkIndicatorOptions = {
-	/** Delay before showing the indicator; must be finite and between 0 and 2,147,483,647 milliseconds. Defaults to 12. */
+	/** The indicator starts after this much continuous work. Defaults to 12 milliseconds. */
 	readonly startDelayMillis?: number;
-	/** Delay after work finishes before hiding the indicator; must be finite and between 0 and 2,147,483,647 milliseconds. Defaults to 12. */
+	/** The indicator waits at least this long after work ends before stopping. Defaults to 12 milliseconds. */
 	readonly stopDelayMillis?: number;
-	/** Minimum duration the indicator stays visible once shown; must be finite and between 0 and 2,147,483,647 milliseconds. Defaults to 0. */
-	readonly minVisibleMillis?: number;
+	/** Minimum time that the indicator stays active after it starts. Defaults to 0 milliseconds. */
+	readonly minActiveMillis?: number;
 	/** Excludes navigations from activating the work indicator when true. */
 	readonly skipNavs?: boolean;
 	/** Excludes revalidations from activating the work indicator when true. */
@@ -490,9 +529,9 @@ export type QueryAtomOptions = {
 };
 
 /** Options of `syncUrl`. */
-export type SyncUrlOptions<E = never, R = never> = {
+export type SyncUrlOptions<App extends AppContract, E = never, R = never> = {
 	/** Stream of page targets to synchronize into the browser URL. */
-	readonly targets: Stream.Stream<PageTarget, E, R>;
+	readonly targets: Stream.Stream<PageTarget<App>, E, R>;
 	/** Delay before synchronizing URL updates; must be finite and between 0 and 2,147,483,647 milliseconds. Defaults to 0. */
 	readonly debounceMillis?: number;
 	/** Defaults to true. */
@@ -505,8 +544,9 @@ export type SyncUrlOptions<E = never, R = never> = {
 	readonly skipWorkIndicator?: boolean;
 };
 
-/** Options accepted by every adapter's `createVormaClient`. */
-export type CoreOptions<
+/** Options accepted by every UI adapter's `createVormaClient`. */
+export type SharedClientOptions<
+	App extends AppContract,
 	Services = never,
 	ServicesError = never,
 	MountTarget = unknown,
@@ -535,13 +575,16 @@ export type CoreOptions<
 	 * Application-level pre-flight guard invoked before server preparation starts
 	 * for a navigation or history traversal.
 	 */
-	readonly beforeLeaveFn?: BeforeLeaveFn<VormaClient | NoInfer<Services>>;
+	readonly beforeLeaveFn?: BeforeLeaveFn<
+		App,
+		VormaClient | NoInfer<Services>
+	>;
 	/** Optional hook that wraps or customizes how each page commit executes. */
-	readonly commitPageFn?: CommitPageFn<VormaClient | NoInfer<Services>>;
+	readonly commitPageFn?: CommitPageFn<App, VormaClient | NoInfer<Services>>;
 	/**
 	 * Timing and filtering overrides for the global work indicator. When
 	 * omitted, the work indicator runs with its default timings (12-millisecond
-	 * start delay, 12-millisecond stop delay, and 0-millisecond minimum visible
+	 * start delay, 12-millisecond stop delay, and 0-millisecond minimum active
 	 * duration) and includes navigations, revalidations, API endpoint calls,
 	 * and `trackWork`.
 	 */
@@ -573,22 +616,22 @@ export type CoreOptions<
 };
 
 /** Runtime operations exposed by the `VormaClient` Effect service. */
-export type VormaClientService = {
+export type VormaClientService<App extends AppContract> = {
 	/** Shared Effect atom registry backing all reactive Vorma client state. */
 	readonly registry: AtomRegistry.AtomRegistry;
 	/** Navigates to a route or URL target with optional navigation behavior overrides. */
 	readonly navigate: (
-		target: NavTarget & NavOptions,
+		target: NavTarget<App> & NavOptions,
 	) => Effect.Effect<NavResult, NavError>;
-	/** Moves browser history by `delta` entries (`0` is a no-op; does not await `popstate`). */
-	readonly go: (delta: number) => Effect.Effect<void, NavError>;
+	/** Moves browser history by a signed 32-bit integer delta. Zero does nothing. Does not await `popstate`. */
+	readonly traverseHistory: (delta: number) => Effect.Effect<void, NavError>;
 	/** Moves one entry back in browser history without awaiting `popstate`. */
-	readonly back: () => Effect.Effect<void, NavError>;
+	readonly goBackInHistory: () => Effect.Effect<void, NavError>;
 	/** Moves one entry forward in browser history without awaiting `popstate`. */
-	readonly forward: () => Effect.Effect<void, NavError>;
+	readonly goForwardInHistory: () => Effect.Effect<void, NavError>;
 	/** Prefetches data and browser modules. This can run server and client loaders. */
 	readonly prefetch: (
-		target: NavTarget,
+		target: NavTarget<App>,
 	) => Effect.Effect<PrefetchResult, PrefetchError>;
 	/**
 	 * Starts low-priority downloads without evaluating modules, applying
@@ -601,16 +644,26 @@ export type VormaClientService = {
 	 * interruption, client disposal, or global invalidation cancels the request.
 	 */
 	readonly preloadAssets: (
-		target: NavTarget,
+		target: NavTarget<App>,
 	) => Effect.Effect<void, AssetPreloadError>;
 	/** Encodes a typed navigation target into an href string without navigating. */
 	readonly toHref: (
-		target: NavTarget,
+		target: NavTarget<App>,
 	) => Result.Result<string, InvalidTargetError>;
-	/** Executes a typed query or mutation API endpoint call. */
-	readonly callApiEndpoint: <const Call extends AnyApiEndpointCall>(
-		call: Call & RejectUndeclaredOptions<Call>,
-	) => Effect.Effect<ApiEndpointSuccess<Call>, ApiEndpointError<Call>>;
+	/**
+	 * Executes a typed query or mutation. A successful mutation started after
+	 * the first commit automatically revalidates unless `skipAutoRevalidate`
+	 * is set. Calls begun earlier never trigger that read, even when they
+	 * finish after boot. They still evict cached results on success unless
+	 * opted out. To refresh the displayed page after an early write,
+	 * explicitly revalidate after boot.
+	 */
+	readonly callApiEndpoint: <const Call extends AnyApiEndpointCall<App>>(
+		call: Call & RejectUndeclaredOptions<App, Call>,
+	) => Effect.Effect<
+		ApiEndpointSuccess<App, Call>,
+		ApiEndpointError<App, Call>
+	>;
 	/** Revalidates the active page and subscribed queries. */
 	readonly revalidate: (options?: {
 		readonly skipWorkIndicator?: boolean;
@@ -623,22 +676,28 @@ export type VormaClientService = {
 	readonly trackWork: <A, E, R>(
 		effect: Effect.Effect<A, E, R>,
 	) => Effect.Effect<A, E, R>;
-	/** Stream of observational client events such as settled API endpoint calls and reported failures. */
+	/** Live observations of API endpoint settlements and reported failures.
+	 * The shared buffer holds 64 events. Slow subscribers receive `events-missed`
+	 * before delivery resumes. New subscribers receive no past events. */
 	readonly events: Stream.Stream<ClientEvent>;
-	/** Subscribes to a stream of page targets and synchronizes them into the browser URL. */
+	/** Synchronizes the URL to a stream of page targets after boot. Disposal interrupts the subscription. */
 	readonly syncUrl: <E, R>(
-		options: SyncUrlOptions<E, R>,
+		options: SyncUrlOptions<App, E, R>,
 	) => Effect.Effect<void, E | NavError, R>;
 	/** Reads a point-in-time snapshot of all client state, or `Option.none()` before boot commits. */
-	readonly getState: Effect.Effect<Option.Option<ClientState>>;
+	readonly getState: Effect.Effect<Option.Option<ClientState<App>>>;
 };
 
 /**
- * Inert Vorma browser client definition created by an adapter's
+ * Inert Vorma browser client definition created by a UI adapter's
  * `createVormaClient`. Launch `layer` (or acquire `boot` in a `Scope`) to boot
  * and run the client; closing the `Scope` disposes it cleanly.
  */
-export type VormaClientDefinition<Services = never, ServicesError = never> = {
+export type VormaClientDefinition<
+	App extends AppContract,
+	Services = never,
+	ServicesError = never,
+> = {
 	/** Type-level carrier read by `vorma-build` to extract client `services` into `vorma.gen.ts`. */
 	readonly _services?: () => Services;
 	/** Scoped Effect `Layer` that boots the client and provides `VormaClient`, `AtomRegistry`, and `Services`. */
@@ -648,7 +707,7 @@ export type VormaClientDefinition<Services = never, ServicesError = never> = {
 	>;
 	/** Scoped Effect that boots the client and returns `VormaClientService`. */
 	readonly boot: Effect.Effect<
-		VormaClientService,
+		VormaClientService<App>,
 		ClientBootError | ServicesError,
 		Scope.Scope
 	>;

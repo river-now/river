@@ -1,16 +1,11 @@
 {
 	"extends": "@sjcx/repo-tooling/tsconfig.package.json",
 	"compilerOptions": {
-		"emitDeclarationOnly": false,
-		"jsx": "react-jsx",
-		"jsxImportSource": "react",
-		"lib": ["ES2022", "ES2024.Promise", "DOM", "DOM.Iterable"],
+		"lib": ["ES2022", "DOM", "DOM.Iterable"],
 		"outDir": "dist",
 		"rootDir": "src",
 		"sourceMap": true,
-		"target": "ES2022",
-		"tsBuildInfoFile": "dist/tsconfig.tsbuildinfo",
-		"types": []
+		"tsBuildInfoFile": "dist/tsconfig.tsbuildinfo"
 	},
 	"include": ["src"]
 }

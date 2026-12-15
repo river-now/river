@@ -1,26 +1,16 @@
-//! Record state and mutation contracts, and their PostgreSQL implementation.
-//!
-//! A caller admits its transaction and selects a representation before locking a record.
-//! Projection derivation receives the encoded representation, not the latest working value.
+//! Shared record identity, timestamp, metadata, and versioned state schema types.
 
 mod batch;
-pub use batch::check_many_record_keys;
-pub use batch::{MAX_MANY_RECORD_ENTRIES, ManyRecordRequestError};
-pub mod metadata_mutation;
-pub mod postgres;
+pub(crate) use batch::index_record_keys;
+pub use batch::{MAX_MANY_RECORD_ENTRIES, check_many_record_keys};
+pub mod key_parts;
 pub mod state_schema;
-pub mod v10_key;
-
-use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
-use std::future::Future;
-use std::num::NonZeroU32;
 
 pub use primitives_rs::db::records::{
 	RecordIdentity, RecordIdentityError, RecordKey, RecordNamespace,
 };
 
-/// A signed Unix timestamp in microseconds.
+/// A signed Unix timestamp in microseconds derived from PostgreSQL's database clock.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct StateTimestampMicros(i64);
 
@@ -36,27 +26,27 @@ impl StateTimestampMicros {
 	}
 }
 
-/// A record's expiry and modification time, which Paranoid stores beside its value.
+/// A record's expiry and modification time stored beside its value.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RecordMetadata {
-	/// The time at which the record expires, or `None` when it never expires. A record is live
-	/// before this time.
+	/// The time at which the record expires, or `None` when the record does not expire. A record
+	/// is live while the database clock is strictly less than `expires_at`.
 	pub expires_at: Option<StateTimestampMicros>,
 	/// The database time of the record's last write, `touch`, `set_ttl`, or `expire`.
 	pub updated_at: StateTimestampMicros,
 }
 
 impl RecordMetadata {
+	/// Returns whether this record is live at `timestamp`.
 	pub(crate) fn is_live_at(self, timestamp: StateTimestampMicros) -> bool {
 		self.expires_at.is_none_or(|expiry| timestamp < expiry)
 	}
 }
 
-/// A record's metadata and the database clock at one read, without the decoded value.
+/// A record's metadata and the database clock at one read, without reading the value body.
 ///
-/// An expired record still has its metadata. An absent record and a reservation (a stored key
-/// without a value) have no metadata, but the observation still has the database clock of the
-/// read.
+/// An expired record still has its metadata until cleanup removes it. An absent record has no
+/// metadata, and the observation still carries the database clock of the read.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RecordHeaderObservation {
 	metadata: Option<RecordMetadata>,
@@ -71,674 +61,55 @@ impl RecordHeaderObservation {
 		}
 	}
 
-	/// The record's metadata, including an expired record's metadata, or `None` for an absent
-	/// record or a reservation.
+	/// Returns the record's metadata, including an expired record's metadata, or `None` when no
+	/// row exists.
 	pub fn metadata(&self) -> Option<RecordMetadata> {
 		self.metadata
 	}
 
-	/// The database clock of the read, also for an absent record.
+	/// Returns the database clock of the read.
 	pub fn observed_at(&self) -> StateTimestampMicros {
 		self.observed_at
 	}
 
-	/// Whether the record was live at the read's clock. A live record can still hold a value
-	/// that the codec cannot decode.
+	/// Returns whether the record was live at the read's database clock.
 	pub fn is_live(&self) -> bool {
 		self.metadata
 			.is_some_and(|metadata| metadata.is_live_at(self.observed_at))
 	}
 }
 
-/// A typed scalar projected from an encoded body and its authoritative envelope.
-#[derive(Clone, Eq, PartialEq)]
-pub enum IndexScalar {
-	/// A Boolean field value.
-	Boolean(bool),
-	/// A signed 64-bit integer field value.
-	SignedInteger(i64),
-	/// A signed Unix microsecond timestamp field value.
-	Timestamp(StateTimestampMicros),
-	/// Text compared by its UTF-8 bytes.
-	BytewiseText(String),
-	/// Opaque bytes compared bytewise.
-	Bytes(Vec<u8>),
-}
-
-/// Fields with code-owned names and scalar semantics. Missing fields have no projection.
-pub type IndexFields = BTreeMap<String, IndexScalar>;
-
-/// A parsed physical value. Its bytes can still require a schema-specific parser.
-#[derive(Clone, Eq, PartialEq)]
-pub struct StoredRecord {
-	body: Vec<u8>,
-	metadata: RecordMetadata,
-	index_fields: IndexFields,
-}
-
-impl StoredRecord {
-	pub fn from_storage(
-		body: Vec<u8>,
-		metadata: RecordMetadata,
-		index_fields: IndexFields,
-	) -> Self {
-		Self {
-			body,
-			metadata,
-			index_fields,
-		}
-	}
-
-	pub fn body(&self) -> &[u8] {
-		&self.body
-	}
-
-	pub fn metadata(&self) -> RecordMetadata {
-		self.metadata
-	}
-
-	pub fn index_fields(&self) -> &IndexFields {
-		&self.index_fields
-	}
-
-	pub fn into_parts(self) -> (Vec<u8>, RecordMetadata, IndexFields) {
-		(self.body, self.metadata, self.index_fields)
-	}
-}
-
-impl fmt::Debug for StoredRecord {
-	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-		formatter
-			.debug_struct("StoredRecord")
-			.field("body_len", &self.body.len())
-			.field("metadata", &self.metadata)
-			.field("index_field_count", &self.index_fields.len())
-			.finish()
-	}
-}
-
-/// A record and one authoritative time observation. Internal reservations appear absent.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PointRecordRead {
-	record: PointRecordState,
-	observed_at: StateTimestampMicros,
-}
-
-/// The stored state of one identity at a read.
-#[derive(Clone, Debug, Eq, PartialEq)]
-enum PointRecordState {
-	/// A stored value, including an expired value.
-	Value(StoredRecord),
-	/// No stored value.
-	NoValue,
-	/// No stored value. The acquisition that made this read inserted the identity's reservation
-	/// row and holds it, and it must remove the row unless it writes a value there.
-	InsertedReservation,
-}
-
-impl PointRecordRead {
-	pub fn new(record: Option<StoredRecord>, observed_at: StateTimestampMicros) -> Self {
-		Self {
-			record: match record {
-				Some(record) => PointRecordState::Value(record),
-				None => PointRecordState::NoValue,
-			},
-			observed_at,
-		}
-	}
-
-	/// A read of a held identity, which records whether its acquisition inserted the row.
-	pub fn held(
-		row: postgres::HeldNativeRow<StoredRecord>,
-		observed_at: StateTimestampMicros,
-	) -> Self {
-		Self {
-			record: match row {
-				postgres::HeldNativeRow::Value(record) => PointRecordState::Value(record),
-				postgres::HeldNativeRow::Reservation(
-					postgres::ReservationOwnership::Preexisting,
-				) => PointRecordState::NoValue,
-				postgres::HeldNativeRow::Reservation(postgres::ReservationOwnership::Inserted) => {
-					PointRecordState::InsertedReservation
-				}
-			},
-			observed_at,
-		}
-	}
-
-	/// Returns the physical value, including an expired value that a mutation can replace.
-	pub fn record(&self) -> Option<&StoredRecord> {
-		match &self.record {
-			PointRecordState::Value(record) => Some(record),
-			PointRecordState::NoValue | PointRecordState::InsertedReservation => None,
-		}
-	}
-
-	/// Returns a value only when its envelope is live at this observation.
-	pub fn live_record(&self) -> Option<&StoredRecord> {
-		self.record()
-			.filter(|record| record.metadata.is_live_at(self.observed_at))
-	}
-
-	/// Whether the acquisition that made this read inserted the identity's reservation row.
-	pub fn holds_inserted_reservation(&self) -> bool {
-		matches!(self.record, PointRecordState::InsertedReservation)
-	}
-
-	pub fn observed_at(&self) -> StateTimestampMicros {
-		self.observed_at
-	}
-}
-
-/// An explicit bounded physical lookup within one namespace, after an optional key.
-/// `None` starts at the namespace's first key, including an empty key. A bound excludes
-/// that exact key. Neither form grants mutation, retirement, or participant authority.
-#[derive(Clone, Debug)]
-pub struct NamespacePageRequest {
-	namespace: RecordNamespace,
-	after_key: Option<RecordKey>,
-	limit: NonZeroU32,
-}
-
-impl NamespacePageRequest {
-	pub fn new(
-		namespace: RecordNamespace,
-		after_key: Option<RecordKey>,
-		limit: NonZeroU32,
-	) -> Self {
-		Self {
-			namespace,
-			after_key,
-			limit,
-		}
-	}
-
-	pub fn namespace(&self) -> &RecordNamespace {
-		&self.namespace
-	}
-
-	pub fn after_key(&self) -> Option<&RecordKey> {
-		self.after_key.as_ref()
-	}
-
-	pub fn limit(&self) -> NonZeroU32 {
-		self.limit
-	}
-}
-
-/// A physical value paired with the exact identity at which the backend read it.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct RecordPageEntry {
-	identity: RecordIdentity,
-	record: StoredRecord,
-}
-
-impl RecordPageEntry {
-	pub fn new(identity: RecordIdentity, record: StoredRecord) -> Self {
-		Self { identity, record }
-	}
-
-	pub fn identity(&self) -> &RecordIdentity {
-		&self.identity
-	}
-
-	pub fn record(&self) -> &StoredRecord {
-		&self.record
-	}
-}
-
-/// A backend page violates the exact requested namespace, bound, order, or row limit.
-#[derive(Debug, thiserror::Error)]
-pub enum InvalidRecordPageError {
-	#[error("native record page exceeds its row limit")]
-	LimitExceeded,
-	#[error("native record page contains a different namespace")]
-	NamespaceMismatch,
-	#[error("native record page contains a key outside its exclusive lower bound")]
-	LowerBoundViolation,
-	#[error("native record page keys are not strictly increasing")]
-	KeyOrderViolation,
-}
-
-/// One coherent physical page and authoritative clock, including expired physical values.
-/// Reservations are excluded. Every entry must come from the same statement observation.
-/// Pages are separate observations, not a stable snapshot: inserts before a later cursor can
-/// be missed, and records may change between pages. Empty pages prove no durable completion.
-/// Callers own durable progress and must separately pin/prove any controller prerequisites.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct RecordPageRead {
-	entries: Vec<RecordPageEntry>,
-	observed_at: StateTimestampMicros,
-}
-
-impl RecordPageRead {
-	pub fn parse(
-		request: &NamespacePageRequest,
-		entries: Vec<RecordPageEntry>,
-		observed_at: StateTimestampMicros,
-	) -> Result<Self, InvalidRecordPageError> {
-		if entries.len() > request.limit.get() as usize {
-			return Err(InvalidRecordPageError::LimitExceeded);
-		}
-		let mut previous = request.after_key.as_ref();
-		for entry in &entries {
-			if entry.identity.namespace() != request.namespace() {
-				return Err(InvalidRecordPageError::NamespaceMismatch);
-			}
-			let key = entry.identity.key();
-			if request.after_key.as_ref().is_some_and(|bound| key <= bound) {
-				return Err(InvalidRecordPageError::LowerBoundViolation);
-			}
-			if previous.is_some_and(|earlier| key <= earlier) {
-				return Err(InvalidRecordPageError::KeyOrderViolation);
-			}
-			previous = Some(key);
-		}
-		Ok(Self {
-			entries,
-			observed_at,
-		})
-	}
-
-	pub fn entries(&self) -> &[RecordPageEntry] {
-		&self.entries
-	}
-
-	pub fn observed_at(&self) -> StateTimestampMicros {
-		self.observed_at
-	}
-}
-
-/// Body, envelope, and projections derived together for one selected representation.
-pub struct EncodedRecord {
-	record: StoredRecord,
-}
-
-impl EncodedRecord {
-	/// Derives indexes from the exact bytes that the backend will persist.
-	pub fn derive<E>(
-		body: Vec<u8>,
-		metadata: RecordMetadata,
-		projection_fn: impl FnOnce(&[u8], RecordMetadata) -> Result<IndexFields, E>,
-	) -> Result<Self, E> {
-		let index_fields = projection_fn(&body, metadata)?;
-		Ok(Self {
-			record: StoredRecord::from_storage(body, metadata, index_fields),
-		})
-	}
-
-	/// Constructs an encoded record directly for Paranoid-owned internal schemas by using
-	/// index projections derived from the validated in-memory state.
-	pub(crate) fn new(body: Vec<u8>, metadata: RecordMetadata, index_fields: IndexFields) -> Self {
-		Self {
-			record: StoredRecord::from_storage(body, metadata, index_fields),
-		}
-	}
-
-	/// Wraps an already validated stored record verbatim without re-decoding its body.
-	pub(crate) fn from_stored(record: StoredRecord) -> Self {
-		Self { record }
-	}
-
-	pub fn record(&self) -> &StoredRecord {
-		&self.record
-	}
-	pub fn into_record(self) -> StoredRecord {
-		self.record
-	}
-}
-
-impl fmt::Debug for EncodedRecord {
-	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-		formatter
-			.debug_struct("EncodedRecord")
-			.field("record", &self.record)
-			.finish()
-	}
-}
-
-/// Metadata and indexes derived under held authority while preserving the stored body.
-/// Semantic primitive code derives projections from the exact locked body or explicitly
-/// selects an unindexed update for an opaque record. This is an internal
-/// operation boundary, not an application API for independently editing projections.
-pub struct EncodedMetadataUpdate {
-	metadata: RecordMetadata,
-	index_fields: IndexFields,
-}
-
-impl EncodedMetadataUpdate {
-	/// Raw records have no body-dependent index projections.
-	pub fn unindexed(metadata: RecordMetadata) -> Self {
-		Self {
-			metadata,
-			index_fields: IndexFields::default(),
-		}
-	}
-
-	pub fn derive<E>(
-		body: &[u8],
-		metadata: RecordMetadata,
-		projection_fn: impl FnOnce(&[u8], RecordMetadata) -> Result<IndexFields, E>,
-	) -> Result<Self, E> {
-		Ok(Self {
-			metadata,
-			index_fields: projection_fn(body, metadata)?,
-		})
-	}
-
-	pub fn metadata(&self) -> RecordMetadata {
-		self.metadata
-	}
-
-	pub fn index_fields(&self) -> &IndexFields {
-		&self.index_fields
-	}
-}
-
-impl fmt::Debug for EncodedMetadataUpdate {
-	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-		formatter
-			.debug_struct("EncodedMetadataUpdate")
-			.field("metadata", &self.metadata)
-			.field("index_field_count", &self.index_fields.len())
-			.finish()
-	}
-}
-
-/// Mutation authority retained by the exact transaction that acquired a point identity.
-///
-/// The snapshot's time must be observed after the acquisition's required waits. Finishing one of
-/// these operations releases the Rust borrow, not the database transaction's locks. Acquisition
-/// must track unresolved mutation before its first backend await. Failed or abandoned acquisition,
-/// a dropped or forgotten lock, and failed or abandoned completion must prevent transaction commit
-/// and require rollback. Successful `write`, `update_metadata`, `delete`, or rejection cleanup
-/// through `keep` completes that mutation; completion must not clear another mutation's rollback
-/// requirement. Backends must enforce this without asynchronous destructor work.
-///
-/// A multi-record operation needs a group contract, not independent mutable borrows of one
-/// transaction. Admission, selected writer, and primitive transitions belong to the caller.
-pub trait PointRecordLock: Sized + Send {
-	type Error: std::error::Error + Send + Sync + 'static;
-
-	fn snapshot(&self) -> &PointRecordRead;
-
-	/// Observes fresh authoritative time without changing the snapshot or finishing authority.
-	/// Primitive code chooses timestamps after callbacks with this observation. The timestamp
-	/// is an explicit code-selected value, not the later write statement's execution time.
-	/// An observation error or cancellation must require rollback even if the guard is
-	/// subsequently finished. The observation needs its own unresolved-mutation tracker.
-	fn observe_time(
-		&mut self,
-	) -> impl Future<Output = Result<StateTimestampMicros, Self::Error>> + Send;
-
-	/// Updates metadata and derived indexes of an existing value without rewriting its body.
-	/// The primitive must derive the update from this guard's exact locked body.
-	fn update_metadata(
-		self,
-		update: EncodedMetadataUpdate,
-	) -> impl Future<Output = Result<(), Self::Error>> + Send;
-
-	fn write(self, record: EncodedRecord) -> impl Future<Output = Result<(), Self::Error>> + Send;
-
-	/// Deletes a physical value or reservation and returns whether a value was present.
-	fn delete(self) -> impl Future<Output = Result<bool, Self::Error>> + Send;
-
-	/// Keeps a value, removing an absent reservation that this acquisition inserted.
-	fn keep(self) -> impl Future<Output = Result<(), Self::Error>> + Send;
-}
-
-/// All acquired identities at one authoritative time observed after every required wait.
-#[derive(Debug)]
-pub struct RecordGroupRead {
-	snapshots: BTreeMap<RecordIdentity, PointRecordRead>,
-	observed_at: StateTimestampMicros,
-}
-
-impl RecordGroupRead {
-	pub fn new(
-		records: BTreeMap<RecordIdentity, postgres::HeldNativeRow<StoredRecord>>,
-		observed_at: StateTimestampMicros,
-	) -> Self {
-		Self {
-			snapshots: records
-				.into_iter()
-				.map(|(identity, row)| (identity, PointRecordRead::held(row, observed_at)))
-				.collect(),
-			observed_at,
-		}
-	}
-
-	pub fn snapshots(&self) -> &BTreeMap<RecordIdentity, PointRecordRead> {
-		&self.snapshots
-	}
-
-	/// The identities for which the group's acquisition inserted a reservation row.
-	pub fn inserted_reservations(&self) -> BTreeSet<RecordIdentity> {
-		self.snapshots
-			.iter()
-			.filter(|(_, snapshot)| snapshot.holds_inserted_reservation())
-			.map(|(identity, _)| identity.clone())
-			.collect()
-	}
-
-	pub fn observed_at(&self) -> StateTimestampMicros {
-		self.observed_at
-	}
-	/// An owning backend refreshes the clock after all group/source waits while retaining
-	/// authority. Stored bodies and lifetime metadata are preserved without copying their bytes.
-	pub fn refresh_observed_at(&mut self, observed_at: StateTimestampMicros) {
-		self.observed_at = observed_at;
-		for snapshot in self.snapshots.values_mut() {
-			snapshot.observed_at = observed_at;
-		}
-	}
-}
-
-/// A final action on one held identity. A write never changes that identity.
-#[derive(Debug)]
-pub enum RecordMutation {
-	Write(EncodedRecord),
-	Delete,
-	Keep,
-}
-
-/// A complete plan cannot address an unheld identity or act twice on one identity.
-#[derive(Debug, thiserror::Error)]
-pub enum InvalidGroupMutationError {
-	#[error("native mutation addresses an unheld record {identity:?}")]
-	UnknownIdentity { identity: RecordIdentity },
-	#[error("native mutation acts twice on record {identity:?}")]
-	DuplicateAction { identity: RecordIdentity },
-}
-
-/// Actions parsed against an acquired group. Omitted identities mean `Keep`.
-pub struct RecordMutationPlan {
-	actions: BTreeMap<RecordIdentity, RecordMutation>,
-}
-
-impl RecordMutationPlan {
-	pub fn prepare(
-		snapshot: &RecordGroupRead,
-		actions: Vec<(RecordIdentity, RecordMutation)>,
-	) -> Result<Self, InvalidGroupMutationError> {
-		Self::prepare_records(snapshot.snapshots(), actions)
-	}
-
-	/// Parses complete held identity membership without requiring business body observations.
-	pub fn prepare_records<R>(
-		records: &BTreeMap<RecordIdentity, R>,
-		actions: Vec<(RecordIdentity, RecordMutation)>,
-	) -> Result<Self, InvalidGroupMutationError> {
-		let mut parsed = BTreeMap::new();
-		for (identity, action) in actions {
-			if !records.contains_key(&identity) {
-				return Err(InvalidGroupMutationError::UnknownIdentity { identity });
-			}
-			if parsed.contains_key(&identity) {
-				return Err(InvalidGroupMutationError::DuplicateAction { identity });
-			}
-			parsed.insert(identity, action);
-		}
-		Ok(Self { actions: parsed })
-	}
-
-	pub fn into_actions(self) -> BTreeMap<RecordIdentity, RecordMutation> {
-		self.actions
-	}
-}
-
-/// Rejection preserves its reason even when reservation cleanup also fails.
-#[derive(Debug, thiserror::Error)]
-pub enum GroupMutationError<E: std::error::Error + 'static> {
-	#[error("native group mutation database work failed")]
-	Backend(#[source] E),
-	#[error("native group mutation plan was rejected")]
-	Rejected(#[source] InvalidGroupMutationError),
-	#[error("native group mutation plan was rejected and reservation cleanup failed")]
-	RejectionCleanup {
-		rejection_error: InvalidGroupMutationError,
-		#[source]
-		cleanup_error: E,
-	},
-}
-
-/// Mutation authority for a whole, fixed identity set in one exact transaction.
-///
-/// Acquisition deduplicates and sorts identities by bytewise namespace, then key, before
-/// acquiring each identity once. Snapshots share one time observed after all lock waits.
-/// There is no incremental acquisition. Callers must include every uniqueness and record
-/// identity needed by their operation before acquiring the group.
-///
-/// `apply` checks the whole plan and prepares every projection before changing records.
-/// Omitted identities mean `Keep`. Rejection and `keep` remove only new reservations and
-/// preserve preexisting reservations. Writes, deletes, and cleanup remain atomic in the
-/// caller's transaction; finishing releases the Rust borrow, not transaction locks.
-///
-/// One outer unresolved-mutation tracker starts before the first backend await and finishes
-/// only after every action and cleanup succeeds. Errors, cancellation, abandonment, and
-/// forgotten guards must prevent commit and require rollback even after some actions
-/// succeeded. Pure rejection may finish the tracker only after all new reservations are
-/// cleaned. Backends must enforce this without asynchronous destructor work.
-pub trait RecordMutationGroup: Sized + Send {
-	type Error: std::error::Error + Send + Sync + 'static;
-
-	fn snapshot(&self) -> &RecordGroupRead;
-
-	fn apply(
-		self,
-		actions: Vec<(RecordIdentity, RecordMutation)>,
-	) -> impl Future<Output = Result<(), GroupMutationError<Self::Error>>> + Send;
-
-	fn keep(self) -> impl Future<Output = Result<(), Self::Error>> + Send;
-}
-
-/// Opaque bytes and physical metadata from a retired source representation.
-pub struct SourcePointRecord {
-	body: Vec<u8>,
-	metadata: RecordMetadata,
-}
-
-impl SourcePointRecord {
-	pub fn new(body: Vec<u8>, metadata: RecordMetadata) -> Self {
-		Self { body, metadata }
-	}
-	pub fn body(&self) -> &[u8] {
-		&self.body
-	}
-	pub fn metadata(&self) -> RecordMetadata {
-		self.metadata
-	}
-}
-
-impl fmt::Debug for SourcePointRecord {
-	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-		formatter
-			.debug_struct("SourcePointRecord")
-			.field("body_len", &self.body.len())
-			.field("metadata", &self.metadata)
-			.finish()
-	}
-}
-
-/// Physical origin selects a codec explicitly; malformed native records never select source.
+/// Totals of committed batches during an expired-record cleanup run.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum PointRecordOrigin {
-	Source,
-	Native,
-	Absent,
+pub struct RawExpiredCleanupCommitted {
+	deleted_count: u64,
+	batch_count: u64,
 }
 
-#[derive(Debug)]
-pub enum RelocationRecord {
-	Source(SourcePointRecord),
-	Native(StoredRecord),
-	Absent,
-}
-
-impl RelocationRecord {
-	pub fn origin(&self) -> PointRecordOrigin {
-		match self {
-			Self::Source(_) => PointRecordOrigin::Source,
-			Self::Native(_) => PointRecordOrigin::Native,
-			Self::Absent => PointRecordOrigin::Absent,
-		}
-	}
-	pub fn metadata(&self) -> Option<RecordMetadata> {
-		match self {
-			Self::Source(record) => Some(record.metadata()),
-			Self::Native(record) => Some(record.metadata()),
-			Self::Absent => None,
-		}
-	}
-}
-
-/// A coherent physical-origin lookup with one authoritative post-wait clock observation.
-#[derive(Debug)]
-pub struct RelocationRead {
-	record: RelocationRecord,
-	observed_at: StateTimestampMicros,
-}
-
-impl RelocationRead {
-	pub fn new(record: RelocationRecord, observed_at: StateTimestampMicros) -> Self {
+impl RawExpiredCleanupCommitted {
+	pub(crate) fn empty() -> Self {
 		Self {
-			record,
-			observed_at,
+			deleted_count: 0,
+			batch_count: 0,
 		}
 	}
-	pub fn record(&self) -> &RelocationRecord {
-		&self.record
+
+	pub(crate) fn advance(self, deleted: usize) -> Option<Self> {
+		Some(Self {
+			deleted_count: self
+				.deleted_count
+				.checked_add(u64::try_from(deleted).ok()?)?,
+			batch_count: self.batch_count.checked_add(1)?,
+		})
 	}
-	pub fn live_record(&self) -> Option<&RelocationRecord> {
-		self.record
-			.metadata()
-			.filter(|metadata| metadata.is_live_at(self.observed_at))
-			.map(|_| &self.record)
+
+	/// Returns the total number of deleted records across committed batches.
+	pub fn deleted_count(self) -> u64 {
+		self.deleted_count
 	}
-	pub fn observed_at(&self) -> StateTimestampMicros {
-		self.observed_at
+
+	/// Returns the number of committed batches.
+	pub fn batch_count(self) -> u64 {
+		self.batch_count
 	}
 }
-
-/// Point authority covering a retired source and its canonical native identity atomically.
-///
-/// This contract MUST only run under post-retirement admission that excludes source writers.
-/// The adapter does not itself install or enforce that admission. Canonical native locking
-/// precedes source locking; one outer tracker covers both representations through completion.
-/// Source bytes select no codec implicitly. Conversion code must preserve the supplied absolute
-/// expiry and modification time when promoting without a semantic mutation. A write persists
-/// one explicitly encoded native record and removes the source in the same transaction.
-/// `keep` preserves the source and preexisting native reservations, cleaning only a new native
-/// reservation. Failed, cancelled, dropped, or forgotten work requires rollback, including
-/// after a native write has succeeded. No asynchronous destructor performs backend work.
-pub trait RelocatingPointRecordLock: Sized + Send {
-	type Error: std::error::Error + Send + Sync + 'static;
-	fn snapshot(&self) -> &RelocationRead;
-	fn write(self, record: EncodedRecord) -> impl Future<Output = Result<(), Self::Error>> + Send;
-	fn delete(self) -> impl Future<Output = Result<bool, Self::Error>> + Send;
-	fn keep(self) -> impl Future<Output = Result<(), Self::Error>> + Send;
-}
-
-#[derive(Debug, thiserror::Error)]
-#[error("record expiration exceeds the timestamp domain")]
-pub struct RecordExpirationOverflowError;

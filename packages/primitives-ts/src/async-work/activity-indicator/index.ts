@@ -3,11 +3,17 @@ import * as Data from "effect/Data";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
-import * as PubSub from "effect/PubSub";
 import * as Result from "effect/Result";
 import type * as Scope from "effect/Scope";
-import * as Stream from "effect/Stream";
-import { MAX_TIMER_MILLIS } from "../../contract.ts";
+import type * as Stream from "effect/Stream";
+import { DEFAULT_EVENT_BUFFER_SIZE, MAX_TIMER_MILLIS } from "../../contract.ts";
+import {
+	createBoundedBroadcast,
+	checkEventBufferSize,
+	failOnGap,
+} from "../broadcast.ts";
+import type { EventBufferSizeError, EventLagError } from "../broadcast.ts";
+export { EventBufferSizeError, EventLagError } from "../broadcast.ts";
 import { installInChildScope } from "../installation.ts";
 import type { ActivitySource } from "./activity-tracker.ts";
 
@@ -17,22 +23,28 @@ export {
 	type ActivityTracker,
 } from "./activity-tracker.ts";
 
-/** Invalid delay or minimum visible duration supplied to `createActivityIndicator`. */
+const timingOptions = [
+	"startDelayMillis",
+	"stopDelayMillis",
+	"minActiveMillis",
+] as const;
+
+/** Invalid timing option supplied to `createActivityIndicator`. */
 export class ActivityIndicatorConfigError extends Data.TaggedError(
 	"ActivityIndicatorConfigError",
 )<{
-	/** Which timing option (`show`, `hide`, or `minVisible`) failed validation. */
-	readonly delay: "show" | "hide" | "minVisible";
+	/** Name of the timing option that failed validation. */
+	readonly delay: (typeof timingOptions)[number];
 	/** Invalid duration in milliseconds supplied by the caller. */
 	readonly delayMillis: number;
 }> {}
 
-/** Activity changes immediately; visibility follows the configured delays. */
+/** Work activity changes immediately. The indicator follows the configured delays. */
 export type ActivityIndicatorState = {
 	/** Whether at least one observed source reports active work. */
-	readonly isActive: boolean;
-	/** Whether the indicator is visible after applying show and hide delays. */
-	readonly isVisible: boolean;
+	readonly isWorkActive: boolean;
+	/** Whether the indicator is active after applying the timing options. */
+	readonly isIndicatorActive: boolean;
 };
 
 /** A scoped indicator observes activity sources without owning their work. */
@@ -43,29 +55,31 @@ export type ActivityIndicator = {
 	readonly getStateSync: () => ActivityIndicatorState;
 	/**
 	 * Stream starting with the current state and emitting every subsequent
-	 * distinct state transition until the indicator's scope closes.
+	 * distinct state transition until the indicator's scope closes. The shared
+	 * buffer holds 64 changes by default. A subscriber that falls behind fails at the first
+	 * gap. Use `onChangeFn` for synchronous observation of every transition.
 	 */
-	readonly changes: Stream.Stream<ActivityIndicatorState>;
+	readonly changes: Stream.Stream<ActivityIndicatorState, EventLagError>;
 };
 
-type VisibilityState =
+type IndicatorState =
 	| { readonly kind: "initializing" }
-	| { readonly kind: "hidden" }
-	| { readonly kind: "showing"; readonly timer: Fiber.Fiber<void, never> }
-	| { readonly kind: "show-unconfirmed" }
-	| { readonly kind: "visible"; readonly shownAtNanos: bigint }
+	| { readonly kind: "inactive" }
+	| { readonly kind: "starting"; readonly timer: Fiber.Fiber<void, never> }
+	| { readonly kind: "start-unconfirmed" }
+	| { readonly kind: "active"; readonly startedAtNanos: bigint }
 	| {
-			readonly kind: "hiding";
-			readonly shownAtNanos: bigint;
+			readonly kind: "stopping";
+			readonly startedAtNanos: bigint;
 			readonly timer: Fiber.Fiber<void, never>;
 	  }
-	| { readonly kind: "hide-unconfirmed"; readonly shownAtNanos: bigint }
+	| { readonly kind: "stop-unconfirmed"; readonly startedAtNanos: bigint }
 	| { readonly kind: "disposed" };
 
 type ActivityReading =
 	| {
 			readonly kind: "current";
-			readonly isActive: boolean;
+			readonly isWorkActive: boolean;
 			readonly failures: ReadonlyArray<unknown>;
 	  }
 	| {
@@ -73,75 +87,93 @@ type ActivityReading =
 			readonly failures: ReadonlyArray<unknown>;
 	  };
 
-const SNAPSHOT_HIDDEN: ActivityIndicatorState = Object.freeze({
-	isActive: false,
-	isVisible: false,
+const SNAPSHOT_INACTIVE: ActivityIndicatorState = Object.freeze({
+	isWorkActive: false,
+	isIndicatorActive: false,
 });
-const SNAPSHOT_SHOWING: ActivityIndicatorState = Object.freeze({
-	isActive: true,
-	isVisible: false,
+const SNAPSHOT_STARTING: ActivityIndicatorState = Object.freeze({
+	isWorkActive: true,
+	isIndicatorActive: false,
 });
-const SNAPSHOT_VISIBLE: ActivityIndicatorState = Object.freeze({
-	isActive: true,
-	isVisible: true,
+const SNAPSHOT_ACTIVE: ActivityIndicatorState = Object.freeze({
+	isWorkActive: true,
+	isIndicatorActive: true,
 });
-const SNAPSHOT_HIDING: ActivityIndicatorState = Object.freeze({
-	isActive: false,
-	isVisible: true,
+const SNAPSHOT_STOPPING: ActivityIndicatorState = Object.freeze({
+	isWorkActive: false,
+	isIndicatorActive: true,
 });
 
 function getIndicatorSnapshot(
-	visibility: VisibilityState,
+	indicator: IndicatorState,
 ): ActivityIndicatorState {
-	switch (visibility.kind) {
+	switch (indicator.kind) {
 		case "initializing":
-		case "hidden":
+		case "inactive":
 		case "disposed":
-			return SNAPSHOT_HIDDEN;
-		case "showing":
-		case "show-unconfirmed":
-			return SNAPSHOT_SHOWING;
-		case "visible":
-			return SNAPSHOT_VISIBLE;
-		case "hiding":
-		case "hide-unconfirmed":
-			return SNAPSHOT_HIDING;
+			return SNAPSHOT_INACTIVE;
+		case "starting":
+		case "start-unconfirmed":
+			return SNAPSHOT_STARTING;
+		case "active":
+			return SNAPSHOT_ACTIVE;
+		case "stopping":
+		case "stop-unconfirmed":
+			return SNAPSHOT_STOPPING;
 	}
 }
 
-/**
- * Observes a fixed collection of activity sources using the ambient Effect
- * `Clock` and `Scope`. Continuous activity starts a show delay; once visible,
- * continuous inactivity hides the indicator only after both `hideDelayMillis`
- * since inactivity began and `minVisibleMillis` since the indicator became
- * visible have elapsed. Changes that retain the same active or inactive state
- * do not restart either delay. All three durations must be finite numbers from
- * zero through 2,147,483,647 milliseconds.
- *
- * Closing the surrounding `Scope` cancels any pending delay fiber, removes all
- * source subscriptions, resets the readable state to inactive and hidden
- * without a final notification, and closes the `changes` stream. A failed
- * or interrupted installation releases any subscriptions and pending timers
- * before control returns to the caller.
- */
-export function createActivityIndicator(input: {
+type IndicatorOptions = {
 	readonly sources: ReadonlyArray<ActivitySource>;
-	readonly showDelayMillis: number;
-	readonly hideDelayMillis: number;
-	readonly minVisibleMillis: number;
+	readonly startDelayMillis: number;
+	readonly stopDelayMillis: number;
+	readonly minActiveMillis: number;
 	readonly onChangeFn?: (state: ActivityIndicatorState) => void;
 	readonly onSourceErrorFn: (cause: unknown) => void;
-}): Effect.Effect<
+	/** Shared capacity in events. Defaults to 64. */
+	readonly bufferSize?: number;
+};
+
+/**
+ * Observes a fixed collection of activity sources using the ambient Effect
+ * `Clock` and `Scope`. The indicator starts after `startDelayMillis` of
+ * continuous work. It stops once work has been idle for `stopDelayMillis`
+ * and the indicator has been active for at least `minActiveMillis`.
+ * Overlapping work does not restart the timers. All three durations must
+ * be finite numbers from zero through 2,147,483,647 milliseconds.
+ *
+ * Closing the surrounding `Scope` cancels any pending delay fiber, removes all
+ * source subscriptions, resets both state fields to `false`
+ * without a final notification, and closes the `changes` stream. A failed
+ * or interrupted installation releases any subscriptions and pending timers
+ * before control returns to the caller. Source reads, removal failures and
+ * errors in `onChangeFn` are reported to `onSourceErrorFn`.
+ */
+export function createActivityIndicator(
+	input: IndicatorOptions & { readonly bufferSize?: never },
+): Effect.Effect<ActivityIndicator, ActivityIndicatorConfigError, Scope.Scope>;
+export function createActivityIndicator(
+	input: IndicatorOptions,
+): Effect.Effect<
 	ActivityIndicator,
-	ActivityIndicatorConfigError,
+	ActivityIndicatorConfigError | EventBufferSizeError,
+	Scope.Scope
+>;
+export function createActivityIndicator(
+	input: IndicatorOptions,
+): Effect.Effect<
+	ActivityIndicator,
+	ActivityIndicatorConfigError | EventBufferSizeError,
 	Scope.Scope
 > {
 	const install = Effect.gen(function* () {
-		for (const [delay, delayMillis] of [
-			["show", input.showDelayMillis],
-			["hide", input.hideDelayMillis],
-			["minVisible", input.minVisibleMillis],
-		] as const) {
+		const timing = {
+			startDelayMillis: input.startDelayMillis,
+			stopDelayMillis: input.stopDelayMillis,
+			minActiveMillis: input.minActiveMillis,
+		};
+		for (const delay of timingOptions) {
+			const delayMillis = timing[delay];
 			if (
 				!Number.isFinite(delayMillis) ||
 				delayMillis < 0 ||
@@ -153,40 +185,36 @@ export function createActivityIndicator(input: {
 			}
 		}
 
+		const { bufferSize = DEFAULT_EVENT_BUFFER_SIZE } = input;
+		const invalid = checkEventBufferSize(bufferSize);
+		if (invalid !== undefined) {
+			return yield* Effect.fail(invalid);
+		}
 		const clock = yield* Clock.Clock;
 		const context = yield* Effect.context<never>();
 		const forkTimer = Effect.runForkWith(context);
 		const sources = [...new Set(input.sources)];
-		const {
-			showDelayMillis,
-			hideDelayMillis,
-			minVisibleMillis,
-			onChangeFn,
-			onSourceErrorFn,
-		} = input;
+		const { onChangeFn, onSourceErrorFn } = input;
+		const { startDelayMillis, stopDelayMillis, minActiveMillis } = timing;
 
-		const pubsub = yield* Effect.acquireRelease(
-			PubSub.unbounded<ActivityIndicatorState>({ replay: 1 }),
-			(queue) => PubSub.shutdown(queue),
-		);
-
-		let visibility: VisibilityState = { kind: "initializing" };
-		let current = SNAPSHOT_HIDDEN;
+		let indicator: IndicatorState = { kind: "initializing" };
+		let current = SNAPSHOT_INACTIVE;
 		let activityRead:
 			| { readonly kind: "idle" }
 			| { readonly kind: "reading" } = { kind: "idle" };
 
-		PubSub.publishUnsafe(pubsub, current);
+		const broadcast = createBoundedBroadcast(() => current, bufferSize);
+		yield* Effect.addFinalizer(() => broadcast.shutdown);
 
 		function publishState(
 			next: ActivityIndicatorState,
 		): ReadonlyArray<unknown> {
 			if (
-				current.isActive !== next.isActive ||
-				current.isVisible !== next.isVisible
+				current.isWorkActive !== next.isWorkActive ||
+				current.isIndicatorActive !== next.isIndicatorActive
 			) {
 				current = next;
-				PubSub.publishUnsafe(pubsub, next);
+				broadcast.publish(next);
 				if (onChangeFn !== undefined) {
 					const called = Result.try(() => {
 						onChangeFn(next);
@@ -208,19 +236,16 @@ export function createActivityIndicator(input: {
 				if (Result.isFailure(count)) {
 					failures.push(count.failure);
 				}
-				if (
-					visibility.kind === "disposed" ||
-					activityRead !== reading
-				) {
+				if (indicator.kind === "disposed" || activityRead !== reading) {
 					return { kind: "superseded", failures };
 				}
 				if (Result.isSuccess(count) && count.success > 0) {
 					activityRead = { kind: "idle" };
-					return { kind: "current", isActive: true, failures };
+					return { kind: "current", isWorkActive: true, failures };
 				}
 			}
 			activityRead = { kind: "idle" };
-			return { kind: "current", isActive: false, failures };
+			return { kind: "current", isWorkActive: false, failures };
 		}
 
 		function reportErrors(failures: ReadonlyArray<unknown>): void {
@@ -241,99 +266,67 @@ export function createActivityIndicator(input: {
 			}
 		}
 
-		function scheduleShow(): void {
-			const wait =
-				showDelayMillis === 0
-					? Effect.yieldNow
-					: Effect.sleep(Duration.millis(showDelayMillis));
-			let scheduled: VisibilityState | undefined;
-			const timer = forkTimer(
-				Effect.andThen(
-					wait,
-					Effect.sync(() => {
-						if (visibility !== scheduled) {
-							return;
-						}
-						visibility = { kind: "show-unconfirmed" };
-						const reading = readActivity();
-						if (reading.kind === "superseded") {
-							reportErrors(reading.failures);
-							return;
-						}
-						visibility = reading.isActive
-							? {
-									kind: "visible",
-									shownAtNanos:
-										clock.monotonicTimeNanosUnsafe(),
-								}
-							: { kind: "hidden" };
-						const changeFailures = publishState(
-							getIndicatorSnapshot(visibility),
-						);
-						reportErrors([...changeFailures, ...reading.failures]);
-					}),
-				),
-			);
-			scheduled = { kind: "showing", timer };
-			visibility = scheduled;
-		}
-
-		function scheduleHide(shownAtNanos: bigint): void {
-			const elapsedMillis = Math.max(
-				0,
-				Duration.toMillis(
-					Duration.nanos(
-						clock.monotonicTimeNanosUnsafe() - shownAtNanos,
-					),
-				),
-			);
-			const remainingMinVisibleMillis = Math.max(
-				0,
-				minVisibleMillis - elapsedMillis,
-			);
-			const delayMillis = Math.max(
-				hideDelayMillis,
-				remainingMinVisibleMillis,
-			);
+		function scheduleTransition(
+			delayMillis: number,
+			due: Extract<
+				IndicatorState,
+				{ kind: "start-unconfirmed" | "stop-unconfirmed" }
+			>,
+		): void {
 			const wait =
 				delayMillis === 0
 					? Effect.yieldNow
 					: Effect.sleep(Duration.millis(delayMillis));
-			let scheduled: VisibilityState | undefined;
+			let scheduled: IndicatorState | undefined;
 			const timer = forkTimer(
 				Effect.andThen(
 					wait,
 					Effect.sync(() => {
-						if (visibility !== scheduled) {
-							return;
+						if (indicator === scheduled) {
+							indicator = due;
+							reconcileActivity();
 						}
-						visibility = {
-							kind: "hide-unconfirmed",
-							shownAtNanos,
-						};
-						const reading = readActivity();
-						if (reading.kind === "superseded") {
-							reportErrors(reading.failures);
-							return;
-						}
-						visibility = reading.isActive
-							? { kind: "visible", shownAtNanos }
-							: { kind: "hidden" };
-						const changeFailures = publishState(
-							getIndicatorSnapshot(visibility),
-						);
-						reportErrors([...changeFailures, ...reading.failures]);
 					}),
 				),
 			);
-			scheduled = { kind: "hiding", shownAtNanos, timer };
-			visibility = scheduled;
+			scheduled =
+				due.kind === "start-unconfirmed"
+					? { kind: "starting", timer }
+					: {
+							kind: "stopping",
+							timer,
+							startedAtNanos: due.startedAtNanos,
+						};
+			indicator = scheduled;
+		}
+
+		function scheduleStop(startedAtNanos: bigint): void {
+			const elapsedMillis = Math.max(
+				0,
+				Duration.toMillis(
+					Duration.nanos(
+						clock.monotonicTimeNanosUnsafe() - startedAtNanos,
+					),
+				),
+			);
+			const remainingMinActiveMillis = Math.max(
+				0,
+				minActiveMillis - elapsedMillis,
+			);
+			const delayMillis = Math.max(
+				stopDelayMillis,
+				remainingMinActiveMillis,
+			);
+			scheduleTransition(delayMillis, {
+				kind: "stop-unconfirmed",
+				startedAtNanos,
+			});
 		}
 
 		function reconcileActivity(): void {
 			if (
-				visibility.kind === "initializing" ||
-				visibility.kind === "disposed"
+				indicator.kind === "initializing" ||
+				indicator.kind === "disposed"
 			) {
 				return;
 			}
@@ -342,53 +335,56 @@ export function createActivityIndicator(input: {
 				reportErrors(reading.failures);
 				return;
 			}
-			const previous = visibility;
+			const previous = indicator;
 			switch (previous.kind) {
-				case "hidden":
-					if (reading.isActive) {
-						scheduleShow();
+				case "inactive":
+					if (reading.isWorkActive) {
+						scheduleTransition(startDelayMillis, {
+							kind: "start-unconfirmed",
+						});
 					}
 					break;
-				case "showing":
-					if (!reading.isActive) {
+				case "starting":
+					if (!reading.isWorkActive) {
 						previous.timer.interruptUnsafe();
-						visibility = { kind: "hidden" };
+						indicator = { kind: "inactive" };
 					}
 					break;
-				case "visible":
-					if (!reading.isActive) {
-						scheduleHide(previous.shownAtNanos);
+				case "active":
+					if (!reading.isWorkActive) {
+						scheduleStop(previous.startedAtNanos);
 					}
 					break;
-				case "hiding":
-					if (reading.isActive) {
+				case "stopping":
+					if (reading.isWorkActive) {
 						previous.timer.interruptUnsafe();
-						visibility = {
-							kind: "visible",
-							shownAtNanos: previous.shownAtNanos,
+						indicator = {
+							kind: "active",
+							startedAtNanos: previous.startedAtNanos,
 						};
 					}
 					break;
-				case "show-unconfirmed":
-					visibility = reading.isActive
+				case "start-unconfirmed":
+					indicator = reading.isWorkActive
 						? {
-								kind: "visible",
-								shownAtNanos: clock.monotonicTimeNanosUnsafe(),
+								kind: "active",
+								startedAtNanos:
+									clock.monotonicTimeNanosUnsafe(),
 							}
-						: { kind: "hidden" };
+						: { kind: "inactive" };
 					break;
-				case "hide-unconfirmed":
-					visibility = reading.isActive
+				case "stop-unconfirmed":
+					indicator = reading.isWorkActive
 						? {
-								kind: "visible",
-								shownAtNanos: previous.shownAtNanos,
+								kind: "active",
+								startedAtNanos: previous.startedAtNanos,
 							}
-						: { kind: "hidden" };
+						: { kind: "inactive" };
 					break;
 			}
 			const changeFailures =
-				visibility !== previous
-					? publishState(getIndicatorSnapshot(visibility))
+				indicator !== previous
+					? publishState(getIndicatorSnapshot(indicator))
 					: [];
 			reportErrors([...changeFailures, ...reading.failures]);
 		}
@@ -398,21 +394,27 @@ export function createActivityIndicator(input: {
 				Effect.sync(() => source.subscribe(reconcileActivity)),
 				(unsubscribe) => {
 					return Effect.sync(() => {
-						Result.try(unsubscribe);
+						const detached = Result.try(unsubscribe);
+						if (Result.isFailure(detached)) {
+							reportErrors([detached.failure]);
+						}
 					});
 				},
 			);
 		}
 
-		visibility = { kind: "hidden" };
+		indicator = { kind: "inactive" };
 		// Register disposal after source subscriptions so LIFO closes mark the
 		// indicator disposed and interrupt any pending timer before unsubscribing.
 		yield* Effect.addFinalizer(() => {
 			return Effect.suspend(() => {
-				const previous = visibility;
-				visibility = { kind: "disposed" };
-				current = SNAPSHOT_HIDDEN;
-				if (previous.kind === "showing" || previous.kind === "hiding") {
+				const previous = indicator;
+				indicator = { kind: "disposed" };
+				current = SNAPSHOT_INACTIVE;
+				if (
+					previous.kind === "starting" ||
+					previous.kind === "stopping"
+				) {
 					return Fiber.interrupt(previous.timer);
 				}
 				return Effect.void;
@@ -424,7 +426,7 @@ export function createActivityIndicator(input: {
 		return {
 			getState: Effect.sync(() => current),
 			getStateSync: () => current,
-			changes: Stream.fromPubSub(pubsub),
+			changes: failOnGap(broadcast.deliveries, bufferSize),
 		};
 	});
 	return installInChildScope(install);

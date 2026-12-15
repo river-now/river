@@ -43,6 +43,7 @@ impl Authenticator {
 	pub fn finalize_into(self, output: &mut [u8]) -> Result<(), OutputLengthError> {
 		let output_len = NonZeroUsize::new(output.len()).ok_or(OutputLengthError {
 			actual: 0,
+			min: 1,
 			max: MAX_OUTPUT_LEN,
 		})?;
 		let mut reader = self.finalize_reader(output_len)?;
@@ -87,6 +88,7 @@ impl Authenticator {
 		else {
 			return Err(OutputLengthError {
 				actual: output_len,
+				min: 1,
 				max: MAX_OUTPUT_LEN,
 			});
 		};

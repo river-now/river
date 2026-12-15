@@ -2,6 +2,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Scope from "effect/Scope";
 import { compareValuesForStructuralEquality } from "primitives-ts/value-comparison";
+import { TRANSITION_MODE_PROTOCOL } from "../protocol/contract.ts";
 import { checkOnlyClientOnlySearchChanged } from "../protocol/search.ts";
 import type { RouteRecord } from "../protocol/wire.ts";
 import { getActiveCandidate } from "./candidate-slot.ts";
@@ -62,13 +63,14 @@ export type InflightPrefetchState =
 			readonly kind: "inflight";
 			readonly phase: "ready";
 			readonly preparation: Preparation;
-			readonly keepers: Set<object>;
+			readonly retention: "held" | "kept";
 	  })
 	| { readonly kind: "ended"; readonly exit: PrefetchEnd };
 
 type InflightEvent =
 	| { readonly kind: "start"; readonly preparation: Preparation }
-	| { readonly kind: "ready" };
+	| { readonly kind: "ready" }
+	| { readonly kind: "keep" };
 
 /** Advances an in-flight prefetch through `starting -> preparing -> ready`. */
 export function transitionInflightPrefetch(
@@ -89,7 +91,11 @@ export function transitionInflightPrefetch(
 				: state;
 		case "ready":
 			return state.phase === "preparing"
-				? { ...state, phase: "ready", keepers: new Set() }
+				? { ...state, phase: "ready", retention: "held" }
+				: state;
+		case "keep":
+			return state.phase === "ready" && state.retention !== "kept"
+				? { ...state, retention: "kept" }
 				: state;
 	}
 }
@@ -118,7 +124,7 @@ export function decideInflightRelease(
 	if (state.kind === "ended" || state.handles.size > 0) {
 		return "unchanged";
 	}
-	return state.phase === "ready" && state.keepers.size > 0
+	return state.phase === "ready" && state.retention === "kept"
 		? "keep"
 		: "retire";
 }
@@ -137,10 +143,10 @@ type RetainedDestination = Retention & {
 export type CachedLayerData = {
 	readonly pattern: string;
 	readonly destination: string;
-	readonly loaderRecords: ReadonlyArray<RouteRecord> | undefined;
+	readonly clientLoaderInputRecords: ReadonlyArray<RouteRecord> | undefined;
 	readonly rawServerOutput: unknown;
 	readonly rawClientOutput: unknown;
-	readonly loaderLocation: PreparedPage["loaderLocation"];
+	readonly clientLoaderLocation: PreparedPage["clientLoaderLocation"];
 	readonly layerResources: LayerResources;
 	readonly preparedAt: number;
 	readonly readSequence: number;
@@ -148,7 +154,9 @@ export type CachedLayerData = {
 };
 
 /** A client loader can read any matched server output. Compare each shared response once per navigation. */
-export function createLoaderInputCheck(records: ReadonlyArray<RouteRecord>) {
+export function createClientLoaderInputCheck(
+	records: ReadonlyArray<RouteRecord>,
+) {
 	const comparisons = new Map<ReadonlyArray<RouteRecord>, boolean>();
 	return (previous: ReadonlyArray<RouteRecord> | undefined): boolean => {
 		if (previous === undefined) {
@@ -182,8 +190,8 @@ export function createLoaderInputCheck(records: ReadonlyArray<RouteRecord>) {
 							right: next.clientOnlySearchShape,
 						}) &&
 						compareValuesForStructuralEquality({
-							left: record.loaderOutput,
-							right: next.loaderOutput,
+							left: record.serverOutput,
+							right: next.serverOutput,
 						}))
 				);
 			});
@@ -490,7 +498,8 @@ export function retainLayerEntry(
 	if (demand !== null && input.readSequence <= demand.afterSequence) {
 		return;
 	}
-	const isImmediate = record?.transitionMode === "immediate";
+	const isImmediate =
+		record?.transitionMode === TRANSITION_MODE_PROTOCOL.immediate;
 	const hasServerLoader = record?.hasServerLoader ?? false;
 	const hasClientLoader = entry.view?.clientLoader !== undefined;
 
@@ -542,10 +551,10 @@ export function retainLayerEntry(
 	const data: CachedLayerData = {
 		pattern: entry.match.pattern,
 		destination: input.destination,
-		loaderRecords: hasClientLoader ? input.records : undefined,
+		clientLoaderInputRecords: hasClientLoader ? input.records : undefined,
 		rawServerOutput: serverUnwrapped.raw,
 		rawClientOutput: clientUnwrapped.raw,
-		loaderLocation: input.loaderLocation,
+		clientLoaderLocation: input.clientLoaderLocation,
 		layerResources: entry.layerResources,
 		preparedAt: input.preparedAt,
 		readSequence: input.readSequence,
@@ -731,8 +740,9 @@ function settleObservers(
 ): void {
 	const pendingObservers = [...observers];
 	for (const observer of pendingObservers) {
-		observers.delete(observer);
-		observer.resolve(exit);
+		if (observers.delete(observer)) {
+			observer.resolve(exit);
+		}
 	}
 }
 
@@ -759,7 +769,12 @@ function endInflightEntry(
 		closeScope(preparation.scope);
 	}
 	closeScope(state.scope);
-	settleObservers(state.observers, ended.exit);
+	settleObservers(
+		state.observers,
+		getCoreState(ctx).lifecycle === "disposed"
+			? Exit.interrupt()
+			: ended.exit,
+	);
 	updatePrefetchState(ctx);
 	return preparation;
 }
@@ -857,7 +872,7 @@ function openInflightEntry(
 		requestKind: "prefetch",
 		prefetch: entry.work,
 		historyState: undefined,
-		mayPrestartLoaders: true,
+		mayPrestartClientLoaders: true,
 	});
 	if (entry.state !== starting || checkScopeClosed(starting.scope)) {
 		closeScope(preparation.scope);
@@ -997,91 +1012,27 @@ export function prefetchDestinationEffect(
 			resume(active.exit);
 			return;
 		}
-		const scope = Scope.forkUnsafe(active.scope, "sequential");
-		const observers = active.observers;
-		type CallerState =
-			| { readonly kind: "pending" }
-			| { readonly kind: "keeping"; readonly keepers: Set<object> }
-			| { readonly kind: "ended" };
-		let state: CallerState = { kind: "pending" };
-
-		function finish(exit: PrefetchExit): void {
-			const previous = state;
-			if (previous.kind === "ended") {
-				return;
-			}
-			state = { kind: "ended" };
-			observers.delete(observer);
-			if (previous.kind === "keeping") {
-				previous.keepers.delete(handle);
-			}
-			closeScope(scope);
-			if (previous.kind === "pending") {
-				resume(exit);
-			}
-		}
-
 		const observer: PrefetchObserver = {
 			resolve(exit) {
-				if (state.kind !== "pending") {
-					return;
+				if (Exit.isSuccess(exit) && exit.value.kind === "ready") {
+					// The destination owns the ready preparation. No completed
+					// caller has a remaining handle or a cleanup obligation.
+					entry.state = transitionInflightPrefetch(entry.state, {
+						kind: "keep",
+					});
+					releaseHandle(ctx, entry, handle);
 				}
-				if (!Exit.isSuccess(exit) || exit.value.kind !== "ready") {
-					finish(exit);
-					return;
-				}
-				const current = entry.state;
-				if (current.kind !== "inflight" || current.phase !== "ready") {
-					finish(
-						current.kind === "ended"
-							? current.exit
-							: Exit.succeed({ kind: "superseded" }),
-					);
-					return;
-				}
-				const { keepers } = current;
-				keepers.add(handle);
-				state = { kind: "keeping", keepers };
-				releaseHandle(ctx, entry, handle);
-				resume(Effect.succeed({ kind: "ready" }));
+				resume(exit);
 			},
 		};
-
-		addSyncFinalizer(scope, () => {
-			finish(
-				getCoreState(ctx).lifecycle === "disposed"
-					? Exit.interrupt()
-					: entry.state.kind === "ended"
-						? entry.state.exit
-						: Exit.succeed({ kind: "superseded" }),
-			);
-		});
-
-		if (checkScopeClosed(scope)) {
+		if (active.phase === "ready") {
+			observer.resolve(Exit.succeed({ kind: "ready" }));
 			return;
 		}
-		if (entry.state.kind === "inflight" && entry.state.phase === "ready") {
-			observer.resolve(Exit.succeed({ kind: "ready" }));
-		} else if (entry.state.kind === "ended") {
-			finish(entry.state.exit);
-		} else {
-			entry.state.observers.add(observer);
-		}
-
+		active.observers.add(observer);
 		return Effect.sync(() => {
-			const previous = state;
-			finish(Exit.interrupt());
-			if (previous.kind === "pending") {
+			if (active.observers.delete(observer)) {
 				releaseHandle(ctx, entry, handle);
-			} else if (
-				previous.kind === "keeping" &&
-				decideInflightRelease(entry.state) === "retire"
-			) {
-				endInflightEntry(
-					ctx,
-					entry,
-					Exit.succeed({ kind: "superseded" }),
-				);
 			}
 		});
 	});

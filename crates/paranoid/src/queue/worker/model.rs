@@ -1,137 +1,151 @@
-use crate::db::WritePool;
-use crate::queue::{
-	ClaimedJob, GenerateWorkerOwnerIdError, JobTimeout, QUEUE_WORKER_OWNER_ID_SEPARATOR,
-	QueueDeadLetterPolicy, TaskName, WorkerName, WorkerOwnerIdError, WorkerRunError,
-	check_worker_owner_id,
-};
-use primitives_rs::id::time_sortable as id;
+//! Core Queue worker types, task registry, execution context, and lifecycle handle.
+
+use crate::queue::job_model::HeartbeatOutcome;
 use std::collections::HashMap;
 use std::fmt;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Custom retry backoff function. It receives the retry count, which is 1 for the first retry,
-/// and the task error.
-pub type RetryBackoffFn = Arc<dyn Fn(u32, &TaskError) -> Duration + Send + Sync + 'static>;
+use crate::db::{Tx, Write};
+use crate::error::ParanoidError;
+use crate::fleet::{ClaimDuration, PgAcquireRetryInterval};
+use crate::installation::context::RuntimeContext;
 
-/// How long a worker waits before it retries a failed job of one task.
+use super::super::job_model::{ClaimReceipt, ClaimedJob};
+use super::super::names::{TaskName, WorkerName};
+
+/// Custom retry backoff function receiving the 1-based retry attempt count and the job failure.
+pub type RetryBackoffFn = Arc<dyn Fn(u32, &JobFailure) -> Duration + Send + Sync + 'static>;
+
+/// Retry delay policy for failed executions of a registered task.
 ///
-/// Each variant has a `jitter_fraction`, which is the symmetric random spread of the wait: `0.2`
-/// means plus or minus 20 percent. A wait is never below
-/// [`MIN_RETRY_BACKOFF`](crate::queue::MIN_RETRY_BACKOFF), and registration rejects a policy that
-/// could wait longer than [`MAX_RETRY_BACKOFF`](crate::queue::MAX_RETRY_BACKOFF).
+/// Each variant accepts a symmetric `jitter_fraction` (`0.2` means +/- 20%). Computed waits are
+/// clamped to at least [`MIN_RETRY_BACKOFF`](crate::queue::MIN_RETRY_BACKOFF) and at most
+/// [`MAX_RETRY_BACKOFF`](crate::queue::MAX_RETRY_BACKOFF).
 #[derive(Clone)]
 pub enum RetryPolicy {
-	/// Wait the same time before every retry.
+	/// Wait a constant delay before every retry.
 	Fixed {
-		/// The wait before a retry. It must be positive, and `delay` multiplied by
-		/// `1 + jitter_fraction` must be at most
-		/// [`MAX_RETRY_BACKOFF`](crate::queue::MAX_RETRY_BACKOFF).
+		/// Positive retry delay whose largest jittered value fits in `MAX_RETRY_BACKOFF`.
 		delay: Duration,
-		/// Symmetric jitter fraction. It must be finite and not negative.
+		/// Symmetric jitter fraction between zero and one inclusive.
 		jitter_fraction: f64,
 	},
-	/// Wait `initial` before the first retry and `multiplier` times the previous wait before
-	/// each later retry, up to `max`.
+	/// Multiply the base delay by `multiplier` on each retry, capping at `max` before and after jitter.
 	Exponential {
-		/// The wait before the first retry. It must be positive and at most `max`.
+		/// Positive wait before the first retry (`initial <= max`).
 		initial: Duration,
-		/// The factor between consecutive waits. It must be finite and greater than one.
+		/// Finite multiplier strictly greater than `1.0`.
 		multiplier: f64,
-		/// The longest wait. It must be at least
-		/// [`MIN_RETRY_BACKOFF`](crate::queue::MIN_RETRY_BACKOFF) and at most
-		/// [`MAX_RETRY_BACKOFF`](crate::queue::MAX_RETRY_BACKOFF).
+		/// Longest wait (`MIN_RETRY_BACKOFF <= max <= MAX_RETRY_BACKOFF`).
 		max: Duration,
-		/// Symmetric jitter fraction. It must be finite and not negative.
+		/// Symmetric jitter fraction between zero and one inclusive.
 		jitter_fraction: f64,
 	},
-	/// Wait the time that a caller-supplied function returns, up to `max`.
+	/// Compute each retry delay via a caller-supplied function, clamped to `max`.
 	Custom {
-		/// The function that returns the wait.
+		/// Backoff function.
 		backoff_fn: RetryBackoffFn,
-		/// The longest wait. It must be at least
-		/// [`MIN_RETRY_BACKOFF`](crate::queue::MIN_RETRY_BACKOFF) and at most
-		/// [`MAX_RETRY_BACKOFF`](crate::queue::MAX_RETRY_BACKOFF).
+		/// Longest wait (`MIN_RETRY_BACKOFF <= max <= MAX_RETRY_BACKOFF`).
 		max: Duration,
-		/// Symmetric jitter fraction. It must be finite and not negative.
+		/// Symmetric jitter fraction between zero and one inclusive.
 		jitter_fraction: f64,
 	},
 }
 
-/// The validated settings of a long-running worker: the settings of
-/// [`PgWorkerConfig`](crate::queue::PgWorkerConfig) and the installation's Queue recovery
-/// settings.
-#[derive(Clone)]
-pub struct WorkerConfig {
-	/// How often an idle long-running worker polls for due jobs.
-	pub poll_interval: Duration,
-	/// Maximum random delay before the first long-running worker claim. `Duration::ZERO`
-	/// disables startup jitter.
-	pub startup_jitter_max_delay: Duration,
-	/// Maximum jobs claimed by one worker pass.
-	pub concurrency: u32,
-	/// The age of a running job's newest execution heartbeat at which the job counts as
-	/// abandoned. A worker that maintains the queue reclaims such jobs of every worker, and
-	/// another worker can then run them.
-	///
-	/// A worker also gives up a job of its own when that time has passed since the worker sent
-	/// the job's newest heartbeat that the database stored, or since it sent the job's start.
-	/// The worker measures the time on its own clock. It drops the handler's future at the
-	/// handler's next await, and the job fails with the retryable error
-	/// `queue job heartbeats failed for the stale threshold`, which the worker stores under its
-	/// claim, as it stores a timeout, if it still holds the claim. The time between that
-	/// moment and a reclaim is therefore short, and it is not zero: the two clocks can
-	/// differ, and a handler that blocks its thread, work that the handler moved to another
-	/// task, and a paused process are not stopped. A handler must tolerate a second run of
-	/// its job, as for every retry.
-	///
-	/// A worker takes the value from the installation's Queue recovery policy, which
-	/// [`PgQueue::reclaim_stale_running_jobs`](crate::queue::PgQueue::reclaim_stale_running_jobs)
-	/// also uses.
-	pub stale_threshold: Duration,
-	/// How often a worker writes the execution heartbeat of each job that it runs. It must be
-	/// below `stale_threshold`.
-	pub execution_heartbeat_interval: Duration,
-	/// What happens to a job that fails for the last time.
-	pub dead_letters: QueueDeadLetterPolicy,
-	/// Maximum wait for running jobs to finish after the worker stops claiming.
-	pub shutdown_grace_period: Duration,
-	/// Maximum wait for one worker-owned database operation. It is positive and at most
-	/// [`MAX_WORKER_DATABASE_OPERATION_TIMEOUT`](crate::queue::MAX_WORKER_DATABASE_OPERATION_TIMEOUT).
-	pub database_operation_timeout: Duration,
-	/// Positive wait after the first retryable claim failure. Each consecutive retryable
-	/// failure doubles the wait up to `claim_error_max_backoff`. A successful claim resets it.
-	pub claim_error_min_backoff: Duration,
-	/// Longest wait after consecutive failed claim attempts of a long-running worker. It must
-	/// be at least `claim_error_min_backoff`.
-	pub claim_error_max_backoff: Duration,
+impl fmt::Debug for RetryPolicy {
+	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+		match self {
+			Self::Fixed {
+				delay,
+				jitter_fraction,
+			} => formatter
+				.debug_struct("Fixed")
+				.field("delay", delay)
+				.field("jitter_fraction", jitter_fraction)
+				.finish(),
+			Self::Exponential {
+				initial,
+				multiplier,
+				max,
+				jitter_fraction,
+			} => formatter
+				.debug_struct("Exponential")
+				.field("initial", initial)
+				.field("multiplier", multiplier)
+				.field("max", max)
+				.field("jitter_fraction", jitter_fraction)
+				.finish(),
+			Self::Custom {
+				max,
+				jitter_fraction,
+				..
+			} => formatter
+				.debug_struct("Custom")
+				.field("max", max)
+				.field("jitter_fraction", jitter_fraction)
+				.finish_non_exhaustive(),
+		}
+	}
 }
 
-/// Error returned by a queue task handler.
+/// Validated periodic stale-claim recovery settings for a worker.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::queue) struct ValidatedWorkerReclaim {
+	pub(in crate::queue) interval: Duration,
+	pub(in crate::queue) batch_size: u32,
+}
+
+/// Validated periodic cleanup settings for a worker.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::queue) struct ValidatedWorkerCleanup {
+	pub(in crate::queue) interval: PgAcquireRetryInterval,
+	pub(in crate::queue) pass: crate::queue::handle::QueueCleanupPass,
+	pub(in crate::queue) delay_between_passes: Duration,
+	pub(in crate::queue) lease_duration: ClaimDuration,
+}
+
+/// Validated internal settings of a running Queue worker.
+#[derive(Clone, Debug)]
+pub(in crate::queue) struct ValidatedWorkerConfig {
+	pub(in crate::queue) poll_interval: Duration,
+	pub(in crate::queue) startup_jitter_max_delay: Duration,
+	pub(in crate::queue) concurrency: u32,
+	pub(in crate::queue) claim_batch_size: u32,
+	pub(in crate::queue) stale_threshold: Duration,
+	pub(in crate::queue) execution_heartbeat_interval: Duration,
+	pub(in crate::queue) shutdown_grace_period: Duration,
+	pub(in crate::queue) database_operation_timeout: Option<Duration>,
+	pub(in crate::queue) claim_error_min_backoff: Duration,
+	pub(in crate::queue) claim_error_max_backoff: Duration,
+	pub(in crate::queue) reclaim: Option<ValidatedWorkerReclaim>,
+	pub(in crate::queue) cleanup: Option<ValidatedWorkerCleanup>,
+}
+
+/// Failure outcome returned by a queue task handler, classifying whether the job may retry or
+/// should fail permanently.
+///
+/// Retry policies see the original message. If it contains NUL, the worker records a labeled,
+/// JSON-quoted diagnostic because PostgreSQL text cannot store NUL.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct TaskError {
+pub struct JobFailure {
 	pub(in crate::queue) msg: String,
 	pub(in crate::queue) permanent: bool,
 }
 
-/// Context passed to queue task handlers.
+/// Context passed to a queue task handler while executing a claimed job.
 #[derive(Clone)]
 pub struct JobExecutionCtx {
-	pub(in crate::queue) queue: WorkerQueue,
-	pub(in crate::queue) pool: WritePool,
+	pub(in crate::queue) ctx: Arc<RuntimeContext>,
 	pub(in crate::queue) claimed_job: ClaimedJob,
 	pub(in crate::queue) worker_shutdown_signal: RuntimeCancellationSignal,
 	pub(in crate::queue) job_cancellation_signal: RuntimeCancellationSignal,
-	pub(in crate::queue) database_operation_timeout: Duration,
+	pub(in crate::queue) database_operation_timeout: Option<Duration>,
 	pub(in crate::queue) newest_heartbeat: NewestJobHeartbeat,
 }
 
-/// When this worker sent the newest heartbeat of a job that the database stored.
-///
-/// The database stored that heartbeat after the worker sent it, and a heartbeat never moves
-/// the stored time back, so the heartbeat in the database is at least as new as this instant.
-/// The clones of one value share the instant.
+/// Tracks the monotonic instant when the worker sent the newest confirmed heartbeat of a job.
 #[derive(Clone)]
 pub(in crate::queue) struct NewestJobHeartbeat {
 	sent_at: Arc<std::sync::Mutex<tokio::time::Instant>>,
@@ -144,148 +158,101 @@ impl NewestJobHeartbeat {
 		}
 	}
 
+	#[cfg(test)]
+	pub(in crate::queue) fn new_now() -> Self {
+		Self::new(tokio::time::Instant::now())
+	}
+
 	pub(in crate::queue) fn sent_at(&self) -> tokio::time::Instant {
 		*self
 			.sent_at
 			.lock()
-			.expect("no code panics while it holds the heartbeat instant")
+			.expect("heartbeat instant mutex is never poisoned")
 	}
 
-	/// Records `sent_at` as the instant at which the worker sent a heartbeat, when it is newer
-	/// than the recorded one. The start of a job records the instant of each attempt before it
-	/// sends the attempt, and nothing reads the value until an attempt has succeeded.
 	pub(in crate::queue) fn record(&self, sent_at: tokio::time::Instant) {
 		let mut newest = self
 			.sent_at
 			.lock()
-			.expect("no code panics while it holds the heartbeat instant");
+			.expect("heartbeat instant mutex is never poisoned");
 		*newest = (*newest).max(sent_at);
 	}
 }
 
-pub(in crate::queue) type TaskFuture =
-	Pin<Box<dyn Future<Output = Result<(), TaskError>> + Send + 'static>>;
+pub(super) type JobFinalizer = Box<
+	dyn for<'a, 'tx> FnOnce(
+			&'a mut Tx<'tx, Write>,
+		) -> futures_core::future::BoxFuture<'a, Result<(), JobFailure>>
+		+ Send,
+>;
 
-pub(in crate::queue) type TaskHandler =
-	Arc<dyn Fn(JobExecutionCtx, String) -> TaskFuture + Send + Sync + 'static>;
+pub(super) enum JobCompletion {
+	Complete,
+	Finalize(JobFinalizer),
+}
 
-/// What a registry stores for one task.
+pub(super) type TaskFuture =
+	Pin<Box<dyn Future<Output = Result<JobCompletion, JobFailure>> + Send + 'static>>;
+
+pub(super) type TaskHandler = Arc<dyn Fn(JobExecutionCtx) -> TaskFuture + Send + Sync + 'static>;
+
 #[derive(Clone)]
 pub(in crate::queue) struct RegisteredTask {
-	pub(in crate::queue) handler: TaskHandler,
+	pub(super) handler: TaskHandler,
 	pub(in crate::queue) retry_policy: RetryPolicy,
-	pub(in crate::queue) job_timeout: JobTimeout,
 }
 
 /// Registered worker task handlers.
 ///
-/// A handler can run more than once for one job. A run that fails is retried while retries
-/// remain, a worker that stops or loses its claim before it records the outcome leaves the job
-/// to be claimed again, and a stale running job is returned to pending. The application must
-/// make every effect of a handler, inside and outside the database, safe to repeat.
+/// Handlers must be safe to repeat after a retry or recovery of a stale job.
 #[derive(Clone, Default)]
 pub struct TaskRegistry {
 	pub(in crate::queue) tasks: Arc<HashMap<TaskName, RegisteredTask>>,
 }
 
-/// The observable label of the worker that claimed a job: the worker's name and a fresh suffix
-/// for each batch of claims.
-///
-/// This is not a claim capability and must not be treated as authorization. The
-/// [`PgClaimedJob`](crate::queue::PgClaimedJob) that
-/// [`PgQueue::claim_due`](crate::queue::PgQueue::claim_due) returns carries the unforgeable
-/// authority for heartbeat, completion, retry, and failure.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub struct WorkerOwnerId {
-	value: String,
-}
-
-impl WorkerOwnerId {
-	/// Creates a fresh observable worker owner ID from a worker name and a new sortable ID.
-	pub fn generate(worker_name: &WorkerName) -> Result<Self, GenerateWorkerOwnerIdError> {
-		let suffix = id::SortableId::generate()
-			.map_err(GenerateWorkerOwnerIdError::IdGeneration)?
-			.to_text();
-		let value = format!(
-			"{}{QUEUE_WORKER_OWNER_ID_SEPARATOR}{suffix}",
-			worker_name.as_str()
-		);
-		Ok(Self::from_validated_text(value)
-			.expect("a worker name and a generated suffix form a valid worker owner id"))
-	}
-
-	/// Returns the worker owner label stored in running queue rows.
-	pub fn as_str(&self) -> &str {
-		&self.value
-	}
-
-	pub(in crate::queue) fn from_validated_text(value: String) -> Result<Self, WorkerOwnerIdError> {
-		check_worker_owner_id(&value)?;
-		Ok(Self { value })
-	}
-}
-
-impl AsRef<str> for WorkerOwnerId {
-	fn as_ref(&self) -> &str {
-		self.as_str()
-	}
-}
-
-impl fmt::Display for WorkerOwnerId {
-	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-		formatter.write_str(self.as_str())
-	}
-}
-
-/// How a worker ended its running job tasks after a stop request.
+/// How a worker finished its in-flight job tasks after shutdown was requested.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum WorkerShutdownOutcome {
-	/// Every job task returned without forced cancellation. Jobs may have failed,
-	/// retried, or lost ownership; the summary's counters report those outcomes.
+	/// Every in-flight job task returned cleanly within the shutdown grace period.
 	#[default]
 	Drained,
-	/// The grace period expired, and the worker requested cancellation of its remaining
-	/// job tasks and joined them. Tasks that finished before cancellation took effect
-	/// retain their ordinary outcomes in the summary.
+	/// The shutdown grace period expired, so remaining in-flight job tasks were aborted and
+	/// joined before unsettled claims were returned to pending.
 	GracePeriodExpired {
-		/// Job tasks for which a join result confirmed cancellation. This can be zero when
-		/// tasks finish while cancellation is being requested. Cancelling a job task
-		/// does not establish that its database or external effects were rolled back.
+		/// Number of job tasks confirmed cancelled when joined.
 		cancelled_job_count: u32,
 	},
 }
 
-/// Summary returned after a long-running worker stops and its claim cleanup succeeds.
-/// This accounts for this worker's job tasks, not detached work or other workers.
+/// Summary returned after a long-running worker stops cleanly.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct WorkerRunLoopSummary {
-	/// Whether job tasks drained or exceeded the shutdown grace period.
+	/// Whether in-flight job tasks drained or exceeded the shutdown grace period.
 	pub shutdown: WorkerShutdownOutcome,
-	/// Claimed jobs count.
-	pub claimed_count: u32,
+	/// Total jobs claimed by this worker.
+	pub claimed_count: u64,
 	/// Jobs completed successfully.
-	pub succeeded_count: u32,
+	pub succeeded_count: u64,
 	/// Jobs scheduled for retry.
-	pub retried_count: u32,
-	/// Jobs marked failed without dead-lettering.
-	pub failed_count: u32,
+	pub retried_count: u64,
+	/// Jobs marked failed without moving to dead-letter storage.
+	pub failed_count: u64,
 	/// Jobs moved to dead-letter storage.
-	pub dead_lettered_count: u32,
-	/// Jobs that lost ownership before a terminal worker update.
-	pub lost_ownership_count: u32,
+	pub dead_lettered_count: u64,
+	/// Jobs that lost claim ownership before a terminal update.
+	pub lost_ownership_count: u64,
 }
 
 #[cfg(test)]
 impl WorkerRunLoopSummary {
-	/// Builds a value so that tests can state an expected result.
 	pub(in crate::queue) fn for_tests(
-		claimed_count: u32,
-		succeeded_count: u32,
-		retried_count: u32,
-		failed_count: u32,
-		dead_lettered_count: u32,
-		lost_ownership_count: u32,
+		claimed_count: u64,
+		succeeded_count: u64,
+		retried_count: u64,
+		failed_count: u64,
+		dead_lettered_count: u64,
+		lost_ownership_count: u64,
 	) -> Self {
 		Self {
 			shutdown: WorkerShutdownOutcome::Drained,
@@ -299,33 +266,28 @@ impl WorkerRunLoopSummary {
 	}
 }
 
-/// Handle for a long-running queue worker.
+/// Handle controlling and observing a running Queue worker.
 ///
-/// Dropping the handle requests a graceful stop but does not wait for the worker to finish. The
-/// worker's result, which holds its summary or the failure that ended it, is then discarded, so
-/// the application loses a failure that it did not retrieve. The application must call
-/// [`stop_and_wait`](WorkerHandle::stop_and_wait) or [`wait`](WorkerHandle::wait) to observe
-/// the result. [`wait_until_finished`](WorkerHandle::wait_until_finished) waits for the worker
-/// to finish without consuming the handle.
-#[must_use = "call stop_and_wait or request_stop followed by wait so the long-running queue worker lifecycle is observed"]
+/// Dropping the handle requests a graceful stop without waiting for completion. Call
+/// [`stop_and_wait`](Self::stop_and_wait) or [`wait`](Self::wait) to observe the worker's summary
+/// or terminal error.
+#[must_use = "call stop_and_wait or request_stop followed by wait so the worker lifecycle is observed"]
 pub struct WorkerHandle {
 	pub(in crate::queue) worker_shutdown_signal: RuntimeCancellationSignal,
 	pub(in crate::queue) task: WorkerTaskState,
 }
 
 pub(in crate::queue) enum WorkerTaskState {
-	Running(tokio::task::JoinHandle<Result<WorkerRunLoopSummary, WorkerRunError>>),
-	Finished(Result<WorkerRunLoopSummary, WorkerRunError>),
+	Running(tokio::task::JoinHandle<Result<WorkerRunLoopSummary, ParanoidError>>),
+	Finished(Result<WorkerRunLoopSummary, ParanoidError>),
 	Consumed,
 }
 
 #[cfg(test)]
 impl WorkerHandle {
-	/// Builds a handle around an already-spawned worker task and the signal
-	/// that stops it.
 	pub(in crate::queue) fn from_signal_and_join_handle(
 		worker_shutdown_signal: RuntimeCancellationSignal,
-		join_handle: tokio::task::JoinHandle<Result<WorkerRunLoopSummary, WorkerRunError>>,
+		join_handle: tokio::task::JoinHandle<Result<WorkerRunLoopSummary, ParanoidError>>,
 	) -> Self {
 		Self {
 			worker_shutdown_signal,
@@ -343,36 +305,193 @@ pub(in crate::queue) enum ProcessedJobOutcome {
 	LostOwnership,
 }
 
-/// The Queue storage that a worker uses.
-pub(in crate::queue) type WorkerQueue = crate::queue::engine::PgNativeQueueGroup;
-
-/// The owner label that a worker's claims carry.
 #[derive(Clone)]
-pub(in crate::queue) enum WorkerClaimOwner {
-	/// A fresh label for each batch of claims. While v10 writers remain, a native worker
-	/// claims from v10's Queue tables, which identify a claim by its label alone, so a label
-	/// must never name two claims.
-	PerBatch(WorkerName),
+pub(in crate::queue) struct WorkerRuntime {
+	pub(in crate::queue) ctx: Arc<RuntimeContext>,
+	pub(in crate::queue) task_registry: TaskRegistry,
+	pub(in crate::queue) worker_name: WorkerName,
+	pub(in crate::queue) config: ValidatedWorkerConfig,
+	pub(in crate::queue) worker_shutdown_signal: RuntimeCancellationSignal,
+	pub(in crate::queue) active_heartbeats: ActiveHeartbeats,
 }
 
-impl WorkerClaimOwner {
-	pub(in crate::queue) fn owner_for_next_batch(
+/// Shared registry of active in-flight job executions renewed in one worker-level batch heartbeat
+/// query per tick.
+#[derive(Clone)]
+pub(in crate::queue) struct ActiveHeartbeats {
+	inner: Arc<ActiveHeartbeatsInner>,
+}
+
+struct ActiveHeartbeatsInner {
+	state: std::sync::Mutex<ActiveHeartbeatsState>,
+	has_active: tokio::sync::watch::Sender<bool>,
+}
+
+struct ActiveHeartbeatsState {
+	next_id: u64,
+	entries: Vec<ActiveHeartbeatEntry>,
+}
+
+#[derive(Clone)]
+pub(in crate::queue) struct ActiveHeartbeatEntry {
+	pub(in crate::queue) id: u64,
+	pub(in crate::queue) receipt: ClaimReceipt,
+	pub(in crate::queue) newest_heartbeat: NewestJobHeartbeat,
+	pub(in crate::queue) job_cancellation_signal: RuntimeCancellationSignal,
+}
+
+/// Drop guard that unregisters one in-flight job execution from [`ActiveHeartbeats`].
+pub(in crate::queue) struct ActiveHeartbeatRegistration {
+	registry: ActiveHeartbeats,
+	id: u64,
+}
+
+impl ActiveHeartbeats {
+	pub(in crate::queue) fn new() -> Self {
+		let (has_active, _) = tokio::sync::watch::channel(false);
+		Self {
+			inner: Arc::new(ActiveHeartbeatsInner {
+				state: std::sync::Mutex::new(ActiveHeartbeatsState {
+					next_id: 0,
+					entries: Vec::new(),
+				}),
+				has_active,
+			}),
+		}
+	}
+
+	pub(in crate::queue) fn register(
 		&self,
-	) -> Result<WorkerOwnerId, GenerateWorkerOwnerIdError> {
-		match self {
-			Self::PerBatch(name) => WorkerOwnerId::generate(name),
+		claimed_job: &ClaimedJob,
+		newest_heartbeat: NewestJobHeartbeat,
+		job_cancellation_signal: RuntimeCancellationSignal,
+	) -> ActiveHeartbeatRegistration {
+		let mut state = self
+			.inner
+			.state
+			.lock()
+			.expect("active heartbeats mutex is never poisoned");
+		let id = state.next_id;
+		state.next_id = state.next_id.wrapping_add(1);
+		state.entries.push(ActiveHeartbeatEntry {
+			id,
+			receipt: claimed_job.receipt().clone(),
+			newest_heartbeat,
+			job_cancellation_signal,
+		});
+		self.inner.has_active.send_if_modified(|active| {
+			if *active {
+				false
+			} else {
+				*active = true;
+				true
+			}
+		});
+		ActiveHeartbeatRegistration {
+			registry: self.clone(),
+			id,
+		}
+	}
+
+	fn unregister(&self, id: u64) {
+		let mut state = self
+			.inner
+			.state
+			.lock()
+			.expect("active heartbeats mutex is never poisoned");
+		state.entries.retain(|entry| entry.id != id);
+		if state.entries.is_empty() {
+			self.inner.has_active.send_if_modified(|active| {
+				if *active {
+					*active = false;
+					true
+				} else {
+					false
+				}
+			});
+		}
+	}
+
+	pub(in crate::queue) async fn wait_until_non_empty(&self) {
+		let _ = self
+			.inner
+			.has_active
+			.subscribe()
+			.wait_for(|&active| active)
+			.await;
+	}
+
+	pub(in crate::queue) async fn wait_until_empty(&self) {
+		let _ = self
+			.inner
+			.has_active
+			.subscribe()
+			.wait_for(|&active| !active)
+			.await;
+	}
+
+	pub(in crate::queue) fn snapshot(&self) -> Vec<ActiveHeartbeatEntry> {
+		let state = self
+			.inner
+			.state
+			.lock()
+			.expect("active heartbeats mutex is never poisoned");
+		state
+			.entries
+			.iter()
+			.filter(|entry| !entry.job_cancellation_signal.is_cancellation_requested())
+			.cloned()
+			.collect()
+	}
+
+	pub(in crate::queue) fn apply_batch_result(
+		&self,
+		snapshot: &[ActiveHeartbeatEntry],
+		renewed: &[HeartbeatOutcome],
+		sent_at: tokio::time::Instant,
+	) {
+		let mut to_cancel = Vec::new();
+		{
+			let mut state = self
+				.inner
+				.state
+				.lock()
+				.expect("active heartbeats mutex is never poisoned");
+			for (entry, &outcome) in snapshot.iter().zip(renewed.iter()) {
+				if outcome == HeartbeatOutcome::NotHeld
+					&& let Some(pos) = state.entries.iter().position(|e| e.id == entry.id)
+				{
+					let removed = state.entries.swap_remove(pos);
+					to_cancel.push(removed.job_cancellation_signal);
+				}
+			}
+			if state.entries.is_empty() {
+				self.inner.has_active.send_if_modified(|active| {
+					if *active {
+						*active = false;
+						true
+					} else {
+						false
+					}
+				});
+			}
+		}
+
+		for (entry, &outcome) in snapshot.iter().zip(renewed.iter()) {
+			if outcome == HeartbeatOutcome::Renewed {
+				entry.newest_heartbeat.record(sent_at);
+			}
+		}
+		for signal in to_cancel {
+			signal.request_cancellation();
 		}
 	}
 }
 
-#[derive(Clone)]
-pub(in crate::queue) struct WorkerRuntime {
-	pub(in crate::queue) queue: WorkerQueue,
-	pub(in crate::queue) pool: WritePool,
-	pub(in crate::queue) task_registry: TaskRegistry,
-	pub(in crate::queue) claim_owner: WorkerClaimOwner,
-	pub(in crate::queue) config: WorkerConfig,
-	pub(in crate::queue) worker_shutdown_signal: RuntimeCancellationSignal,
+impl Drop for ActiveHeartbeatRegistration {
+	fn drop(&mut self) {
+		self.registry.unregister(self.id);
+	}
 }
 
 #[derive(Clone)]

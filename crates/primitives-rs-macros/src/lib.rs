@@ -82,6 +82,9 @@ use proc_macro::TokenStream;
 /// | `#[serde(tag = "t", content = "c")]` | `{ t: "V" }` | `{ t: "V"; c: T }` | `{ t: "V"; c: [A, B] }` | `{ t: "V"; c: { x: X } }`  |
 /// | `#[serde(untagged)]`                 | `null`       | `T`                | `[A, B]`                | `{ x: X }`                 |
 ///
+/// On input, an adjacently tagged newtype variant can omit its content
+/// property when its field type accepts a missing field, such as `Option<T>`.
+///
 /// An enum with only unit variants and the external representation
 /// therefore becomes a union of string literals. A newtype variant of an
 /// internally tagged enum must contain a type that `serde` writes as an

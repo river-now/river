@@ -6,6 +6,24 @@ export const RESIZER_DOM = {
 	separatorRole: "separator",
 	intersectionRole: "application",
 	intersectionRoleDescription: "2D resize handle",
+	orientations: {
+		vertical: "vertical",
+		horizontal: "horizontal",
+	},
+	cursors: {
+		horizontal: "ew-resize",
+		vertical: "ns-resize",
+		intersection: "move",
+	},
+	keys: {
+		arrowLeft: "ArrowLeft",
+		arrowRight: "ArrowRight",
+		arrowUp: "ArrowUp",
+		arrowDown: "ArrowDown",
+		home: "Home",
+		end: "End",
+		enter: "Enter",
+	},
 } as const;
 
 export const KEYBOARD_STEPS = {

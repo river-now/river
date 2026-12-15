@@ -21,17 +21,13 @@
 //! use primitives_rs::http::csrf::server::*;
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let keys = derive_keyset_from_latest_first_keys([Key32::generate()?], "app.cookies")?;
-//! let manager = CookieManager::new(CookieManagerConfig {
-//!     keys: CookieKeysetSource::from_keyset(keys), security: CookieSecurity::Https,
-//!     default_same_site: SameSite::Lax, default_http_only: true, default_partitioned: false,
-//! })?;
-//! let csrf = CsrfProtector::new(CsrfProtectorConfig {
-//!     cookie_manager: manager, extract_binding_fn: Arc::new(|_| Ok(None)),
-//!     cookie_name: CSRF_COOKIE_NAME.into(), header_name: CSRF_HEADER_NAME,
-//!     token_max_age: CookieMaxAge::from_secs(3600)?,
-//!     same_site: None,
-//!     allowed_origins: vec!["https://example.com".into()],
-//! })?;
+//! let manager = CookieManager::new(CookieManagerConfig::new(
+//!     CookieKeysetSource::from_keyset(keys), CookieSecurity::Https,
+//! ))?;
+//! let csrf = CsrfProtector::new(CsrfProtectorConfig::new(
+//!     manager, CookieMaxAge::from_secs(3600)?, vec!["https://example.com".into()],
+//!     Arc::new(|_| Ok(None)),
+//! ))?;
 //! let token = csrf.create_token_cookie_for_binding(None)?;
 //! let request = http::Request::builder().method("POST").uri("/submit")
 //!     .header("origin", "https://example.com")
@@ -136,6 +132,30 @@ impl fmt::Debug for CsrfBinding {
 	}
 }
 
+/// Additional origin checks for unsafe requests. Both variants require token
+/// verification and enforce the configured request binding.
+#[derive(Clone, Debug)]
+pub enum CsrfOriginPolicy {
+	/// Require an exact match against a nonempty list of trusted origins.
+	AllowList(Vec<String>),
+	/// Accept requests without checking Origin or Referer.
+	DangerousSkipOriginCheck,
+}
+
+/// Delivery policy for the token cookie. Every policy requires a matching
+/// submitted token on unsafe requests.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum CsrfSameSite {
+	/// Send the cookie on ordinary top-level links from other sites.
+	#[default]
+	Lax,
+	/// Withhold the cookie on cross-site entry. The layer can issue a new
+	/// token on that request and invalidate a token saved in another tab.
+	Strict,
+	/// Permit cross-site cookie delivery over HTTPS, including embedded contexts.
+	DangerousAllowCrossSite,
+}
+
 /// CSRF helper configuration.
 pub struct CsrfProtectorConfig {
 	/// Cookie manager used for encrypted token cookies.
@@ -148,29 +168,39 @@ pub struct CsrfProtectorConfig {
 	pub header_name: HeaderName,
 	/// CSRF token cookie max-age.
 	pub token_max_age: CookieMaxAge,
-	/// Optional `SameSite` policy for the CSRF token cookie.
+	/// Defaults to Lax independently of the cookie manager. A change in the
+	/// request binding, including an absent session cookie, still renews the token.
+	pub same_site: CsrfSameSite,
+	/// The allowlist requires an `Origin` or `Referer` that matches one of
+	/// the configured origins. It accepts at most [`MAX_CSRF_ALLOWED_ORIGINS`]
+	/// exact HTTP(S) origins of up to [`MAX_CSRF_ORIGIN_SIZE`] bytes each.
 	///
-	/// When `None`, the token cookie uses `SameSite::Lax` and never inherits
-	/// `default_same_site` from `cookie_manager`. `SameSite::None` requires
-	/// HTTPS. Every policy requires a matching submitted token on unsafe
-	/// requests.
-	pub same_site: Option<SameSite>,
-	/// Optional origin allowlist for unsafe requests.
-	///
-	/// When non-empty, unsafe requests must include an `Origin` or `Referer`
-	/// header that matches this allowlist. At most [`MAX_CSRF_ALLOWED_ORIGINS`]
-	/// exact HTTP(S) origins are accepted, each bounded by
-	/// [`MAX_CSRF_ORIGIN_SIZE`]. An empty list intentionally disables this
-	/// additional origin check.
-	///
-	/// A browser sends `Origin: null` and no `Referer` for a form submission
-	/// from a page with the referrer policy `no-referrer`, so the protector
-	/// rejects that submission. A page that submits a form without a script to
-	/// a protected endpoint must use a referrer policy that keeps the origin,
-	/// such as `same-origin` or `strict-origin-when-cross-origin`. A request
-	/// that a script sends with `fetch` in its default mode carries the page's
-	/// origin under `no-referrer` too.
-	pub allowed_origins: Vec<String>,
+	/// When origin checks apply, the protector rejects a null origin or a
+	/// request without either header. The client must also submit the token
+	/// in the configured header. A plain HTML form cannot set that header.
+	pub origin_policy: CsrfOriginPolicy,
+}
+
+impl CsrfProtectorConfig {
+	/// Uses the standard cookie and header names. The protector rejects an
+	/// empty allowlist. Applications that share a host must choose distinct
+	/// cookie names if their protectors issue independent tokens.
+	pub fn new(
+		cookie_manager: CookieManager,
+		token_max_age: CookieMaxAge,
+		allowed_origins: Vec<String>,
+		extract_binding_fn: Arc<CsrfBindingExtractor>,
+	) -> Self {
+		Self {
+			cookie_manager,
+			token_max_age,
+			extract_binding_fn,
+			cookie_name: CSRF_COOKIE_NAME.into(),
+			header_name: CSRF_HEADER_NAME,
+			origin_policy: CsrfOriginPolicy::AllowList(allowed_origins),
+			same_site: CsrfSameSite::default(),
+		}
+	}
 }
 
 impl fmt::Debug for CsrfProtectorConfig {
@@ -182,7 +212,7 @@ impl fmt::Debug for CsrfProtectorConfig {
 			.field("header_name", &self.header_name)
 			.field("token_max_age", &self.token_max_age)
 			.field("same_site", &self.same_site)
-			.field("allowed_origins", &self.allowed_origins)
+			.field("origin_policy", &self.origin_policy)
 			.finish()
 	}
 }
@@ -199,25 +229,33 @@ pub struct CsrfProtector {
 	cookie: EncryptedCookieDefinition<CsrfCookiePayload>,
 	header_name: HeaderName,
 	token_max_age: CookieMaxAge,
-	allowed_origins: Vec<String>,
+	origin_policy: CsrfOriginPolicy,
 }
 
 impl CsrfProtector {
 	/// Creates a CSRF protector.
 	///
-	/// When `config.same_site` is `None`, the token cookie uses `SameSite::Lax`
-	/// rather than inheriting `default_same_site` from `config.cookie_manager`.
-	/// `SameSite::None` requires HTTPS, and `config.cookie_manager` controls
-	/// partitioning. Every policy requires a matching submitted token on unsafe
-	/// requests.
+	/// The token cookie inherits partitioning. Its own SameSite policy defaults
+	/// to Lax so that a top-level link from another site can carry a valid token.
 	///
 	/// Construction fails with [`CsrfError::EncryptedCookie`] when a token with a
 	/// binding of [`MAX_CSRF_BINDING_SIZE`] bytes would not fit in the token
 	/// cookie's size bound, for example because the cookie name is long. This
 	/// check reads no keys.
 	pub fn new(config: CsrfProtectorConfig) -> Result<Self, Error> {
-		let same_site = config.same_site.unwrap_or(SameSite::Lax);
-		let allowed_origins = normalize_allowed_origins(config.allowed_origins)?;
+		let same_site = match config.same_site {
+			CsrfSameSite::Lax => SameSite::Lax,
+			CsrfSameSite::Strict => SameSite::Strict,
+			CsrfSameSite::DangerousAllowCrossSite => SameSite::None,
+		};
+		let origin_policy = match config.origin_policy {
+			CsrfOriginPolicy::AllowList(origins) => {
+				CsrfOriginPolicy::AllowList(normalize_allowed_origins(origins)?)
+			}
+			CsrfOriginPolicy::DangerousSkipOriginCheck => {
+				CsrfOriginPolicy::DangerousSkipOriginCheck
+			}
+		};
 		let uses_loopback_http = config.cookie_manager.security() == CookieSecurity::LoopbackHttp;
 		let cookie = config
 			.cookie_manager
@@ -240,7 +278,7 @@ impl CsrfProtector {
 			cookie,
 			header_name: config.header_name,
 			token_max_age: config.token_max_age,
-			allowed_origins,
+			origin_policy,
 		})
 	}
 
@@ -490,29 +528,21 @@ impl CsrfProtector {
 	}
 
 	fn validate_origin(&self, headers: &HeaderMap) -> Result<(), Error> {
-		if self.allowed_origins.is_empty() {
+		let CsrfOriginPolicy::AllowList(origins) = &self.origin_policy else {
 			return Ok(());
-		}
-		if let Some(origin_header) =
+		};
+		let normalized = if let Some(origin) =
 			header_to_nonempty_str(headers, &ORIGIN, RequestOriginHeader::Origin.label())?
 		{
-			return self.validate_origin_header(origin_header, RequestOriginHeader::Origin);
-		}
-		if let Some(referer_header) =
+			normalize_request_origin_header(origin, RequestOriginHeader::Origin)?
+		} else if let Some(referer) =
 			header_to_nonempty_str(headers, &REFERER, RequestOriginHeader::Referer.label())?
 		{
-			return self.validate_origin_header(referer_header, RequestOriginHeader::Referer);
-		}
-		Err(Error::OriginAndRefererMissing)
-	}
-
-	fn validate_origin_header(&self, header: &str, kind: RequestOriginHeader) -> Result<(), Error> {
-		let normalized = normalize_request_origin_header(header, kind)?;
-		if self
-			.allowed_origins
-			.iter()
-			.any(|allowed| allowed == &normalized)
-		{
+			normalize_request_origin_header(referer, RequestOriginHeader::Referer)?
+		} else {
+			return Err(Error::OriginAndRefererMissing);
+		};
+		if origins.contains(&normalized) {
 			return Ok(());
 		}
 		Err(Error::OriginNotAllowed { origin: normalized })
@@ -536,7 +566,13 @@ impl fmt::Debug for CsrfProtector {
 			.field("header_name", &self.header_name)
 			.field("token_max_age", &self.token_max_age)
 			.field("uses_loopback_http", &self.uses_loopback_http)
-			.field("allowed_origin_count", &self.allowed_origins.len())
+			.field(
+				"allowed_origin_count",
+				&match &self.origin_policy {
+					CsrfOriginPolicy::AllowList(origins) => Some(origins.len()),
+					CsrfOriginPolicy::DangerousSkipOriginCheck => None,
+				},
+			)
 			.finish()
 	}
 }

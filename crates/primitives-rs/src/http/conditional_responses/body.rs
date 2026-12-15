@@ -3,7 +3,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use http_body::{Body, Frame, SizeHint};
 
 /// A response body that preserves data, trailers, and the inner body's error type.
@@ -72,14 +72,8 @@ impl<B: Body<Data = Bytes>> Body for EtagBody<B> {
 		let this = self.get_mut();
 		loop {
 			match &mut this.state {
-				BodyState::Passthrough(body) => {
-					let polled = body.as_mut().poll_frame(cx);
-					if matches!(polled, Poll::Ready(None)) {
-						this.state = BodyState::Ended;
-					}
-					return polled;
-				}
-				BodyState::ReplayRemainder(ReplayRemainder::Body(body)) => {
+				BodyState::Passthrough(body)
+				| BodyState::ReplayRemainder(ReplayRemainder::Body(body)) => {
 					let polled = body.as_mut().poll_frame(cx);
 					if matches!(polled, Poll::Ready(None)) {
 						this.state = BodyState::Ended;
@@ -138,7 +132,7 @@ impl<B: Body<Data = Bytes>> Body for EtagBody<B> {
 enum ChunkBuffer {
 	Empty,
 	Single(Bytes),
-	Joined(BytesMut),
+	Joined(Vec<u8>),
 }
 
 impl ChunkBuffer {
@@ -149,30 +143,45 @@ impl ChunkBuffer {
 			Self::Joined(bytes) => bytes.len(),
 		}
 	}
-	fn push(&mut self, data: Bytes, expected_size: usize) {
+	fn push(&mut self, data: Bytes, expected_size: usize) -> Result<(), Bytes> {
 		if data.is_empty() {
-			return;
+			return Ok(());
 		}
-		*self = match std::mem::replace(self, Self::Empty) {
-			Self::Empty => Self::Single(data),
+		if data.len() > expected_size - self.len() {
+			return Err(data);
+		}
+		// Grow with observed data. An inaccurate size hint must not reserve
+		// the full budget up front or force us to discard a frame.
+		match self {
+			Self::Empty => *self = Self::Single(data),
 			Self::Single(first) => {
-				let mut joined =
-					BytesMut::with_capacity(expected_size.max(first.len() + data.len()));
-				joined.extend_from_slice(&first);
+				let mut joined = Vec::new();
+				if joined.try_reserve_exact(first.len() + data.len()).is_err() {
+					return Err(data);
+				}
+				joined.extend_from_slice(first);
 				joined.extend_from_slice(&data);
-				Self::Joined(joined)
+				*self = Self::Joined(joined);
 			}
-			Self::Joined(mut joined) => {
+			Self::Joined(joined) => {
+				if data.len() > joined.capacity() - joined.len() {
+					let capacity = (joined.capacity() * 2)
+						.max(joined.len() + data.len())
+						.min(expected_size);
+					if joined.try_reserve_exact(capacity - joined.len()).is_err() {
+						return Err(data);
+					}
+				}
 				joined.extend_from_slice(&data);
-				Self::Joined(joined)
 			}
-		};
+		}
+		Ok(())
 	}
 	fn into_bytes(self) -> Bytes {
 		match self {
 			Self::Empty => Bytes::new(),
 			Self::Single(bytes) => bytes,
-			Self::Joined(bytes) => bytes.freeze(),
+			Self::Joined(bytes) => bytes.into(),
 		}
 	}
 }
@@ -191,11 +200,10 @@ pub(super) enum BufferingOutcome<B: Body<Data = Bytes>> {
 pub(super) async fn buffer_body<B: Body<Data = Bytes>>(
 	body: B,
 	expected_size: usize,
-	max_buffer_size: usize,
 	buffer_timeout: Duration,
 ) -> BufferingOutcome<B> {
 	let mut body = Box::pin(body);
-	let mut timer = Box::pin(tokio::time::sleep(buffer_timeout));
+	let mut timer = Box::pin(crate::time::sleep_for(buffer_timeout));
 	let mut chunks = ChunkBuffer::Empty;
 	let ended = poll_fn(|cx| {
 		// Yield between batches even for an immediately ready stream of empty
@@ -211,10 +219,11 @@ pub(super) async fn buffer_body<B: Body<Data = Bytes>>(
 					return Poll::Ready(BufferingEnd::Frame(Err(error)));
 				}
 				Poll::Ready(Some(Ok(frame))) => match frame.into_data() {
-					Ok(data) if data.len() <= max_buffer_size - chunks.len() => {
-						chunks.push(data, expected_size)
+					Ok(data) => {
+						if let Err(data) = chunks.push(data, expected_size) {
+							return Poll::Ready(BufferingEnd::Frame(Ok(Frame::data(data))));
+						}
 					}
-					Ok(data) => return Poll::Ready(BufferingEnd::Frame(Ok(Frame::data(data)))),
 					Err(frame) => return Poll::Ready(BufferingEnd::Frame(Ok(frame))),
 				},
 			}

@@ -1,11 +1,11 @@
 //! Build metadata (`metadata.json`) assembly, `clientBuildId` hashing, and atomic publication.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
 
-use primitives_rs::fs::WriteMode;
+use primitives_rs::fs::{Dir, Durability, Permissions, RelativePath, WriteMode, WriteOptions};
 use serde::Serialize;
 
+use crate::contract::{BUILD_METADATA_FILE_NAME, BUILD_PUBLIC_DIR_NAME};
 use crate::contract::{
 	BUILD_METADATA_FORMAT_VERSION, BuildMetadataDocument, ClientModuleMetadata, DevCspMetadata,
 	ImmediatePackMetadata, RuntimeMode, is_valid_published_file_name,
@@ -13,7 +13,6 @@ use crate::contract::{
 use crate::declaration_contract::DeclarationContractFile;
 use crate::error::BuildError;
 use crate::public_assets::StaticPublicAssetProjection;
-use crate::publication::write_file_atomically;
 
 pub(crate) type ServerBuildMetadata = BuildMetadataDocument;
 
@@ -184,6 +183,28 @@ pub(crate) fn serialize_metadata_pretty(
 	Ok(json)
 }
 
+/// Revalidation can load new view URLs. The entry, shared dependencies,
+/// styles, error views and immediate packs can outlive a page commit.
+pub(crate) fn only_view_modules_changed(
+	before: &ServerBuildMetadata,
+	after: &ServerBuildMetadata,
+) -> bool {
+	before.declarations_hash == after.declarations_hash
+		&& before.client_entry == after.client_entry
+		&& before.static_public_asset_urls == after.static_public_asset_urls
+		&& before.critical_css == after.critical_css
+		&& before.immediate_packs == after.immediate_packs
+		&& before.error_views == after.error_views
+		&& before.not_found_view == after.not_found_view
+		&& before.client_views.len() == after.client_views.len()
+		&& before.client_views != after.client_views
+		&& before.client_views.iter().all(|(pattern, old)| {
+			after.client_views.get(pattern).is_some_and(|new| {
+				old.dep_urls == new.dep_urls && old.css_bundle_urls == new.css_bundle_urls
+			})
+		})
+}
+
 /// Return the CSS link replacements that an open document can apply.
 /// Mounted views retain error module URLs for later render failures, and
 /// packs retain their own asset references. Reload if either set changes.
@@ -250,28 +271,31 @@ fn collect_module_diff(
 
 /// Writes `metadata.json` atomically after verifying that every listed file exists in `public_dir`.
 pub(crate) fn write_metadata_atomically(
-	metadata_path: &Path,
-	public_dir: &Path,
+	build_dir: &Dir,
 	metadata: &ServerBuildMetadata,
 ) -> Result<(), BuildError> {
-	for file_name in &metadata.static_public_asset_file_names {
-		let file_path = public_dir.join(file_name);
-		if !file_path.is_file() {
-			return Err(BuildError::Publication(format!(
-				"published artifact {:?} is missing at {}",
-				file_name,
-				file_path.display()
-			)));
-		}
+	let public = build_dir
+		.open_dir(&RelativePath::new(BUILD_PUBLIC_DIR_NAME).expect("public directory"))
+		.map_err(|err| BuildError::Publication(err.to_string()))?;
+	for name in &metadata.static_public_asset_file_names {
+		let file =
+			RelativePath::new(name).map_err(|err| BuildError::Publication(err.to_string()))?;
+		public.open_file(&file).map_err(|err| {
+			BuildError::Publication(format!("published artifact {name:?} is unavailable: {err}"))
+		})?;
 	}
-
-	let json = serialize_metadata_pretty(metadata)?;
-	write_file_atomically(
-		metadata_path,
-		json.as_bytes(),
-		WriteMode::Always,
-		BuildError::Publication,
-	)
+	build_dir
+		.write_file_atomically(
+			&RelativePath::new(BUILD_METADATA_FILE_NAME).expect("metadata file"),
+			serialize_metadata_pretty(metadata)?.as_bytes(),
+			WriteOptions {
+				permissions: Permissions::PlatformDefault,
+				mode: WriteMode::Always,
+				durability: Durability::None,
+			},
+		)
+		.map_err(|err| BuildError::Publication(err.to_string()))?;
+	Ok(())
 }
 
 pub(crate) fn validate_published_file_name(file_name: &str) -> Result<(), BuildError> {

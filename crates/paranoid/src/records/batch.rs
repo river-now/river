@@ -2,53 +2,38 @@
 
 use std::collections::BTreeMap;
 
+use crate::InvalidInputError;
+
 use super::RecordKey;
 
 /// The largest number of records in one many-record read or write.
 pub const MAX_MANY_RECORD_ENTRIES: usize = 10_000;
 
-/// A many-record request that Paranoid rejected.
-#[derive(Debug, thiserror::Error)]
-pub enum ManyRecordRequestError {
-	/// The request has more entries than its limit.
-	#[error("record batch carries {actual} entries, maximum is {max}")]
-	TooMany {
-		/// Number of supplied entries.
-		actual: usize,
-		/// Maximum accepted number of entries.
-		max: usize,
-	},
-	/// The request repeats a key.
-	#[error("record batch repeats a key at input position {input_index}")]
-	DuplicateKey {
-		/// The repeated key.
-		key: RecordKey,
-		/// The position of the key's first occurrence.
-		first_index: usize,
-		/// The position of the key's second occurrence.
-		input_index: usize,
-	},
+pub fn check_many_record_keys(keys: &[RecordKey], max: usize) -> Result<(), InvalidInputError> {
+	index_record_keys(keys.iter(), max).map(drop)
 }
 
-pub fn check_many_record_keys(
-	keys: &[RecordKey],
+pub(crate) fn index_record_keys<K: Ord>(
+	keys: impl ExactSizeIterator<Item = K>,
 	max: usize,
-) -> Result<(), ManyRecordRequestError> {
+) -> Result<BTreeMap<K, usize>, InvalidInputError> {
 	if keys.len() > max {
-		return Err(ManyRecordRequestError::TooMany {
-			actual: keys.len(),
-			max,
-		});
+		return Err(InvalidInputError::new(
+			"keys",
+			format!(
+				"record batch carries {} entries, maximum is {max}",
+				keys.len()
+			),
+		));
 	}
 	let mut positions = BTreeMap::new();
-	for (input_index, key) in keys.iter().enumerate() {
-		if let Some(first_index) = positions.insert(key, input_index) {
-			return Err(ManyRecordRequestError::DuplicateKey {
-				key: key.clone(),
-				first_index,
-				input_index,
-			});
+	for (input_index, key) in keys.enumerate() {
+		if positions.insert(key, input_index).is_some() {
+			return Err(InvalidInputError::new(
+				"keys",
+				format!("record batch repeats a key at input position {input_index}"),
+			));
 		}
 	}
-	Ok(())
+	Ok(positions)
 }

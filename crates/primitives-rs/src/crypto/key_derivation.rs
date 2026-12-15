@@ -17,6 +17,8 @@ use std::num::NonZeroUsize;
 use zeroize::Zeroizing;
 
 const DOMAIN: &[u8] = CRYPTO_KEY_DERIVATION_V1_DOMAIN;
+/// The minimum derived output size in bytes (256 bits).
+pub const MIN_OUTPUT_LEN: usize = crate::crypto::KEY32_LEN;
 /// The maximum derived output size in bytes.
 pub const MAX_OUTPUT_LEN: usize = hkdf_sha512::MAX_OUTPUT_LEN;
 
@@ -58,22 +60,23 @@ pub fn derive_key(master_key: &Key32, context: Context<'_>) -> Key32 {
 }
 
 /// Derives an explicitly sized, zeroizing secret buffer.
+///
+/// The length must be in `MIN_OUTPUT_LEN..=MAX_OUTPUT_LEN`.
 pub fn derive_bytes(
 	master_key: &Key32,
 	context: Context<'_>,
-	output_len: NonZeroUsize,
+	output_len: usize,
 ) -> Result<SecretBytes, DeriveBytesError> {
-	check_output_len(output_len.get())?;
-	let mut output =
-		SecretBytes::zeroed(output_len.get()).map_err(DeriveBytesError::AllocationFailed)?;
+	check_output_len(output_len)?;
+	let mut output = SecretBytes::zeroed(output_len).map_err(DeriveBytesError::AllocationFailed)?;
 	derive_into(master_key, context, output.expose_secret_mut())?;
 	Ok(output)
 }
 
 /// Derives into a caller-owned buffer, which the caller must protect and clear.
 ///
-/// The protocol binds the output length, so different lengths produce distinct
-/// outputs. An invalid output length leaves the output unchanged.
+/// The protocol binds the output length. A length outside
+/// `MIN_OUTPUT_LEN..=MAX_OUTPUT_LEN` leaves the output unchanged.
 pub fn derive_into(
 	master_key: &Key32,
 	context: Context<'_>,
@@ -133,26 +136,19 @@ pub fn derive_into(
 }
 
 fn check_output_len(actual: usize) -> Result<NonZeroUsize, OutputLengthError> {
-	let Some(non_zero) = NonZeroUsize::new(actual) else {
-		return Err(OutputLengthError {
-			actual: 0,
-			max: MAX_OUTPUT_LEN,
-		});
-	};
-	if actual > MAX_OUTPUT_LEN {
-		Err(OutputLengthError {
+	NonZeroUsize::new(actual)
+		.filter(|len| (MIN_OUTPUT_LEN..=MAX_OUTPUT_LEN).contains(&len.get()))
+		.ok_or(OutputLengthError {
 			actual,
+			min: MIN_OUTPUT_LEN,
 			max: MAX_OUTPUT_LEN,
 		})
-	} else {
-		Ok(non_zero)
-	}
 }
 
 /// A derived buffer could not be sized or allocated.
 #[derive(Debug)]
 pub enum DeriveBytesError {
-	/// The requested output exceeded the protocol's limit.
+	/// The requested output length fell outside the protocol's range.
 	OutputLength(OutputLengthError),
 	/// The secret buffer could not be allocated.
 	AllocationFailed(crate::secret_bytes::AllocationFailedError),

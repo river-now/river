@@ -7,23 +7,20 @@ import type * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import type * as Result from "effect/Result";
 import * as Stream from "effect/Stream";
 import { CLIENT_SERVICE_IDS } from "../protocol/contract.ts";
-import type {
-	AnyApiEndpointCall,
-	ClientServices,
-	NavTarget,
-	RejectUndeclaredOptions,
-} from "../protocol/generated-types.ts";
 import { applicationContextsAtom } from "./atoms.ts";
 import type { ClientCtx } from "./ctx.ts";
-import { ClientUnavailableError } from "./errors.ts";
+import { clientUnavailableError } from "./errors.ts";
 import type {
 	ApiEndpointError,
 	AssetPreloadError,
+	ClientUnavailableError,
 	InvalidTargetError,
 	NavError,
 	PrefetchError,
 	RevalidationError,
 } from "./errors.ts";
+import type { RuntimeApp } from "./generated-types.ts";
+import type { AnyApiEndpointCall, NavTarget } from "./generated-types.ts";
 import { toTargetHref } from "./targets.ts";
 import type {
 	ApiEndpointSuccess,
@@ -44,10 +41,10 @@ import type {
  */
 export class VormaClient extends Context.Service<
 	VormaClient,
-	VormaClientService
+	VormaClientService<RuntimeApp>
 >()(CLIENT_SERVICE_IDS.vormaClient) {}
 
-/** Internal service exposing `ClientCtx` to `createQueryAtom` and adapters inside the same `AtomRegistry`. */
+/** Internal service exposing `ClientCtx` to `createQueryAtom` and UI adapters inside the same `AtomRegistry`. */
 export class VormaInternalCtx extends Context.Service<
 	VormaInternalCtx,
 	ClientCtx
@@ -60,31 +57,23 @@ export class VormaInternalCtx extends Context.Service<
  * `ClientUnavailableError` when run outside a mounted Vorma client.
  */
 export const clientRuntime: Atom.AtomRuntime<
-	// oxlint-disable-next-line typescript/no-redundant-type-constituents -- ClientServices is augmented in generated app types.
-	VormaClient | AtomRegistry.AtomRegistry | ClientServices,
+	VormaClient | AtomRegistry.AtomRegistry,
 	ClientUnavailableError
 > = Atom.runtime((get) => {
 	return Option.match(get(applicationContextsAtom), {
 		onNone: () => {
-			return Layer.effectContext(
-				Effect.fail(
-					new ClientUnavailableError({
-						msg: "No mounted Vorma client is available in this AtomRegistry.",
-					}),
-				),
-			);
+			return Layer.effectContext(Effect.fail(clientUnavailableError()));
 		},
 		onSome: (contexts) => Layer.succeedContext(contexts),
 	}) as Layer.Layer<
-		// oxlint-disable-next-line typescript/no-redundant-type-constituents -- ClientServices is augmented in generated app types.
-		VormaClient | AtomRegistry.AtomRegistry | ClientServices,
+		VormaClient | AtomRegistry.AtomRegistry,
 		ClientUnavailableError
 	>;
 });
 
 /** Navigates the mounted Vorma client to a typed route target or raw href. */
 export function navigate(
-	target: NavTarget & NavOptions,
+	target: NavTarget<RuntimeApp> & NavOptions,
 ): Effect.Effect<NavResult, NavError, VormaClient> {
 	return Effect.gen(function* () {
 		const client = yield* VormaClient;
@@ -92,34 +81,40 @@ export function navigate(
 	});
 }
 
-/** Moves browser history by `delta` entries (`0` is a no-op; does not await `popstate`). */
-export function go(delta: number): Effect.Effect<void, NavError, VormaClient> {
+/** Moves by a signed 32-bit integer delta without awaiting `popstate`. Zero does nothing. */
+export function traverseHistory(
+	delta: number,
+): Effect.Effect<void, NavError, VormaClient> {
 	return Effect.gen(function* () {
 		const client = yield* VormaClient;
-		return yield* client.go(delta);
+		return yield* client.traverseHistory(delta);
 	});
 }
 
 /** Moves one entry back in browser history without awaiting `popstate`. */
-export function back(): Effect.Effect<void, NavError, VormaClient> {
+export function goBackInHistory(): Effect.Effect<void, NavError, VormaClient> {
 	return Effect.gen(function* () {
 		const client = yield* VormaClient;
-		return yield* client.back();
+		return yield* client.goBackInHistory();
 	});
 }
 
 /** Moves one entry forward in browser history without awaiting `popstate`. */
-export function forward(): Effect.Effect<void, NavError, VormaClient> {
+export function goForwardInHistory(): Effect.Effect<
+	void,
+	NavError,
+	VormaClient
+> {
 	return Effect.gen(function* () {
 		const client = yield* VormaClient;
-		return yield* client.forward();
+		return yield* client.goForwardInHistory();
 	});
 }
 
 /** Prefetches a destination and can run server and client loaders.
  * Interrupt the fiber to cancel the prefetch. */
 export function prefetch(
-	target: NavTarget,
+	target: NavTarget<RuntimeApp>,
 ): Effect.Effect<PrefetchResult, PrefetchError, VormaClient> {
 	return Effect.gen(function* () {
 		const client = yield* VormaClient;
@@ -136,7 +131,7 @@ export function prefetch(
  * Interrupt the fiber to cancel the server request.
  */
 export function preloadAssets(
-	target: NavTarget,
+	target: NavTarget<RuntimeApp>,
 ): Effect.Effect<void, AssetPreloadError, VormaClient> {
 	return Effect.gen(function* () {
 		const client = yield* VormaClient;
@@ -164,19 +159,26 @@ export function invalidateClientData(
 	});
 }
 
-/** Calls a declared API query or mutation endpoint with typed output and error channels. */
-export function callApiEndpoint<const Call extends AnyApiEndpointCall>(
-	call: Call & RejectUndeclaredOptions<Call>,
+/**
+ * Calls a declared API query or mutation. Unless `skipAutoRevalidate` is set,
+ * a successful mutation evicts cached results. Only mutations begun after
+ * the first page commit also trigger a fresh read, regardless of when they
+ * finish. Call `revalidate` after boot to refresh the page after an early write.
+ */
+export function callApiEndpoint<
+	const Call extends AnyApiEndpointCall<RuntimeApp>,
+>(
+	call: Call,
 ): Effect.Effect<
-	ApiEndpointSuccess<Call>,
-	ApiEndpointError<Call>,
+	ApiEndpointSuccess<RuntimeApp, Call>,
+	ApiEndpointError<RuntimeApp, Call>,
 	VormaClient
 > {
 	return Effect.gen(function* () {
 		const client = yield* VormaClient;
 		return yield* client.callApiEndpoint(call as never) as Effect.Effect<
-			ApiEndpointSuccess<Call>,
-			ApiEndpointError<Call>
+			ApiEndpointSuccess<RuntimeApp, Call>,
+			ApiEndpointError<RuntimeApp, Call>
 		>;
 	});
 }
@@ -205,9 +207,9 @@ export function observeClientEvents(): Stream.Stream<
 	);
 }
 
-/** Synchronizes the browser URL to a stream of page targets; independent navigation cancels pending debounces. */
+/** Subscribes to page targets after boot. Independent navigation cancels pending debounces and disposal ends the subscription. */
 export function syncUrl<E, R>(
-	options: SyncUrlOptions<E, R>,
+	options: SyncUrlOptions<RuntimeApp, E, R>,
 ): Effect.Effect<void, E | NavError, R | VormaClient> {
 	return Effect.gen(function* () {
 		const client = yield* VormaClient;
@@ -217,7 +219,7 @@ export function syncUrl<E, R>(
 
 /** Pure stateless href encoder for a navigation target. */
 export function toHref(
-	target: NavTarget,
+	target: NavTarget<RuntimeApp>,
 ): Result.Result<string, InvalidTargetError> {
 	return toTargetHref(target);
 }

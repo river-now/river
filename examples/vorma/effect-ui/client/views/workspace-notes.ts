@@ -1,7 +1,7 @@
-import { createView, viewPropsSchema } from "@vorma/client/effect-ui";
 import * as Schema from "effect/Schema";
 import * as Html from "effect/ui/html/Html";
 import * as UiSchema from "effect/ui/UiSchema";
+import { createView, viewPropsSchema } from "../vorma.gen.ts";
 
 const NotesMsg = UiSchema.TaggedEnum({
 	UpdateNote: { text: Schema.String },
@@ -27,10 +27,11 @@ const WorkspaceNotesView = Html.component({
 		return h.article.attr("data-workspace-notes", "").children(
 			h.h3("Local Workspace Notes"),
 			h.p(
-				"This client-only immediate route requires zero server requests.",
+				"Once the workspace pack is ready, you can open this page locally. Notes last until you leave the page.",
 			),
 			h.input
 				.attr("type", "text")
+				.attr("aria-label", "Local note")
 				.attr("placeholder", "Write a local note...")
 				.value(model.note)
 				.on("input", (event) =>

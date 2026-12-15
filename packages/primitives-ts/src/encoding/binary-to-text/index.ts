@@ -1,4 +1,14 @@
 import * as Result from "effect/Result";
+import {
+	HEX_LOWER_ALPHABET,
+	HEX_UPPER_ALPHABET,
+	BASE64_ALPHABET,
+	BASE64URL_ALPHABET,
+	BASE32_ALPHABET,
+	BASE32_LOWER_ALPHABET,
+	CROCKFORD_ALPHABET,
+	BASE58_ALPHABET,
+} from "../../contract.ts";
 
 /** Each encoding defines exactly one accepted spelling, including case and padding. */
 export type ByteEncoding =
@@ -31,60 +41,54 @@ export type ByteDecodeError =
 			readonly index: number;
 	  };
 
-const BASE58_ALPHABET =
-	"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 const FIXED_WIDTH_ENCODINGS = {
 	"hex-lower": {
-		alphabet: "0123456789abcdef",
+		alphabet: HEX_LOWER_ALPHABET,
 		bitsPerSymbol: 4,
 		paddingMultiple: 1,
 	},
 	"hex-upper": {
-		alphabet: "0123456789ABCDEF",
+		alphabet: HEX_UPPER_ALPHABET,
 		bitsPerSymbol: 4,
 		paddingMultiple: 1,
 	},
 	base64: {
-		alphabet:
-			"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/",
+		alphabet: BASE64_ALPHABET,
 		bitsPerSymbol: 6,
 		paddingMultiple: 4,
 	},
 	"base64-unpadded": {
-		alphabet:
-			"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/",
+		alphabet: BASE64_ALPHABET,
 		bitsPerSymbol: 6,
 		paddingMultiple: 1,
 	},
 	base64url: {
-		alphabet:
-			"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_",
+		alphabet: BASE64URL_ALPHABET,
 		bitsPerSymbol: 6,
 		paddingMultiple: 4,
 	},
 	"base64url-unpadded": {
-		alphabet:
-			"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_",
+		alphabet: BASE64URL_ALPHABET,
 		bitsPerSymbol: 6,
 		paddingMultiple: 1,
 	},
 	base32: {
-		alphabet: "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567",
+		alphabet: BASE32_ALPHABET,
 		bitsPerSymbol: 5,
 		paddingMultiple: 8,
 	},
 	"base32-unpadded": {
-		alphabet: "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567",
+		alphabet: BASE32_ALPHABET,
 		bitsPerSymbol: 5,
 		paddingMultiple: 1,
 	},
 	"base32-lower-unpadded": {
-		alphabet: "abcdefghijklmnopqrstuvwxyz234567",
+		alphabet: BASE32_LOWER_ALPHABET,
 		bitsPerSymbol: 5,
 		paddingMultiple: 1,
 	},
 	"crockford-base32": {
-		alphabet: "0123456789ABCDEFGHJKMNPQRSTVWXYZ",
+		alphabet: CROCKFORD_ALPHABET,
 		bitsPerSymbol: 5,
 		paddingMultiple: 1,
 	},
@@ -97,13 +101,13 @@ const FIXED_WIDTH_ENCODINGS = {
  */
 export function encodeBytes(
 	bytes: Uint8Array,
-	options: { readonly encoding: ByteEncoding },
+	{ encoding }: { readonly encoding: ByteEncoding },
 ): string {
-	if (options.encoding === "base58-bitcoin") {
+	if (encoding === "base58-bitcoin") {
 		return encodeBase58(bytes);
 	}
 	const { alphabet, bitsPerSymbol, paddingMultiple } =
-		FIXED_WIDTH_ENCODINGS[options.encoding];
+		FIXED_WIDTH_ENCODINGS[encoding];
 	let accumulator = 0;
 	let availableBits = 0;
 	let output = "";
@@ -141,18 +145,21 @@ export function encodeBytes(
  */
 export function decodeBytes(
 	text: string,
-	options: {
+	{
+		encoding,
+		maxDecodedSize,
+	}: {
 		readonly encoding: ByteEncoding;
 		readonly maxDecodedSize: number;
 	},
 ): Result.Result<Uint8Array, ByteDecodeError> {
-	const size = getDecodeBufferSize(text, options);
+	const size = getDecodeBufferSize(text, { encoding, maxDecodedSize });
 	if (Result.isFailure(size)) {
 		return Result.fail(size.failure);
 	}
 	const output = new Uint8Array(size.success);
 	const result = decodeValidatedBuffer(text, {
-		encoding: options.encoding,
+		encoding,
 		decodedSize: size.success,
 		output,
 	});
@@ -175,23 +182,26 @@ export function decodeBytes(
  */
 export function decodeBytesInto(
 	text: string,
-	options: { readonly encoding: ByteEncoding; readonly output: Uint8Array },
+	{
+		encoding,
+		output,
+	}: { readonly encoding: ByteEncoding; readonly output: Uint8Array },
 ): Result.Result<number, ByteDecodeError> {
 	const size = getDecodeBufferSize(text, {
-		encoding: options.encoding,
-		maxDecodedSize: options.output.length,
+		encoding,
+		maxDecodedSize: output.length,
 	});
 	if (Result.isFailure(size)) {
-		options.output.fill(0);
+		output.fill(0);
 		return size;
 	}
 	const result = decodeValidatedBuffer(text, {
-		encoding: options.encoding,
+		encoding,
 		decodedSize: size.success,
-		output: options.output,
+		output,
 	});
 	if (Result.isFailure(result)) {
-		options.output.fill(0);
+		output.fill(0);
 	}
 	return result;
 }
@@ -297,7 +307,7 @@ function encodeBase58(bytes: Uint8Array): string {
 			carry = Math.floor(carry / 58);
 		}
 	}
-	let output = "1".repeat(leadingZeros);
+	let output = BASE58_ALPHABET[0]!.repeat(leadingZeros);
 	for (let index = used - 1; index >= 0; index--) {
 		output += BASE58_ALPHABET[digits[index]!];
 	}
@@ -310,7 +320,10 @@ function decodeBase58Into(
 	output: Uint8Array,
 ): Result.Result<number, ByteDecodeError> {
 	let leadingZeros = 0;
-	while (leadingZeros < text.length && text[leadingZeros] === "1") {
+	while (
+		leadingZeros < text.length &&
+		text[leadingZeros] === BASE58_ALPHABET[0]
+	) {
 		leadingZeros++;
 	}
 	if (leadingZeros > output.length) {

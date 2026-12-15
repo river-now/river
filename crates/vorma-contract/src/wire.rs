@@ -102,10 +102,10 @@ pub struct RouteRecordWire<'a> {
 	/// (including `()` output) from client-only routes (`false`).
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub has_server_loader: Option<bool>,
-	/// Absent for a position without a loader or with a loader that has output
+	/// Absent for a position without a server loader or with a server loader that has output
 	/// type `()`. Present as `null` when the output is JSON `null`.
 	#[serde(skip_serializing_if = "Option::is_none")]
-	pub loader_output: Option<&'a RawValue>,
+	pub server_output: Option<&'a RawValue>,
 }
 
 /// The public part of a handler failure on the wire. The variant names the
@@ -156,7 +156,7 @@ pub struct EndpointErrorEnvelope<'a> {
 /// Structured HTML head element on the navigation wire.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct HeadElWire<'a> {
+pub struct HeadElementWire<'a> {
 	/// HTML element tag name.
 	pub tag: &'a str,
 	/// Ordered HTML attributes for the element.
@@ -165,6 +165,9 @@ pub struct HeadElWire<'a> {
 	/// Escaped inner HTML or text content of the element.
 	#[serde(skip_serializing_if = "str::is_empty")]
 	pub html: &'a str,
+	/// Top-level rules for a structured style element, in cascade order.
+	#[serde(skip_serializing_if = "Vec::is_empty")]
+	pub css_rules: Vec<&'a str>,
 }
 
 /// One managed document `<head>` item on the navigation wire.
@@ -172,7 +175,7 @@ pub struct HeadElWire<'a> {
 #[serde(untagged)]
 pub enum HeadItemWire<'a> {
 	/// A structured HTML head element.
-	El(HeadElWire<'a>),
+	Element(HeadElementWire<'a>),
 	/// A raw HTML head fragment with its deduplication key.
 	#[serde(rename_all = "camelCase")]
 	RawHtml {

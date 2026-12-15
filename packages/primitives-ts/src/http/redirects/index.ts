@@ -19,10 +19,11 @@ export function resolveRedirectUrl(input: {
 }): Result.Result<URL, RedirectUrlError> {
 	return Result.try({
 		try: () => {
-			const target = new URL(input.location, input.requestUrl);
-			const fragmentStart = input.requestUrl.href.indexOf("#");
+			const href = input.requestUrl.href;
+			const target = new URL(input.location, href);
+			const fragmentStart = href.indexOf("#");
 			if (!target.href.includes("#") && fragmentStart !== -1) {
-				target.hash = input.requestUrl.href.slice(fragmentStart);
+				target.hash = href.slice(fragmentStart);
 			}
 			return target;
 		},

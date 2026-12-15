@@ -1,6 +1,6 @@
 {
 	"name": "labs-ts",
-	"version": "0.0.1-pre.5",
+	"version": "0.0.1-pre.6",
 	"private": true,
 	"release": {
 		"family": "labs",
@@ -32,7 +32,7 @@
 		}
 	},
 	"dependencies": {
-		"primitives-ts": "0.0.1-pre.14"
+		"primitives-ts": "0.0.1-pre.17"
 	},
 	"peerDependencies": {
 		"@types/react": ">=18.0.0",

@@ -24,14 +24,10 @@
 //! use primitives_rs::crypto::{Key32, keysets::derive_keyset_from_latest_first_keys};
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let keys = derive_keyset_from_latest_first_keys([Key32::generate()?], "app.cookies")?;
-//! let manager = CookieManager::new(CookieManagerConfig {
-//!     keys: CookieKeysetSource::from_keyset(keys), security: CookieSecurity::Https,
-//!     default_same_site: SameSite::Lax, default_http_only: true, default_partitioned: false,
-//! })?;
-//! let cookie = manager.define_encrypted_cookie::<String>(CookieConfig {
-//!     name: "preferences".into(), scope: CookieScope::HostOnly, max_age: None,
-//!     same_site: None, http_only: None, partitioned: None,
-//! })?;
+//! let manager = CookieManager::new(CookieManagerConfig::new(
+//!     CookieKeysetSource::from_keyset(keys), CookieSecurity::Https,
+//! ))?;
+//! let cookie = manager.define_encrypted_cookie::<String>(CookieConfig::host_only("preferences"))?;
 //! let emitted = cookie.create_cookie(&"dark".to_owned())?;
 //! assert_eq!(cookie.decode_value(emitted.value())?, "dark");
 //! assert_eq!(cookie.definition().deletion_cookie().path(), emitted.path());
@@ -46,8 +42,8 @@ pub use crate::http::cookies::headers::{
 	CookieError, MAX_COOKIE_HEADER_SIZE, MAX_SET_COOKIE_SIZE, RequestCookies,
 };
 use crate::http::cookies::headers::{
-	has_prefix_ignoring_ascii_case, is_attribute_byte, is_value_byte, validate_name,
-	validate_set_cookie,
+	has_prefix_ignoring_ascii_case, is_attribute_byte, is_value_byte, to_set_cookie_header,
+	validate_name,
 };
 use cookie::Cookie;
 pub use cookie::SameSite;
@@ -80,15 +76,12 @@ impl CookieMaxAge {
 pub enum CookieSecurity {
 	/// Emits Secure cookies and the standard host-only prefix.
 	Https,
-	/// Emits development cookies for loopback HTTP. The manager adapts security
-	/// attributes for this transport: it emits no Secure or Partitioned
-	/// attribute, even when a definition or the manager's default setting
-	/// configures partitioned storage, and it uses the `__Dev-` prefix in place
-	/// of `__Host-`.
+	/// Emits unpartitioned cookies without Secure for loopback HTTP, using
+	/// `__Dev-` for host-only cookies. Rejects policies that require Secure.
 	LoopbackHttp,
 }
 
-/// Shared policy. Every application-level default is explicit.
+/// Shared cookie policy. See [`Self::new`] for the standard settings.
 #[derive(Clone, Debug)]
 pub struct CookieManagerConfig {
 	/// Live application-purpose keys shared by encrypted cookie definitions.
@@ -100,9 +93,23 @@ pub struct CookieManagerConfig {
 	/// Whether definitions without an override forbid JavaScript access.
 	pub default_http_only: bool,
 	/// Whether definitions without an override use partitioned storage. Under
-	/// [`CookieSecurity::LoopbackHttp`], the manager emits no Partitioned
-	/// attribute regardless of this setting.
+	/// [`CookieSecurity::LoopbackHttp`], this must be false.
 	pub default_partitioned: bool,
+}
+
+impl CookieManagerConfig {
+	/// Uses Lax, HttpOnly, and unpartitioned storage. Client-readable definitions
+	/// and CSRF tokens explicitly allow browser access. Set the shared policy
+	/// here or override it for an individual cookie.
+	pub fn new(keys: CookieKeysetSource, security: CookieSecurity) -> Self {
+		Self {
+			keys,
+			security,
+			default_same_site: SameSite::Lax,
+			default_http_only: true,
+			default_partitioned: false,
+		}
+	}
 }
 
 /// Immutable shared cookie policy.
@@ -113,11 +120,9 @@ pub struct CookieManager {
 impl CookieManager {
 	/// Validates shared policy without reading keys or starting runtime work.
 	pub fn new(config: CookieManagerConfig) -> Result<Self, CookieError> {
-		if config.security == CookieSecurity::LoopbackHttp
-			&& config.default_same_site == SameSite::None
-		{
-			return Err(CookieError::SameSiteRequiresSecure);
-		}
+		config
+			.security
+			.transport(config.default_same_site, config.default_partitioned)?;
 		Ok(Self { config })
 	}
 	/// Returns the manager's transport policy.
@@ -158,19 +163,14 @@ impl CookieManager {
 		{
 			return Err(CookieError::InvalidName);
 		}
-		let transport = match self.config.security {
-			CookieSecurity::Https => CookieTransportPolicy::Https {
-				partitioned: config
-					.partitioned
-					.unwrap_or(self.config.default_partitioned),
-			},
-			CookieSecurity::LoopbackHttp => CookieTransportPolicy::LoopbackHttp,
-		};
-		let secure = transport.is_secure();
 		let same_site = config.same_site.unwrap_or(self.config.default_same_site);
-		if !secure && same_site == SameSite::None {
-			return Err(CookieError::SameSiteRequiresSecure);
-		}
+		let transport = self.config.security.transport(
+			same_site,
+			config
+				.partitioned
+				.unwrap_or(self.config.default_partitioned),
+		)?;
+		let secure = transport.is_secure();
 		let (name, path, domain) = match config.scope {
 			CookieScope::HostOnly => (
 				format!(
@@ -246,7 +246,7 @@ pub enum CookieScope {
 	HostOnly,
 	/// Uses an unprefixed name and explicit path/domain scope.
 	Explicit {
-		/// An absolute cookie path. Empty paths are rejected.
+		/// An absolute cookie path without trailing spaces.
 		path: String,
 		/// An ASCII domain, or no Domain attribute. Empty domains are rejected.
 		domain: Option<String>,
@@ -268,16 +268,45 @@ pub struct CookieConfig {
 	/// Overrides the manager's JavaScript access policy when present.
 	pub http_only: Option<bool>,
 	/// Overrides the manager's partition policy when present. Under
-	/// [`CookieSecurity::LoopbackHttp`], the manager emits no Partitioned
-	/// attribute, even when this setting is `Some(true)` because it adapts
-	/// security attributes for loopback development.
+	/// [`CookieSecurity::LoopbackHttp`], `Some(true)` is invalid.
 	pub partitioned: Option<bool>,
+}
+
+impl CookieConfig {
+	/// Creates a host-only session cookie with the manager's policy.
+	pub fn host_only(name: impl Into<String>) -> Self {
+		Self {
+			name: name.into(),
+			scope: CookieScope::HostOnly,
+			max_age: None,
+			same_site: None,
+			http_only: None,
+			partitioned: None,
+		}
+	}
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum CookieTransportPolicy {
 	LoopbackHttp,
 	Https { partitioned: bool },
+}
+
+impl CookieSecurity {
+	fn transport(
+		self,
+		same_site: SameSite,
+		partitioned: bool,
+	) -> Result<CookieTransportPolicy, CookieError> {
+		match self {
+			Self::Https => Ok(CookieTransportPolicy::Https { partitioned }),
+			Self::LoopbackHttp if same_site == SameSite::None => {
+				Err(CookieError::SameSiteRequiresSecure)
+			}
+			Self::LoopbackHttp if partitioned => Err(CookieError::PartitionedRequiresSecure),
+			Self::LoopbackHttp => Ok(CookieTransportPolicy::LoopbackHttp),
+		}
+	}
 }
 
 impl CookieTransportPolicy {
@@ -371,10 +400,16 @@ impl CookieDefinition {
 		cookie
 	}
 	fn check_size(&self, cookie: &Cookie<'_>) -> Result<(), CookieError> {
-		if cookie.to_string().len() > MAX_SET_COOKIE_SIZE {
+		if cookie.name().len() > MAX_SET_COOKIE_SIZE
+			|| cookie.value().len() > MAX_SET_COOKIE_SIZE
+			|| cookie
+				.path()
+				.is_some_and(|path| path.len() > MAX_SET_COOKIE_SIZE)
+			|| to_set_cookie_header(cookie)?.as_bytes().len() > MAX_SET_COOKIE_SIZE
+		{
 			return Err(CookieError::OutputTooLarge);
 		}
-		validate_set_cookie(cookie)
+		Ok(())
 	}
 	#[cfg(feature = "csrf")]
 	fn check_size_for_ascii_value_len(&self, value_len: usize) -> Result<(), CookieError> {

@@ -40,6 +40,9 @@ export const HTTP_PROTOCOL = {
 	},
 } as const;
 
+/** The server reserves one container for the enclosing query object. */
+export const MAX_JSON_FIELD_DEPTH = 126;
+
 /** The query keys of Vorma's page transport. */
 export const TRANSPORT_QUERY_KEYS: ReadonlyArray<string> = Object.values(
 	HTTP_PROTOCOL.queryKeys,
@@ -70,6 +73,11 @@ export const SCROLL_EVENT = "scroll";
 
 /** Reserved markup names shared by the server's document and browser reconciliation. */
 export const DOCUMENT_PROTOCOL = {
+	linkRelations: {
+		modulePreload: "modulepreload",
+		stylesheet: "stylesheet",
+		preload: "preload",
+	},
 	elementIds: {
 		root: "vorma-root",
 		data: "vorma-data-json",
@@ -174,14 +182,13 @@ export const PACKAGE_SPECIFIERS = {
 	browser: "@vorma/client/browser",
 	react: "@vorma/client/react",
 	effectUi: "@vorma/client/effect-ui",
-	adapter: "@vorma/client/adapter",
+	uiAdapter: "@vorma/client/ui-adapter",
 	protocol: "@vorma/client/protocol",
 } as const;
 
-/** The module that the build augments with the application's generated types. */
+/** The module that supplies the generated client API. */
 export const GENERATED_TYPES_PROTOCOL = {
 	moduleSpecifier: PACKAGE_SPECIFIERS.root,
-	interfaceName: "VormaGeneratedTypes",
 } as const;
 
 /** The development runner dispatches these browser events to refresh application data and retire stale CSS caches. */
@@ -220,6 +227,20 @@ export const TRANSITION_MODE_PROTOCOL = {
 	blocking: "blocking",
 	immediate: "immediate",
 } as const;
+
+/**
+ * Navigation transition mode declared for a route in Rust (`View::immediate`
+ * opts into `"immediate"`; all other routes default to `"blocking"`).
+ *
+ * - `"blocking"`: waits for server loaders, `clientLoader`s, view modules, and
+ *   managed stylesheets before committing, passing ready `serverOutput` and
+ *   `clientOutput` values directly to views.
+ * - `"immediate"`: can commit synchronously when the client can resolve the
+ *   route locally and the view modules and stylesheets are ready. Views receive
+ *   `LayerDataState` props that update as loaders finish.
+ */
+export type TransitionMode =
+	(typeof TRANSITION_MODE_PROTOCOL)[keyof typeof TRANSITION_MODE_PROTOCOL];
 
 /** HTTP redirect status code supported by Vorma's client redirect protocol. */
 export type RedirectStatus = (typeof HTTP_PROTOCOL.redirectStatuses)[number];

@@ -1,4 +1,4 @@
-use primitives_rs::html::{AttrValue, Child, El};
+use primitives_rs::html::{AttrValue, Child, Element};
 use vorma_contract::contract::{
 	THEME_CONFIG_ATTR, THEME_DARK_MEDIA_QUERY, THEME_PREFERENCE_DARK, THEME_PREFERENCE_LIGHT,
 	THEME_PREFERENCE_SYSTEM, THEME_STORAGE_KEY,
@@ -70,7 +70,7 @@ if(preference===system)classes.add(window.matchMedia("{THEME_DARK_MEDIA_QUERY}")
 }})();"#
 		);
 		let hash = crate::build_output::to_csp_hash(&script);
-		let html = El::new("script")
+		let html = Element::new("script")
 			.set_attr(THEME_CONFIG_ATTR, AttrValue::Text(values))
 			.add_child(Child::DangerousRawJs(script))
 			.render()

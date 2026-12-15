@@ -191,6 +191,15 @@ impl TypeModule {
 						reason,
 					})
 			})?;
+			if original_keys.len() > 1
+				&& let Some(existing) = module.originals.get(def.key())
+			{
+				return Err(ModuleError::InvalidReference {
+					key: def.key().to_owned(),
+					name,
+					reason: format!("the merged key already belongs to {}", existing.name()),
+				});
+			}
 			for key in original_keys {
 				module.keys.insert(key, def.key().to_owned());
 			}
@@ -374,7 +383,7 @@ fn assign_disambiguated_names(
 			.collect();
 		let max_depth = entries
 			.iter()
-			.map(|(_, _, segs)| segs.len())
+			.map(|(_, _, segments)| segments.len())
 			.max()
 			.unwrap_or(0);
 
@@ -382,8 +391,8 @@ fn assign_disambiguated_names(
 		for depth in 1..=max_depth {
 			let mut seen = BTreeSet::new();
 			let mut unique = true;
-			for (_, _, segs) in &entries {
-				let candidate = format_disambiguated_name(segs, depth, &export_name);
+			for (_, _, segments) in &entries {
+				let candidate = format_disambiguated_name(segments, depth, &export_name);
 				if reserved.contains(&candidate) || !seen.insert(candidate) {
 					unique = false;
 					break;
@@ -395,8 +404,8 @@ fn assign_disambiguated_names(
 			}
 		}
 
-		for (_, defs, segs) in entries {
-			let base_candidate = format_disambiguated_name(&segs, chosen_depth, &export_name);
+		for (_, defs, segments) in entries {
+			let base_candidate = format_disambiguated_name(&segments, chosen_depth, &export_name);
 			let mut assigned = base_candidate.clone();
 			let mut suffix = 2usize;
 			while !reserved.insert(assigned.clone()) {

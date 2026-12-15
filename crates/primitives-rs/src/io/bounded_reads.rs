@@ -86,6 +86,7 @@ pub fn read_to_end<R: io::Read + ?Sized>(
 /// Appends Tokio asynchronous input with the same semantics as [`read_to_end`].
 ///
 /// Cancelling the future retains bytes already appended to the destination.
+/// Even immediately ready reads and repeated interruptions yield periodically.
 /// The function creates no tasks or timeouts; callers control its lifetime.
 #[cfg(feature = "io-async")]
 pub async fn read_to_end_async<R: tokio::io::AsyncRead + Unpin + ?Sized>(
@@ -93,7 +94,8 @@ pub async fn read_to_end_async<R: tokio::io::AsyncRead + Unpin + ?Sized>(
 	output: &mut Vec<u8>,
 	options: ReadOptions,
 ) -> Result<usize, ReadError> {
-	use tokio::io::AsyncReadExt;
+	use std::{future::poll_fn, pin::Pin, task::Poll};
+	use tokio::io::ReadBuf;
 	let initial_size = output.len();
 	let remaining = options
 		.max_size
@@ -107,17 +109,34 @@ pub async fn read_to_end_async<R: tokio::io::AsyncRead + Unpin + ?Sized>(
 		.try_reserve_exact(chunk_len)
 		.map_err(|_| ReadError::AllocationFailed)?;
 	chunk.resize(chunk_len, 0);
-	loop {
-		let step = prepare_read(output, options)?;
-		let read_len = step.read_len();
-		let count = match reader.read(&mut chunk[..read_len]).await {
-			Ok(0) => return Ok(output.len() - initial_size),
-			Ok(count) => count,
-			Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-			Err(error) => return Err(ReadError::Io(error)),
-		};
-		apply_read(output, &chunk, read_len, count, step, options)?;
-	}
+	// Bound each poll even for readers that do not cooperate with Tokio's
+	// scheduler. A full poll copies at most 256 KiB.
+	const READS_PER_POLL: usize = 32;
+	poll_fn(|cx| {
+		for _ in 0..READS_PER_POLL {
+			let step = prepare_read(output, options)?;
+			let read_len = step.read_len();
+			let mut buffer = ReadBuf::new(&mut chunk[..read_len]);
+			match std::task::ready!(Pin::new(&mut *reader).poll_read(cx, &mut buffer)) {
+				Ok(()) if buffer.filled().is_empty() => {
+					return Poll::Ready(Ok(output.len() - initial_size));
+				}
+				Ok(()) => apply_read(
+					output,
+					buffer.filled(),
+					read_len,
+					buffer.filled().len(),
+					step,
+					options,
+				)?,
+				Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+				Err(error) => return Poll::Ready(Err(ReadError::Io(error))),
+			}
+		}
+		cx.waker().wake_by_ref();
+		Poll::Pending
+	})
+	.await
 }
 
 #[derive(Clone, Copy)]

@@ -1,7 +1,7 @@
 //! Password-protected 32-byte keys through the shared ENVL encryption protocol.
 //!
 //! Encryption generates a fresh public salt, stretches the password through the
-//! parallel hedged password derivation, and encrypts an existing key. Decryption
+//! hedged password derivation, and encrypts an existing key. Decryption
 //! checks the record's structure and caller's resource limits before stretching
 //! the password. A wrong password, wrong additional secret, wrong application
 //! context, or altered authenticatable content produces an authentication failure.
@@ -16,8 +16,8 @@
 //!
 //! The record contains `PSKY || 0x03 || additional_secret_present:u8 ||
 //! password_parameters:57 || envelope`. The flag is exactly zero or one. The
-//! envelope contains exactly 32 plaintext bytes. All lengths and versions are checked
-//! before derivation.
+//! envelope contains exactly 32 plaintext bytes. The record length and versions
+//! are checked before derivation. The encrypted length is checked after authentication.
 //!
 //! The root comes from [`super::password_derivation::Parameters::derive_key`]. Build a
 //! one-key keyset with purpose `primitives-rs.password-sealed-key.v3`. The

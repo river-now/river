@@ -17,6 +17,8 @@ export type FormFields = Readonly<
 
 /** Why an object could not be converted to native FormData. */
 export type FormDataError =
+	/** The input must be a record of fields. */
+	| { readonly kind: "invalid-fields" }
 	/** A property value was not a supported `FormFieldValue` or array of `FormFieldValue`. */
 	| {
 			readonly kind: "invalid-field";
@@ -31,7 +33,7 @@ export type FormDataError =
 	  };
 
 /**
- * Converts an object's own enumerable fields to native FormData. Scalars become
+ * Converts a record's own enumerable string keys to native FormData. Scalars become
  * text, Blob and File values remain files, arrays repeat a name in order, and
  * null or undefined values are omitted. Empty strings remain present. A File
  * retains its filename; a Blob uses the platform's default filename.
@@ -47,6 +49,14 @@ export function createFormData(
 ): Result.Result<FormData, FormDataError> {
 	const converted = Result.try({
 		try: (): Result.Result<FormData, FormDataError> => {
+			if (
+				typeof fields !== "object" ||
+				fields === null ||
+				Array.isArray(fields) ||
+				Object.prototype.toString.call(fields) !== "[object Object]"
+			) {
+				return Result.fail({ kind: "invalid-fields" });
+			}
 			const form = new FormData();
 			for (const [name, value] of Object.entries(fields)) {
 				for (const part of Array.isArray(value) ? value : [value]) {

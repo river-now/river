@@ -5,6 +5,6 @@ edition = "2024"
 publish = false
 
 [dependencies]
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
-vorma-build = "0.86.0-pre.15"
+tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread"] }
+vorma-build = "0.86.0-pre.16"
 vorma-renderer-example = { path = "../server" }

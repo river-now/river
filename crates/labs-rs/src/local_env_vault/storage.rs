@@ -127,7 +127,7 @@ impl VaultEditSession<'_> {
 			&self.dir,
 			record.record(),
 			self.vault.limits,
-			WriteMode::IfChanged,
+			WriteMode::Always,
 		) {
 			Ok(()) => {
 				self.record = record;
@@ -167,31 +167,6 @@ fn ensure_ignore_file(dir: &Dir) -> Result<(), VaultError> {
 			if error.kind() == io::ErrorKind::AlreadyExists =>
 		{
 			Ok(())
-		}
-		Err(WriteError::BeforePublication(error)) if error.kind() == io::ErrorKind::Unsupported => {
-			// Fallback for Unix platforms without atomic no-replace rename.
-			match dir.open_file(&path) {
-				Err(error) if error.kind() == io::ErrorKind::NotFound => {
-					dir.write_file_atomically(
-						&path,
-						IGNORE_CONTENT,
-						write_options(WriteMode::IfChanged),
-					)?;
-					Ok(())
-				}
-				Ok(_) => Ok(()),
-				Err(error)
-					if matches!(
-						error.kind(),
-						io::ErrorKind::InvalidInput
-							| io::ErrorKind::PermissionDenied
-							| io::ErrorKind::IsADirectory
-					) =>
-				{
-					Ok(())
-				}
-				Err(error) => Err(error.into()),
-			}
 		}
 		Err(error) => Err(error.into()),
 	}

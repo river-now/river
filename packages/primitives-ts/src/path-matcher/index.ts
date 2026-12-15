@@ -157,6 +157,19 @@ type NormalizedInputPath = {
 	readonly segments: ReadonlyArray<string>;
 };
 
+// A decoded JSON object can still be mutated through an alias. Only retain
+// private, immutable copies for pattern lookups and registration removals.
+function snapshotPattern(pattern: CompiledNestedPattern): CompiledNestedPattern;
+function snapshotPattern(pattern: CompiledFlatPattern): CompiledFlatPattern;
+function snapshotPattern(pattern: CompiledPattern): CompiledPattern {
+	return Object.freeze({
+		...pattern,
+		segments: Object.freeze(
+			pattern.segments.map((segment) => Object.freeze({ ...segment })),
+		),
+	});
+}
+
 type SearchAlternative<Payload extends object> =
 	| {
 			readonly kind: "node";
@@ -219,7 +232,7 @@ export function createFlatMatcher(
 		"flat",
 		patterns,
 		(pattern) => pattern,
-		(pattern) => pattern,
+		snapshotPattern,
 	);
 	return Result.map(tree, (value) => {
 		return { [flatTree]: value };
@@ -334,7 +347,8 @@ export function createIncrementalNestedValueMatcher<
 	const patterns = new Map<number, CompiledNestedPattern>();
 	let nextIndex = 0;
 	return {
-		register: ({ pattern, value }) => {
+		register: ({ pattern: supplied, value }) => {
+			const pattern = snapshotPattern(supplied);
 			const registrationIndex = nextIndex++;
 			const earlier = insertPattern(
 				root,

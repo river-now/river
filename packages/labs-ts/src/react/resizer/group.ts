@@ -2,7 +2,7 @@ import * as Result from "effect/Result";
 import { createObservableValue } from "primitives-ts/observable-values";
 import type { ObservableValue } from "primitives-ts/observable-values";
 import type { CSSProperties } from "react";
-import { KEYBOARD_STEPS, MAX_TIMER_MILLIS } from "./contract.ts";
+import { KEYBOARD_STEPS, MAX_TIMER_MILLIS, RESIZER_DOM } from "./contract.ts";
 
 /** Edge of a resizable region that carries the resize handle. */
 export type ResizeEdge = "left" | "right" | "top" | "bottom";
@@ -47,7 +47,8 @@ function createResizeValue<Value>(initialValue: Value): ObservableValue<Value> {
 	});
 }
 
-export type ResizeCursor = "ew-resize" | "move" | "ns-resize";
+export type ResizeCursor =
+	(typeof RESIZER_DOM.cursors)[keyof typeof RESIZER_DOM.cursors];
 
 type ResizeAppearance = {
 	handleSize: number;
@@ -135,7 +136,7 @@ export type InteractionTarget = {
 export type PendingHover = {
 	target: InteractionTarget;
 	/** Records the monotonic `performance.now()` timestamp in milliseconds when hover becomes visible. */
-	activateAt: number;
+	activateAtMillis: number;
 	timeoutId: ReturnType<typeof globalThis.setTimeout>;
 };
 
@@ -153,17 +154,14 @@ export type DragOwnership =
 	| { readonly kind: "idle" }
 	| { readonly kind: "dragging"; readonly drag: DragState };
 
-/**
- * `setHoverState` makes every assignment to `hover` and publishes its visible
- * target to `hoveredTargetValue`. `setDragState` makes every assignment to
- * `drag` and publishes its target to `activeTargetValue`.
- */
 export type ResizeGroupState = {
-	hoverDelayMillis: number;
-	activeTargetValue: ObservableValue<InteractionTarget | null>;
-	hoveredTargetValue: ObservableValue<InteractionTarget | null>;
-	hover: HoverState;
-	drag: DragOwnership;
+	readonly hoverDelayMillis: number;
+	readonly activeTargetValue: ObservableValue<InteractionTarget | null>;
+	readonly hoveredTargetValue: ObservableValue<InteractionTarget | null>;
+	readonly getHover: () => HoverState;
+	readonly setHover: (hover: HoverState) => void;
+	readonly getDrag: () => DragOwnership;
+	readonly setDrag: (drag: DragOwnership) => void;
 };
 
 type RegionCollapsePolicy =
@@ -186,10 +184,12 @@ export type ResizableRegionState = ResizeAppearance & {
 	minimumSize: number;
 	maximumSize: number;
 	collapse: RegionCollapsePolicy;
-	cursor: "ew-resize" | "ns-resize";
+	cursor:
+		| typeof RESIZER_DOM.cursors.horizontal
+		| typeof RESIZER_DOM.cursors.vertical;
 };
 
-type DragState = {
+export type DragState = {
 	target: InteractionTarget;
 	element: HTMLDivElement;
 	pointerId: number;
@@ -495,12 +495,33 @@ export function createResizeGroup(
 		dragStyle: { ...options.dragStyle },
 	};
 
+	const activeTargetValue = createResizeValue<InteractionTarget | null>(null);
+	const hoveredTargetValue = createResizeValue<InteractionTarget | null>(
+		null,
+	);
+	let hover: HoverState = { kind: "none" };
+	let drag: DragOwnership = { kind: "idle" };
+
 	const groupState: ResizeGroupState = {
 		hoverDelayMillis: options.hoverDelayMillis,
-		activeTargetValue: createResizeValue<InteractionTarget | null>(null),
-		hoveredTargetValue: createResizeValue<InteractionTarget | null>(null),
-		hover: { kind: "none" },
-		drag: { kind: "idle" },
+		activeTargetValue,
+		hoveredTargetValue,
+		getHover: () => hover,
+		setHover: (nextHover) => {
+			hover = nextHover;
+			hoveredTargetValue.setValue(
+				nextHover.kind === "visible" || nextHover.kind === "replacing"
+					? nextHover.target
+					: null,
+			);
+		},
+		getDrag: () => drag,
+		setDrag: (nextDrag) => {
+			drag = nextDrag;
+			activeTargetValue.setValue(
+				nextDrag.kind === "dragging" ? nextDrag.drag.target : null,
+			);
+		},
 	};
 
 	const group: ResizeGroup = {
@@ -609,8 +630,8 @@ export function createResizeGroup(
 				maximumSize: regionOptions.maximumSize,
 				collapse,
 				cursor: testEdgeIsHorizontal(regionOptions.edge)
-					? "ew-resize"
-					: "ns-resize",
+					? RESIZER_DOM.cursors.horizontal
+					: RESIZER_DOM.cursors.vertical,
 				...appearance,
 			});
 

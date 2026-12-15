@@ -6,10 +6,9 @@ import {
 	PATTERN_PROTOCOL,
 	TRANSITION_MODE_PROTOCOL,
 } from "../protocol/contract.ts";
-import type { AnyPatternMatch } from "../protocol/generated-types.ts";
 import { mergeSearchInput } from "../protocol/search.ts";
 import type { NavPayload, RouteRecord } from "../protocol/wire.ts";
-import type { RunningLoader } from "./client-loaders.ts";
+import type { RunningClientLoader } from "./client-loaders.ts";
 import {
 	createConfirmation,
 	startClientLoader,
@@ -26,6 +25,8 @@ import {
 	getFreshnessAttempt,
 	satisfyDemand,
 } from "./freshness.ts";
+import type { RuntimeApp } from "./generated-types.ts";
+import type { AnyPatternMatch } from "./generated-types.ts";
 import type { HostHistoryEntry, HostStylesheetSet } from "./host.ts";
 import type {
 	ImmediateLayerPlan,
@@ -38,7 +39,7 @@ import { prepareBootPage } from "./prepare.ts";
 import { readPage } from "./read-page.ts";
 import { applyFreshness } from "./revalidation.ts";
 import {
-	createLoaderInputCheck,
+	createClientLoaderInputCheck,
 	recordBuildSkewAndRetire,
 	retainLayerEntry,
 	takePrefetchForNav,
@@ -110,7 +111,7 @@ function commitInPlaceUpdate(
 		readSequence: input.readSequence,
 		generation: input.baseFrame.generation,
 		preparedAt: input.preparedAt,
-		loaderLocation: input.baseFrame.loaderLocation,
+		clientLoaderLocation: input.baseFrame.clientLoaderLocation,
 		records: input.records,
 		serverFailure: input.serverFailure,
 		immediatePacks: [],
@@ -186,7 +187,7 @@ export function startImmediateReconciliation(
 			const mounted = plan.prepared.records[index];
 			return index < plan.mountedPrefixLength &&
 				mounted?.pattern === record.pattern
-				? { ...record, loaderOutput: mounted.loaderOutput }
+				? { ...record, serverOutput: mounted.serverOutput }
 				: record;
 		});
 	}
@@ -197,11 +198,11 @@ export function startImmediateReconciliation(
 	const sameAnswer =
 		resolved === undefined ||
 		(plan.needsServerReconciliation
-			? createLoaderInputCheck(withMountedShell(resolved.records))(
+			? createClientLoaderInputCheck(withMountedShell(resolved.records))(
 					resolved.records,
 				)
 			: resolved.route.kind === "complete" &&
-				createLoaderInputCheck(plan.prepared.records)(
+				createClientLoaderInputCheck(plan.prepared.records)(
 					resolved.records,
 				));
 	const adopted =
@@ -233,11 +234,11 @@ export function startImmediateReconciliation(
 
 	// A prefetch has no history state. The server read belongs to the destination,
 	// but a client loader also receives the complete href and the history state.
-	const transferred = new Map<number, RunningLoader>();
+	const transferred = new Map<number, RunningClientLoader>();
 	if (adopted !== undefined) {
 		adopted.work.owner = "immediate";
 		addSyncFinalizer(scope, () => closeScope(adopted.preparation.scope));
-		for (const [index, loader] of adopted.work.loaders) {
+		for (const [index, clientLoader] of adopted.work.clientLoaders) {
 			const layer = plan.layers.find(
 				(item) => item.positionIndex === index,
 			);
@@ -246,12 +247,12 @@ export function startImmediateReconciliation(
 				input.historyState === undefined &&
 				adopted.href === url.href &&
 				layer?.needsClientLoader &&
-				loader.pattern === layer.route.pattern &&
-				!checkScopeClosed(loader.scope)
+				clientLoader.pattern === layer.route.pattern &&
+				!checkScopeClosed(clientLoader.scope)
 			) {
-				transferred.set(index, loader);
+				transferred.set(index, clientLoader);
 			} else {
-				closeScope(loader.scope);
+				closeScope(clientLoader.scope);
 			}
 		}
 	}
@@ -261,7 +262,10 @@ export function startImmediateReconciliation(
 			: createConfirmation();
 	type ClientWork =
 		| { readonly kind: "scheduled" }
-		| { readonly kind: "running"; readonly loader: RunningLoader }
+		| {
+				readonly kind: "running";
+				readonly clientLoader: RunningClientLoader;
+		  }
 		| { readonly kind: "failed"; readonly retryFn: () => void };
 	const clientWork = new Map<number, ClientWork>();
 	for (const layer of plan.layers) {
@@ -292,7 +296,7 @@ export function startImmediateReconciliation(
 		const work = clientWork.get(index);
 		clientWork.delete(index);
 		if (work?.kind === "running") {
-			closeScope(work.loader.scope);
+			closeScope(work.clientLoader.scope);
 		}
 		const pending = transferred.get(index);
 		if (pending !== undefined) {
@@ -357,7 +361,7 @@ export function startImmediateReconciliation(
 		}
 		const index = layerPlan.positionIndex;
 		const reuseMountedScope = !isRetry && !layerPlan.refreshingClientOutput;
-		const loader =
+		const clientLoader =
 			transferred.get(index) ??
 			startClientLoader({
 				runtime: ctx.runtime,
@@ -379,15 +383,15 @@ export function startImmediateReconciliation(
 		transferred.delete(index);
 		// Application code can change the frame before startClientLoader returns.
 		if (clientWork.get(index)?.kind !== "scheduled") {
-			closeScope(loader.scope);
+			closeScope(clientLoader.scope);
 			return;
 		}
-		const work: ClientWork = { kind: "running", loader };
+		const work: ClientWork = { kind: "running", clientLoader };
 		clientWork.set(index, work);
 
 		ctx.runtime.forkInScope(
 			scope,
-			Effect.map(loader.outcome, (outcome) => {
+			Effect.map(clientLoader.outcome, (outcome) => {
 				if (!checkStillActive() || clientWork.get(index) !== work) {
 					return;
 				}
@@ -400,7 +404,7 @@ export function startImmediateReconciliation(
 					(liveFrame.error !== undefined &&
 						liveFrame.error.positionIndex <= index)
 				) {
-					closeScope(loader.scope);
+					closeScope(clientLoader.scope);
 					checkAndFinalizeIfDone();
 					return;
 				}
@@ -414,19 +418,21 @@ export function startImmediateReconciliation(
 						data: outcome.value,
 						revalidating: false,
 					};
-					const nextEntries = liveFrame.entries.map((entry, idx) => {
-						if (idx !== layerPlan.positionIndex) {
-							return entry;
-						}
-						return {
-							...entry,
-							match: {
-								...entry.match,
-								clientOutput: readyClientState,
-							} as AnyPatternMatch,
-							layerResources: loader.layerResources,
-						};
-					});
+					const nextEntries = liveFrame.entries.map(
+						(entry, index) => {
+							if (index !== layerPlan.positionIndex) {
+								return entry;
+							}
+							return {
+								...entry,
+								match: {
+									...entry.match,
+									clientOutput: readyClientState,
+								} as AnyPatternMatch<RuntimeApp>,
+								layerResources: clientLoader.layerResources,
+							};
+						},
+					);
 					const updated = commitInPlaceUpdate(ctx, {
 						baseFrame: liveFrame,
 						entries: nextEntries,
@@ -442,7 +448,7 @@ export function startImmediateReconciliation(
 					});
 					// The frame now owns this output. A pending server request
 					// must not retain it after the view unmounts.
-					closeScope(loader.scope);
+					closeScope(clientLoader.scope);
 					if (updated !== undefined) {
 						retainSettledLayer(layerPlan.positionIndex);
 					}
@@ -475,18 +481,20 @@ export function startImmediateReconciliation(
 						return;
 					}
 					clientWork.set(index, { kind: "scheduled" });
-					const resetEntries = frameNow.entries.map((entry, idx) => {
-						if (idx !== layerPlan.positionIndex) {
-							return entry;
-						}
-						return {
-							...entry,
-							match: {
-								...entry.match,
-								clientOutput: { kind: "pending" },
-							} as AnyPatternMatch,
-						};
-					});
+					const resetEntries = frameNow.entries.map(
+						(entry, index) => {
+							if (index !== layerPlan.positionIndex) {
+								return entry;
+							}
+							return {
+								...entry,
+								match: {
+									...entry.match,
+									clientOutput: { kind: "pending" },
+								} as AnyPatternMatch<RuntimeApp>,
+							};
+						},
+					);
 					commitInPlaceUpdate(ctx, {
 						baseFrame: frameNow,
 						entries: resetEntries,
@@ -507,8 +515,8 @@ export function startImmediateReconciliation(
 					error: errorObj,
 					retryFn: retryClientFn,
 				};
-				const nextEntries = liveFrame.entries.map((entry, idx) => {
-					if (idx !== layerPlan.positionIndex) {
+				const nextEntries = liveFrame.entries.map((entry, index) => {
+					if (index !== layerPlan.positionIndex) {
 						return entry;
 					}
 					return {
@@ -516,7 +524,7 @@ export function startImmediateReconciliation(
 						match: {
 							...entry.match,
 							clientOutput: errorState,
-						} as AnyPatternMatch,
+						} as AnyPatternMatch<RuntimeApp>,
 					};
 				});
 				commitInPlaceUpdate(ctx, {
@@ -660,8 +668,8 @@ export function startImmediateReconciliation(
 					record.transitionMode ===
 					TRANSITION_MODE_PROTOCOL.immediate;
 				const rawServerValue =
-					record.loaderOutput.kind === "present"
-						? record.loaderOutput.value
+					record.serverOutput.kind === "present"
+						? record.serverOutput.value
 						: undefined;
 				const nextServerOutput = isImmediate
 					? record.hasServerLoader
@@ -689,7 +697,7 @@ export function startImmediateReconciliation(
 							input: mergedInput,
 							serverOutput: nextServerOutput,
 							clientOutput: existing.match.clientOutput,
-						} as AnyPatternMatch,
+						} as AnyPatternMatch<RuntimeApp>,
 						view: existing.view,
 						layerResources: existing.layerResources,
 					});
@@ -710,7 +718,7 @@ export function startImmediateReconciliation(
 							input: mergedInput,
 							serverOutput: nextServerOutput,
 							clientOutput: undefined,
-						} as AnyPatternMatch,
+						} as AnyPatternMatch<RuntimeApp>,
 						view: fallbackView,
 						layerResources: createLayerResources({
 							owner: generation,
@@ -765,7 +773,7 @@ export function startImmediateReconciliation(
 					checkAndFinalizeIfDone();
 					return;
 				}
-				ctx.loaders.recordConfirmedChain({
+				ctx.clientLoaderRegistry.recordConfirmedChain({
 					guaranteedPrefixLength: payload.guaranteedPrefixLength,
 					url,
 					positions: payload.routes.map((record, index) => {
@@ -818,9 +826,9 @@ export function startImmediateReconciliation(
 			}
 			closeScope(serverWork.scope);
 			serverWork = { kind: "scheduled" };
-			const pendingEntries = frameNow.entries.map((entry, idx) => {
+			const pendingEntries = frameNow.entries.map((entry, index) => {
 				const layerPlan = plan.layers.find(
-					(candidate) => candidate.positionIndex === idx,
+					(candidate) => candidate.positionIndex === index,
 				);
 				if (
 					layerPlan === undefined ||
@@ -834,7 +842,7 @@ export function startImmediateReconciliation(
 					match: {
 						...entry.match,
 						serverOutput: resetState,
-					} as AnyPatternMatch,
+					} as AnyPatternMatch<RuntimeApp>,
 				};
 			});
 			commitInPlaceUpdate(ctx, {
@@ -852,9 +860,9 @@ export function startImmediateReconciliation(
 			});
 			launchServerReconciliation();
 		}
-		const nextEntries = liveFrame.entries.map((entry, idx) => {
+		const nextEntries = liveFrame.entries.map((entry, index) => {
 			const layerPlan = plan.layers.find(
-				(candidate) => candidate.positionIndex === idx,
+				(candidate) => candidate.positionIndex === index,
 			);
 			if (
 				layerPlan === undefined ||
@@ -877,7 +885,7 @@ export function startImmediateReconciliation(
 				match: {
 					...entry.match,
 					serverOutput: errorState,
-				} as AnyPatternMatch,
+				} as AnyPatternMatch<RuntimeApp>,
 			};
 		});
 		commitInPlaceUpdate(ctx, {

@@ -32,6 +32,8 @@ pub enum Error {
 		/// Maximum supported byte length.
 		max: usize,
 	},
+	/// The application requested origin checks without supplying any origins.
+	EmptyOriginAllowList,
 	/// A CSRF origin allowlist contained too many entries.
 	AllowedOriginCountTooLarge {
 		/// Number of configured entries.
@@ -147,6 +149,7 @@ impl fmt::Display for Error {
 			Self::OriginTooLarge { label, actual, max } => {
 				write!(f, "csrf {label} length {actual}, max {max}")
 			}
+			Self::EmptyOriginAllowList => f.write_str("CSRF origin allowlist must not be empty"),
 			Self::AllowedOriginCountTooLarge { actual, max } => {
 				write!(f, "csrf allowed-origin count {actual}, max {max}")
 			}

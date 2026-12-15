@@ -65,37 +65,30 @@ pub fn parse_canonical_decimal<T: CanonicalDecimalInteger>(
 	<T as sealed::Sealed>::parse_canonical(input)
 }
 
-fn check_canonical_integer_syntax(input: &str) -> Result<bool, CanonicalDecimalError> {
+fn check_canonical_integer_syntax(input: &str) -> Result<(), CanonicalDecimalError> {
 	let bytes = input.as_bytes();
 	if bytes.is_empty() {
 		return Err(CanonicalDecimalError::Empty);
 	}
 	if bytes == b"0" {
-		return Ok(false);
+		return Ok(());
 	}
-	let (negative, digits) = if let Some(rest) = bytes.strip_prefix(b"-") {
-		(true, rest)
-	} else {
-		(false, bytes)
-	};
+	let digits = bytes.strip_prefix(b"-").unwrap_or(bytes);
 	let Some((&first, rest)) = digits.split_first() else {
 		return Err(CanonicalDecimalError::NonCanonicalSyntax);
 	};
 	if !matches!(first, b'1'..=b'9') || !rest.iter().all(u8::is_ascii_digit) {
 		return Err(CanonicalDecimalError::NonCanonicalSyntax);
 	}
-	Ok(negative)
+	Ok(())
 }
 
-macro_rules! impl_unsigned_canonical_decimal {
+macro_rules! impl_canonical_decimal {
 	($($ty:ty),* $(,)?) => {
 		$(
 			impl sealed::Sealed for $ty {
 				fn parse_canonical(input: &str) -> Result<Self, CanonicalDecimalError> {
-					let negative = check_canonical_integer_syntax(input)?;
-					if negative {
-						return Err(CanonicalDecimalError::OutOfRange);
-					}
+					check_canonical_integer_syntax(input)?;
 					input
 						.parse::<$ty>()
 						.map_err(|_| CanonicalDecimalError::OutOfRange)
@@ -106,49 +99,29 @@ macro_rules! impl_unsigned_canonical_decimal {
 	};
 }
 
-macro_rules! impl_signed_canonical_decimal {
-	($($ty:ty),* $(,)?) => {
-		$(
-			impl sealed::Sealed for $ty {
-				fn parse_canonical(input: &str) -> Result<Self, CanonicalDecimalError> {
-					let _negative = check_canonical_integer_syntax(input)?;
-					input
-						.parse::<$ty>()
-						.map_err(|_| CanonicalDecimalError::OutOfRange)
-				}
-			}
-			impl CanonicalDecimalInteger for $ty {}
-		)*
-	};
-}
-
-macro_rules! impl_nonzero_canonical_decimal {
-	($(($nz:ty, $inner:ty)),* $(,)?) => {
-		$(
-			impl sealed::Sealed for $nz {
-				fn parse_canonical(input: &str) -> Result<Self, CanonicalDecimalError> {
-					let value = <$inner as sealed::Sealed>::parse_canonical(input)?;
-					<$nz>::new(value).ok_or(CanonicalDecimalError::OutOfRange)
-				}
-			}
-			impl CanonicalDecimalInteger for $nz {}
-		)*
-	};
-}
-
-impl_unsigned_canonical_decimal!(u8, u16, u32, u64, u128, usize);
-impl_signed_canonical_decimal!(i8, i16, i32, i64, i128, isize);
-impl_nonzero_canonical_decimal!(
-	(NonZeroU8, u8),
-	(NonZeroU16, u16),
-	(NonZeroU32, u32),
-	(NonZeroU64, u64),
-	(NonZeroU128, u128),
-	(NonZeroUsize, usize),
-	(NonZeroI8, i8),
-	(NonZeroI16, i16),
-	(NonZeroI32, i32),
-	(NonZeroI64, i64),
-	(NonZeroI128, i128),
-	(NonZeroIsize, isize),
+impl_canonical_decimal!(
+	u8,
+	u16,
+	u32,
+	u64,
+	u128,
+	usize,
+	i8,
+	i16,
+	i32,
+	i64,
+	i128,
+	isize,
+	NonZeroU8,
+	NonZeroU16,
+	NonZeroU32,
+	NonZeroU64,
+	NonZeroU128,
+	NonZeroUsize,
+	NonZeroI8,
+	NonZeroI16,
+	NonZeroI32,
+	NonZeroI64,
+	NonZeroI128,
+	NonZeroIsize,
 );

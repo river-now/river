@@ -89,13 +89,25 @@ where
 				let probe_deadline = tokio::time::Instant::now()
 					.checked_add(options.probe_timeout)
 					.map_or(deadline, |at| at.min(deadline));
-				let ready = match tokio::time::timeout_at(probe_deadline, probe_fn()).await {
-					Ok(result) => result.map_err(ReadinessError::Probe)?,
-					Err(_) => false,
-				};
-				if let Some(status) = process.exit_status() { return Err(ReadinessError::ProcessExited(status)); }
-				if ready { return Ok(()); }
-				let next_poll = tokio::time::Instant::now()
+				let result = tokio::time::timeout_at(probe_deadline, probe_fn()).await;
+				// A probe can finish synchronously after cancellation, exit,
+				// or a deadline, before select can poll any of them again.
+				if cancellation.is_cancelled() {
+					return Err(ReadinessError::Cancelled);
+				}
+				if let Some(exit) = process.lifecycle.borrow().exit_result() {
+					return Err(ReadinessError::ProcessExited(exit.map_err(ReadinessError::ChildProcess)?));
+				}
+				let now = tokio::time::Instant::now();
+				if now >= deadline {
+					return Err(ReadinessError::Timeout);
+				}
+				// The per-probe timeout bounds waiting. Once the probe returns,
+				// a later clock sample cannot turn its result into a retry.
+				if let Ok(ready) = result && ready.map_err(ReadinessError::Probe)? {
+					return Ok(());
+				}
+				let next_poll = now
 					.checked_add(options.poll_interval)
 					.map_or(deadline, |at| at.min(deadline));
 				tokio::time::sleep_until(next_poll).await;

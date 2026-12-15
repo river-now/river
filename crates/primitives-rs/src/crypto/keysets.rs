@@ -64,9 +64,10 @@ pub fn derive_keyset_from_latest_first_keys<I>(
 where
 	I: IntoIterator<Item = Key32>,
 {
+	let latest_first_keys = latest_first_keys.into_iter();
 	let mut input_keys = Vec::new();
 	input_keys
-		.try_reserve_exact(MAX_KEYSET_KEYS)
+		.try_reserve_exact(latest_first_keys.size_hint().0.min(MAX_KEYSET_KEYS))
 		.map_err(|_| KeysetError::AllocationFailed)?;
 	for key in latest_first_keys {
 		if input_keys.len() == MAX_KEYSET_KEYS {
@@ -74,20 +75,19 @@ where
 				max: MAX_KEYSET_KEYS,
 			});
 		}
+		input_keys
+			.try_reserve(1)
+			.map_err(|_| KeysetError::AllocationFailed)?;
 		input_keys.push(key);
 	}
 	validate_latest_first_keys(&input_keys)?;
 	let purpose = Purpose::new(purpose)?;
-	let mut derived_keys = Vec::new();
-	derived_keys
-		.try_reserve_exact(input_keys.len())
-		.map_err(|_| KeysetError::AllocationFailed)?;
-	for key in &input_keys {
-		derived_keys.push(derive_purpose_key(key, purpose.as_str()));
+	for key in &mut input_keys {
+		*key = derive_purpose_key(key, purpose.as_str());
 	}
 	Ok(Keyset {
 		purpose,
-		latest_first_keys: derived_keys,
+		latest_first_keys: input_keys,
 	})
 }
 

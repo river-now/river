@@ -6,6 +6,7 @@ import {
 	PATTERN_PROTOCOL,
 	TRANSPORT_QUERY_KEYS,
 } from "../protocol/contract.ts";
+import { searchWithoutKeys } from "../protocol/search.ts";
 import type { AssetPreloadPayload, NavPayload } from "../protocol/wire.ts";
 import { readAssetPreloadPayload, readNavPayload } from "../protocol/wire.ts";
 import { getBootMetadata } from "./boot-metadata.ts";
@@ -13,6 +14,7 @@ import type { BootMetadata, ClientCtx } from "./ctx.ts";
 import {
 	readClientRedirect,
 	readResponseText,
+	responseMediaType,
 	sendPreparedRequest,
 } from "./http-transport.ts";
 import { readDestination } from "./targets.ts";
@@ -42,28 +44,12 @@ const QUERY_KEYS = HTTP_PROTOCOL.queryKeys;
 
 const TRANSPORT_KEYS: ReadonlySet<string> = new Set(TRANSPORT_QUERY_KEYS);
 
-/** Keep the original spelling of every application query pair. Include
- * the delimiter because assigning URL.search consumes one leading `?`,
- * and the first application key can itself start with `?`.
- */
 function applicationSearch(url: URL): string {
-	if (url.search === "") {
-		return "";
-	}
-	const kept = url.search
-		.slice(1)
-		.split("&")
-		.filter((pair) => {
-			// The leading `&` keeps a `?` at the start of the pair in its key.
-			const key = new URLSearchParams(`&${pair}`).keys().next();
-			return key.done === true || !TRANSPORT_KEYS.has(key.value);
-		})
-		.join("&");
-	return kept === "" ? "" : `?${kept}`;
+	return searchWithoutKeys(url, TRANSPORT_KEYS);
 }
 
 /** The URL without Vorma's transport query parameters (`vorma-json` and `vorma-assets`). */
-function stripTransportKeys(url: URL): URL {
+export function stripTransportKeys(url: URL): URL {
 	const stripped = new URL(url.href);
 	stripped.search = applicationSearch(url);
 	return stripped;
@@ -202,10 +188,8 @@ function sendPageRead(
 					},
 				};
 			}
-			const contentType =
-				response.headers.get(RESPONSE_HEADERS.contentType) ?? "";
 			const isJson =
-				contentType.split(";", 1)[0]?.trim().toLowerCase() ===
+				responseMediaType(response.headers) ===
 				HTTP_PROTOCOL.mediaTypes.json;
 			if (!response.ok && !isJson) {
 				// The document request for the same URL shows the server's answer.
@@ -215,7 +199,7 @@ function sendPageRead(
 				return {
 					kind: "failure",
 					cause: new Error(
-						`The page request answered with the content type ${JSON.stringify(contentType)}.`,
+						`The page request answered with the content type ${JSON.stringify(response.headers.get(RESPONSE_HEADERS.contentType))}.`,
 					),
 				};
 			}

@@ -335,7 +335,9 @@ impl LocalEnvVault {
 		let profile = self.profile(profile_name)?;
 		let dir = self.open_dir()?;
 		let record = self.read_record(&dir)?;
-		Ok(profile_completeness(profile, &record))
+		Ok(profile_completeness(profile, |name| {
+			record.contains_entry(name)
+		}))
 	}
 	/// Creates an empty encrypted vault and returns an editor with the writer lock held.
 	/// Existing files, including invalid vaults and files that appear during this
@@ -351,7 +353,6 @@ impl LocalEnvVault {
 		lock: ProcessLock,
 		password: &[u8],
 	) -> Result<VaultEditSession<'_>, VaultError> {
-		self.password_options.check_new_password(password)?;
 		let record =
 			record::AuthenticatedVault::create(password, &self.password_options, self.limits)?;
 		self.publish_new_record(&dir, record.record())?;
@@ -404,7 +405,7 @@ impl LocalEnvVault {
 	) -> Result<(&VaultProfile, record::CheckedVault), VaultError> {
 		let profile = self.profile(name)?;
 		let record = self.read_record(&self.open_dir()?)?;
-		if !profile_completeness(profile, &record)
+		if !profile_completeness(profile, |name| record.contains_entry(name))
 			.missing_variable_names
 			.is_empty()
 		{
@@ -446,10 +447,9 @@ impl VaultEditSession<'_> {
 		&self,
 		name: &str,
 	) -> Result<ProfileCompleteness, VaultError> {
-		Ok(profile_completeness(
-			self.vault.profile(name)?,
-			self.record.checked(),
-		))
+		Ok(profile_completeness(self.vault.profile(name)?, |name| {
+			self.record.contains_entry(name)
+		}))
 	}
 	/// Encrypts and atomically saves one declared variable; empty values are valid.
 	pub fn set_value(
@@ -498,13 +498,13 @@ impl VaultEditSession<'_> {
 
 fn profile_completeness(
 	profile: &VaultProfile,
-	record: &record::CheckedVault,
+	has_entry_fn: impl Fn(&EnvironmentVariableName) -> bool,
 ) -> ProfileCompleteness {
 	let (stored_variable_names, missing_variable_names) = profile
 		.required_variable_names
 		.iter()
 		.cloned()
-		.partition(|name| record.contains_entry(name));
+		.partition(|name| has_entry_fn(name));
 	ProfileCompleteness {
 		stored_variable_names,
 		missing_variable_names,

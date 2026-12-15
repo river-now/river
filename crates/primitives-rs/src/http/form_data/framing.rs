@@ -57,8 +57,11 @@ where
 	}
 
 	async fn read_more(&mut self) -> Result<bool, FormDecodeError> {
-		while self.pending.is_empty() {
+		loop {
 			tokio::task::consume_budget().await;
+			if !self.pending.is_empty() {
+				break;
+			}
 			let Some(chunk) = self.stream.next().await else {
 				return Ok(false);
 			};

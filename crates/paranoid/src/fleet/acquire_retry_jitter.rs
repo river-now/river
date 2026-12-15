@@ -1,18 +1,23 @@
-use primitives_rs::random::jitter::{SymmetricJitter, jitter_duration_symmetric};
+use primitives_rs::random::jitter::{JitterFraction, SymmetricJitter, jitter_duration_symmetric};
 
-use super::{Duration, FLEET_ACQUIRE_RETRY_JITTER_FRACTION, RandomnessError};
+use crate::error::ParanoidError;
 
-fn acquire_retry_jitter(base_delay: Duration) -> SymmetricJitter {
+use super::{Duration, FLEET_ACQUIRE_RETRY_JITTER_FRACTION};
+
+pub(crate) fn acquire_retry_jitter(base_delay: Duration, max: Option<Duration>) -> SymmetricJitter {
 	SymmetricJitter {
 		base: base_delay,
-		ratio: FLEET_ACQUIRE_RETRY_JITTER_FRACTION,
-		max: Duration::MAX,
+		fraction: JitterFraction::new(FLEET_ACQUIRE_RETRY_JITTER_FRACTION)
+			.expect("valid fleet jitter fraction"),
+		max: max.unwrap_or(Duration::MAX),
 	}
 }
 
 pub(crate) fn generate_jittered_acquire_retry_delay(
 	base_delay: Duration,
-) -> Result<Duration, RandomnessError> {
-	jitter_duration_symmetric(acquire_retry_jitter(base_delay))
-		.map_err(RandomnessError::RetryJitter)
+	max: Option<Duration>,
+) -> Result<Duration, ParanoidError> {
+	jitter_duration_symmetric(acquire_retry_jitter(base_delay, max)).map_err(|error| {
+		ParanoidError::internal_with_source("failed to generate Fleet retry jitter", error)
+	})
 }

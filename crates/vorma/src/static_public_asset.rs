@@ -8,7 +8,10 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use bytes::Bytes;
-use http::{HeaderMap, HeaderValue};
+use http::{
+	HeaderMap, HeaderValue, Method,
+	header::{IF_MATCH, IF_NONE_MATCH},
+};
 use http_body::{Body, Frame, SizeHint};
 use primitives_rs::http::file_bodies::{FileBody, FileBodyConfig};
 use primitives_rs::http::media_types::find_media_type_by_extension;
@@ -130,6 +133,8 @@ pub(crate) struct FileRange {
 /// How a `GET` or `HEAD` request for a static public asset is answered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StaticPublicAssetAnswer {
+	NotModified,
+	PreconditionFailed,
 	/// `200` with the whole file.
 	Whole,
 	/// `206` with one range of the file.
@@ -152,14 +157,29 @@ pub(crate) enum StaticPublicAssetAnswer {
 /// of byte ranges, and a request with several `Range` header lines, receive
 /// `416`.
 pub(crate) fn decide_static_public_asset_answer(
+	method: &Method,
 	headers: &HeaderMap,
 	length: u64,
 ) -> StaticPublicAssetAnswer {
+	// The file exists and has no ETag. Only a lone wildcard can match it.
+	let matches = |name| {
+		let mut lines = headers.get_all(name).iter();
+		lines
+			.next()
+			.is_some_and(|line| line.as_bytes().trim_ascii() == b"*")
+			&& lines.next().is_none()
+	};
+	if headers.contains_key(IF_MATCH) && !matches(IF_MATCH) {
+		return StaticPublicAssetAnswer::PreconditionFailed;
+	}
+	if matches(IF_NONE_MATCH) {
+		return StaticPublicAssetAnswer::NotModified;
+	}
 	let representation = RangeRepresentation { length, etag: None };
 	let limits = RangeLimits {
 		max_range_count: NonZeroUsize::MIN,
 	};
-	match select_byte_ranges(headers, representation, limits) {
+	match select_byte_ranges(method, headers, representation, limits) {
 		RangeSelection::Whole | RangeSelection::TooManyRanges | RangeSelection::UnsupportedUnit => {
 			StaticPublicAssetAnswer::Whole
 		}

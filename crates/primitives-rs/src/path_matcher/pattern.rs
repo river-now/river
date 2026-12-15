@@ -181,16 +181,11 @@ impl Pattern {
 		if index.is_some() && trailing {
 			return Err(PatternError::NestedTrailingSlash(pattern.to_owned()));
 		}
-		let body = pattern[1..].strip_suffix('/').unwrap_or(&pattern[1..]);
-		let values: Vec<_> = if body.is_empty() {
-			Vec::new()
-		} else {
-			body.split('/').collect()
-		};
-		let mut segments = Vec::with_capacity(values.len());
+		let mut values = pattern[1..].split_terminator('/').peekable();
+		let mut segments = Vec::new();
 		let mut names = HashSet::new();
-		for (position, value) in values.iter().copied().enumerate() {
-			let terminal = position + 1 == values.len();
+		while let Some(value) = values.next() {
+			let terminal = values.peek().is_none();
 			if Some(value) == index {
 				if !terminal {
 					return Err(PatternError::NonterminalIndex(pattern.to_owned()));
@@ -287,10 +282,8 @@ pub fn compare_matching_patterns(patterns: PatternComparison<'_>) -> Ordering {
 /// the two patterns. That holds when no static segment of either pattern can
 /// spell such a value.
 pub fn patterns_can_match_one_path(patterns: PatternComparison<'_>) -> bool {
-	let left = path_forms(patterns.left);
-	let right = path_forms(patterns.right);
-	left.iter()
-		.any(|left| right.iter().any(|right| left.overlaps(right)))
+	path_forms(patterns.left)
+		.any(|left| path_forms(patterns.right).any(|right| left.overlaps(&right)))
 }
 
 /// One shape of path that a pattern matches: paths with segments that match
@@ -328,28 +321,23 @@ impl PathForm<'_> {
 	}
 }
 
-pub(super) fn path_forms(pattern: &Pattern) -> Vec<PathForm<'_>> {
+pub(super) fn path_forms(pattern: &Pattern) -> impl Iterator<Item = PathForm<'_>> {
 	let (prefix, ends_with_splat) = match pattern.segments().split_last() {
 		Some((Segment::Splat, prefix)) => (prefix, true),
 		Some((Segment::Index, prefix)) => (prefix, false),
 		_ => (pattern.segments(), false),
 	};
-	if !ends_with_splat {
-		return vec![PathForm {
-			prefix,
-			open: false,
-		}];
-	}
-	let mut forms = vec![PathForm { prefix, open: true }];
 	// A splat also matches zero segments: at the root in both kinds, and in
 	// a flat pattern after the trailing slash of a path that has segments.
-	if prefix.is_empty() || matches!(pattern.0, PatternKind::Flat { .. }) {
-		forms.push(PathForm {
+	let exact =
+		!ends_with_splat || prefix.is_empty() || matches!(pattern.0, PatternKind::Flat { .. });
+	ends_with_splat
+		.then_some(PathForm { prefix, open: true })
+		.into_iter()
+		.chain(exact.then_some(PathForm {
 			prefix,
 			open: false,
-		});
-	}
-	forms
+		}))
 }
 
 /// A pattern cannot be compiled.

@@ -7,18 +7,16 @@ import { getErrorMsg } from "primitives-ts/error-msgs";
 import type { BootstrapPayload } from "../protocol/wire.ts";
 import { readBootstrapPayload, readFailurePosition } from "../protocol/wire.ts";
 import { recordBootMetadata, settleBoot } from "./boot-metadata.ts";
-import { commitFrame } from "./commit.ts";
+import { commitFrame, requestFrameConfirmation } from "./commit.ts";
 import type { ClientCtx } from "./ctx.ts";
 import { ClientBootError } from "./errors.ts";
 import { reportFailure } from "./events.ts";
 import type { HostHistoryEntry, HostScrollTarget } from "./host.ts";
-import { EMPTY_HOST_STYLESHEETS } from "./host.ts";
 import {
 	handlePageShowPersisted,
 	handleTraversal,
 	handleTraversalReturnSettled,
 } from "./nav.ts";
-import { toBootPageError } from "./page-error.ts";
 import type { PreparationOutcome, PreparedPage } from "./prepare.ts";
 import { prepareBootPage, startPreparation } from "./prepare.ts";
 import { mountRenderer } from "./renderer-ownership.ts";
@@ -61,16 +59,8 @@ function selectFirstScroll(
 		: { hash: url.hash, scrollToTopIfMissing: false };
 }
 
-type BootHooks = {
-	/** Closes everything except the mounted root; a failed boot keeps its screen. */
-	readonly teardownFn: (input: {
-		readonly unmount: boolean;
-	}) => Effect.Effect<void>;
-};
-
 export function bootClient(
 	ctx: ClientCtx,
-	hooks: BootHooks,
 ): Effect.Effect<void, ClientBootError> {
 	return Effect.gen(function* () {
 		const mountTarget = ctx.host.resolveMountTarget(
@@ -99,70 +89,16 @@ export function bootClient(
 				if (getCoreState(ctx).lifecycle === "disposed") {
 					return yield* Effect.fail(
 						new ClientBootError({
+							reason: "disposed",
 							msg: "The client was disposed during boot.",
 							cause,
 						}),
 					);
 				}
 				reportFailure(ctx, "boot", cause);
-				const failedUrl = new URL(ctx.host.getCurrentHref());
-				const failedEntry = readCurrentEntry() ?? entry;
-				const prepared: PreparedPage = {
-					kind: "prepared",
-					destination: readDestination(failedUrl),
-					cacheWrite: { state: { kind: "retired" } },
-					entries: [],
-					error: {
-						positionIndex: 0,
-						pattern: undefined,
-						error: toBootPageError(cause),
-					},
-					head: [],
-					documentAttrs: { html: {}, head: {}, body: {} },
-					stylesheets: EMPTY_HOST_STYLESHEETS,
-					readSequence: ++ctx.lastSequence,
-					generation: ctx.generation,
-					preparedAt: ctx.runtime.monotonicTimeMillis(),
-					loaderLocation: {
-						href: failedUrl.href,
-						historyState: failedEntry?.userState,
-					},
-					records: [],
-					serverFailure: undefined,
-					immediatePacks: [],
-				};
-				// The failed boot's page state is the host's URL, any existing
-				// history entry metadata, no matches, and the failure as the page error.
-				commitFrame(ctx, {
-					prepared,
-					href: failedUrl.href,
-					historyState: failedEntry?.userState,
-					reason: "boot",
-					documentUpdate: "skip",
-					historyEntry: {
-						kind: "keep",
-						entry: {
-							href: failedUrl.href,
-							userState: failedEntry?.userState,
-							entryKey: failedEntry?.entryKey,
-							position: failedEntry?.position,
-							navigationIndex: failedEntry?.navigationIndex,
-						},
-					},
-					scrollIntent: undefined,
-					stateFields: { lifecycle: "boot-failed" },
-				});
-				if (Result.isSuccess(mountTarget)) {
-					const mounted = mountRenderer(ctx, mountTarget.success);
-					if (Result.isFailure(mounted)) {
-						console.error(
-							"Vorma could not show the boot failure.",
-							mounted.failure,
-						);
-					}
-				}
-				yield* hooks.teardownFn({ unmount: false });
-				return yield* Effect.fail(new ClientBootError({ msg, cause }));
+				return yield* Effect.fail(
+					new ClientBootError({ reason: "failure", msg, cause }),
+				);
 			});
 		}
 
@@ -311,7 +247,7 @@ export function bootClient(
 					url: targetUrl,
 					requestKind: "nav",
 					historyState: targetEntry?.userState,
-					mayPrestartLoaders: false,
+					mayPrestartClientLoaders: false,
 				});
 				candidateScope = preparation.scope;
 				candidateDocumentUpdate = "apply";
@@ -329,6 +265,7 @@ export function bootClient(
 				settleBoot(ctx, false);
 				return yield* Effect.fail(
 					new ClientBootError({
+						reason: "disposed",
 						msg: "The client was disposed during boot.",
 						cause: new Error(
 							"The client was disposed during boot.",
@@ -351,9 +288,12 @@ export function bootClient(
 							},
 						})
 					: ctx.host.leaveDocument({ load: { kind: "reload" } });
-				yield* hooks.teardownFn({ unmount: false });
+
 				return yield* Effect.fail(
 					new ClientBootError({
+						reason: Result.isSuccess(loaded)
+							? "leaving-document"
+							: "failure",
 						msg: "The page redirected during boot.",
 						cause: Result.isFailure(loaded)
 							? loaded.failure
@@ -367,9 +307,12 @@ export function bootClient(
 				const loaded = ctx.host.leaveDocument({
 					load: { kind: "reload" },
 				});
-				yield* hooks.teardownFn({ unmount: false });
+
 				return yield* Effect.fail(
 					new ClientBootError({
+						reason: Result.isSuccess(loaded)
+							? "leaving-document"
+							: "failure",
 						msg: "The document reloaded during boot.",
 						cause: Result.isFailure(loaded)
 							? loaded.failure
@@ -406,9 +349,12 @@ export function bootClient(
 		if (prepared === undefined || preparedScope === undefined) {
 			settleBoot(ctx, false);
 			const loaded = ctx.host.leaveDocument({ load: { kind: "reload" } });
-			yield* hooks.teardownFn({ unmount: false });
+
 			return yield* Effect.fail(
 				new ClientBootError({
+					reason: Result.isSuccess(loaded)
+						? "leaving-document"
+						: "failure",
 					msg: "The host URL changed repeatedly during boot.",
 					cause: Result.isFailure(loaded)
 						? loaded.failure
@@ -480,6 +426,19 @@ export function bootClient(
 				mounted.failure,
 				"The renderer could not mount the application.",
 			);
+		}
+		if (getCoreState(ctx).frame === committed.success) {
+			const confirmation = requestFrameConfirmation(
+				ctx,
+				committed.success,
+			);
+			if (Result.isFailure(confirmation)) {
+				closeScope(preparedScope);
+				return yield* failBoot(
+					confirmation.failure.cause,
+					"The first page could not be committed.",
+				);
+			}
 		}
 		retainCommittedFrameOutputs(ctx, {
 			frame: committed.success,

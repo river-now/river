@@ -19,6 +19,11 @@ preparation, revalidation, and commit code depends exclusively on this boundary
 and never touches browser DOM globals directly.
 */
 
+/** History.go converts its delta to a signed Web IDL long, wrapping overflow. */
+export function checkHistoryDelta(delta: number): boolean {
+	return Number.isInteger(delta) && delta >= -(2 ** 31) && delta < 2 ** 31;
+}
+
 /** Where a history entry sits among entries written by Vorma in one epoch. */
 export type HostHistoryPosition = {
 	/** Identifier of the history epoch written by the host. */
@@ -220,7 +225,7 @@ export type HostResidentImmediatePack = {
  * scroll/focus management, and lifecycle signals flow through this contract.
  */
 export type NavigationHost<MountTarget = unknown> = {
-	/** Resolves the mount target used by `RendererAdapter.mountRoot`. */
+	/** Resolves the mount target used by `UiAdapter.mountRoot`. */
 	readonly resolveMountTarget: (
 		override?: MountTarget,
 	) => Result.Result<
@@ -241,7 +246,7 @@ export type NavigationHost<MountTarget = unknown> = {
 		readonly historyEntry: HostHistoryWrite;
 	}) => Result.Result<HostHistoryEntry, unknown>;
 	/** Moves history by a nonzero integer delta. */
-	readonly moveHistory: (delta: number) => Result.Result<void, unknown>;
+	readonly traverseHistory: (delta: number) => Result.Result<void, unknown>;
 	/** Restores host history after a traversal is cancelled or a superseding navigation fails. */
 	readonly cancelTraversal: (
 		traversal: HostUnsettledTraversal,

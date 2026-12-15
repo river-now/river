@@ -3,7 +3,7 @@
  * (`createBrowserHost`) backed by `window`, `document`, `history`,
  * `sessionStorage`, managed `<head>` and stylesheet reconciliation, and
  * `globalThis[Symbol.for("@vorma/client/hostHooks")]` runtime hooks.
- * Applications importing this entry must declare `effect` 4.2 or later.
+ * Applications importing this entry must declare `effect` 4.2.1 or later.
  */
 
 import * as Effect from "effect/Effect";
@@ -18,7 +18,7 @@ import { moveFocusAfterScroll } from "../dom/focus.ts";
 import { applyHeadPlan, planHead, readDocumentHead } from "../dom/head.ts";
 import {
 	loadDocument,
-	moveHistory,
+	traverseHistory,
 	readBrowserHistoryEntry,
 	recallScroll,
 	rememberScroll,
@@ -85,6 +85,56 @@ export type BrowserHostRuntimeHooks = {
 		replacements?: ReadonlyArray<readonly [string, string]>,
 	) => void;
 };
+
+// Client scopes can overlap and close in either order. When a newer
+// override remains, it must restore the nearest *live* predecessor.
+function browserOverride<T>(readFn: () => T, writeFn: (value: T) => void) {
+	const owners: Array<{ previous: T; value: T }> = [];
+	return (value: T) => {
+		const owner = { previous: readFn(), value };
+		writeFn(value);
+		owners.push(owner);
+		return () => {
+			const position = owners.indexOf(owner);
+			if (position === -1) {
+				return;
+			}
+			owners.splice(position, 1);
+			const next = owners[position];
+			if (next !== undefined) {
+				if (next.previous === owner.value) {
+					next.previous = owner.previous;
+				}
+			} else if (readFn() === owner.value) {
+				writeFn(owner.previous);
+			}
+		};
+	};
+}
+
+const missingHooks = Symbol();
+const installHooks = browserOverride<unknown>(
+	() => {
+		return Reflect.has(globalThis, HOST_HOOKS_SYMBOL)
+			? Reflect.get(globalThis, HOST_HOOKS_SYMBOL)
+			: missingHooks;
+	},
+	(value) => {
+		const applied =
+			value === missingHooks
+				? Reflect.deleteProperty(globalThis, HOST_HOOKS_SYMBOL)
+				: Reflect.set(globalThis, HOST_HOOKS_SYMBOL, value);
+		if (!applied) {
+			throw new Error("The browser cannot update Vorma's runtime hooks.");
+		}
+	},
+);
+const setScrollRestoration = browserOverride<ScrollRestoration>(
+	() => history.scrollRestoration,
+	(mode) => {
+		history.scrollRestoration = mode;
+	},
+);
 
 /** Options accepted by `createBrowserHost`. */
 export type BrowserHostOptions = {
@@ -178,7 +228,7 @@ function writeHistoryEntry({
  *
  * `@vorma/client/react` and `@vorma/client/effect-ui` call `createBrowserHost`
  * automatically when `options.host` is omitted. Call this directly when wiring
- * a custom renderer through `@vorma/client/adapter` or when customizing
+ * a custom renderer through `@vorma/client/ui-adapter` or when customizing
  * `fetchFn`, `resolveResidentView`, or `residentImmediatePacks` on the web.
  */
 export function createBrowserHost(
@@ -246,7 +296,7 @@ export function createBrowserHost(
 			return written;
 		},
 
-		moveHistory: (delta) => moveHistory(delta),
+		traverseHistory: (delta) => traverseHistory(delta),
 
 		cancelTraversal: (traversal) => {
 			return cancelBrowserTraversal({
@@ -459,14 +509,6 @@ export function createBrowserHost(
 		attachRuntimeHooks: ({ devMode, onDevRevalidate, onDevCssLinks }) => {
 			return Effect.acquireRelease(
 				Effect.sync(() => {
-					const hadPrevious = Reflect.has(
-						globalThis,
-						HOST_HOOKS_SYMBOL,
-					);
-					const previous: unknown = Reflect.get(
-						globalThis,
-						HOST_HOOKS_SYMBOL,
-					);
 					const hooks: BrowserHostRuntimeHooks = {
 						loadStyledModule,
 						...(devMode
@@ -478,30 +520,9 @@ export function createBrowserHost(
 								}
 							: {}),
 					};
-					Reflect.set(globalThis, HOST_HOOKS_SYMBOL, hooks);
-					return { hadPrevious, previous, hooks };
+					return installHooks(hooks);
 				}),
-				({ hadPrevious, previous, hooks }) => {
-					return Effect.sync(() => {
-						if (
-							Reflect.get(globalThis, HOST_HOOKS_SYMBOL) !== hooks
-						) {
-							return;
-						}
-						if (hadPrevious) {
-							Reflect.set(
-								globalThis,
-								HOST_HOOKS_SYMBOL,
-								previous,
-							);
-						} else {
-							Reflect.deleteProperty(
-								globalThis,
-								HOST_HOOKS_SYMBOL,
-							);
-						}
-					});
-				},
+				(release) => Effect.sync(release),
 			).pipe(Effect.asVoid);
 		},
 
@@ -555,8 +576,8 @@ export function createBrowserHost(
 							handlers.onPointerModalityChange("other");
 						}
 					}
-					const previousScrollRestoration = history.scrollRestoration;
-					history.scrollRestoration = "manual";
+					const restoreScrollRestoration =
+						setScrollRestoration("manual");
 					window.addEventListener("popstate", handleBrowserPopstate);
 					window.addEventListener("pageshow", handleBrowserPageshow);
 					window.addEventListener("pagehide", handleBrowserPagehide);
@@ -571,7 +592,7 @@ export function createBrowserHost(
 						handleBrowserPagehide,
 						handleTouchStart,
 						handlePointerInput,
-						previousScrollRestoration,
+						restoreScrollRestoration,
 					};
 				}),
 				({
@@ -580,7 +601,7 @@ export function createBrowserHost(
 					handleBrowserPagehide,
 					handleTouchStart,
 					handlePointerInput,
-					previousScrollRestoration,
+					restoreScrollRestoration,
 				}) => {
 					return Effect.sync(() => {
 						window.removeEventListener(
@@ -607,7 +628,7 @@ export function createBrowserHost(
 							"pointermove",
 							handlePointerInput,
 						);
-						history.scrollRestoration = previousScrollRestoration;
+						restoreScrollRestoration();
 						stopScrollRestoration();
 						handlers.onPointerModalityChange("other");
 						navState = { kind: "idle" };

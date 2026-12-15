@@ -1,8 +1,10 @@
 import * as Result from "effect/Result";
+import * as Scope from "effect/Scope";
 import type { ClientCtx } from "./ctx.ts";
 import { reportFailure } from "./events.ts";
 import { holdPrefetch } from "./route-cache.ts";
-import { MAX_TIMER_MILLIS } from "./runtime.ts";
+import { addSyncFinalizer, closeScope, MAX_TIMER_MILLIS } from "./runtime.ts";
+import { getCoreState } from "./state.ts";
 import { checkNavigableOrigin } from "./targets.ts";
 
 /*
@@ -67,11 +69,14 @@ export function createLinkIntent(input: {
 		| { readonly kind: "holding"; readonly release: () => void };
 	let state: IntentState = { kind: "idle" };
 	const sources = new Set<"pointer" | "focus" | "touch">();
-	let detachTouchScroll: (() => void) | undefined;
+	let touchGuard: Scope.Closeable | undefined;
 
 	function detachTouchCleanup(): void {
-		detachTouchScroll?.();
-		detachTouchScroll = undefined;
+		if (touchGuard !== undefined) {
+			const active = touchGuard;
+			touchGuard = undefined;
+			closeScope(active);
+		}
 	}
 
 	function startHold(pending: IntentState): void {
@@ -124,7 +129,11 @@ export function createLinkIntent(input: {
 	}
 
 	function attachTouchLeakGuard(): void {
-		if (detachTouchScroll !== undefined) {
+		if (
+			touchGuard !== undefined ||
+			ctx.host.attachTouchCancelGuard === undefined ||
+			getCoreState(ctx).lifecycle === "disposed"
+		) {
 			return;
 		}
 		function handleScrollOrCancel(): void {
@@ -136,12 +145,19 @@ export function createLinkIntent(input: {
 				detachTouchCleanup();
 			}
 		}
-		detachTouchScroll =
-			ctx.host.attachTouchCancelGuard?.(handleScrollOrCancel);
+		const guard = Scope.forkUnsafe(ctx.scope);
+		touchGuard = guard;
+		addSyncFinalizer(
+			guard,
+			ctx.host.attachTouchCancelGuard(handleScrollOrCancel),
+		);
 	}
 
 	return {
 		start: (source, delayMillis) => {
+			if (getCoreState(ctx).lifecycle === "disposed") {
+				return;
+			}
 			if (source !== "touch") {
 				const validatedDelay = validatePrefetchDelayMillis(delayMillis);
 				if (Result.isFailure(validatedDelay)) {
@@ -182,6 +198,7 @@ export function createLinkIntent(input: {
 			releaseSource(source);
 		},
 		cancelPointer: () => {
+			detachTouchCleanup();
 			sources.delete("touch");
 			releaseSource("pointer");
 		},

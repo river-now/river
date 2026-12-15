@@ -1,8 +1,8 @@
-import { createView, Link } from "@vorma/client/react";
+import { createView, Link } from "../vorma.gen.ts";
 
 export default createView({
 	pattern: "/workspace",
-	// Blocking shell layout authorizing the `workspace` immediate pack.
+	// The server supplies the workspace pack when this layout loads.
 	component: (props) => {
 		return (
 			<section data-workspace-shell="">
@@ -20,7 +20,7 @@ export default createView({
 					>
 						Tasks
 					</Link>{" "}
-					<Link pattern="/workspace/notes">Notes (Offline)</Link>
+					<Link pattern="/workspace/notes">Notes</Link>
 				</nav>
 				<props.Outlet />
 			</section>

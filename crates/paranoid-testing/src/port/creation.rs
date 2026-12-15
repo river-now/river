@@ -75,7 +75,7 @@ impl RecordedContainers {
 		Self([RecordedContainer::Absent; 3])
 	}
 
-	pub(crate) fn possibly_present() -> Self {
+	fn possibly_present() -> Self {
 		Self([RecordedContainer::PossiblyPresent; 3])
 	}
 

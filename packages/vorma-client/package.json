@@ -1,6 +1,6 @@
 {
 	"name": "@vorma/client",
-	"version": "0.86.0-pre.15",
+	"version": "0.86.0-pre.16",
 	"private": true,
 	"release": {
 		"family": "vorma",
@@ -10,7 +10,7 @@
 	"scripts": {
 		"build": "tsc --build tsconfig.json"
 	},
-	"description": "Browser runtime and renderer adapters for Vorma applications.",
+	"description": "Browser runtime and UI adapters for Vorma applications.",
 	"type": "module",
 	"license": "MIT OR Apache-2.0",
 	"author": "Samuel J. Cook",
@@ -25,15 +25,18 @@
 		"!**/*.tsbuildinfo"
 	],
 	"exports": {
+		"./ambient": {
+			"types": "./src/ambient.d.ts"
+		},
 		".": {
 			"types": "./dist/index.d.ts",
 			"import": "./dist/index.js",
 			"default": "./dist/index.js"
 		},
-		"./adapter": {
-			"types": "./dist/adapter/index.d.ts",
-			"import": "./dist/adapter/index.js",
-			"default": "./dist/adapter/index.js"
+		"./ui-adapter": {
+			"types": "./dist/ui-adapter/index.d.ts",
+			"import": "./dist/ui-adapter/index.js",
+			"default": "./dist/ui-adapter/index.js"
 		},
 		"./browser": {
 			"types": "./dist/browser/index.d.ts",
@@ -69,10 +72,25 @@
 			"types": "./dist/protocol/index.d.ts",
 			"import": "./dist/protocol/index.js",
 			"default": "./dist/protocol/index.js"
+		},
+		"./__internal": {
+			"types": "./dist/engine/public-client.d.ts",
+			"import": "./dist/engine/public-client.js",
+			"default": "./dist/engine/public-client.js"
+		},
+		"./__internal/react": {
+			"types": "./dist/react/runtime-api.d.ts",
+			"import": "./dist/react/runtime-api.js",
+			"default": "./dist/react/runtime-api.js"
+		},
+		"./__internal/effect-ui": {
+			"types": "./dist/effect-ui/runtime-api.d.ts",
+			"import": "./dist/effect-ui/runtime-api.js",
+			"default": "./dist/effect-ui/runtime-api.js"
 		}
 	},
 	"dependencies": {
-		"primitives-ts": "0.0.1-pre.16"
+		"primitives-ts": "0.0.1-pre.17"
 	},
 	"peerDependencies": {
 		"@effect/atom-react": ">=4.2.0",

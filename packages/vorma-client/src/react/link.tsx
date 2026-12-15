@@ -12,22 +12,26 @@ import type {
 	ReactNode,
 	TouchEvent,
 } from "react";
-import { linkSnapshotAtomFamily, makeLinkAtomKey } from "../adapter/index.ts";
+import type { AppContract, RuntimeApp } from "../engine/generated-types.ts";
+import type { RawTarget } from "../engine/generated-types.ts";
+import type { NavTarget } from "../engine/public-client.ts";
 import {
 	computeLinkStateAttrsFromSnapshot,
 	createLinkInteraction,
 	pickDefinedNavOptions,
-} from "../engine/adapter-shared/link.ts";
+} from "../engine/ui-adapter-shared/link.ts";
 import type {
 	LinkBehavior,
 	LinkBehaviorProps,
 	LinkClickFacts,
 	LinkPointerDownFacts,
-} from "../engine/adapter-shared/link.ts";
-import type { NavTarget } from "../engine/public-client.ts";
+} from "../engine/ui-adapter-shared/link.ts";
 import { DOCUMENT_PROTOCOL } from "../protocol/contract.ts";
-import type { RawTarget } from "../protocol/generated-types.ts";
-import { useAdapterCtx } from "./runtime.tsx";
+import {
+	linkSnapshotAtomFamily,
+	makeLinkAtomKey,
+} from "../ui-adapter/index.ts";
+import { useUiAdapterCtx } from "./runtime.tsx";
 
 type AnchorProps = LinkBehaviorProps &
 	Omit<ComponentProps<"a">, "href"> & {
@@ -36,7 +40,7 @@ type AnchorProps = LinkBehaviorProps &
 	};
 
 /** Props accepted by the React `Link` component. */
-export type LinkProps = NavTarget & AnchorProps;
+export type LinkProps<App extends AppContract> = NavTarget<App> & AnchorProps;
 
 type RuntimeLinkProps = RawTarget & AnchorProps;
 
@@ -45,8 +49,8 @@ type RuntimeLinkProps = RawTarget & AnchorProps;
  * `linkSnapshotAtomFamily` subscriptions. Unrelated links do not re-render when
  * other routes become active or pending.
  */
-export function Link(props: LinkProps): ReactElement {
-	const { host, defaultLinkProps } = useAdapterCtx();
+export function Link(props: LinkProps<RuntimeApp>): ReactElement {
+	const { host, defaultLinkProps } = useUiAdapterCtx();
 	const {
 		href: targetHref,
 		pattern,
@@ -87,7 +91,7 @@ export function Link(props: LinkProps): ReactElement {
 		splatValues,
 		input,
 		hash,
-	} as NavTarget);
+	} as NavTarget<RuntimeApp>);
 	const href = Result.isSuccess(resolved) ? resolved.success : undefined;
 	const invalidMsg = Result.isFailure(resolved)
 		? resolved.failure.msg
@@ -146,29 +150,6 @@ export function Link(props: LinkProps): ReactElement {
 			lastReportedInvalidRef.current = undefined;
 		}
 	}, [host, invalidMsg]);
-
-	if (snapshot.bootFailed) {
-		return (
-			<a
-				href={href}
-				aria-current={ariaCurrent}
-				onClick={onClick}
-				onPointerDown={onPointerDown}
-				onKeyDown={onKeyDown}
-				onDragStart={onDragStart}
-				onPointerEnter={onPointerEnter}
-				onPointerLeave={onPointerLeave}
-				onFocus={onFocus}
-				onBlur={onBlur}
-				onTouchStart={onTouchStart}
-				onPointerCancel={onPointerCancel}
-				onTouchCancel={onTouchCancel}
-				{...restAnchorProps}
-			>
-				{children}
-			</a>
-		);
-	}
 
 	const stateAttrs = computeLinkStateAttrsFromSnapshot({
 		snapshot,

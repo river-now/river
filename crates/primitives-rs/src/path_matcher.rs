@@ -7,9 +7,10 @@
 //! matcher from compiled patterns and their values, so a matcher's patterns
 //! are always of its own kind. A language checks its options when it is
 //! constructed and checks each pattern when it compiles the pattern. A
-//! matcher's constructor returns [`DuplicatePositionError`], with every
-//! pattern that matches the same paths as an earlier pattern, when two
-//! patterns match the same paths.
+//! matcher's constructor returns [`DuplicatePositionError`] for every
+//! repeated matching position. Parameter names do not distinguish positions.
+//! A nested pattern and its index are distinct positions even though they
+//! match the same paths.
 //!
 //! Before matching, a matcher trims leading and trailing JavaScript
 //! whitespace from the path, treats a path without a leading slash as if it

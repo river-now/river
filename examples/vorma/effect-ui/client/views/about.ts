@@ -1,10 +1,10 @@
-import { createView, urlSyncSubscription } from "@vorma/client/effect-ui";
 import * as Schema from "effect/Schema";
 import * as Html from "effect/ui/html/Html";
 import * as UiSchema from "effect/ui/UiSchema";
+import { createView, urlSyncSubscription } from "../vorma.gen.ts";
 
 const AboutMessage = UiSchema.TaggedEnum({
-	ClickedShowDetails: {},
+	ToggleDetails: {},
 });
 
 const AboutView = Html.component({
@@ -15,7 +15,7 @@ const AboutView = Html.component({
 	message: AboutMessage,
 }).make({
 	init: () => {
-		return { showDetails: false };
+		return { showDetails: window.location.hash === "#details" };
 	},
 	subscriptions: ({ model }) => {
 		return [
@@ -26,20 +26,27 @@ const AboutView = Html.component({
 			}),
 		];
 	},
-	update: (_$, message) => {
+	update: ($, message) => {
 		return AboutMessage.match(message, {
-			ClickedShowDetails: () => {
-				return { showDetails: true };
+			ToggleDetails: () => {
+				return { showDetails: !$.model.showDetails };
 			},
 		});
 	},
-	view: (h) => {
+	view: (h, model) => {
 		return h.section(
 			h.p("The root counter retains its value during navigation."),
 			h.button
 				.attr("type", "button")
-				.on("click", AboutMessage.ClickedShowDetails())
-				.children("Show details"),
+				.on("click", AboutMessage.ToggleDetails())
+				.children(model.showDetails ? "Hide details" : "Show details"),
+			model.showDetails
+				? h.p
+						.id("details")
+						.children(
+							"The counter belongs to the root layout, so switching pages leaves it mounted.",
+						)
+				: null,
 		);
 	},
 });

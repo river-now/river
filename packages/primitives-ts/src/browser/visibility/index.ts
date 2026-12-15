@@ -1,8 +1,14 @@
-import * as Effect from "effect/Effect";
-import * as Queue from "effect/Queue";
-import * as Result from "effect/Result";
+import type * as Effect from "effect/Effect";
 import type * as Scope from "effect/Scope";
-import * as Stream from "effect/Stream";
+import type * as Stream from "effect/Stream";
+import type { EventLagError } from "../../async-work/broadcast.ts";
+import { browserEventStream, listen } from "../events.ts";
+import type { BrowserEventStreamError } from "../events.ts";
+export {
+	EventBufferSizeError,
+	EventLagError,
+} from "../../async-work/broadcast.ts";
+export type { BrowserEventStreamError } from "../events.ts";
 import { DOM_EVENT_VISIBILITY_CHANGE } from "../../contract.ts";
 
 /**
@@ -16,36 +22,15 @@ export function onDocumentVisibilityChange(input: {
 	readonly onVisibilityChangeFn: (state: DocumentVisibilityState) => void;
 	readonly onErrorFn?: (cause: unknown) => void;
 }): Effect.Effect<void, never, Scope.Scope> {
-	return Effect.acquireRelease(
-		Effect.sync(() => {
-			function handleVisibilityChange(): void {
-				const state = input.document.visibilityState;
-				if (input.onErrorFn === undefined) {
-					input.onVisibilityChangeFn(state);
-					return;
-				}
-				const called = Result.try(() => {
-					input.onVisibilityChangeFn(state);
-				});
-				if (Result.isFailure(called)) {
-					input.onErrorFn(called.failure);
-				}
-			}
-			input.document.addEventListener(
-				DOM_EVENT_VISIBILITY_CHANGE,
-				handleVisibilityChange,
-			);
-			return handleVisibilityChange;
-		}),
-		(handleVisibilityChange) => {
-			return Effect.sync(() => {
-				input.document.removeEventListener(
-					DOM_EVENT_VISIBILITY_CHANGE,
-					handleVisibilityChange,
-				);
-			});
-		},
-	).pipe(Effect.asVoid);
+	return listen(() => {
+		const { document, onVisibilityChangeFn, onErrorFn } = input;
+		return {
+			target: document,
+			event: DOM_EVENT_VISIBILITY_CHANGE,
+			handler: () => onVisibilityChangeFn(document.visibilityState),
+			onErrorFn,
+		};
+	});
 }
 
 /**
@@ -54,16 +39,30 @@ export function onDocumentVisibilityChange(input: {
  * captures `document.visibilityState` at event dispatch time. Compose
  * `Stream.debounce` when debounced delivery is needed. Closing the stream's
  * scope removes the DOM listener.
+ *
+ * Each subscription buffers up to 64 pending events by default. To change
+ * the capacity, set `bufferSize` to a positive integer up to 2^32 - 1. A slow
+ * consumer fails at the first gap before receiving any later events.
  */
 export function documentVisibilityStream(input: {
 	readonly document: Document;
-}): Stream.Stream<DocumentVisibilityState> {
-	return Stream.callback<DocumentVisibilityState>((queue) => {
-		return onDocumentVisibilityChange({
-			document: input.document,
-			onVisibilityChangeFn: (state) => {
-				Queue.offerUnsafe(queue, state);
-			},
-		});
-	});
+	readonly bufferSize?: never;
+}): Stream.Stream<DocumentVisibilityState, EventLagError>;
+export function documentVisibilityStream(input: {
+	readonly document: Document;
+	readonly bufferSize?: number;
+}): Stream.Stream<DocumentVisibilityState, BrowserEventStreamError>;
+export function documentVisibilityStream(input: {
+	readonly document: Document;
+	readonly bufferSize?: number;
+}): Stream.Stream<DocumentVisibilityState, BrowserEventStreamError> {
+	return browserEventStream<DocumentVisibilityState>(
+		input.bufferSize,
+		(emit) => {
+			return onDocumentVisibilityChange({
+				document: input.document,
+				onVisibilityChangeFn: emit,
+			});
+		},
+	);
 }

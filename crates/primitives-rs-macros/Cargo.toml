@@ -1,6 +1,6 @@
 [package]
 name = "primitives-rs-macros"
-version = "0.0.1-pre.16"
+version = "0.0.1-pre.17"
 edition = "2024"
 rust-version = "1.94"
 license = "MIT OR Apache-2.0"
@@ -13,7 +13,7 @@ include = ["/Cargo.toml", "/LICENSE", "/src/**/*.rs", "!**/tests/**"]
 proc-macro = true
 
 [dependencies]
-primitives-rs-macros-core = { path = "../primitives-rs-macros-core", version = "0.0.1-pre.16" }
+primitives-rs-macros-core = { path = "../primitives-rs-macros-core", version = "0.0.1-pre.17" }
 quote = "1"
 
 [package.metadata.release]

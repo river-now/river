@@ -89,14 +89,14 @@ pub struct CspInlineHashSources {
 /// permits matching inline script content anywhere in any document served with that policy; this
 /// function does not sanitize HTML.
 pub fn csp_sha512_inline_hash_sources(html: &str) -> CspInlineHashSources {
-	let parse_opts = ParseOpts {
+	let parse_options = ParseOpts {
 		tree_builder: TreeBuilderOpts {
 			scripting_enabled: true,
 			..TreeBuilderOpts::default()
 		},
 		..ParseOpts::default()
 	};
-	let sink = html5ever::parse_document(CspDomSink::new(), parse_opts).one(html);
+	let sink = html5ever::parse_document(CspDomSink::new(), parse_options).one(html);
 	let nodes = sink.nodes.into_inner();
 	let mut sources = CspInlineHashSources::default();
 	let mut stack = vec![DOCUMENT_HANDLE];

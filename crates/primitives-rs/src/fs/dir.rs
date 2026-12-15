@@ -11,7 +11,9 @@ use cap_std::fs::{
 	ReadDir as CapReadDir,
 };
 
-use super::{CreateDirOptions, Durability, InvalidRelativePath, Permissions, RelativePath};
+use super::{
+	CreateDirOptions, DirMoveSource, Durability, InvalidRelativePath, Permissions, RelativePath,
+};
 use crate::io::bounded_reads::{ReadError, ReadOptions, read_to_end};
 
 /// An open dir for operations that refuse symlink traversal beneath it.
@@ -19,6 +21,38 @@ use crate::io::bounded_reads::{ReadError, ReadOptions, read_to_end};
 #[non_exhaustive]
 pub struct Dir {
 	pub(crate) inner: CapDir,
+}
+
+/// The filesystem and file identifiers of a directory at the time of inspection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DirIdentity {
+	device: u64,
+	inode: u64,
+}
+
+impl DirIdentity {
+	/// Follows the directory path and reads its identity. A filesystem may
+	/// reuse the identifier after the last open handle closes.
+	pub fn read(path: &Path) -> io::Result<Self> {
+		Dir::open(path)?.identity()
+	}
+
+	#[cfg(feature = "process-lock")]
+	pub(crate) fn parts(self) -> (u64, u64) {
+		(self.device, self.inode)
+	}
+}
+
+impl Dir {
+	/// Reads the identity of this open directory, even after a rename.
+	pub fn identity(&self) -> io::Result<DirIdentity> {
+		use cap_fs_ext::MetadataExt;
+		let metadata = self.inner.dir_metadata()?;
+		Ok(DirIdentity {
+			device: metadata.dev(),
+			inode: metadata.ino(),
+		})
+	}
 }
 
 /// Iterator over the entries of an open [`Dir`].
@@ -74,8 +108,8 @@ impl DirEntry {
 	/// to non-following metadata lookup when the filesystem reports an unknown type.
 	pub fn kind(&self) -> io::Result<DirEntryKind> {
 		let file_type = match self.inner.file_type()? {
-			ft if ft == CapFileType::unknown() => self.inner.metadata()?.file_type(),
-			ft => ft,
+			file_type if file_type == CapFileType::unknown() => self.inner.metadata()?.file_type(),
+			file_type => file_type,
 		};
 		Ok(classify_file_type(file_type))
 	}
@@ -106,6 +140,36 @@ impl Dir {
 		Ok(Self {
 			inner: CapDir::open_ambient_dir(path, cap_std::ambient_authority())?,
 		})
+	}
+
+	/// Renames a dir into a destination path relative to this dir, refusing
+	/// symbolic links in both parent paths and refusing any observed existing
+	/// destination entry with [`io::ErrorKind::AlreadyExists`]. Source and
+	/// destination must be on the same filesystem. Concurrent writers require
+	/// external coordination.
+	pub fn move_dir(
+		&self,
+		destination: &RelativePath,
+		source: DirMoveSource<'_>,
+	) -> io::Result<()> {
+		use cap_fs_ext::MetadataExt;
+		let (from, name) = source.dir.open_parent_dir(source.path)?;
+		let (to, target) = self.open_parent_dir(destination)?;
+		if !from.symlink_metadata(name)?.is_dir() {
+			return Err(io::Error::from(io::ErrorKind::NotADirectory));
+		}
+		if from.dir_metadata()?.dev() != to.dir_metadata()?.dev() {
+			return Err(io::Error::new(
+				io::ErrorKind::CrossesDevices,
+				"move source and destination are on different filesystems",
+			));
+		}
+		match to.symlink_metadata(target) {
+			Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+			Ok(_) => return Err(io::Error::from(io::ErrorKind::AlreadyExists)),
+			Err(error) => return Err(error),
+		}
+		from.rename(name, &to, target)
 	}
 
 	/// Duplicates this dir handle without resolving its path again.
@@ -194,10 +258,9 @@ impl Dir {
 					if created {
 						if defer_permissions {
 							let handle = open_dir_for_io(&child)?;
-							if options.synchronize {
-								handle.sync_all()?;
-							}
+							let sync = options.synchronize.then(|| handle.sync_all());
 							deferred.push(handle);
+							sync.transpose()?;
 							ChildDirPreparation::Synchronized(child)
 						} else if !matches!(options.permissions, Permissions::PlatformDefault)
 							|| options.synchronize
@@ -272,6 +335,17 @@ impl Dir {
 	pub fn remove_dir(&self, path: &RelativePath) -> io::Result<()> {
 		let (parent, name) = self.open_parent_dir(path)?;
 		parent.remove_dir(name)
+	}
+
+	/// Removes the named directory and its contents relative to this handle.
+	/// Ancestor links are rejected. A link within the tree is removed without
+	/// following its target. The caller must own the whole subtree.
+	pub fn remove_dir_all(&self, path: &RelativePath) -> io::Result<()> {
+		let (parent, name) = self.open_parent_dir(path)?;
+		if !parent.symlink_metadata(name)?.is_dir() {
+			return Err(io::Error::from(io::ErrorKind::NotADirectory));
+		}
+		parent.remove_dir_all(name)
 	}
 
 	/// Returns whether an entry exists at `path` inside this dir without following
@@ -366,13 +440,16 @@ pub(super) fn finalize_deferred_dirs(
 	deferred: Vec<File>,
 	options: CreateDirOptions,
 ) -> io::Result<()> {
+	let mut result = Ok(());
 	for handle in deferred.into_iter().rev() {
-		apply_permissions(&handle, options.permissions)?;
+		// Keep the first error, but try to remove temporary owner permissions
+		// from every directory even after an earlier chmod or sync failure.
+		result = result.and(apply_permissions(&handle, options.permissions));
 		if options.synchronize {
-			handle.sync_all()?;
+			result = result.and(handle.sync_all());
 		}
 	}
-	Ok(())
+	result
 }
 
 pub(super) fn apply_cap_permissions(

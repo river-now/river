@@ -14,6 +14,7 @@ use super::escaping::{
 	write_escaped_attr, write_escaped_json_script, write_escaped_style, write_escaped_text,
 };
 use super::names::is_valid_html_name;
+use crate::contract::html::{SVG_ANIMATION_ELEMENTS, TEXT_URL_SCHEMES, URL_ATTRS, VOID_ELEMENTS};
 use std::fmt;
 
 /// An attribute value.
@@ -78,27 +79,27 @@ integer_attr_value!(i8, i16, i32, i64, isize, u8, u16, u32, u64, usize);
 /// An HTML element, with the same shape at every depth.
 #[derive(Clone, Debug, PartialEq)]
 #[must_use]
-pub struct El {
+pub struct Element {
 	tag: String,
 	attrs: Vec<(String, AttrValue)>,
 	children: Vec<Child>,
 }
 
-impl El {
+impl Element {
 	/// Returns the authored children.
 	pub fn children(&self) -> &[Child] {
 		&self.children
 	}
 
 	/// Checks output contexts and prepares this element for rendering.
-	pub fn prepare(self) -> Result<PreparedEl, Error> {
-		prepare_el(self, "el", ElementContext::ROOT)
+	pub fn prepare(self) -> Result<PreparedElement, Error> {
+		prepare_element(self, "element", ElementContext::ROOT)
 	}
 
 	/// Checks output contexts and renders this element.
 	pub fn render(self) -> Result<String, Error> {
 		let mut html = String::new();
-		render_el_into(self, "el", ElementContext::ROOT, &mut html)?;
+		render_element_into(self, "element", ElementContext::ROOT, &mut html)?;
 		Ok(html)
 	}
 
@@ -170,7 +171,7 @@ pub enum Child {
 	/// Text, which receives text escaping.
 	Text(String),
 	/// A nested element.
-	El(El),
+	Element(Element),
 	/// The whole content of a `<script>` data block. The script's `type`
 	/// remains an ordinary attribute.
 	Json(serde_json::Value),
@@ -208,16 +209,16 @@ impl From<String> for Child {
 	}
 }
 
-impl From<El> for Child {
-	fn from(value: El) -> Self {
-		Self::El(value)
+impl From<Element> for Child {
+	fn from(value: Element) -> Self {
+		Self::Element(value)
 	}
 }
 
 /// HTML content that is invalid for its output context.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Error {
-	/// The path to the invalid value, such as `el.children[2]`.
+	/// The path to the invalid value, such as `element.children[2]`.
 	pub path: String,
 	/// A description of the invalid value and its required output context.
 	pub msg: String,
@@ -233,14 +234,14 @@ impl std::error::Error for Error {}
 
 /// An element with checked names, attributes, and serialized children.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PreparedEl {
+pub struct PreparedElement {
 	tag: String,
 	/// Attribute values as text, in authored order.
 	attrs: Vec<(String, String)>,
 	inner_html: String,
 }
 
-impl PreparedEl {
+impl PreparedElement {
 	/// Returns the lowercase tag.
 	pub fn tag(&self) -> &str {
 		&self.tag
@@ -255,7 +256,7 @@ impl PreparedEl {
 	}
 	/// Serializes this element, escaping attribute values once.
 	pub fn render(&self) -> String {
-		render_el(self)
+		render_element(self)
 	}
 }
 
@@ -277,14 +278,14 @@ impl Attrs {
 	/// Because the destination tag is not known when standalone attributes are
 	/// parsed, `attributeName` is checked conservatively as an SVG animation
 	/// target and requires [`AttrValue::DangerousRawUrl`] to name `href` or
-	/// `xlink:href`. Use [`El`] for a meta refresh so that the renderer can
+	/// `xlink:href`. Use [`Element`] for a meta refresh so that the renderer can
 	/// check its content together with its directive.
 	pub fn parse(attrs: impl IntoIterator<Item = (String, AttrValue)>) -> Result<Self, Error> {
 		let mut settings = Self::default();
 		for (authored_name, value) in attrs {
 			let name = authored_name.to_ascii_lowercase();
 			let prepared = prepare_attr_value(
-				ElSite {
+				ElementSite {
 					scope: AttrScope::StandaloneAttrs,
 					path: "attrs",
 				},
@@ -333,33 +334,6 @@ fn html_error(path: String, msg: impl Into<String>) -> Error {
 	}
 }
 
-const VOID_ELS: &[&str] = &[
-	"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track",
-	"wbr",
-];
-
-/// Attributes with a value that is one URL. Composite grammars, such as `srcset`
-/// and `ping`, are not URLs.
-const URL_ATTRS: &[&str] = &[
-	"action",
-	"background",
-	"cite",
-	"codebase",
-	"data",
-	"formaction",
-	"href",
-	"longdesc",
-	"manifest",
-	"poster",
-	"profile",
-	"src",
-	"xlink:href",
-];
-
-/// SVG animation elements, in lowercase, with an `attributeName` attribute that
-/// selects the attribute set by their `to`, `from`, and `values` text.
-const SVG_ANIMATION_ELS: &[&str] = &["set", "animate", "animatemotion", "animatetransform"];
-
 #[derive(Clone, Copy)]
 enum AttrScope<'a> {
 	Element(&'a str),
@@ -379,13 +353,13 @@ impl<'a> AttrScope<'a> {
 
 /// Where an element or standalone attribute set is: its scope and the path that messages name.
 #[derive(Clone, Copy)]
-struct ElSite<'a> {
+struct ElementSite<'a> {
 	scope: AttrScope<'a>,
 	path: &'a str,
 }
 
-fn is_void_el(tag: &str) -> bool {
-	VOID_ELS.contains(&tag)
+fn is_void_element(tag: &str) -> bool {
+	VOID_ELEMENTS.contains(&tag)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -427,7 +401,7 @@ impl AttrCtx {
 			Self::Url
 		} else if name == "attributename"
 			&& match scope {
-				AttrScope::Element(tag) => SVG_ANIMATION_ELS.contains(&tag),
+				AttrScope::Element(tag) => SVG_ANIMATION_ELEMENTS.contains(&tag),
 				AttrScope::StandaloneAttrs => true,
 				AttrScope::MetaRefresh => false,
 			} {
@@ -471,7 +445,7 @@ fn allows_text_url(value: &str) -> bool {
 	{
 		return true;
 	}
-	["http", "https", "mailto", "tel"].iter().any(|allowed| {
+	TEXT_URL_SCHEMES.iter().any(|allowed| {
 		scheme
 			.clone()
 			.map(|b| b.to_ascii_lowercase())
@@ -489,16 +463,16 @@ fn is_url_attr_name(value: &str) -> bool {
 
 /// Checks a value against its attribute context before escaping it.
 fn prepare_attr_value(
-	site: ElSite<'_>,
+	site: ElementSite<'_>,
 	name: &str,
 	value: AttrValue,
 ) -> Result<AttrSetting, Error> {
-	let ElSite { scope, path } = site;
-	let el = scope.display_tag();
-	let location = format!("{path}.{name}");
+	let ElementSite { scope, path } = site;
+	let element = scope.display_tag();
+	let location = || format!("{path}.{name}");
 	if !is_valid_html_name(name) {
 		return Err(html_error(
-			location,
+			location(),
 			format!("{name:?} is not an attribute name"),
 		));
 	}
@@ -514,9 +488,9 @@ fn prepare_attr_value(
 	match form_ctx {
 		Some(form_ctx) if Some(form_ctx) == ctx.raw_form_ctx() => Ok(AttrSetting::Set(text)),
 		Some(form_ctx) => Err(html_error(
-			location,
+			location(),
 			format!(
-				"{} is not valid for the {name} attribute of <{el}>",
+				"{} is not valid for the {name} attribute of <{element}>",
 				form_ctx.form_name()
 			),
 		)),
@@ -525,7 +499,7 @@ fn prepare_attr_value(
 			&& text.eq_ignore_ascii_case("refresh") =>
 		{
 			Err(html_error(
-				location,
+				location(),
 				"use a meta element to set a refresh directive and its content",
 			))
 		}
@@ -535,9 +509,9 @@ fn prepare_attr_value(
 		) =>
 		{
 			Err(html_error(
-				location,
+				location(),
 				format!(
-					"the {name} attribute of <{el}> takes {}, not text",
+					"the {name} attribute of <{element}> takes {}, not text",
 					ctx.raw_form_ctx()
 						.expect("source attributes require a raw form")
 						.form_name()
@@ -545,13 +519,15 @@ fn prepare_attr_value(
 			))
 		}
 		None if ctx == AttrCtx::Url && !allows_text_url(&text) => Err(html_error(
-			location,
-			format!("the {name} attribute of <{el}> requires DangerousRawUrl for this URL scheme"),
+			location(),
+			format!(
+				"the {name} attribute of <{element}> requires DangerousRawUrl for this URL scheme"
+			),
 		)),
 		None if ctx == AttrCtx::AnimationTarget && is_url_attr_name(&text) => Err(html_error(
-			location,
+			location(),
 			format!(
-				"the {name} attribute of <{el}> cannot name a URL attribute; use DangerousRawUrl to supply one intentionally"
+				"the {name} attribute of <{element}> cannot name a URL attribute; use DangerousRawUrl to supply one intentionally"
 			),
 		)),
 		None => Ok(AttrSetting::Set(text)),
@@ -559,8 +535,8 @@ fn prepare_attr_value(
 }
 
 /// An element's attributes as text, in authored order, without `Unset` ones.
-fn prepare_el_attrs(
-	site: ElSite<'_>,
+fn prepare_element_attrs(
+	site: ElementSite<'_>,
 	attrs: Vec<(String, AttrValue)>,
 ) -> Result<Vec<(String, String)>, Error> {
 	let mut settings = Attrs::default();
@@ -743,17 +719,17 @@ impl ContentCtx {
 	}
 }
 
-fn check_and_prepare_el_header(
-	el_tag: String,
-	el_attrs: Vec<(String, AttrValue)>,
+fn check_and_prepare_element_header(
+	element_tag: String,
+	element_attrs: Vec<(String, AttrValue)>,
 	path: &str,
 	context: ElementContext,
 ) -> Result<(String, Vec<(String, String)>), Error> {
-	let tag = el_tag.to_ascii_lowercase();
+	let tag = element_tag.to_ascii_lowercase();
 	if !is_valid_html_name(&tag) {
 		return Err(html_error(
 			path.to_owned(),
-			format!("{el_tag:?} is not an element name"),
+			format!("{element_tag:?} is not an element name"),
 		));
 	}
 	if context.namespace.uses_html_rules_for_child(&tag) && tag == "plaintext" {
@@ -763,15 +739,15 @@ fn check_and_prepare_el_header(
 		));
 	}
 	let refresh = tag == "meta"
-		&& el_attrs
+		&& element_attrs
 			.iter()
 			.rev()
 			.find(|(name, _)| name.eq_ignore_ascii_case("http-equiv"))
 			.is_some_and(
 				|(_, value)| matches!(value, AttrValue::Text(text) if text.eq_ignore_ascii_case("refresh")),
 			);
-	let attrs = prepare_el_attrs(
-		ElSite {
+	let attrs = prepare_element_attrs(
+		ElementSite {
 			scope: if refresh {
 				AttrScope::MetaRefresh
 			} else {
@@ -779,7 +755,7 @@ fn check_and_prepare_el_header(
 			},
 			path: &format!("{path}.attrs"),
 		},
-		el_attrs,
+		element_attrs,
 	)?;
 	if !context.namespace.uses_html_rules_for_child(&tag)
 		&& is_foreign_content_breakout_start_tag(&tag, &attrs)
@@ -794,8 +770,12 @@ fn check_and_prepare_el_header(
 	Ok((tag, attrs))
 }
 
-fn prepare_el(el: El, path: &str, context: ElementContext) -> Result<PreparedEl, Error> {
-	let (tag, attrs) = check_and_prepare_el_header(el.tag, el.attrs, path, context)?;
+fn prepare_element(
+	element: Element,
+	path: &str,
+	context: ElementContext,
+) -> Result<PreparedElement, Error> {
+	let (tag, attrs) = check_and_prepare_element_header(element.tag, element.attrs, path, context)?;
 	let child_context = context.for_children(&tag, &attrs);
 	let mut inner_html = String::new();
 	render_children_into(
@@ -803,11 +783,11 @@ fn prepare_el(el: El, path: &str, context: ElementContext) -> Result<PreparedEl,
 		path,
 		context,
 		child_context,
-		el.children,
+		element.children,
 		&mut inner_html,
 	)?;
 	preserve_leading_newline(context, &tag, &mut inner_html, 0);
-	Ok(PreparedEl {
+	Ok(PreparedElement {
 		tag,
 		attrs,
 		inner_html,
@@ -824,13 +804,13 @@ fn preserve_leading_newline(context: ElementContext, tag: &str, out: &mut String
 	}
 }
 
-fn render_el_into(
-	el: El,
+fn render_element_into(
+	element: Element,
 	path: &str,
 	context: ElementContext,
 	out: &mut String,
 ) -> Result<(), Error> {
-	let (tag, attrs) = check_and_prepare_el_header(el.tag, el.attrs, path, context)?;
+	let (tag, attrs) = check_and_prepare_element_header(element.tag, element.attrs, path, context)?;
 	let child_context = context.for_children(&tag, &attrs);
 	out.push('<');
 	out.push_str(&tag);
@@ -841,8 +821,8 @@ fn render_el_into(
 			.map(|(name, value)| (name.as_str(), value.as_str())),
 	);
 	out.push('>');
-	if context.namespace.uses_html_rules_for_child(&tag) && is_void_el(&tag) {
-		if !el.children.is_empty() {
+	if context.namespace.uses_html_rules_for_child(&tag) && is_void_element(&tag) {
+		if !element.children.is_empty() {
 			return Err(html_error(
 				format!("{path}.children"),
 				format!("<{tag}> cannot have children"),
@@ -851,7 +831,7 @@ fn render_el_into(
 		return Ok(());
 	}
 	let inner_start = out.len();
-	render_children_into(&tag, path, context, child_context, el.children, out)?;
+	render_children_into(&tag, path, context, child_context, element.children, out)?;
 	preserve_leading_newline(context, &tag, out, inner_start);
 	out.push_str("</");
 	out.push_str(&tag);
@@ -870,7 +850,7 @@ fn render_children_into(
 	rendered: &mut String,
 ) -> Result<(), Error> {
 	let uses_html_rules = context.namespace.uses_html_rules_for_child(tag);
-	if !children.is_empty() && uses_html_rules && is_void_el(tag) {
+	if !children.is_empty() && uses_html_rules && is_void_element(tag) {
 		return Err(html_error(
 			format!("{path}.children"),
 			format!("<{tag}> cannot have children"),
@@ -958,14 +938,14 @@ fn render_children_into(
 					write_escaped_text(&text, rendered);
 				}
 			},
-			Child::El(el) => {
+			Child::Element(element) => {
 				if ctx != ContentCtx::Markup {
 					return Err(html_error(
 						location,
 						format!("<{tag}> cannot contain elements"),
 					));
 				}
-				render_el_into(el, &location, child_context, rendered)?;
+				render_element_into(element, &location, child_context, rendered)?;
 			}
 		}
 	}
@@ -997,19 +977,20 @@ fn render_children_into(
 }
 
 /// Serializes a prepared element; its attribute values are escaped once, here.
-fn render_el(el: &PreparedEl) -> String {
-	let mut html = format!("<{}", el.tag);
+fn render_element(element: &PreparedElement) -> String {
+	let mut html = format!("<{}", element.tag);
 	write_attrs(
 		&mut html,
-		el.attrs
+		element
+			.attrs
 			.iter()
 			.map(|(name, value)| (name.as_str(), value.as_str())),
 	);
 	html.push('>');
-	if !is_void_el(&el.tag) {
-		html.push_str(&el.inner_html);
+	if !is_void_element(&element.tag) {
+		html.push_str(&element.inner_html);
 		html.push_str("</");
-		html.push_str(&el.tag);
+		html.push_str(&element.tag);
 		html.push('>');
 	}
 	html

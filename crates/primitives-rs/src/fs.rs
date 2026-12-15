@@ -36,7 +36,7 @@ mod publication;
 mod secret;
 
 pub use copy::{CopyDirError, CopyDirOptions, CopyDirOutcome, CopyFileOptions, FileCopySource};
-pub use dir::{Dir, DirEntry, DirEntryKind, ReadDir};
+pub use dir::{Dir, DirEntry, DirEntryKind, DirIdentity, ReadDir};
 #[cfg(feature = "process-lock")]
 pub(crate) use dir::{apply_permissions, clear_nonblocking};
 #[cfg(feature = "fs-json")]
@@ -64,5 +64,14 @@ pub struct FileMoveSource<'a> {
 	/// Open source dir.
 	pub dir: &'a Dir,
 	/// Source file path relative to that dir.
+	pub path: &'a RelativePath,
+}
+
+/// The existing dir that a dir move will rename to its destination.
+#[derive(Clone, Copy, Debug)]
+pub struct DirMoveSource<'a> {
+	/// Open source parent dir.
+	pub dir: &'a Dir,
+	/// Source dir path relative to that parent dir.
 	pub path: &'a RelativePath,
 }

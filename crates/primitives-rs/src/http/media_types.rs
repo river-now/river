@@ -353,6 +353,11 @@ const MEDIA_TYPES_BY_EXTENSION: [(&str, &str); 17] = [
 #[cfg(feature = "media-types-by-extension")]
 pub fn find_media_type_by_extension(path: &std::path::Path) -> Option<MediaTypeEssence> {
 	let extension = path.extension()?.to_str()?;
+	// mime_guess folds Unicode too, which can turn a distinct extension into
+	// an executable media type (for example, long s in "jſ").
+	if !extension.is_ascii() {
+		return None;
+	}
 	let text = MEDIA_TYPES_BY_EXTENSION
 		.iter()
 		.find(|(listed, _)| listed.eq_ignore_ascii_case(extension))

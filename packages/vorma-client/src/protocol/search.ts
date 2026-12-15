@@ -1,5 +1,5 @@
 import * as Result from "effect/Result";
-import { TRANSPORT_QUERY_KEYS } from "./contract.ts";
+import { MAX_JSON_FIELD_DEPTH, TRANSPORT_QUERY_KEYS } from "./contract.ts";
 import { checkWellFormedUnicode } from "./path.ts";
 
 /*
@@ -23,10 +23,6 @@ three value-disjoint encoding forms:
 Transport query keys cannot appear as declared search fields or record keys.
 */
 
-// serde_json accepts 127 nested containers. The server decodes the fields
-// together inside one search object, leaving 126 for each JSON field.
-const MAX_JSON_FIELD_DEPTH = 126;
-
 export type SearchScalarType = "string" | "number" | "boolean";
 
 export type SearchScalar =
@@ -39,7 +35,11 @@ export type SearchJsonKind = "object" | "array";
 export type SearchFieldShape =
 	| ({ readonly kind: "scalar" } & SearchScalar)
 	| { readonly kind: "scalar-array"; readonly item: SearchScalar }
-	| { readonly kind: "json"; readonly value: SearchJsonKind };
+	| {
+			readonly kind: "json";
+			readonly value: SearchJsonKind;
+			readonly schema: ReadonlyArray<SearchJsonNode>;
+	  };
 
 export type SearchField = SearchFieldShape & {
 	readonly optional?: boolean;
@@ -152,6 +152,174 @@ function readSearchScalar(
 	}
 }
 
+type SearchJsonNode =
+	| { readonly kind: "string" | "boolean" | "number" | "null" }
+	| { readonly kind: "literal"; readonly value: string }
+	| { readonly kind: "nullable" | "array"; readonly value: number }
+	| {
+			readonly kind: "tuple" | "union" | "intersection";
+			readonly value: ReadonlyArray<number>;
+	  }
+	| {
+			readonly kind: "object";
+			readonly value: Readonly<
+				Record<
+					string,
+					{ readonly node: number; readonly optional?: boolean }
+				>
+			>;
+	  }
+	| {
+			readonly kind: "record";
+			readonly value: {
+				readonly key: SearchRecordShape["key"];
+				readonly item: number;
+			};
+	  };
+
+function checkJsonSchema(
+	schema: unknown,
+): schema is ReadonlyArray<SearchJsonNode> {
+	if (!Array.isArray(schema) || schema.length === 0) {
+		return false;
+	}
+	const count = schema.length;
+	function checkIndex(n: unknown): boolean {
+		return (
+			typeof n === "number" && Number.isInteger(n) && n >= 0 && n < count
+		);
+	}
+	return schema.every((node: unknown) => {
+		if (!checkPlainObject(node)) {
+			return false;
+		}
+		const value = node["value"];
+		switch (node["kind"]) {
+			case "string":
+			case "boolean":
+			case "number":
+			case "null":
+				return true;
+			case "literal":
+				return typeof value === "string";
+			case "nullable":
+			case "array":
+				return checkIndex(value);
+			case "union":
+			case "intersection":
+			case "tuple":
+				return (
+					Array.isArray(value) &&
+					(node["kind"] === "tuple" || value.length > 0) &&
+					value.every(checkIndex)
+				);
+			case "object":
+				return (
+					checkPlainObject(value) &&
+					Object.values(value).every((field) => {
+						return (
+							checkPlainObject(field) &&
+							checkIndex(field["node"]) &&
+							(field["optional"] === undefined ||
+								typeof field["optional"] === "boolean")
+						);
+					})
+				);
+			case "record": {
+				if (!checkPlainObject(value) || !checkIndex(value["item"])) {
+					return false;
+				}
+				const key = value["key"];
+				return (
+					checkPlainObject(key) &&
+					key["type"] === "string" &&
+					Result.isSuccess(
+						readPermittedStrings(key["values"], "key.values"),
+					)
+				);
+			}
+			default:
+				return false;
+		}
+	});
+}
+
+// Memoize each (type, value) pair so recursive unions cannot cause exponential
+// work. A cycle without progress through the JSON value cannot prove a match.
+function matchesJsonSchema(
+	schema: ReadonlyArray<SearchJsonNode>,
+	root: unknown,
+): boolean {
+	const results = new Map<number, Map<unknown, boolean>>();
+	function matches(index: number, value: unknown): boolean {
+		let cache = results.get(index);
+		if (cache === undefined) {
+			cache = new Map();
+			results.set(index, cache);
+		}
+		const result = cache.get(value);
+		if (result !== undefined) {
+			return result;
+		}
+		cache.set(value, false);
+		const valid = checkNode(schema[index]!, value);
+		cache.set(value, valid);
+		return valid;
+	}
+	function checkNode(node: SearchJsonNode, value: unknown): boolean {
+		switch (node.kind) {
+			case "null":
+				return value === null;
+			case "string":
+			case "number":
+			case "boolean":
+				return typeof value === node.kind;
+			case "literal":
+				return value === node.value;
+			case "nullable":
+				return value === null || matches(node.value, value);
+			case "array":
+				return (
+					Array.isArray(value) &&
+					value.every((child) => matches(node.value, child))
+				);
+			case "tuple":
+				return (
+					Array.isArray(value) &&
+					value.length === node.value.length &&
+					node.value.every((type, i) => matches(type, value[i]))
+				);
+			case "union":
+				return node.value.some((type) => matches(type, value));
+			case "intersection":
+				return node.value.every((type) => matches(type, value));
+			case "object":
+				return (
+					checkPlainObject(value) &&
+					Object.entries(node.value).every(([name, field]) => {
+						return Object.hasOwn(value, name)
+							? matches(field.node, value[name])
+							: field.optional === true;
+					})
+				);
+			case "record": {
+				const { key, item } = node.value;
+				return (
+					checkPlainObject(value) &&
+					Object.entries(value).every(([name, child]) => {
+						return (
+							(key.values === undefined ||
+								key.values.includes(name)) &&
+							matches(item, child)
+						);
+					})
+				);
+			}
+		}
+	}
+	return matches(0, root);
+}
+
 function readSearchFieldShape(
 	value: unknown,
 	path: string,
@@ -182,7 +350,13 @@ function readSearchFieldShape(
 			if (jsonKind !== "object" && jsonKind !== "array") {
 				return Result.fail(`${path}.value must be "object" or "array"`);
 			}
-			return Result.succeed({ kind: "json", value: jsonKind });
+			const schema = value["schema"];
+			if (!checkJsonSchema(schema)) {
+				return Result.fail(
+					`${path}.schema must describe the JSON field`,
+				);
+			}
+			return Result.succeed({ kind: "json", value: jsonKind, schema });
 		}
 		default:
 			return Result.fail(
@@ -298,23 +472,28 @@ export function readClientOnlySearchShape(
 	return Result.succeed(shape.success);
 }
 
-/** Reports whether `queryKey` is owned by at least one client-only search shape. */
-export function checkClientOnlySearchOwnsQueryKey(
-	shapes: ReadonlyArray<SearchObjectShape>,
-	queryKey: string,
-): boolean {
-	for (const shape of shapes) {
-		if (Object.hasOwn(shape.fields, queryKey)) {
-			return true;
-		}
+/** Leave every other pair in its original order and spelling. The leading
+ * delimiter matters because the first key can itself begin with a '?'. */
+export function searchWithoutKeys(
+	url: URL,
+	excluded: ReadonlySet<string>,
+): string {
+	if (url.search === "") {
+		return "";
 	}
-	return false;
+	const kept = url.search
+		.slice(1)
+		.split("&")
+		.filter((pair) => {
+			const key = new URLSearchParams(`&${pair}`).keys().next();
+			return key.done === true || !excluded.has(key.value);
+		})
+		.join("&");
+	return kept === "" ? "" : `?${kept}`;
 }
 
-/**
- * Checks whether two same-pathname URLs differ exclusively in query parameters
- * owned by the declared client-only search shapes.
- */
+/** Middleware can inspect the raw query. Only explicitly client-owned
+ * pairs may be added, changed, reordered, or removed without a request. */
 export function checkOnlyClientOnlySearchChanged(input: {
 	readonly currentUrl: URL;
 	readonly nextUrl: URL;
@@ -322,31 +501,20 @@ export function checkOnlyClientOnlySearchChanged(input: {
 }): boolean {
 	if (
 		input.clientOnlySearchShapes.length === 0 ||
+		input.currentUrl.origin !== input.nextUrl.origin ||
 		input.currentUrl.pathname !== input.nextUrl.pathname
 	) {
 		return false;
 	}
-	const allKeys = new Set<string>([
-		...input.currentUrl.searchParams.keys(),
-		...input.nextUrl.searchParams.keys(),
-	]);
-	for (const key of allKeys) {
-		const leftValues = input.currentUrl.searchParams.getAll(key);
-		const rightValues = input.nextUrl.searchParams.getAll(key);
-		const sameValues =
-			leftValues.length === rightValues.length &&
-			leftValues.every((value, index) => value === rightValues[index]);
-		if (
-			!sameValues &&
-			!checkClientOnlySearchOwnsQueryKey(
-				input.clientOnlySearchShapes,
-				key,
-			)
-		) {
-			return false;
-		}
-	}
-	return true;
+	const excluded = new Set(
+		input.clientOnlySearchShapes.flatMap((shape) =>
+			Object.keys(shape.fields),
+		),
+	);
+	return (
+		searchWithoutKeys(input.currentUrl, excluded) ===
+		searchWithoutKeys(input.nextUrl, excluded)
+	);
 }
 
 function indexQuery(params: URLSearchParams): Map<string, Array<string>> {
@@ -476,6 +644,12 @@ function parseFieldValue(
 				return failInvalid(
 					path,
 					"a JSON array of objects, arrays, or null",
+				);
+			}
+			if (!matchesJsonSchema(shape.schema, decoded.success)) {
+				return failInvalid(
+					path,
+					"a value matching the declared JSON type",
 				);
 			}
 			return Result.succeed(decoded.success);

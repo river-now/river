@@ -1,6 +1,17 @@
 //! Internal protocol, wire, schema, header, format, and record constants
 //! shared across `primitives-rs` modules and verification suites.
 
+/// JSON state envelope. Field order is part of the writer's byte representation.
+#[cfg(feature = "versioned-state")]
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StateDocumentWire<'a, T> {
+	#[serde(borrow)]
+	pub(crate) schema: std::borrow::Cow<'a, str>,
+	pub(crate) version: u32,
+	pub(crate) state: T,
+}
+
 /// Key suffix that `TsGen` appends to serialize-phase definitions.
 #[cfg(feature = "tsgen")]
 pub const TSGEN_SERIALIZE_PHASE_KEY_SUFFIX: &str = "::serialize";
@@ -16,6 +27,14 @@ pub const TSGEN_OPTIONAL_ARGUMENTS_SUFFIX: &str = "_Optional";
 /// Fixed diagnostic header written at the start of a local process lock file.
 #[cfg(feature = "process-lock")]
 pub const PROCESS_LOCK_RECORD_PREFIX: &[u8] = b"primitives-process-lock-v1\npid=";
+
+/// Windows directory data stream that all directory lock holders open.
+#[cfg(all(feature = "process-lock", windows))]
+pub(crate) const DIR_LOCK_STREAM_SUFFIX: &str = ":primitives-rs-dir-lock";
+
+/// Temporary directory settings that process lock tests override in a child.
+#[cfg(feature = "process-lock")]
+pub const TEMP_DIR_ENV_VARS: [&str; 3] = ["TMPDIR", "TMP", "TEMP"];
 
 /// Prefix of temporary files staged during atomic filesystem publication.
 #[cfg(all(feature = "fs", any(unix, windows)))]
@@ -172,6 +191,42 @@ pub const UNICODE_VERSION_18_0_0: &str = "18.0.0";
 /// Media type for HTML `<script>` JSON-LD blocks.
 #[cfg(feature = "html")]
 pub const HTML_JSON_LD_MEDIA_TYPE: &str = "application/ld+json";
+
+#[cfg(feature = "html")]
+pub(crate) mod html {
+	pub(crate) const VOID_ELEMENTS: &[&str] = &[
+		"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source",
+		"track", "wbr",
+		// Legacy parser rules also pop these immediately. In HTML, image
+		// is processed as img. In SVG the foreign-content rules apply.
+		"basefont", "bgsound", "frame", "image", "keygen", "param",
+	];
+
+	/// Attributes with a value that is one URL. Composite grammars, such as `srcset`
+	/// and `ping`, are not URLs.
+	pub(crate) const URL_ATTRS: &[&str] = &[
+		"action",
+		"background",
+		"cite",
+		"codebase",
+		"data",
+		"formaction",
+		"href",
+		"longdesc",
+		"manifest",
+		"poster",
+		"profile",
+		"src",
+		"xlink:href",
+	];
+
+	/// SVG animation elements, in lowercase, with an `attributeName` attribute that
+	/// selects the attribute set by their `to`, `from`, and `values` text.
+	pub(crate) const SVG_ANIMATION_ELEMENTS: &[&str] =
+		&["set", "animate", "animatemotion", "animatetransform"];
+
+	pub(crate) const TEXT_URL_SCHEMES: &[&str] = &["http", "https", "mailto", "tel"];
+}
 
 /// Environment variable selecting the user XDG configuration directory.
 #[cfg(feature = "app-dirs")]

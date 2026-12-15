@@ -1,4 +1,4 @@
-import { createView } from "@vorma/client/react";
+import { createView } from "../vorma.gen.ts";
 
 export default createView({
 	pattern: "/workspace/:section",

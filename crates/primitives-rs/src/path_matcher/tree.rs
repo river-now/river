@@ -86,7 +86,7 @@ impl<Value> FlatMatcher<Value> {
 		let path = NormalizedPath::new(path);
 		let found = self.tree.find(
 			&path.segments,
-			Mode::Flat {
+			MatchMode::Flat {
 				has_trailing_slash: path.has_trailing_slash,
 			},
 		)?;
@@ -163,10 +163,9 @@ impl<Value> NestedMatcher<Value> {
 	/// the same segments, including parameter names, as a registered pattern.
 	pub fn can_select_on_overlap(&self, target: &NestedPattern, other: &Pattern) -> bool {
 		let target = target.as_pattern();
-		let others = path_forms(other);
 		for left in path_forms(target) {
-			for right in &others {
-				if !left.overlaps(right) {
+			for right in path_forms(other) {
+				if !left.overlaps(&right) {
 					continue;
 				}
 				// Keep required literals. An empty segment cannot be a registered
@@ -185,7 +184,7 @@ impl<Value> NestedMatcher<Value> {
 					if open {
 						segments.push("");
 					}
-					let Some(found) = self.tree.find(&segments, Mode::Nested) else {
+					let Some(found) = self.tree.find(&segments, MatchMode::Nested) else {
 						break;
 					};
 					let winner = self.tree.entries[found.leaf].pattern.segments();
@@ -236,7 +235,7 @@ impl<Value> NestedMatcher<Value> {
 	/// documentation describes.
 	pub fn find_nested_matches<'a>(&'a self, path: &'a str) -> Option<Vec<NestedMatch<'a, Value>>> {
 		let path = NormalizedPath::new(path);
-		let found = self.tree.find(&path.segments, Mode::Nested)?;
+		let found = self.tree.find(&path.segments, MatchMode::Nested)?;
 		let mut matches = Vec::with_capacity(found.ancestors.len() + 1);
 		for index in found.ancestors {
 			let entry = &self.tree.entries[index];
@@ -480,7 +479,7 @@ impl<Value> Tree<Value> {
 		false
 	}
 
-	fn find(&self, segments: &[&str], mode: Mode) -> Option<TreeMatch> {
+	fn find(&self, segments: &[&str], match_mode: MatchMode) -> Option<TreeMatch> {
 		let mut node_index = 0;
 		let mut position = 0;
 		let mut ancestors: SmallVec<[usize; 8]> = SmallVec::new();
@@ -488,14 +487,14 @@ impl<Value> Tree<Value> {
 		loop {
 			let node = &self.nodes[node_index];
 			if position == segments.len() {
-				let selected = match mode {
-					Mode::Flat { has_trailing_slash } => has_trailing_slash
+				let selected = match match_mode {
+					MatchMode::Flat { has_trailing_slash } => has_trailing_slash
 						.then_some(node.trailing_slash)
 						.flatten()
 						.or(node.plain)
 						.or(node.splat.filter(|_| position == 0 || has_trailing_slash))
 						.map(|leaf| (leaf, false)),
-					Mode::Nested => node
+					MatchMode::Nested => node
 						.index
 						.or(node.splat.filter(|_| position == 0))
 						.map(|leaf| (leaf, true))
@@ -512,7 +511,7 @@ impl<Value> Tree<Value> {
 					});
 				}
 			} else {
-				if matches!(mode, Mode::Nested)
+				if matches!(match_mode, MatchMode::Nested)
 					&& let Some(plain) = node.plain
 				{
 					ancestors.push(plain);
@@ -578,7 +577,7 @@ impl<Value> Tree<Value> {
 }
 
 #[derive(Clone, Copy)]
-enum Mode {
+enum MatchMode {
 	Flat { has_trailing_slash: bool },
 	Nested,
 }

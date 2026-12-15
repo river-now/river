@@ -23,12 +23,10 @@ use std::fmt;
 use cookie::Cookie;
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use primitives_rs::serialization::json::FiniteFloats;
-use primitives_rs::tsgen::{
-	FieldDef, FieldPresence, TsGen, TypeDef, TypeIdentity, TypeRef, TypeRegistry,
-};
+use primitives_rs::tsgen::{TsGen, TypeRef};
 use serde::Serialize;
 
-use crate::document::{AttrValue, DocumentParts, HeadEl, HeadItem};
+use crate::document::{AttrValue, DocumentParts, HeadElement, HeadItem};
 use crate::pattern::{ApiPatternParams, ViewPatternParams, ViewPatternSearch};
 
 /// One header change. Changes apply in call order, after the changes of
@@ -193,7 +191,8 @@ macro_rules! response_meta_methods {
 			/// Replaces the header's values with this value. The name and value
 			/// accept anything that converts to a header name or value, as
 			/// `http`'s response builder does. An invalid name or value makes the
-			/// result invalid: Vorma reports it and answers 500.
+			/// result invalid and Vorma answers 500. Leave `Content-Length` and
+            /// `Transfer-Encoding` to the host server. Vorma supplies an exact body length.
 			pub fn set_header<Name, Value>(mut self, name: Name, value: Value) -> Self
 			where
 				Name: TryInto<HeaderName>,
@@ -312,14 +311,14 @@ macro_rules! document_methods {
 			/// Adds an element to the head. Vorma places and deduplicates head
 			/// elements: a later element with the same identity, such as a later
 			/// `<title>`, replaces an earlier one, as the identity's
-			/// [`crate::HeadReplacement`] says. A later `remove_head_el` call
+			/// [`crate::HeadReplacement`] says. A later `remove_head_element` call
 			/// removes the element.
-			pub fn add_head_el(mut self, el: HeadEl) -> Self {
-				self.document.head_items.push(HeadItem::El(el));
+			pub fn add_head_element(mut self, element: HeadElement) -> Self {
+				self.document.head_items.push(HeadItem::Element(element));
 				self
 			}
 
-			/// Removes the head elements with the identity that `el` names that
+			/// Removes the head elements with the identity that `element` names that
 			/// were placed before this call, by earlier contributions or by
 			/// earlier calls of this handler: the one element of a per-element
 			/// identity, or the whole set of a per-contribution identity. A
@@ -327,14 +326,14 @@ macro_rules! document_methods {
 			/// adds after the call, takes the same position. A removal of an
 			/// identity that nothing placed does nothing.
 			///
-			/// `el` carries its tag and the attributes that its identity
+			/// `element` carries its tag and the attributes that its identity
 			/// names, without children, and matches a built-in identity or a
-			/// [`crate::HeadDedupeRule`] by the rules of `add_head_el`. Any
-			/// other `el` is an invalid server result. Raw HTML and elements
+			/// [`crate::HeadDedupeRule`] by the rules of `add_head_element`. Any
+			/// other `element` is an invalid server result. Raw HTML and elements
 			/// that match no identity cannot be removed; an application
 			/// declares a rule to make an element removable.
-			pub fn remove_head_el(mut self, el: HeadEl) -> Self {
-				self.document.head_items.push(HeadItem::Remove(el));
+			pub fn remove_head_element(mut self, element: HeadElement) -> Self {
+				self.document.head_items.push(HeadItem::Remove(element));
 				self
 			}
 
@@ -344,7 +343,7 @@ macro_rules! document_methods {
 			/// navigation payload carries it with the key, where `KEY` is the
 			/// lowercase hexadecimal text of the first 16 bytes of the BLAKE3
 			/// hash of the markup, as [`HeadItem::DangerousRawHtml`] describes.
-			pub fn add_head_dangerous_raw_html(mut self, html: impl Into<String>) -> Self {
+			pub fn dangerous_add_head_raw_html(mut self, html: impl Into<String>) -> Self {
 				self.document.head_items.push(HeadItem::DangerousRawHtml(html.into()));
 				self
 			}
@@ -377,7 +376,7 @@ macro_rules! document_methods {
 	};
 }
 
-/// A view loader's successful result: the view's output with its document
+/// A server view loader's successful result: the view's output with its document
 /// contributions and HTTP metadata.
 #[derive(Debug)]
 #[must_use]
@@ -483,7 +482,7 @@ impl fmt::Debug for ExtensionInserters {
 
 /// Task middleware's successful result: the request continues with these
 /// contributions. Document contributions apply to page responses. Typed values
-/// attached with [`Self::set_extension`] travel to downstream view loaders and
+/// attached with [`Self::set_extension`] travel to downstream server view loaders and
 /// API endpoints in middleware declaration order.
 #[derive(Debug, Default)]
 #[must_use]
@@ -499,7 +498,7 @@ impl Continue {
 		Self::default()
 	}
 
-	/// Attaches a typed request-scoped value for downstream view loaders and
+	/// Attaches a typed request-scoped value for downstream server view loaders and
 	/// API endpoints to read via `ctx.extension::<Value>()`. When multiple
 	/// middleware handlers attach the same type, the later middleware in
 	/// declaration order replaces the earlier value.
@@ -577,14 +576,9 @@ impl PageTarget {
 		Self::new(params).set_input(search)
 	}
 
-	/// Sets the search input. Each loader at or above the pattern that
-	/// declares search input reads its own part from it: the fields of its
-	/// input struct, or every key when its input is a map. An array in the
-	/// input can contain only scalars and null because the href repeats the
-	/// array's key for each item. Input that cannot be serialized, such as
-	/// input with a float that is NaN or an infinity, or with an array or an
-	/// object inside an array, makes the result invalid: Vorma reports it and
-	/// answers 500.
+	/// Sets the search input for all views at or above the target pattern.
+	/// [`crate::PageHrefs::to_href`] checks the input against each view's
+	/// declaration. Vorma reports invalid redirects and responds with HTTP 500.
 	pub fn set_input<Input: Serialize>(mut self, input: &Input) -> Self {
 		self.input =
 			Some(serde_json::to_value(FiniteFloats(input)).map_err(|error| error.to_string()));
@@ -627,12 +621,9 @@ impl ApiEndpointTarget {
 	/// Sets search input for a follow-up `GET` request. The input must fit the
 	/// endpoint's input type, and the endpoint must receive every entry of the
 	/// href's query in its input. The input must omit Vorma's reserved keys
-	/// `vorma-json` and `vorma-assets`. An array in the input can contain
-	/// only scalars and null because the href repeats the array's key for each
-	/// item. Input
-	/// that breaks these rules or cannot be serialized, such as input with a
-	/// float that is NaN or an infinity, makes the result invalid: Vorma
-	/// reports it and answers 500.
+	/// `vorma-json` and `vorma-assets`. Vorma uses the same query encoding as
+	/// [`crate::PageHrefs::to_href`]. Vorma reports invalid redirects and
+	/// responds with HTTP 500.
 	pub fn set_input<Input: Serialize>(mut self, input: &Input) -> Self {
 		self.input =
 			Some(serde_json::to_value(FiniteFloats(input)).map_err(|error| error.to_string()));
@@ -649,9 +640,10 @@ pub enum RedirectTarget {
 	/// percent-encode its path and query, and write an internationalized host
 	/// in its ASCII form. When the URL starts with a scheme, the scheme must be
 	/// `http` or `https` (in any ASCII letter case) followed by `//` and a
-	/// non-empty authority; relative URLs without a scheme are also valid. A
-	/// URL that violates these requirements makes the result invalid, so Vorma
-	/// reports it and answers 500.
+	/// non-empty authority. A scheme-relative URL also requires an authority.
+	/// Relative paths are valid. Vorma rejects whitespace and backslashes.
+	/// The application must decide which destinations it trusts. Vorma reports
+	/// invalid redirect results and answers 500.
 	Url(String),
 	/// A page given by one of the application's view patterns.
 	Page(PageTarget),
@@ -828,48 +820,20 @@ impl TsGen for NoDeclaredError {
 
 /// The fixed public failure of task middleware. The browser receives its
 /// `client_msg`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, TsGen)]
 #[serde(rename_all = "camelCase")]
 pub struct RequestRejected {
 	/// Text that the browser receives.
 	pub client_msg: String,
 }
 
-const REQUEST_REJECTED_TYPE_KEY: &str = "vorma::RequestRejected";
-
-impl TsGen for RequestRejected {
-	fn type_ref() -> TypeRef {
-		TypeRef::named_with_key(TypeIdentity {
-			registry_key: REQUEST_REJECTED_TYPE_KEY,
-			export_name: "RequestRejected",
-		})
-	}
-
-	fn collect_type_defs(registry: &mut TypeRegistry) -> primitives_rs::tsgen::Result<()> {
-		registry.try_define(TypeDef::new(
-			TypeIdentity {
-				registry_key: REQUEST_REJECTED_TYPE_KEY,
-				export_name: "RequestRejected",
-			},
-			TypeRef::Object(vec![FieldDef::new(
-				"clientMsg",
-				TypeRef::String,
-				FieldPresence::Required,
-			)]),
-		))?;
-		Ok(())
-	}
-}
-
-/// A handler failure: an expected outcome such as "not found", or an error
-/// that the application does not declare. It states its HTTP status, and its
-/// headers and cookies apply.
+/// A handler failure specifies an HTTP status and can contribute headers and cookies.
 ///
-/// [`Failure::from_declared`] sends the declared error's serialized form to
-/// the browser; it is an outcome that the application chose, so Vorma logs it
-/// at the debug level. [`Failure::from_undeclared`] and [`Failure::internal`]
-/// have no public payload; Vorma logs them at the error level with their cause
-/// chain.
+/// [`Failure::from_declared`] sends the serialized error to the browser.
+/// Vorma logs the handler kind, pattern, and status at debug level. It omits
+/// the declared payload and request URL from the log. [`Failure::from_undeclared`]
+/// and [`Failure::internal`] send no error details to the browser. Vorma logs
+/// their cause chains at error level. Keep sensitive data out of those errors.
 ///
 /// `?` converts a [`Failure`] or [`Redirect`] into a [`TerminalOutcome`].
 /// Arbitrary standard errors do not convert implicitly into [`TerminalOutcome`]
@@ -881,7 +845,7 @@ impl TsGen for RequestRejected {
 /// # Document contributions
 ///
 /// A failure has the document methods of [`Render`] and [`Continue`]. They
-/// apply when the failure ends a page request, from a view loader or from task
+/// apply when the failure ends a page request, from a server view loader or from task
 /// middleware, and they have no effect when it ends an API endpoint's request.
 ///
 /// The page then renders the application's error boundary with the document

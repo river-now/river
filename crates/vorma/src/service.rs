@@ -36,7 +36,8 @@ use vorma_contract::wire::{
 use vorma_contract::{canonicalize_destination, canonicalize_request_path, decode_path_segment};
 
 use crate::build_output::{
-	BuildOutput, BuildRead, BuildSnapshot, ClientBuildId, ClientModule, RuntimeMode,
+	BrowserBuildAssets, BuildAssets, BuildOutput, BuildRead, BuildSnapshot, ClientBuildId,
+	ClientModule, RuntimeMode,
 };
 use crate::csp::DefaultCsp;
 use crate::ctx::{
@@ -44,7 +45,7 @@ use crate::ctx::{
 	RequestKind, RequestedBuild,
 };
 use crate::declarations::{ApiEndpointInputSource, InputError, Invocation, input_failure_outcome};
-use crate::document::HeadRules;
+use crate::document::DocumentRules;
 use crate::execution::{Committed, FailedPosition, PhaseInvocation, PhaseResult, run_phase};
 use crate::finalize::{
 	ACCEPTS_CLIENT_REDIRECT_HEADER, CLIENT_BUILD_ID_HEADER, HtmlFinalization, RedirectForm,
@@ -55,7 +56,7 @@ use crate::finalize::{
 	finalize_status, is_json_content_type, strip_head_body,
 };
 use crate::outcome::{
-	Contribution, HandlerKind, HandlerLabel, Outcome, RedirectKind, Redirection, ResolveTarget,
+	Contribution, HandlerLabel, Outcome, RedirectKind, Redirection, ResolveTarget,
 	invalid_input_outcome,
 };
 use crate::pattern::DecodedMatch;
@@ -63,8 +64,8 @@ use crate::payload::{
 	DocumentInput, prepare_preload_assets, render_document, to_document_attrs_wire, to_head_wire,
 };
 use crate::plan::{
-	ApiEndpointInputPlan, ApiEndpointNode, ClassifiedRequest, CurrentPlan, NotFoundViewNode, Plan,
-	ViewNode, ViewPosition,
+	ApiEndpointInputPlan, ApiEndpointNode, ClassifiedRequest, CurrentServingPlan, NotFoundViewNode,
+	ServingPlan, ViewNode, ViewPosition,
 };
 use crate::search::{ParsedSearch, QueryIndex, SearchShape};
 use crate::static_public_asset::{
@@ -86,7 +87,7 @@ use primitives_rs::http::form_data::{FormContentType, FormContentTypeError};
 /// while the browser matches it as `/app/docs`. A fallback service receives
 /// the complete path.
 ///
-/// Every handler of a request (task middleware, view loaders, and API
+/// Every handler of a request (task middleware, server view loaders, and API
 /// endpoints) runs in its own Tokio task, so a `tokio::task_local!` value that
 /// the host sets around the call to this service is not visible to any handler.
 /// A host that has per-request values puts them in the request's extensions,
@@ -156,9 +157,9 @@ impl<State, Fallback: Clone> Clone for AppService<State, Fallback> {
 pub(crate) struct AppServiceInner<State> {
 	pub(crate) has_not_found_view: bool,
 	pub(crate) asset_preloading: bool,
-	pub(crate) head_rules: Arc<HeadRules>,
+	pub(crate) document_rules: Arc<DocumentRules>,
 	pub(crate) build: Arc<BuildOutput>,
-	pub(crate) plan: Arc<CurrentPlan<State>>,
+	pub(crate) plan: Arc<CurrentServingPlan<State>>,
 	pub(crate) max_request_body_size: usize,
 	pub(crate) tasks: TaskRuntime<State>,
 	pub(crate) cross_origin_protection: Arc<CrossOriginProtection>,
@@ -346,24 +347,12 @@ enum PageResponse {
 
 /// What every invocation of one request shares.
 struct RequestSession<'plan, State> {
-	plan: &'plan Arc<Plan<State>>,
+	plan: &'plan Arc<ServingPlan<State>>,
 	facts: Arc<RequestFacts>,
 	task_ctx: TaskCtx<State>,
 	accepts_client_redirect: bool,
-	/// The request's path, without its query, for reports.
-	request_path: Arc<str>,
 }
-
 impl<State> RequestSession<'_, State> {
-	/// What reports about a handler of this request name.
-	fn handler_label(&self, kind: HandlerKind, pattern: Arc<str>) -> HandlerLabel {
-		HandlerLabel {
-			kind,
-			pattern,
-			request_path: Arc::clone(&self.request_path),
-		}
-	}
-
 	fn client_build_id(&self) -> &ClientBuildId {
 		&self.plan.snapshot.metadata.client_build_id
 	}
@@ -419,7 +408,10 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 	/// read or planned, which the read or the planning has reported. The plan's
 	/// state changes before another read of the build starts, so the state
 	/// follows the latest read.
-	async fn read_plan(&self, cached: Option<RequestBuildSnapshot>) -> Option<Arc<Plan<State>>> {
+	async fn read_plan(
+		&self,
+		cached: Option<RequestBuildSnapshot>,
+	) -> Option<Arc<ServingPlan<State>>> {
 		let cached = cached
 			.filter(|cached| Arc::ptr_eq(&cached.build, &self.build))
 			.map(|cached| cached.read);
@@ -478,13 +470,13 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 		let (mut parts, body) = request.into_parts();
 		let snapshot: &BuildSnapshot = &plan.snapshot;
 		let client_build_id = &snapshot.metadata.client_build_id;
-		let is_dev = snapshot.metadata.runtime_mode == RuntimeMode::Dev;
-		if is_dev && matches!(parts.method, Method::GET | Method::HEAD) {
+		if let BuildAssets::Browser(browser) = &snapshot.metadata.assets
+			&& browser.runtime_mode == RuntimeMode::Dev
+			&& matches!(parts.method, Method::GET | Method::HEAD)
+		{
 			let response = match parts.uri.path() {
-				DEV_READINESS_PATH => Some(finalize_readiness(client_build_id)),
-				DEV_CRITICAL_CSS_PATH => {
-					Some(finalize_dev_critical_css(&snapshot.metadata.critical_css))
-				}
+				DEV_READINESS_PATH => Some(finalize_readiness(client_build_id, browser)),
+				DEV_CRITICAL_CSS_PATH => Some(finalize_dev_critical_css(&browser.critical_css)),
 				DEV_CLIENT_SCRIPT_PATH => Some(finalize_dev_client_script()),
 				DEV_OVERLAY_CSS_PATH => Some(finalize_dev_overlay_css()),
 				_ => None,
@@ -521,7 +513,10 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 		let mut search_entries = read_search_entries(&parts.uri);
 		// A disabled preload must give no clue whether a page matched, including
 		// through the fallback, a malformed parameter, or a stale build ID.
-		if method == Method::GET
+		// API-only applications serve no browser views, so they never intercept
+		// unmatched requests for this browser transport parameter.
+		if matches!(snapshot.metadata.assets, BuildAssets::Browser(_))
+			&& method == Method::GET
 			&& !matches!(classified, Ok(Some(ClassifiedRequest::ApiEndpoint { .. })))
 			&& let Some(response) = self.reject_disabled_preload(&search_entries)
 		{
@@ -552,7 +547,7 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 							})
 							.collect(),
 					},
-					head_rules: Arc::clone(&self.head_rules),
+					document_rules: Arc::clone(&self.document_rules),
 					csp_sources: Arc::clone(&snapshot.page_csp_sources),
 					mode,
 				};
@@ -571,7 +566,7 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 						&node.declaration.method,
 					);
 				if requires_cross_origin_check
-					&& !node.declaration.allow_cross_origin
+					&& !node.declaration.dangerous_allow_cross_origin
 					&& self
 						.cross_origin_protection
 						.verify_origin_headers(&parts.headers, &parts.uri)
@@ -634,8 +629,15 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 				.await
 			}
 			Dispatch::View { positions, answer } => {
+				let BuildAssets::Browser(browser) = &snapshot.metadata.assets else {
+					return Handled::Response(finalize_status(
+						StatusCode::INTERNAL_SERVER_ERROR,
+						Some(client_build_id),
+					));
+				};
 				self.respond_page(PageRespondInput {
 					session: &session,
+					browser,
 					middleware,
 					positions,
 					not_found_node: None,
@@ -688,10 +690,7 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 			.declaration
 			.max_request_body_size
 			.unwrap_or(self.max_request_body_size);
-		let label = session.handler_label(
-			HandlerKind::ApiEndpoint,
-			Arc::from(node.declaration.pattern),
-		);
+		let label = HandlerLabel::ApiEndpoint(node.declaration.pattern);
 		let headers = &session.facts.request_parts.headers;
 		let has_unknown_search_param = node.declaration.reject_unknown_search_params
 			&& request.search_entries.iter().any(|(key, _)| {
@@ -825,7 +824,7 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 
 	async fn run_request_middleware<'plan>(
 		&self,
-		plan: &'plan Arc<Plan<State>>,
+		plan: &'plan Arc<ServingPlan<State>>,
 		parts: http::request::Parts,
 		kind: RequestKind,
 		method: &Method,
@@ -835,7 +834,6 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 		let client_build_id = &snapshot.metadata.client_build_id;
 		let accepts_client_redirect = parts.headers.contains_key(ACCEPTS_CLIENT_REDIRECT_HEADER);
 		let target_resolver: Arc<dyn ResolveTarget> = plan.clone();
-		let request_path: Arc<str> = Arc::from(parts.uri.path());
 		let facts = Arc::new(RequestFacts {
 			target_resolver,
 			request_parts: Arc::new(parts),
@@ -850,7 +848,6 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 			facts,
 			task_ctx: self.tasks.task_ctx(),
 			accepts_client_redirect,
-			request_path,
 		};
 		let middleware = selected
 			.into_iter()
@@ -860,7 +857,7 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 					&*node.declaration.invoke_handler_fn,
 					DecodedMatch::default(),
 					(),
-					session.handler_label(HandlerKind::TaskMiddleware, Arc::clone(&node.pattern)),
+					HandlerLabel::TaskMiddleware(Arc::clone(&node.pattern)),
 				);
 				((), Some(invocation))
 			})
@@ -889,12 +886,7 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 			return None;
 		}
 		// This server policy can change without changing the browser build ID.
-		let mut response = finalize_status(StatusCode::NOT_FOUND, None);
-		response.headers_mut().insert(
-			CACHE_CONTROL,
-			HeaderValue::from_static(NO_STORE_CACHE_CONTROL),
-		);
-		Some(response)
+		Some(finalize_status(StatusCode::NOT_FOUND, None))
 	}
 
 	async fn handle_not_found_inner<RequestBody>(
@@ -942,15 +934,19 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 			matched: MatchedPage {
 				pattern_matches: pattern_matches.into(),
 			},
-			head_rules: Arc::clone(&self.head_rules),
+			document_rules: Arc::clone(&self.document_rules),
 			csp_sources: Arc::clone(&snapshot.page_csp_sources),
 			mode,
 		};
 		let (session, middleware) = self
 			.run_request_middleware(&plan, parts, kind, &Method::GET, &path)
 			.await;
+		let BuildAssets::Browser(browser) = &snapshot.metadata.assets else {
+			return finalize_status(StatusCode::INTERNAL_SERVER_ERROR, Some(client_build_id));
+		};
 		self.respond_page(PageRespondInput {
 			session: &session,
+			browser,
 			middleware,
 			positions: root_node
 				.into_iter()
@@ -976,6 +972,7 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 		};
 		let contribution = match self.extract_page_middleware_contribution(
 			session,
+			request.browser,
 			request.middleware,
 			page_response,
 		) {
@@ -991,7 +988,7 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 			.positions
 			.iter()
 			.map(|position| {
-				let search = position.node.kind.loader()?.search.as_ref()?;
+				let search = position.node.kind.server_loader()?.search.as_ref()?;
 				Some(query.parse_search_for_decode(search).map_err(|_| ()))
 			})
 			.collect();
@@ -1004,7 +1001,7 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 				position.node,
 				&position.decoded_match,
 				search
-					.and_then(|res| res.as_ref().ok())
+					.and_then(|search_result| search_result.as_ref().ok())
 					.map(|parsed| &parsed.value),
 			));
 			if first_unknown_reject_index == Some(index) {
@@ -1012,17 +1009,14 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 					index,
 					Some(PhaseInvocation {
 						future: future::ready(invalid_input_outcome()).boxed(),
-						label: session.handler_label(
-							HandlerKind::ViewLoader,
-							Arc::from(position.node.pattern),
-						),
+						label: HandlerLabel::ServerViewLoader(position.node.pattern),
 					}),
 				));
 				break;
 			}
 			phase.push((
 				index,
-				self.spawn_view_node_loader(
+				self.spawn_server_view_loader(
 					session,
 					position.node,
 					&position.decoded_match,
@@ -1045,14 +1039,13 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 				client_only_search_shape: None,
 				client_view_module: node.client_view_module(),
 				transition_mode: TransitionMode::Blocking,
-				has_server_loader: node.loader().is_some(),
+				has_server_loader: node.server_loader().is_some(),
 			});
-			let invocation = node.loader().map(|loader| {
-				let label = session
-					.handler_label(HandlerKind::ViewLoader, Arc::from(NOT_FOUND_VIEW_PATTERN));
+			let invocation = node.server_loader().map(|server_loader| {
+				let label = HandlerLabel::ServerViewLoader(NOT_FOUND_VIEW_PATTERN);
 				self.spawn_invocation(
 					session,
-					&*loader.invoke_handler_fn,
+					&*server_loader.invoke_handler_fn,
 					DecodedMatch::default(),
 					(),
 					label,
@@ -1060,14 +1053,15 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 			});
 			phase.push((index, invocation));
 		}
-		self.run_view_phase_and_render(
+		self.run_view_phase_and_render(RunViewPhaseInput {
 			session,
+			browser: request.browser,
 			phase,
-			&slots,
+			slots: &slots,
 			contribution,
 			page_response,
-			request.not_found_node.map(|_| StatusCode::NOT_FOUND),
-		)
+			completed_status_override: request.not_found_node.map(|_| StatusCode::NOT_FOUND),
+		})
 		.await
 	}
 
@@ -1076,8 +1070,8 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 		request: PageRespondInput<'_, '_, '_, State>,
 	) -> Response<VormaBody> {
 		let session = request.session;
-		let metadata = &session.plan.snapshot.metadata;
-		let client_build_id = &metadata.client_build_id;
+		let browser = request.browser;
+		let client_build_id = &session.plan.snapshot.metadata.client_build_id;
 		let (contribution, allowed) = match request.middleware {
 			PhaseResult::Redirect {
 				contribution,
@@ -1108,7 +1102,7 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 					.and_then(|node| node.client_view_module()),
 			);
 		let assets = prepare_preload_assets(
-			&metadata.client_entry,
+			&browser.client_entry,
 			allowed.then_some(views).into_iter().flatten(),
 		);
 		let payload = AssetPreloadPayload {
@@ -1131,6 +1125,7 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 	fn extract_page_middleware_contribution(
 		&self,
 		session: &RequestSession<'_, State>,
+		browser: &BrowserBuildAssets,
 		middleware: PhaseResult<()>,
 		page_response: PageResponse,
 	) -> Result<Contribution, Response<VormaBody>> {
@@ -1149,6 +1144,7 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 				..
 			} => Err(self.render_page_response(RenderPageInput {
 				session,
+				browser,
 				slots: &[],
 				committed: Vec::new(),
 				failed_position: Some(FailedPosition { index: 0, ..failed }),
@@ -1159,15 +1155,15 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 		}
 	}
 
-	fn spawn_view_node_loader(
+	fn spawn_server_view_loader(
 		&self,
 		session: &RequestSession<'_, State>,
 		node: &ViewNode<State>,
 		decoded_match: &DecodedMatch,
 		search: Option<&Result<ParsedSearch, ()>>,
 	) -> Option<PhaseInvocation> {
-		let loader = node.kind.loader()?;
-		let label = session.handler_label(HandlerKind::ViewLoader, Arc::from(loader.pattern));
+		let server_loader = node.kind.server_loader()?;
+		let label = HandlerLabel::ServerViewLoader(server_loader.pattern);
 		let invocation = match search {
 			Some(Err(())) => PhaseInvocation {
 				future: future::ready(invalid_input_outcome()).boxed(),
@@ -1183,7 +1179,7 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 				};
 				self.spawn_invocation(
 					session,
-					&*loader.server.invoke_handler_fn,
+					&*server_loader.server.invoke_handler_fn,
 					decoded_match.clone(),
 					input,
 					label,
@@ -1195,13 +1191,17 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 
 	async fn run_view_phase_and_render(
 		&self,
-		session: &RequestSession<'_, State>,
-		phase: Vec<(usize, Option<PhaseInvocation>)>,
-		slots: &[RenderRouteSlot<'_>],
-		contribution: Contribution,
-		page_response: PageResponse,
-		completed_status_override: Option<StatusCode>,
+		input: RunViewPhaseInput<'_, '_, '_, State>,
 	) -> Response<VormaBody> {
+		let RunViewPhaseInput {
+			session,
+			browser,
+			phase,
+			slots,
+			contribution,
+			page_response,
+			completed_status_override,
+		} = input;
 		let (committed, failed_position, contribution) = match run_phase(phase, contribution).await
 		{
 			PhaseResult::Redirect {
@@ -1227,6 +1227,7 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 		let complete_match = failed_position.is_none() && completed_status_override.is_none();
 		self.render_page_response(RenderPageInput {
 			session,
+			browser,
 			slots,
 			committed,
 			failed_position,
@@ -1241,9 +1242,11 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 		input: RenderPageInput<'_, '_, '_, State>,
 	) -> Response<VormaBody> {
 		let session = input.session;
+		let browser = input.browser;
 		let metadata = &session.plan.snapshot.metadata;
 		let client_build_id = &metadata.client_build_id;
 		let contract_version = session.contract_version_header();
+		let entry = &browser.client_entry;
 		let mut routes = Vec::with_capacity(input.committed.len());
 		let mut views = Vec::with_capacity(input.committed.len());
 		let mut immediate_packs = Vec::new();
@@ -1262,13 +1265,13 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 			immediate_packs.extend(
 				slot.packs
 					.iter()
-					.map(|pack| to_immediate_pack_wire(session.plan, slot.pattern, pack)),
+					.map(|pack| to_immediate_pack_wire(browser, slot.pattern, pack)),
 			);
 			if let Some(module) = slot.client_view_module {
 				views.push(module);
 			}
 			routes.push(RouteRecordWire {
-				error_view: metadata
+				error_view: browser
 					.error_views
 					.get(slot.pattern)
 					.map(|module| vorma_contract::wire::ErrorViewWire::new(slot.pattern, module)),
@@ -1293,7 +1296,7 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 				transition_mode: slot.transition_mode,
 				has_server_loader: (slot.transition_mode == TransitionMode::Immediate)
 					.then_some(slot.has_server_loader),
-				loader_output: output,
+				server_output: output,
 			});
 		}
 		// Keep pack selection deterministic across nested shells.
@@ -1304,7 +1307,7 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 			.as_ref()
 			.and_then(|error| input.slots.get(error.index))
 			.and_then(|slot| {
-				let module = metadata.error_views.get(slot.pattern)?;
+				let module = browser.error_views.get(slot.pattern)?;
 				views.push(module);
 				Some(vorma_contract::wire::ErrorViewWire::new(
 					slot.pattern,
@@ -1331,11 +1334,11 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 		};
 		let contribution = &input.contribution;
 		let document = &contribution.document;
-		let head = self.head_rules.deduplicate(document.head_changes());
+		let head = self.document_rules.deduplicate(document.head_changes());
 		let view_deps = views.iter().flat_map(|view| &view.dep_urls);
 		let response = match input.page_response {
 			PageResponse::NavPayload => {
-				let mut seen: HashSet<_> = metadata.client_entry.dep_urls.iter().collect();
+				let mut seen: HashSet<_> = entry.dep_urls.iter().collect();
 				let deps: Vec<_> = view_deps.filter(|url| seen.insert(*url)).cloned().collect();
 				let payload = NavPayload {
 					page,
@@ -1352,23 +1355,15 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 			}
 			PageResponse::Document => {
 				let mut seen_preload_urls = HashSet::new();
-				let module_preload_urls: Vec<&str> =
-					std::iter::once(metadata.client_entry.import_url.as_str())
-						.chain(views.iter().map(|view| view.import_url.as_str()))
-						.chain(
-							metadata
-								.client_entry
-								.dep_urls
-								.iter()
-								.chain(view_deps)
-								.map(String::as_str),
-						)
-						.chain(immediate_packs.iter().flat_map(|pack| {
-							std::iter::once(pack.import_url)
-								.chain(pack.dep_urls.iter().map(String::as_str))
-						}))
-						.filter(|url| seen_preload_urls.insert(*url))
-						.collect();
+				let module_preload_urls: Vec<&str> = std::iter::once(entry.import_url.as_str())
+					.chain(views.iter().map(|view| view.import_url.as_str()))
+					.chain(entry.dep_urls.iter().chain(view_deps).map(String::as_str))
+					.chain(immediate_packs.iter().flat_map(|pack| {
+						std::iter::once(pack.import_url)
+							.chain(pack.dep_urls.iter().map(String::as_str))
+					}))
+					.filter(|url| seen_preload_urls.insert(*url))
+					.collect();
 				let destination = canonicalize_destination(
 					session
 						.facts
@@ -1384,7 +1379,7 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 					contract_version: metadata.declarations_hash.as_str(),
 					destination,
 					document_attrs: to_document_attrs_wire(document),
-					is_dev: metadata.runtime_mode == RuntimeMode::Dev,
+					is_dev: browser.runtime_mode == RuntimeMode::Dev,
 					immediate_packs,
 				};
 				serde_json::to_string(&payload)
@@ -1396,10 +1391,10 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 							head_attrs: &document.head_attrs,
 							body_attrs: &document.body_attrs,
 							head: &head,
-							critical_css: &metadata.critical_css,
-							dev_head_html: metadata.dev_head_html.as_deref(),
-							dev_body_html: metadata.dev_body_html.as_deref(),
-							entry_css: &metadata.client_entry.css_bundle_urls,
+							critical_css: &browser.critical_css,
+							dev_head_html: browser.dev_head_html.as_deref(),
+							dev_body_html: browser.dev_body_html.as_deref(),
+							entry_css: &entry.css_bundle_urls,
 							routes: &payload.page.routes,
 							error_css: payload
 								.page
@@ -1408,7 +1403,7 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 								.and_then(|failure| failure.error_view.as_ref())
 								.map_or(&[], |view| view.css_bundles),
 							module_preload_urls,
-							entry_import_url: &metadata.client_entry.import_url,
+							entry_import_url: &entry.import_url,
 							payload_json: &payload_json,
 						});
 						finalize_html(HtmlFinalization {
@@ -1462,8 +1457,10 @@ fn prepare_page_request(
 	{
 		return Err(finalize_build_skew(client_build_id));
 	}
-	search_entries.retain(|(key, _)| !is_transport_param(key));
-	parts.uri = without_transport_params(&parts.uri);
+	if requested_build.is_some() {
+		search_entries.retain(|(key, _)| !is_transport_param(key));
+		parts.uri = without_transport_params(&parts.uri);
+	}
 	Ok((mode, answer))
 }
 
@@ -1561,12 +1558,15 @@ fn build_view_render_slot<'a, State>(
 		pattern: node.pattern,
 		decoded_match,
 		guaranteed_prefix_length: node.guaranteed_prefix_length,
-		search_shape: node.kind.loader().and_then(|loader| loader.search.as_ref()),
+		search_shape: node
+			.kind
+			.server_loader()
+			.and_then(|server_loader| server_loader.search.as_ref()),
 		search_input,
 		client_only_search_shape: node.client_only_search.as_ref().map(|search| &search.shape),
 		client_view_module,
 		transition_mode: node.transition_mode,
-		has_server_loader: node.kind.loader().is_some(),
+		has_server_loader: node.kind.server_loader().is_some(),
 	}
 }
 
@@ -1598,6 +1598,7 @@ fn unknown_search_rejection<State>(
 
 struct PageRespondInput<'session, 'plan, 'entries, State> {
 	session: &'session RequestSession<'plan, State>,
+	browser: &'plan BrowserBuildAssets,
 	middleware: PhaseResult<()>,
 	positions: Vec<ViewPosition<'plan, State>>,
 	not_found_node: Option<&'plan NotFoundViewNode<State>>,
@@ -1618,8 +1619,19 @@ struct RenderRouteSlot<'a> {
 	has_server_loader: bool,
 }
 
+struct RunViewPhaseInput<'session, 'plan, 'request, State> {
+	session: &'session RequestSession<'plan, State>,
+	browser: &'plan BrowserBuildAssets,
+	phase: Vec<(usize, Option<PhaseInvocation>)>,
+	slots: &'request [RenderRouteSlot<'request>],
+	contribution: Contribution,
+	page_response: PageResponse,
+	completed_status_override: Option<StatusCode>,
+}
+
 struct RenderPageInput<'session, 'plan, 'request, State> {
 	session: &'session RequestSession<'plan, State>,
+	browser: &'plan BrowserBuildAssets,
 	slots: &'request [RenderRouteSlot<'request>],
 	committed: Vec<Committed<usize>>,
 	failed_position: Option<FailedPosition>,
@@ -1628,12 +1640,12 @@ struct RenderPageInput<'session, 'plan, 'request, State> {
 	complete_match: bool,
 }
 
-fn to_immediate_pack_wire<'a, State>(
-	plan: &'a Plan<State>,
+fn to_immediate_pack_wire<'a>(
+	browser: &'a BrowserBuildAssets,
 	shell_pattern: &'a str,
 	id: &'a str,
 ) -> ImmediatePackWire<'a> {
-	let assets = &plan.snapshot.metadata.immediate_packs[id];
+	let assets = &browser.immediate_packs[id];
 	ImmediatePackWire {
 		id,
 		shell_pattern,
@@ -1654,13 +1666,13 @@ fn to_immediate_pack_wire<'a, State>(
 /// that decoded name. A path that cannot be decoded, or that names no
 /// published file, passes on to the inner service.
 ///
-/// The layer answers HTTP byte-range `GET` and `HEAD` requests for a file so
-/// that browsers can seek and play published video and audio:
+/// The layer evaluates `If-Match` and `If-None-Match` before byte ranges.
+/// Published files have no entity tags, so only a single wildcard matches.
+/// A failed `If-Match` returns 412 and a matching `If-None-Match` returns 304.
+/// The layer ignores `Range` on `HEAD` requests (RFC 9110 section 14.2).
 ///
-/// - Every `200`, `206`, and `416` answer carries `Accept-Ranges: bytes`. No
-///   answer carries `Last-Modified` or `ETag`: a production file is immutable
-///   under its URL, and a browser revalidates a development file by
-///   downloading it again.
+/// For a `GET` with no failed preconditions, the layer applies these rules.
+///
 /// - A `Range` header with one satisfiable range gets `206` with
 ///   `Content-Range`, and the layer streams only the selected bytes. A
 ///   `bytes` header that selects no byte of a non-empty file, a `bytes`
@@ -1673,15 +1685,13 @@ fn to_immediate_pack_wire<'a, State>(
 /// - The layer ignores a `Range` header with a range unit other than `bytes`
 ///   and answers `200` with the whole file, as RFC 9110 section 14.2 requires.
 /// - A request with `If-Range` gets `200` with the whole file because the
-///   file has no validator to compare. Conditional headers other than
-///   `If-Range` have no effect.
-/// - A `HEAD` request gets the status and headers of the `GET` request.
+///   file has no validator to compare.
 ///
 /// The layer sets `Cache-Control` on every response. A `200` or `206` answer
 /// carries `public, max-age=31536000, immutable` in both development and
 /// production because published static asset filenames are content-hashed in
-/// both modes. A `416` answer carries `no-store` because it depends on the
-/// request's `Range` header, which a cache key does not include.
+/// both modes. Responses with status 412 or 416 carry `no-store` because their
+/// status depends on request headers outside the cache key.
 ///
 /// In development, the layer reads the build's metadata for each `GET` or `HEAD`
 /// request that it receives and passes that snapshot on request extensions to
@@ -1781,11 +1791,10 @@ fn find_static_public_asset_file_name<'a>(
 	snapshot: &'a BuildSnapshot,
 	path: &str,
 ) -> Option<&'a str> {
-	let encoded =
-		path.strip_prefix(&snapshot.metadata.static_public_assets_serve_url_path_prefix)?;
+	let browser = snapshot.metadata.browser()?;
+	let encoded = path.strip_prefix(&browser.static_public_assets_serve_url_path_prefix)?;
 	let file_name = decode_relative_asset_path(encoded)?;
-	snapshot
-		.metadata
+	browser
 		.static_public_asset_file_names
 		.get(&file_name)
 		.map(String::as_str)
@@ -1832,7 +1841,9 @@ async fn serve_static_public_asset(
 	*response.status_mut() = answer.status;
 	let headers = response.headers_mut();
 	let cache_control = match answer.status {
-		StatusCode::RANGE_NOT_SATISFIABLE => NO_STORE_CACHE_CONTROL,
+		StatusCode::PRECONDITION_FAILED | StatusCode::RANGE_NOT_SATISFIABLE => {
+			NO_STORE_CACHE_CONTROL
+		}
 		_ => IMMUTABLE_CACHE_CONTROL,
 	};
 	headers.insert(CACHE_CONTROL, HeaderValue::from_static(cache_control));
@@ -1886,8 +1897,16 @@ async fn answer_static_public_asset_request(
 		));
 	}
 	let length = metadata.len();
+	let empty = FileRange {
+		start: 0,
+		length: 0,
+	};
 	let (status, selected, content_range) =
-		match decide_static_public_asset_answer(request_headers, length) {
+		match decide_static_public_asset_answer(method, request_headers, length) {
+			StaticPublicAssetAnswer::NotModified => (StatusCode::NOT_MODIFIED, empty, None),
+			StaticPublicAssetAnswer::PreconditionFailed => {
+				(StatusCode::PRECONDITION_FAILED, empty, None)
+			}
 			StaticPublicAssetAnswer::Whole => {
 				(StatusCode::OK, FileRange { start: 0, length }, None)
 			}
@@ -1901,10 +1920,7 @@ async fn answer_static_public_asset_request(
 			),
 			StaticPublicAssetAnswer::RangeNotSatisfiable => (
 				StatusCode::RANGE_NOT_SATISFIABLE,
-				FileRange {
-					start: 0,
-					length: 0,
-				},
+				empty,
 				Some(unsatisfied_content_range(length)),
 			),
 		};
@@ -1932,6 +1948,10 @@ fn create_status_response(method: &Method, status: StatusCode) -> Response<Stati
 	let mut response = Response::new(body);
 	*response.status_mut() = status;
 	let headers = response.headers_mut();
+	headers.insert(
+		CACHE_CONTROL,
+		HeaderValue::from_static(NO_STORE_CACHE_CONTROL),
+	);
 	headers.insert(CONTENT_TYPE, HeaderValue::from_static(TEXT_CONTENT_TYPE));
 	headers.insert(
 		X_CONTENT_TYPE_OPTIONS,

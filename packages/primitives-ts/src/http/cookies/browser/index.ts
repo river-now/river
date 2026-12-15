@@ -16,7 +16,11 @@ import {
 } from "../../../contract.ts";
 import type { CookieHeaderParseError } from "../headers/index.ts";
 import { parseCookieValue } from "../headers/index.ts";
-import { COOKIE_VALUE_PATTERN, testUnprefixedCookieName } from "../syntax.ts";
+import {
+	COOKIE_VALUE_PATTERN,
+	testCookieSecurity,
+	testUnprefixedCookieName,
+} from "../syntax.ts";
 
 /** Minimal browser document cookie surface required by browser cookie helpers. */
 export type CookieDocument = Pick<Document, "cookie">;
@@ -26,10 +30,12 @@ export type BrowserCookieDefinitionError = {
 	/** Failure category identifying which cookie definition option was rejected. */
 	readonly kind:
 		| "invalid-name"
+		| "invalid-policy"
 		| "invalid-path"
 		| "invalid-domain"
 		| "invalid-max-age"
 		| "same-site-requires-secure"
+		| "partitioned-requires-secure"
 		| "cookie-too-large";
 };
 
@@ -74,24 +80,21 @@ export type CookieScope =
 export type BrowserCookieOptions = {
 	/** Unprefixed cookie name before any managed scope prefix is prepended. */
 	readonly name: string;
-	/** Host-only or explicit path and domain scope for the cookie. */
-	readonly scope: CookieScope;
+	/** Defaults to host-only scope. Supply an explicit path and domain to use an unprefixed name. */
+	readonly scope?: CookieScope;
 	/**
 	 * `https` writes Secure and uses `__Host-` for host-only scope.
 	 * `loopback-http` adapts the attributes for local development over loopback
 	 * HTTP: it writes neither Secure nor Partitioned, uses `__Dev-` for host-only
-	 * scope, and rejects `sameSite: "none"`.
+	 * scope, and rejects `sameSite: "none"` and `partitioned: true`.
 	 */
 	readonly security: "https" | "loopback-http";
-	/** `SameSite` policy attribute written to the cookie (`lax`, `strict`, or `none`). */
-	readonly sameSite: "lax" | "strict" | "none";
-	/**
-	 * Writes Partitioned under `https`. Under `loopback-http`, the writer omits
-	 * Partitioned even when this value is true.
-	 */
-	readonly partitioned: boolean;
+	/** Defaults to `lax`. Select `none` only for cross-site delivery over HTTPS. */
+	readonly sameSite?: "lax" | "strict" | "none";
+	/** Defaults to unpartitioned storage. Partitioned cookies require `https`. */
+	readonly partitioned?: boolean;
 	/** Undefined selects a browser-session cookie; supplied lifetimes must be positive integers. */
-	readonly maxAgeSeconds: number | undefined;
+	readonly maxAgeSeconds?: number | undefined;
 	/** Percent encoding supports arbitrary Unicode text; raw values use cookie syntax directly. */
 	readonly encoding: "raw" | "percent";
 };
@@ -119,7 +122,7 @@ const COOKIE_ATTRIBUTE_PATTERN = /^[\x20-\x3a\x3c-\x7e]*$/;
  * Parses browser cookie policy and resolves its final name and scope.
  * Host-only scope uses __Host- over HTTPS and __Dev- over loopback HTTP, with
  * Path=/ and no Domain. Explicit scope retains the supplied unprefixed name.
- * Loopback HTTP disables Secure and Partitioned for either scope; applications
+ * Loopback HTTP disables Secure and rejects Partitioned for either scope. Applications
  * must use that transport mode only for local development. A name that starts
  * with `__Host-`, `__Dev-`, or `__Secure-` in any ASCII case is invalid.
  * Definition construction does not access document or write a cookie.
@@ -127,35 +130,66 @@ const COOKIE_ATTRIBUTE_PATTERN = /^[\x20-\x3a\x3c-\x7e]*$/;
 export function defineBrowserCookie(
 	options: BrowserCookieOptions,
 ): Result.Result<BrowserCookieDefinition, BrowserCookieDefinitionError> {
-	if (!testUnprefixedCookieName(options.name)) {
+	const {
+		name: unprefixed,
+		scope = { kind: "host-only" },
+		partitioned = false,
+		security,
+		sameSite: policy = "lax",
+		maxAgeSeconds,
+		encoding,
+	} = options;
+	const scopeKind = scope?.kind;
+	if (
+		!testCookieSecurity(security) ||
+		typeof partitioned !== "boolean" ||
+		(policy !== "none" && policy !== "lax" && policy !== "strict") ||
+		(encoding !== "percent" && encoding !== "raw") ||
+		(scopeKind !== "host-only" && scopeKind !== "explicit")
+	) {
+		return Result.fail({ kind: "invalid-policy" });
+	}
+	if (!testUnprefixedCookieName(unprefixed)) {
 		return Result.fail({ kind: "invalid-name" });
 	}
-	const secure = options.security === "https";
-	if (!secure && options.sameSite === "none") {
+	const secure = security === "https";
+	if (!secure && policy === "none") {
 		return Result.fail({ kind: "same-site-requires-secure" });
 	}
+	if (!secure && partitioned) {
+		return Result.fail({ kind: "partitioned-requires-secure" });
+	}
 	if (
-		options.maxAgeSeconds !== undefined &&
-		(!Number.isSafeInteger(options.maxAgeSeconds) ||
-			options.maxAgeSeconds <= 0)
+		maxAgeSeconds !== undefined &&
+		(!Number.isSafeInteger(maxAgeSeconds) || maxAgeSeconds <= 0)
 	) {
 		return Result.fail({ kind: "invalid-max-age" });
 	}
-	let name = options.name;
+	let name = unprefixed;
 	let path = "/";
 	let domain: string | undefined;
-	if (options.scope.kind === "host-only") {
+	if (scopeKind === "host-only") {
 		name = `${secure ? COOKIE_PREFIX_HOST : COOKIE_PREFIX_DEV}${name}`;
 	} else {
-		path = options.scope.path;
+		path = scope.path;
 		if (
+			typeof path !== "string" ||
 			!path.startsWith("/") ||
+			path.endsWith(" ") ||
 			path.length > MAX_COOKIE_ATTRIBUTE_VALUE_SIZE ||
 			!COOKIE_ATTRIBUTE_PATTERN.test(path)
 		) {
 			return Result.fail({ kind: "invalid-path" });
 		}
-		domain = options.scope.domain?.replace(/^\./, "").toLowerCase();
+		domain = scope.domain;
+		if (domain !== undefined && typeof domain !== "string") {
+			return Result.fail({ kind: "invalid-domain" });
+		}
+		domain = domain?.replace(/^\./, "");
+		if (domain !== undefined && !/^[A-Za-z0-9.-]+$/.test(domain)) {
+			return Result.fail({ kind: "invalid-domain" });
+		}
+		domain = domain?.toLowerCase();
 		const domainLabels = domain?.split(".");
 		const lastLabel = domainLabels?.at(-1);
 		if (
@@ -177,18 +211,18 @@ export function defineBrowserCookie(
 		}
 	}
 	const sameSite =
-		options.sameSite === "none"
+		policy === "none"
 			? COOKIE_SAME_SITE_NONE
-			: options.sameSite === "lax"
+			: policy === "lax"
 				? COOKIE_SAME_SITE_LAX
 				: COOKIE_SAME_SITE_STRICT;
-	const attrs = `; ${COOKIE_ATTR_PATH}=${path}${domain === undefined ? "" : `; ${COOKIE_ATTR_DOMAIN}=${domain}`}; ${COOKIE_ATTR_SAME_SITE}=${sameSite}${secure ? `; ${COOKIE_ATTR_SECURE}` : ""}${secure && options.partitioned ? `; ${COOKIE_ATTR_PARTITIONED}` : ""}`;
+	const attrs = `; ${COOKIE_ATTR_PATH}=${path}${domain === undefined ? "" : `; ${COOKIE_ATTR_DOMAIN}=${domain}`}; ${COOKIE_ATTR_SAME_SITE}=${sameSite}${secure ? `; ${COOKIE_ATTR_SECURE}` : ""}${partitioned ? `; ${COOKIE_ATTR_PARTITIONED}` : ""}`;
 	const definition: BrowserCookieDefinition = Object.freeze({
 		[cookieDefinitionBrand]: true as const,
 		name,
-		encoding: options.encoding,
+		encoding,
 		attrs,
-		maxAgeSeconds: options.maxAgeSeconds,
+		maxAgeSeconds,
 	});
 	if (
 		serializeCookie({

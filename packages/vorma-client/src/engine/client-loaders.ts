@@ -27,6 +27,7 @@ import type {
 	RouteRecordField,
 } from "../protocol/wire.ts";
 import { createClientCache } from "./client-cache.ts";
+import type { RuntimeApp } from "./generated-types.ts";
 import type { LayerResources } from "./layer-resources.ts";
 import { createLayerResources } from "./layer-resources.ts";
 import type { ClientGeneration } from "./resources.ts";
@@ -35,21 +36,21 @@ import { addSyncFinalizer, checkScopeClosed, closeScope } from "./runtime.ts";
 import type { PatternMatchSummary, PreparedRoute } from "./types.ts";
 import type { ClientLoaderCtx, RendererNeutralViewDef } from "./views.ts";
 
-const LOADER_CACHE_CAPACITY = 4_096;
+export const LOADER_CACHE_CAPACITY = 4_096;
 
-type LoaderPosition = {
+type ClientLoaderPosition = {
 	readonly pattern: string;
 	readonly searchShape: SearchShape | undefined;
 	readonly clientOnlySearchShape: SearchObjectShape | undefined;
 	readonly view: RendererNeutralViewDef | undefined;
 };
 
-type ProvenMatch = LoaderPosition & {
+type ProvenMatch = ClientLoaderPosition & {
 	readonly params: Readonly<Record<string, string>>;
 	readonly splatValues: ReadonlyArray<string>;
 };
 
-type LearnedPosition = LoaderPosition & {
+type LearnedPosition = ClientLoaderPosition & {
 	readonly paramNames: ReadonlyArray<string>;
 };
 
@@ -58,16 +59,16 @@ export type EligibleMatch = {
 	readonly view: RendererNeutralViewDef | undefined;
 };
 
-export type LoaderInput = {
+export type ClientLoaderInput = {
 	readonly serverInput: RouteRecordField;
 	readonly mergedInput: unknown;
 };
 
 /** Parse the destination query even for positions that already have a mounted view. */
-export function parseLoaderInput(
+export function parseClientLoaderInput(
 	route: Pick<RouteRecord, "searchShape" | "clientOnlySearchShape">,
 	params: URLSearchParams,
-): Result.Result<LoaderInput, SearchParseError> {
+): Result.Result<ClientLoaderInput, SearchParseError> {
 	let serverInput: RouteRecordField = { kind: "absent" };
 	if (route.searchShape !== undefined) {
 		const parsed = parseSearch({ shape: route.searchShape, params });
@@ -256,7 +257,7 @@ export function createClientLoaderRegistry(
 			}
 			const eligible: Array<EligibleMatch> = [];
 			for (const match of proveChain(path.success)) {
-				const parsed = parseLoaderInput(match, url.searchParams);
+				const parsed = parseClientLoaderInput(match, url.searchParams);
 				if (Result.isFailure(parsed)) {
 					break;
 				}
@@ -331,17 +332,17 @@ export function summarizeMatches(
 	});
 }
 
-export type LoaderOutcome =
+export type ClientLoaderOutcome =
 	| { readonly kind: "success"; readonly value: unknown }
 	| { readonly kind: "failure"; readonly cause: unknown }
 	/** Vorma cancelled this client loader before it produced an answer. */
 	| { readonly kind: "no-result" };
 
-export type RunningLoader = {
+export type RunningClientLoader = {
 	readonly positionIndex: number;
 	readonly pattern: string;
 	readonly scope: Scope.Closeable;
-	readonly outcome: Effect.Effect<LoaderOutcome>;
+	readonly outcome: Effect.Effect<ClientLoaderOutcome>;
 	readonly layerResources: LayerResources;
 };
 
@@ -359,7 +360,7 @@ export function startClientLoader(input: {
 	readonly layerResources?: LayerResources | undefined;
 	readonly onCleanupErrorFn: (cause: unknown) => void;
 	readonly onFailureFn?: () => void;
-}): RunningLoader {
+}): RunningClientLoader {
 	const scope = Scope.forkUnsafe(input.parentScope, "sequential");
 	const layerResources =
 		input.layerResources ??
@@ -397,8 +398,8 @@ export function startClientLoader(input: {
 				return Effect.never;
 			}
 			return Effect.succeed(
-				record.loaderOutput.kind === "present"
-					? record.loaderOutput.value
+				record.serverOutput.kind === "present"
+					? record.serverOutput.value
 					: undefined,
 			);
 		}),
@@ -407,14 +408,14 @@ export function startClientLoader(input: {
 				const record = records.find((candidate) => {
 					return candidate.pattern === pattern;
 				});
-				return record?.loaderOutput.kind === "present"
-					? Option.some(record.loaderOutput.value)
+				return record?.serverOutput.kind === "present"
+					? Option.some(record.serverOutput.value)
 					: Option.none();
 			});
 		},
-	} as ClientLoaderCtx;
+	} as ClientLoaderCtx<RuntimeApp>;
 	const { clientLoader } = input.view;
-	const settled = Deferred.makeUnsafe<LoaderOutcome>();
+	const settled = Deferred.makeUnsafe<ClientLoaderOutcome>();
 	let settledWithExplicitOutcome = false;
 	addSyncFinalizer(scope, () => {
 		if (!settledWithExplicitOutcome) {

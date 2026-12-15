@@ -1,12 +1,13 @@
 //! Balloon Hashing (ASIACRYPT 2016 Algorithm 1) over SHA3-512 with explicit costs
-//! and a zeroizing workspace.
+//! and a zeroizing workspace. This protocol adapts the mixing graph with its own
+//! domain tags, field framing, parameter encoding and 128-bit neighbor sampling.
 //!
 //! This module implements single-buffer Balloon Hashing (`delta = 3`) over
 //! [`crate::crypto::algorithms::sha3_512`], producing a 64-byte output with
 //! password-independent memory indexing. Every index calculation depends only on
 //! the public salt, round, block position, neighbor index, and hash counter.
 //!
-//! For stored password parameters, resource limits, and the parallel hedged
+//! For stored password parameters, resource limits, and the hedged
 //! `Argon2id` + `Balloon(SHA3-512)` key schedule, use
 //! [`crate::crypto::password_derivation`]. Costs describe one invocation; callers
 //! must bound concurrency separately. Execution is synchronous and creates no
@@ -119,15 +120,15 @@ impl Profile {
 			.map_err(|_| Error::AllocationFailed)?;
 		blocks.resize(space_blocks, [0_u8; BLOCK_LEN]);
 
-		let mut cnt: u64 = 0;
+		let mut hash_counter: u64 = 0;
 
 		// Step 1: Expand.
 		{
 			let mut hasher = sha3_512::Hasher::new();
 			hasher.update(DOMAIN);
 			hasher.update(&[TAG_EXPAND_FIRST]);
-			hasher.update(&cnt.to_be_bytes());
-			cnt += 1;
+			hasher.update(&hash_counter.to_be_bytes());
+			hash_counter += 1;
 			for field in [
 				input.password,
 				input.salt,
@@ -148,8 +149,8 @@ impl Profile {
 		expand_prefix.update(&[TAG_EXPAND_NEXT]);
 		for m in 1..space_blocks {
 			let mut hasher = expand_prefix.clone();
-			hasher.update(&cnt.to_be_bytes());
-			cnt += 1;
+			hasher.update(&hash_counter.to_be_bytes());
+			hash_counter += 1;
 			hasher.update(&blocks[m - 1]);
 			hasher.finalize_into(&mut blocks[m]);
 		}
@@ -170,15 +171,15 @@ impl Profile {
 		let salt_len_be = (input.salt.len() as u64).to_be_bytes();
 		let space_blocks_u128 = u128::from(self.0.space_blocks);
 		let mut next_block = Zeroizing::new([0_u8; BLOCK_LEN]);
-		let mut idx_block = Zeroizing::new([0_u8; BLOCK_LEN]);
+		let mut mix_index_block = Zeroizing::new([0_u8; BLOCK_LEN]);
 
 		for t in 0..self.0.time_rounds {
 			let t_be = t.to_be_bytes();
 			for m in 0..space_blocks {
 				let prev_index = if m == 0 { space_blocks - 1 } else { m - 1 };
 				let mut hasher = mix_prev_prefix.clone();
-				hasher.update(&cnt.to_be_bytes());
-				cnt += 1;
+				hasher.update(&hash_counter.to_be_bytes());
+				hash_counter += 1;
 				hasher.update(&blocks[prev_index]);
 				hasher.update(&blocks[m]);
 				hasher.finalize_into(&mut next_block);
@@ -186,24 +187,24 @@ impl Profile {
 
 				let m_be = (m as u32).to_be_bytes();
 				for i in 0..DELTA {
-					let mut idx_hasher = mix_index_prefix.clone();
-					idx_hasher.update(&cnt.to_be_bytes());
-					cnt += 1;
-					idx_hasher.update(&salt_len_be);
-					idx_hasher.update(input.salt);
-					idx_hasher.update(&t_be);
-					idx_hasher.update(&m_be);
-					idx_hasher.update(&i.to_be_bytes());
-					idx_hasher.finalize_into(&mut idx_block);
+					let mut mix_index_hasher = mix_index_prefix.clone();
+					mix_index_hasher.update(&hash_counter.to_be_bytes());
+					hash_counter += 1;
+					mix_index_hasher.update(&salt_len_be);
+					mix_index_hasher.update(input.salt);
+					mix_index_hasher.update(&t_be);
+					mix_index_hasher.update(&m_be);
+					mix_index_hasher.update(&i.to_be_bytes());
+					mix_index_hasher.finalize_into(&mut mix_index_block);
 					let other = (u128::from_be_bytes(
-						idx_block[..16]
+						mix_index_block[..16]
 							.try_into()
 							.expect("64-byte SHA3-512 digest holds 16 index bytes"),
 					) % space_blocks_u128) as usize;
 
 					let mut other_hasher = mix_other_prefix.clone();
-					other_hasher.update(&cnt.to_be_bytes());
-					cnt += 1;
+					other_hasher.update(&hash_counter.to_be_bytes());
+					hash_counter += 1;
 					other_hasher.update(&blocks[m]);
 					other_hasher.update(&blocks[other]);
 					other_hasher.finalize_into(&mut next_block);

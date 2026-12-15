@@ -1,20 +1,18 @@
 import * as Result from "effect/Result";
+import { useCallback, useRef } from "react";
+import type { PointerEvent as ReactPointerEvent } from "react";
 import {
-	useCallback,
-	useRef,
-	type PointerEvent as ReactPointerEvent,
-} from "react";
-import {
-	type ResizeEdge,
-	type InteractionTarget,
-	type PendingHover,
-	type HoverState,
-	type DragOwnership,
-	type ResizeGroupState,
 	getResizableRegionState,
 	testEdgeIsHorizontal,
 	toResizeDirection,
 	applyRegionSizeUpdate,
+} from "./group.ts";
+import type {
+	ResizeEdge,
+	InteractionTarget,
+	PendingHover,
+	DragState,
+	ResizeGroupState,
 } from "./group.ts";
 
 type RegisteredGrabArea = {
@@ -38,40 +36,32 @@ function testTargetsShareRegion({
 	return first.regions.some((region) => second.regions.includes(region));
 }
 
-function toVisibleHoverTarget(hover: HoverState): InteractionTarget | null {
+function getHoveredTarget(
+	groupState: ResizeGroupState,
+): InteractionTarget | null {
+	const hover = groupState.getHover();
 	return hover.kind === "visible" || hover.kind === "replacing"
 		? hover.target
 		: null;
 }
 
-function getHoveredTarget(
-	groupState: ResizeGroupState,
-): InteractionTarget | null {
-	return toVisibleHoverTarget(groupState.hover);
-}
-
 function getPendingHover(groupState: ResizeGroupState): PendingHover | null {
-	const hover = groupState.hover;
+	const hover = groupState.getHover();
 	return hover.kind === "waiting" || hover.kind === "replacing"
 		? hover.pending
 		: null;
 }
 
-function setHoverState(groupState: ResizeGroupState, hover: HoverState) {
-	groupState.hover = hover;
-	groupState.hoveredTargetValue.setValue(toVisibleHoverTarget(hover));
-}
-
 function cancelPendingHover(groupState: ResizeGroupState) {
-	const hover = groupState.hover;
+	const hover = groupState.getHover();
 	switch (hover.kind) {
 		case "waiting":
 			globalThis.clearTimeout(hover.pending.timeoutId);
-			setHoverState(groupState, { kind: "none" });
+			groupState.setHover({ kind: "none" });
 			return;
 		case "replacing":
 			globalThis.clearTimeout(hover.pending.timeoutId);
-			setHoverState(groupState, {
+			groupState.setHover({
 				kind: "visible",
 				target: hover.target,
 			});
@@ -87,8 +77,7 @@ function commitHover(
 	target: InteractionTarget | null,
 ) {
 	cancelPendingHover(groupState);
-	setHoverState(
-		groupState,
+	groupState.setHover(
 		target === null ? { kind: "none" } : { kind: "visible", target },
 	);
 }
@@ -96,26 +85,28 @@ function commitHover(
 function scheduleHover(
 	groupState: ResizeGroupState,
 	target: InteractionTarget,
-	activateAt: number,
+	activateAtMillis: number,
 ) {
-	const remainingDelay = Math.max(0, activateAt - performance.now());
-	if (remainingDelay === 0) {
+	const remainingDelayMillis = Math.max(
+		0,
+		activateAtMillis - performance.now(),
+	);
+	if (remainingDelayMillis === 0) {
 		commitHover(groupState, target);
 		return;
 	}
 	const previous = getHoveredTarget(groupState);
 	const pending: PendingHover = {
 		target,
-		activateAt,
+		activateAtMillis,
 		timeoutId: globalThis.setTimeout(() => {
 			if (getPendingHover(groupState) !== pending) {
 				return;
 			}
-			setHoverState(groupState, { kind: "visible", target });
-		}, remainingDelay),
+			groupState.setHover({ kind: "visible", target });
+		}, remainingDelayMillis),
 	};
-	setHoverState(
-		groupState,
+	groupState.setHover(
 		previous === null
 			? { kind: "waiting", pending }
 			: { kind: "replacing", target: previous, pending },
@@ -140,9 +131,9 @@ function requestHover(groupState: ResizeGroupState, target: InteractionTarget) {
 		pendingHover &&
 		testTargetsShareRegion({ first: pendingHover.target, second: target })
 	) {
-		const activateAt = pendingHover.activateAt;
+		const activateAtMillis = pendingHover.activateAtMillis;
 		cancelPendingHover(groupState);
-		scheduleHover(groupState, target, activateAt);
+		scheduleHover(groupState, target, activateAtMillis);
 		return;
 	}
 	cancelPendingHover(groupState);
@@ -153,8 +144,12 @@ function requestHover(groupState: ResizeGroupState, target: InteractionTarget) {
 	);
 }
 
-function findRegisteredGrabArea(target: EventTarget | null) {
-	let element = target instanceof Element ? target : null;
+function findRegisteredGrabArea(event: ReactPointerEvent<HTMLDivElement>) {
+	const ElementType = event.currentTarget.ownerDocument.defaultView?.Element;
+	let element =
+		ElementType && event.relatedTarget instanceof ElementType
+			? event.relatedTarget
+			: null;
 
 	while (element) {
 		const registered = registeredGrabAreas.get(element);
@@ -172,12 +167,12 @@ function findRegisteredGrabArea(target: EventTarget | null) {
 function leaveGrabArea(
 	groupState: ResizeGroupState,
 	target: InteractionTarget,
-	relatedTarget: EventTarget | null,
+	event: ReactPointerEvent<HTMLDivElement>,
 ) {
-	if (groupState.drag.kind !== "idle") {
+	if (groupState.getDrag().kind !== "idle") {
 		return;
 	}
-	const nextGrabArea = findRegisteredGrabArea(relatedTarget);
+	const nextGrabArea = findRegisteredGrabArea(event);
 	const nextTarget =
 		nextGrabArea?.groupState === groupState
 			? nextGrabArea.target
@@ -229,11 +224,13 @@ function leaveGrabArea(
 	commitHover(groupState, null);
 }
 
-function setDragState(groupState: ResizeGroupState, drag: DragOwnership) {
-	groupState.drag = drag;
-	groupState.activeTargetValue.setValue(
-		drag.kind === "dragging" ? drag.drag.target : null,
-	);
+function releaseDrag(groupState: ResizeGroupState, drag: DragState) {
+	groupState.setDrag({ kind: "idle" });
+	Result.try(() => {
+		if (drag.element.hasPointerCapture(drag.pointerId)) {
+			drag.element.releasePointerCapture(drag.pointerId);
+		}
+	});
 }
 
 function clearTargetInteraction({
@@ -243,16 +240,12 @@ function clearTargetInteraction({
 	groupState: ResizeGroupState;
 	target: InteractionTarget;
 }): void {
-	const ownership = groupState.drag;
+	const ownership = groupState.getDrag();
 	if (
 		ownership.kind === "dragging" &&
 		ownership.drag.target.identity === target.identity
 	) {
-		const { pointerId, element } = ownership.drag;
-		setDragState(groupState, { kind: "idle" });
-		if (element.hasPointerCapture(pointerId)) {
-			element.releasePointerCapture(pointerId);
-		}
+		releaseDrag(groupState, ownership.drag);
 	}
 	if (getPendingHover(groupState)?.target.identity === target.identity) {
 		cancelPendingHover(groupState);
@@ -272,7 +265,7 @@ export function useGrabAreaInteraction({
 	isDisabled: boolean;
 }) {
 	function finishDragging(pointerId: number) {
-		const ownership = groupState.drag;
+		const ownership = groupState.getDrag();
 		if (
 			ownership.kind !== "dragging" ||
 			ownership.drag.pointerId !== pointerId ||
@@ -280,11 +273,7 @@ export function useGrabAreaInteraction({
 		) {
 			return;
 		}
-		setDragState(groupState, { kind: "idle" });
-		const { element } = ownership.drag;
-		if (element.hasPointerCapture(pointerId)) {
-			element.releasePointerCapture(pointerId);
-		}
+		releaseDrag(groupState, ownership.drag);
 	}
 
 	const registered = useRef<HTMLDivElement | null>(null);
@@ -306,13 +295,13 @@ export function useGrabAreaInteraction({
 	return {
 		ref: registerGrabArea,
 		onPointerEnter: () => {
-			if (!isDisabled && groupState.drag.kind === "idle") {
+			if (!isDisabled && groupState.getDrag().kind === "idle") {
 				requestHover(groupState, target);
 			}
 		},
 		onPointerLeave: (event: ReactPointerEvent<HTMLDivElement>) => {
-			if (!isDisabled && groupState.drag.kind === "idle") {
-				leaveGrabArea(groupState, target, event.relatedTarget);
+			if (!isDisabled && groupState.getDrag().kind === "idle") {
+				leaveGrabArea(groupState, target, event);
 			}
 		},
 		onPointerDown: (event: ReactPointerEvent<HTMLDivElement>) => {
@@ -320,7 +309,7 @@ export function useGrabAreaInteraction({
 				isDisabled ||
 				!event.isPrimary ||
 				event.button !== 0 ||
-				groupState.drag.kind !== "idle"
+				groupState.getDrag().kind !== "idle"
 			) {
 				return;
 			}
@@ -334,7 +323,7 @@ export function useGrabAreaInteraction({
 				globalThis.reportError(captured.failure);
 				return;
 			}
-			setDragState(groupState, {
+			groupState.setDrag({
 				kind: "dragging",
 				drag: {
 					target,
@@ -365,7 +354,7 @@ export function useGrabAreaInteraction({
 			if (isDisabled) {
 				return;
 			}
-			const ownership = groupState.drag;
+			const ownership = groupState.getDrag();
 			if (
 				ownership.kind !== "dragging" ||
 				ownership.drag.target.identity !== target.identity ||

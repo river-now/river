@@ -1,4 +1,4 @@
-//! What task middleware, view loaders, and API endpoints receive. A context
+//! What task middleware, server view loaders, and API endpoints receive. A context
 //! holds request facts only; a handler contributes to the response through
 //! its returned result. Every value that depends on the build comes from one
 //! build snapshot, which a request keeps from start to finish, so its asset
@@ -11,7 +11,7 @@ use http::request::Parts;
 use primitives_rs::async_work::memoized_tasks::TaskCtx;
 
 use crate::build_output::{CspSources, StaticPublicAssets};
-use crate::document::HeadRules;
+use crate::document::DocumentRules;
 use crate::outcome::{ResolveTarget, ResponseTarget};
 use crate::pattern::{ApiPatternParams, DecodedMatch, ParamDecodeError, ViewPatternParams};
 use crate::{declarations::ApiEndpointKind, href::PageHrefs};
@@ -33,7 +33,7 @@ pub(crate) enum RequestKind {
 	/// A page: its document, its navigation payload, or its asset preload list.
 	Page {
 		matched: MatchedPage,
-		head_rules: Arc<HeadRules>,
+		document_rules: Arc<DocumentRules>,
 		/// The sources that Vorma's content in the page needs.
 		csp_sources: Arc<CspSources>,
 		mode: PageRequestMode,
@@ -133,7 +133,7 @@ pub enum RequestMatch {
 	Page {
 		/// The view pattern matches for this page, outermost first.
 		matched: MatchedPage,
-		/// Whether the request asks for the HTML document or a navigation payload.
+		/// The request can ask for an HTML document, a navigation payload, or an asset preload.
 		mode: PageRequestMode,
 	},
 	/// An endpoint call.
@@ -292,8 +292,8 @@ impl<State> TaskMiddlewareCtx<State> {
 	}
 }
 
-/// What a view loader receives.
-pub struct ViewLoaderCtx<State, Params, Input> {
+/// What a server view loader receives.
+pub struct ServerViewLoaderCtx<State, Params, Input> {
 	/// The state of the task runtime that the application gave to
 	/// [`crate::LoadedApp::service`].
 	pub state: Arc<State>,
@@ -307,7 +307,7 @@ pub struct ViewLoaderCtx<State, Params, Input> {
 	pub matched_page: MatchedPage,
 	/// The requested representation. Use it for response headers. Loaders must
 	/// return consistent application data for equivalent document and navigation requests.
-	pub mode: PageRenderMode,
+	pub page_render_mode: PageRenderMode,
 	/// The request's method, URI, headers, and extensions.
 	///
 	/// The URI omits Vorma's transport parameters, `vorma-json` and
@@ -333,7 +333,7 @@ pub struct ViewLoaderCtx<State, Params, Input> {
 	pub latest_known_client_build_id: String,
 }
 
-impl<State, Params, Input> ViewLoaderCtx<State, Params, Input> {
+impl<State, Params, Input> ServerViewLoaderCtx<State, Params, Input> {
 	/// Reads a typed request-scoped extension contributed by task middleware
 	/// (`Continue::set_extension`), falling back to the incoming request's
 	/// extensions (`request_parts.extensions`).
@@ -345,7 +345,7 @@ impl<State, Params, Input> ViewLoaderCtx<State, Params, Input> {
 }
 
 /// What a dedicated not-found view loader receives.
-pub struct NotFoundLoaderCtx<State> {
+pub struct ServerNotFoundLoaderCtx<State> {
 	/// The state of the task runtime that the application gave to
 	/// [`crate::LoadedApp::service`] or [`crate::LoadedApp::not_found_service`].
 	pub state: Arc<State>,
@@ -353,7 +353,7 @@ pub struct NotFoundLoaderCtx<State> {
 	pub matched_page: MatchedPage,
 	/// The requested representation. Use it for response headers. Loaders must
 	/// return consistent application data for equivalent document and navigation requests.
-	pub mode: PageRenderMode,
+	pub page_render_mode: PageRenderMode,
 	/// The request's method, URI, headers, and extensions.
 	///
 	/// The URI omits Vorma's transport parameters, `vorma-json` and
@@ -377,7 +377,7 @@ pub struct NotFoundLoaderCtx<State> {
 	pub latest_known_client_build_id: String,
 }
 
-impl<State> NotFoundLoaderCtx<State> {
+impl<State> ServerNotFoundLoaderCtx<State> {
 	/// Reads a typed request-scoped extension contributed by task middleware
 	/// (`Continue::set_extension`), falling back to the incoming request's
 	/// extensions (`request_parts.extensions`).
@@ -437,7 +437,7 @@ impl RequestFacts {
 	/// What the request's response renders.
 	pub(crate) fn response_target(&self) -> ResponseTarget<'_> {
 		match &self.kind {
-			RequestKind::Page { head_rules, .. } => ResponseTarget::Page { head_rules },
+			RequestKind::Page { document_rules, .. } => ResponseTarget::Page { document_rules },
 			RequestKind::ApiEndpoint { .. } => ResponseTarget::ApiEndpoint,
 		}
 	}
@@ -460,10 +460,10 @@ impl RequestFacts {
 		}
 	}
 
-	pub(crate) fn to_view_loader_ctx<State, Params, Input>(
+	pub(crate) fn to_server_view_loader_ctx<State, Params, Input>(
 		&self,
 		handler_facts: HandlerFacts<State, Params, Input>,
-	) -> ViewLoaderCtx<State, Params, Input> {
+	) -> ServerViewLoaderCtx<State, Params, Input> {
 		let RequestKind::Page {
 			matched,
 			mode: PageRequestMode::Render(mode),
@@ -471,11 +471,11 @@ impl RequestFacts {
 			..
 		} = &self.kind
 		else {
-			unreachable!("only a rendered page request invokes view loaders");
+			unreachable!("only a rendered page request invokes server view loaders");
 		};
-		ViewLoaderCtx {
+		ServerViewLoaderCtx {
 			matched_page: matched.clone(),
-			mode: mode.clone(),
+			page_render_mode: mode.clone(),
 			state: handler_facts.state,
 			params: handler_facts.params,
 			input: handler_facts.input,
@@ -490,11 +490,11 @@ impl RequestFacts {
 		}
 	}
 
-	pub(crate) fn to_not_found_loader_ctx<State>(
+	pub(crate) fn to_server_not_found_loader_ctx<State>(
 		&self,
 		state: Arc<State>,
 		task_ctx: TaskCtx<State>,
-	) -> NotFoundLoaderCtx<State> {
+	) -> ServerNotFoundLoaderCtx<State> {
 		let RequestKind::Page {
 			matched,
 			mode: PageRequestMode::Render(mode),
@@ -504,9 +504,9 @@ impl RequestFacts {
 		else {
 			unreachable!("only a rendered page request invokes a not-found view loader");
 		};
-		NotFoundLoaderCtx {
+		ServerNotFoundLoaderCtx {
 			matched_page: matched.clone(),
-			mode: mode.clone(),
+			page_render_mode: mode.clone(),
 			state,
 			request_parts: Arc::clone(&self.request_parts),
 			middleware_extensions: Arc::clone(&self.middleware_extensions),
@@ -538,7 +538,7 @@ impl RequestFacts {
 	}
 }
 
-/// The facts of one view loader or API endpoint invocation that differ by handler.
+/// The facts of one server view loader or API endpoint invocation that differ by handler.
 pub(crate) struct HandlerFacts<State, Params, Input> {
 	pub(crate) state: Arc<State>,
 	pub(crate) params: Params,

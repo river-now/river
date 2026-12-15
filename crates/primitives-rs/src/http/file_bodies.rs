@@ -28,7 +28,7 @@ use std::num::{NonZeroU64, NonZeroUsize};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::{BufMut, Bytes};
 use http_body::{Body, Frame, SizeHint};
 use tokio::fs::File;
 use tokio::io::AsyncSeekExt;
@@ -71,7 +71,7 @@ enum FileBodyState {
 	Reading {
 		file: File,
 		remaining: NonZeroU64,
-		frame: BytesMut,
+		frame: Vec<u8>,
 	},
 	/// The body sent its last data frame or its error frame, or it reads no
 	/// bytes, and it holds no file.
@@ -103,7 +103,7 @@ impl FileBody {
 			state: FileBodyState::Reading {
 				file,
 				remaining,
-				frame: BytesMut::new(),
+				frame: Vec::new(),
 			},
 		})
 	}
@@ -126,12 +126,14 @@ impl Body for FileBody {
 		else {
 			return Poll::Ready(None);
 		};
-		let frame_len = usize::try_from(remaining.get())
-			.map_or(body.max_frame_size.get(), |remaining| {
-				remaining.min(body.max_frame_size.get())
-			});
-		if frame.capacity() < frame_len {
-			*frame = BytesMut::with_capacity(frame_len);
+		let frame_len = body
+			.max_frame_size
+			.get()
+			.min(file.max_buf_size())
+			.min(usize::try_from(remaining.get()).unwrap_or(usize::MAX));
+		if let Err(error) = frame.try_reserve_exact(frame_len) {
+			body.state = FileBodyState::Ended;
+			return Poll::Ready(Some(Err(io::Error::new(io::ErrorKind::OutOfMemory, error))));
 		}
 		let read_bytes =
 			match poll_read_buf(Pin::new(file), ctx, &mut (&mut *frame).limit(frame_len)) {
@@ -149,7 +151,7 @@ impl Body for FileBody {
 				"the file ended before the last byte of the body's range",
 			))));
 		}
-		let chunk = frame.split().freeze();
+		let chunk = Bytes::from(std::mem::take(frame));
 		match NonZeroU64::new(remaining.get() - read_bytes as u64) {
 			Some(next) => *remaining = next,
 			None => body.state = FileBodyState::Ended,

@@ -1,1277 +1,1060 @@
-//! Public Queue operations of the native runtime.
+//! Public Queue handles ([`PgQueue`], [`PgClaimedJob`], and [`PgQueueReader`]) and request/result
+//! types backed by dedicated typed V2 PostgreSQL tables.
 
-use std::error::Error;
 use std::fmt;
 use std::num::NonZeroU32;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Serialize;
 
-use crate::db::{Database, DatabaseError, TransactionFailure, WriteDatabase, WritePool};
-use crate::fleet::cron::{PgCron, PgCronFields};
-use crate::fleet::lease::PgNativeLease;
-use crate::fleet::lease::handle::{PgLeaseAcquireWaitOptions, PgLeaseRunOptions};
-use crate::fleet::{CronKey, HolderPrefix};
-use crate::queue::engine::{
-	NativeClaimRequest, NativeEnqueueRejection, NativeJobListRequest,
-	NativeQueueDeadLetterDeletion, NativeQueueDeadLetterMove, NativeQueueDeadLetterRequeue,
-	NativeQueueGroupError, NativeQueueGroupOutcome, NativeQueueJobOperatorAction,
-	NativeQueueOwnedReconciliation, NativeQueuePauseChange, OwnedJobMutation, PauseAction,
-	PgNativeQueueGroup, QueueRequeueSchedule, RetryConsumption,
+use crate::TaskError;
+use crate::contract::constants as c;
+use crate::db::{Database, Pool, Read, Tx, Write};
+use crate::error::ParanoidError;
+use crate::fleet::ClaimDuration;
+use crate::installation::QueueDeadLetterPolicy;
+use crate::installation::context::RuntimeContext;
+use crate::installation::layout::{PgLayout, V1LegacyLayout};
+use crate::installation::lifecycle::RuntimeLifecycle;
+use crate::installation::mode::SharedRuntimeMode;
+
+use super::claim_token::WorkerClaimToken;
+use super::constants::{
+	MAX_CLAIM_BATCH, MAX_PAYLOAD_JSON_SIZE_LIMIT, MAX_RECLAIM_BATCH, MAX_RETRIES,
 };
-use crate::queue::state::{QueueJobOperatorAction, QueueJobOperatorOutcome};
-use crate::queue::{
-	ClaimedJob, DeadLetterJob, DeadLetterReason, EnqueueOptions, EnqueueRequestError,
-	EnqueueResult, Job, JobId, JobRunAtOrAfter, JobStatus, MAX_PAYLOAD_JSON_SIZE_LIMIT,
-	NativeFinishedDeletion, QueueDeadLetterPolicy, QueuePauseScope, TaskDef, TaskName,
-	WorkerClaimToken, WorkerName, WorkerOwnerId, native_enqueue_request,
+use super::job_model::{
+	ClaimedJob, DeadLetterId, DeadLetterJob, DeadLetterReason, EnqueueOptions, EnqueueResult, Job,
+	JobId, JobRunAtOrAfter, JobStatus, OwnedJobUpdate,
 };
+use super::names::{TaskName, WorkerName, WorkerOwnerId};
+use super::preparation::prepare_enqueue_request;
+use super::storage::{RetryConsumption, ReturnPendingFilter};
+use super::task_def::TaskDef;
+use super::validation::{is_error_msg_storable, validate_retry_schedule};
+use super::worker::model::{TaskRegistry, ValidatedWorkerConfig, WorkerHandle};
 
-/// The key of the cron under which one worker of an installation at a time cleans up. Paranoid
-/// holds its leadership under its own lease key, so an app cron with this key is a different
-/// cron.
-use crate::contract::constants::QUEUE_CLEANUP_CRON_KEY as CLEANUP_CRON_KEY;
-
-/// The inputs of a runtime's Queue handle.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PgQueueFields {
-	/// The largest serialized payload, in bytes, that an enqueue accepts. It must be positive and
-	/// at most [`MAX_PAYLOAD_JSON_SIZE_LIMIT`].
-	pub payload_json_size_limit: usize,
-}
-
-/// The Queue of the runtime's installation.
-///
-/// On an installation that imported a Paranoid 0.0.0-pre.10 Queue, every operation that
-/// 0.0.0-pre.10 also has runs on the 0.0.0-pre.10 Queue tables until 0.0.0-pre.10 writers retire,
-/// with the effect that Paranoid 0.0.0-pre.10 gives the same operation. 0.0.0-pre.10 deployments
-/// and this runtime then enqueue, claim, run, and recover each other's jobs, so a job's payload
-/// JSON must decode with the task definitions of both. The operations on single jobs, pauses, and
-/// dead letters fail with [`PgQueueErrorKind::Admission`] until then, except the reads, as their
-/// block below describes.
+/// Handle to the durable Queue of a [`Paranoid`](crate::runtime::Paranoid).
 #[derive(Clone)]
 pub struct PgQueue {
-	store: PgNativeQueueGroup,
+	ctx: Arc<RuntimeContext>,
 	payload_json_size_limit: usize,
-	cleanup_lease: PgNativeLease,
-	holder_prefix: HolderPrefix,
+}
+
+impl fmt::Debug for PgQueue {
+	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+		formatter
+			.debug_struct("PgQueue")
+			.field("schema", &self.ctx.layout.schema().as_str())
+			.field("payload_json_size_limit", &self.payload_json_size_limit)
+			.finish()
+	}
 }
 
 impl PgQueue {
+	/// Builds a Queue handle backed by `ctx` with a validated JSON payload size limit.
 	pub(crate) fn new(
-		store: PgNativeQueueGroup,
-		cleanup_lease: PgNativeLease,
-		holder_prefix: HolderPrefix,
-		fields: PgQueueFields,
-	) -> Result<Self, PgQueueError> {
-		if fields.payload_json_size_limit == 0
-			|| fields.payload_json_size_limit > MAX_PAYLOAD_JSON_SIZE_LIMIT
-		{
-			return Err(PgQueueError::new(Cause::InvalidPayloadLimit));
+		ctx: Arc<RuntimeContext>,
+		payload_json_size_limit: usize,
+	) -> Result<Self, ParanoidError> {
+		if payload_json_size_limit == 0 || payload_json_size_limit > MAX_PAYLOAD_JSON_SIZE_LIMIT {
+			return Err(ParanoidError::invalid_input(
+				"payload_json_size_limit",
+				format!(
+					"queue payload JSON size limit must be between 1 and {MAX_PAYLOAD_JSON_SIZE_LIMIT} bytes"
+				),
+			));
 		}
 		Ok(Self {
-			store,
-			payload_json_size_limit: fields.payload_json_size_limit,
-			cleanup_lease,
-			holder_prefix,
+			ctx,
+			payload_json_size_limit,
 		})
+	}
+
+	/// Returns a read-only handle sharing this runtime's storage and lifecycle.
+	pub fn reader(&self) -> PgQueueReader {
+		PgQueueReader::from_runtime(&self.ctx)
 	}
 
 	/// Enqueues one job for `def`'s task with `def`'s retry and timeout policy.
 	///
-	/// When `options` has a dedupe key that an active job of the same task already holds, the
-	/// result names that job and reports `deduplicated`. A paused queue or task inserts nothing
-	/// and fails with [`PgQueueErrorKind::QueuePaused`] or [`PgQueueErrorKind::TaskPaused`].
+	/// When `options.dedupe_key` matches an active pending or running job of the same task, this
+	/// returns that existing job's identifier with `deduplicated == true`. Active dedupe keys are
+	/// scoped per `(task_name, dedupe_key)`, so different tasks may reuse the same dedupe key
+	/// independently. If the queue or task pauses enqueueing, this call inserts nothing and fails with
+	/// [`ParanoidErrorKind::QueuePaused`](crate::ParanoidErrorKind::QueuePaused) or
+	/// [`ParanoidErrorKind::TaskPaused`](crate::ParanoidErrorKind::TaskPaused).
 	///
-	/// The payload's JSON has at most 100 arrays or objects along any path and at most the
-	/// handle's `payload_json_size_limit` bytes. A deeper or larger payload fails with
-	/// [`PgQueueErrorKind::Request`] before any database work.
+	/// The serialized JSON payload must have at most 100 nested arrays or objects along any path
+	/// and at most this handle's `payload_json_size_limit` bytes.
 	pub async fn enqueue<T: Serialize>(
 		&self,
-		database: impl WriteDatabase,
+		database: impl Database<Write>,
 		def: &TaskDef<T>,
 		payload: &T,
 		options: EnqueueOptions,
-	) -> Result<EnqueueResult, PgQueueError> {
-		let request = native_enqueue_request(def, payload, options, self.payload_json_size_limit)
-			.map_err(|error| PgQueueError::new(Cause::Request(error)))?;
-		match self.store.enqueue(database, &request).await {
-			Ok(NativeQueueGroupOutcome::Enqueued {
-				job_id,
-				deduplicated,
-			}) => Ok(EnqueueResult {
-				job_id,
-				deduplicated,
-			}),
-			Ok(NativeQueueGroupOutcome::EnqueueRejected(rejection)) => {
-				Err(PgQueueError::new(Cause::Rejected(rejection)))
-			}
-			Ok(outcome) => Err(PgQueueError::new(Cause::UnexpectedOutcome(format!(
-				"{outcome:?}"
-			)))),
-			Err(error) => Err(PgQueueError::new(Cause::Group(error))),
-		}
+	) -> Result<EnqueueResult, ParanoidError> {
+		let _work = self
+			.ctx
+			.lifecycle
+			.enter_work()
+			.ok_or_else(ParanoidError::runtime_stopped)?;
+		let request = prepare_enqueue_request(def, payload, options, self.payload_json_size_limit)?;
+		self.ctx
+			.write(database, c::QUEUE_ENQUEUE_LABEL, async |tx| {
+				super::storage::write::enqueue(tx, &self.ctx, &request).await
+			})
+			.await
 	}
-}
 
-/// The inputs of one claim attempt.
-pub struct PgClaimDueFields<'a> {
-	/// The tasks that this worker can execute.
-	pub task_names: &'a [TaskName],
-	/// The worker's name, which prefixes the observable owner label of the claim.
-	pub worker_name: &'a WorkerName,
-	/// The most due jobs that one attempt considers before it reports that none was claimable.
-	pub candidate_limit: NonZeroU32,
-}
-
-impl PgQueue {
-	/// Claims the earliest due pending job of one of `fields.task_names`, in its own transaction.
+	/// Claims the earliest due pending jobs matching `request.task_names`, up to
+	/// `request.limit` capped at [`MAX_CLAIM_BATCH`]. Native storage uses one claim statement.
+	/// In a caller's transaction a savepoint protects the whole batch if decoding fails
+	/// after PostgreSQL updates the rows.
 	///
-	/// The claim is returned only after its transaction is known to have committed. A paused
-	/// queue or task is skipped, and `None` means that no considered job was claimable.
-	///
-	/// A `COMMIT` that was sent runs to its end even when the caller drops the returned future,
-	/// so a dropped future can leave a committed claim that no caller holds, and a failed or lost
-	/// `COMMIT` reply leaves the same uncertainty
-	/// ([`PgQueueErrorKind::CommitOutcomeUnknown`]). Such a claim holds its job until a reclaim
-	/// returns the job to pending after the installation's stale threshold.
+	/// Accepts either a [`&Pool<Write>`](crate::db::Pool) (running in its own transaction) or
+	/// a caller's [`&mut Tx<Write>`](crate::db::Tx). The queue skips tasks with paused claims.
 	pub async fn claim_due(
 		&self,
-		pool: &WritePool,
-		fields: PgClaimDueFields<'_>,
-	) -> Result<Option<PgClaimedJob>, PgQueueError> {
-		let task_names: Vec<&str> = fields.task_names.iter().map(TaskName::as_str).collect();
-		let candidates = crate::db::run_transaction_write_rolled_back(
-			pool,
-			crate::contract::constants::DB_QUEUE_SELECT_DUE_LABEL,
-			async |tx| {
-				self.store
-					.select_due(&mut *tx, &task_names, fields.candidate_limit.get())
-					.await
-					.map_err(Cause::Group)
-			},
-		)
-		.await
-		.map_err(PgQueueError::new)?;
-		if candidates.is_empty() {
-			return Ok(None);
+		database: impl Database<Write>,
+		request: PgClaimDueRequest<'_>,
+	) -> Result<Vec<PgClaimedJob>, ParanoidError> {
+		let _work = self
+			.ctx
+			.lifecycle
+			.enter_work()
+			.ok_or_else(ParanoidError::runtime_stopped)?;
+		if request.task_names.is_empty() {
+			return Ok(Vec::new());
 		}
-		let owner = WorkerOwnerId::generate(fields.worker_name)
-			.map_err(|error| PgQueueError::new(Cause::ClaimMaterial(error.to_string())))?;
-		let token = WorkerClaimToken::generate()
-			.map_err(|error| PgQueueError::new(Cause::ClaimMaterial(error.to_string())))?;
-		let claimed = crate::db::run_transaction_write(
-			pool,
-			crate::contract::constants::DB_QUEUE_CLAIM_DUE_LABEL,
-			async |tx| {
-				for job_id in candidates {
-					let request = NativeClaimRequest {
-						job_id,
-						owner: owner.clone(),
-						token: token.clone(),
-					};
-					match self
-						.store
-						.claim(&mut *tx, &request)
-						.await
-						.map_err(Cause::Group)?
-					{
-						NativeQueueGroupOutcome::Claimed { job } => return Ok(Some(*job)),
-						NativeQueueGroupOutcome::ClaimSkipped => {}
-						outcome => return Err(Cause::UnexpectedOutcome(format!("{outcome:?}"))),
-					}
-				}
-				Ok(None)
-			},
-		)
-		.await
-		.map_err(PgQueueError::new)?;
-		Ok(claimed.map(|job| PgClaimedJob {
-			store: self.store.clone(),
-			claim: ClaimedJob::new(job, owner, token),
-		}))
+		let effective_limit = request.limit.get().min(MAX_CLAIM_BATCH);
+		let owner = WorkerOwnerId::generate(request.worker_name)?;
+		let mut tokens = Vec::with_capacity(effective_limit as usize);
+		for _ in 0..effective_limit {
+			tokens.push(WorkerClaimToken::generate()?);
+		}
+		let claimed = self
+			.ctx
+			.write_with_savepoint(database, c::QUEUE_CLAIM_DUE_LABEL, async |tx| {
+				super::storage::write::claim_due(tx, &self.ctx, request.task_names, &owner, &tokens)
+					.await
+			})
+			.await?;
+		Ok(claimed
+			.into_iter()
+			.map(|claim| PgClaimedJob {
+				ctx: Arc::clone(&self.ctx),
+				claim,
+			})
+			.collect())
 	}
-}
 
-/// The options of one reclaim pass.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct PgReclaimOptions {
-	/// The maximum number of jobs that the pass reclaims. It must be positive.
-	pub batch_size: NonZeroU32,
-}
-
-impl PgQueue {
-	/// Reclaims running jobs when their newest heartbeat is older than the installation's stale
-	/// threshold, oldest heartbeat first, at most `options.batch_size` per call. Each reclaim is
-	/// its own transaction. A started job consumes a retry and becomes pending again, or fails
-	/// when its retries are exhausted, as the installation's recovery settings direct. Returns
-	/// how many jobs the pass reclaimed.
-	pub async fn reclaim_stale_running_jobs(
-		&self,
-		pool: &WritePool,
-		options: PgReclaimOptions,
-	) -> Result<u32, PgQueueError> {
-		self.store
-			.recover_stale_claims(pool, options.batch_size.get(), None)
-			.await
-			.map_err(|error| PgQueueError::new(Cause::Recovery(error)))
-	}
-}
-
-/// Which tasks' jobs a listing returns.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum PgJobTaskFilter {
-	/// The jobs of every task.
-	AllTasks,
-	/// The jobs of this task.
-	Task(TaskName),
-}
-
-/// The filters and page bounds of a job listing.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PgListJobsOptions {
-	/// The statuses to list. It must not be empty.
-	pub statuses: Vec<JobStatus>,
-	/// Which tasks' jobs to list.
-	pub task: PgJobTaskFilter,
-	/// The maximum number of jobs in the page. It must be positive.
-	pub limit: NonZeroU32,
-	/// The listing starts after this job, in job-identifier order; `None` starts at the first
-	/// job.
-	pub cursor_id: Option<JobId>,
-}
-
-/// One page of listed jobs.
-#[derive(Clone, Debug, Eq, PartialEq)]
-#[non_exhaustive]
-pub struct PgListJobsResult {
-	/// The listed jobs in job-identifier order, which is creation order.
-	pub jobs: Vec<Job>,
-	/// The value of `cursor_id` that lists the next page, present when this page is full.
-	pub next_cursor_id: Option<JobId>,
-}
-
-/// The ages and the batch size of one cleanup pass.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct PgCleanupOptions {
-	/// A completed job is deleted once it finished longer ago than this.
-	pub completed_jobs_older_than: Duration,
-	/// A failed job is deleted once it finished longer ago than this.
-	pub failed_jobs_older_than: Duration,
-	/// A dead letter is deleted once its job moved to dead-letter storage longer ago than this.
-	pub dead_letter_jobs_older_than: Duration,
-	/// The maximum number of records of each kind that the pass deletes: completed jobs,
-	/// failed jobs, and dead letters. It must be positive.
-	pub batch_size: NonZeroU32,
-}
-
-/// How many records one cleanup pass deleted.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[non_exhaustive]
-pub struct PgCleanupResult {
-	/// Completed jobs that the pass deleted.
-	pub completed_count: u32,
-	/// Failed jobs that the pass deleted.
-	pub failed_count: u32,
-	/// Dead letters that the pass deleted.
-	pub dead_letter_count: u32,
-}
-
-impl PgQueue {
-	/// Deletes completed jobs, failed jobs, and dead letters that are older than their ages in
-	/// `options` by the database clock, the oldest first, at most `options.batch_size` of each
-	/// kind. Native storage deletes in bounded transactions and checks the age again under each
-	/// record's lock; v10 coexistence falls back to per-record transactions. A job's active
-	/// deduplication record is deleted with it.
-	///
-	/// Every process can call this; a cron runs it on one process at a time.
-	pub async fn cleanup(
-		&self,
-		pool: &WritePool,
-		options: PgCleanupOptions,
-	) -> Result<PgCleanupResult, PgQueueError> {
-		let counts = self
-			.store
-			.delete_finished(pool, finished_deletion(options)?, None)
-			.await
-			.map_err(|error| PgQueueError::new(Cause::Cleanup(error)))?;
-		Ok(PgCleanupResult {
-			completed_count: counts.completed,
-			failed_count: counts.failed,
-			dead_letter_count: counts.dead_letters,
-		})
-	}
-}
-
-/// The result of an operation that names one job by its identifier.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[non_exhaustive]
-pub enum PgJobChangeResult {
-	/// The operation changed the job.
-	Changed,
-	/// No job has this identifier.
-	NotFound,
-	/// The job's status is `actual`, which is not the status that the operation needs, so the
-	/// operation changed nothing.
-	StatusMismatch {
-		/// The job's status.
-		actual: JobStatus,
-	},
-}
-
-/// The result of a requeue of one dead letter.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[non_exhaustive]
-pub enum PgRequeueDeadLetterResult {
-	/// The dead letter's job is pending again as the job with `job_id`, and the dead letter is
-	/// deleted.
-	Requeued {
-		/// The identifier of the new pending job.
-		job_id: JobId,
-	},
-	/// No dead letter has this identifier.
-	NotFound,
-}
-
-/// The result of a deletion of one dead letter.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[non_exhaustive]
-pub enum PgDeleteDeadLetterResult {
-	/// The dead letter is deleted.
-	Deleted,
-	/// No dead letter has this identifier.
-	NotFound,
-}
-
-/// When a job that a retry or a requeue makes pending becomes due.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct PgRequeueOptions {
-	/// Earliest claim time. `None` makes the job claimable immediately.
-	pub run_at_or_after: Option<JobRunAtOrAfter>,
-}
-
-/// Which jobs a pause or a resume applies to.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum PgQueuePauseTarget {
-	/// The jobs of every task.
-	Queue,
-	/// The jobs of one task.
-	Task(TaskName),
-}
-
-/// The inputs of a pause or a resume.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PgQueuePauseFields {
-	/// The jobs that the pause or the resume applies to.
-	pub target: PgQueuePauseTarget,
-}
-
-/// The page bounds of a dead-letter listing.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct PgListDeadLettersOptions {
-	/// The maximum number of dead letters in the page. It must be positive.
-	pub limit: NonZeroU32,
-	/// The listing starts after this dead letter, in identifier order; `None` starts at the
-	/// first dead letter.
-	pub cursor_id: Option<JobId>,
-}
-
-/// One page of dead letters.
-#[derive(Clone, Debug, Eq, PartialEq)]
-#[non_exhaustive]
-pub struct PgListDeadLettersResult {
-	/// The dead letters in identifier order, which is the order in which their jobs moved to
-	/// dead-letter storage.
-	pub dead_letters: Vec<DeadLetterJob>,
-	/// The value of `cursor_id` that lists the next page, present when this page is full.
-	pub next_cursor_id: Option<JobId>,
-}
-
-/// Operations on single jobs, pauses, and dead letters.
-///
-/// On an installation that imported a v10 Queue, the operations of this block fail with
-/// [`PgQueueErrorKind::Admission`] while v10 deployments still write, and v10's own operations
-/// perform them then. While `PgRuntime::retire_v10` moves the v10 data, the operations of this
-/// block act on a job or a dead letter wherever the move has left it.
-impl PgQueue {
-	/// Deletes the pending job with `job_id`, with its active deduplication record, which means
-	/// that no worker runs the job.
+	/// Deletes the pending job with `job_id`, preventing any worker from claiming it.
 	pub async fn cancel_pending_job(
 		&self,
-		database: impl WriteDatabase,
+		database: impl Database<Write>,
 		job_id: JobId,
-	) -> Result<PgJobChangeResult, PgQueueError> {
-		self.apply_operator_action(database, job_id, QueueJobOperatorAction::CancelPending)
+	) -> Result<PgJobChangeResult, ParanoidError> {
+		let _work = self
+			.ctx
+			.lifecycle
+			.enter_work()
+			.ok_or_else(ParanoidError::runtime_stopped)?;
+		self.ctx
+			.write(database, c::QUEUE_CANCEL_PENDING_LABEL, async |tx| {
+				super::storage::maintenance::cancel_pending_job(tx, &self.ctx, job_id).await
+			})
 			.await
 	}
 
-	/// Makes the failed job with `job_id` pending again, with its retry count reset, due as
-	/// `options` says. It fails with [`PgQueueErrorKind::DedupeKeyHeld`] when another active job
-	/// holds the job's dedupe key.
+	/// Resets a failed job to pending with `retry_count = 0`, due at `run_at_or_after` (or at the
+	/// database clock when `None`). Fails with
+	/// [`ParanoidErrorKind::DedupeKeyHeld`](crate::ParanoidErrorKind::DedupeKeyHeld) if another
+	/// active job holds the same dedupe key.
 	pub async fn retry_failed_job(
 		&self,
-		database: impl WriteDatabase,
+		database: impl Database<Write>,
 		job_id: JobId,
-		options: PgRequeueOptions,
-	) -> Result<PgJobChangeResult, PgQueueError> {
-		self.apply_operator_action(
-			database,
-			job_id,
-			QueueJobOperatorAction::RetryFailed {
-				schedule: requeue_schedule(options),
-			},
-		)
-		.await
-	}
-
-	async fn apply_operator_action(
-		&self,
-		database: impl WriteDatabase,
-		job_id: JobId,
-		action: QueueJobOperatorAction,
-	) -> Result<PgJobChangeResult, PgQueueError> {
-		match self
-			.store
-			.apply_job_operator_action(database, NativeQueueJobOperatorAction { job_id, action })
-			.await
-		{
-			Ok(NativeQueueGroupOutcome::JobOperator(QueueJobOperatorOutcome::Applied)) => {
-				Ok(PgJobChangeResult::Changed)
-			}
-			Ok(NativeQueueGroupOutcome::JobOperator(QueueJobOperatorOutcome::NotFound)) => {
-				Ok(PgJobChangeResult::NotFound)
-			}
-			Ok(NativeQueueGroupOutcome::JobOperator(QueueJobOperatorOutcome::StateMismatch {
-				actual,
-				..
-			})) => Ok(PgJobChangeResult::StatusMismatch { actual }),
-			Ok(outcome) => Err(PgQueueError::new(Cause::UnexpectedOutcome(format!(
-				"{outcome:?}"
-			)))),
-			Err(error) => Err(PgQueueError::new(Cause::Group(error))),
-		}
-	}
-
-	/// Pauses `fields.target`: until a resume, an enqueue of its jobs fails with
-	/// [`PgQueueErrorKind::QueuePaused`] or [`PgQueueErrorKind::TaskPaused`], and no worker
-	/// claims its due jobs. Jobs that are running when the pause commits keep running. Pausing
-	/// a paused target changes nothing.
-	pub async fn pause(
-		&self,
-		database: impl WriteDatabase,
-		fields: PgQueuePauseFields,
-	) -> Result<(), PgQueueError> {
-		self.change_pause(database, fields, PauseAction::Pause)
+		run_at_or_after: Option<JobRunAtOrAfter>,
+	) -> Result<PgJobChangeResult, ParanoidError> {
+		let _work = self
+			.ctx
+			.lifecycle
+			.enter_work()
+			.ok_or_else(ParanoidError::runtime_stopped)?;
+		self.ctx
+			.write(database, c::QUEUE_RETRY_FAILED_LABEL, async |tx| {
+				super::storage::maintenance::retry_failed_job(
+					tx,
+					&self.ctx,
+					job_id,
+					run_at_or_after,
+				)
+				.await
+			})
 			.await
 	}
 
-	/// Resumes `fields.target` so that its jobs are enqueued and claimed again. A queue pause
-	/// and a task pause are separate: resuming the queue leaves a paused task paused. Resuming
-	/// a target that is not paused changes nothing.
-	pub async fn resume(
-		&self,
-		database: impl WriteDatabase,
-		fields: PgQueuePauseFields,
-	) -> Result<(), PgQueueError> {
-		self.change_pause(database, fields, PauseAction::Unpause)
-			.await
-	}
-
-	async fn change_pause(
-		&self,
-		database: impl WriteDatabase,
-		fields: PgQueuePauseFields,
-		action: PauseAction,
-	) -> Result<(), PgQueueError> {
-		let scope = match fields.target {
-			PgQueuePauseTarget::Queue => QueuePauseScope::Global,
-			PgQueuePauseTarget::Task(task) => QueuePauseScope::Task(task),
-		};
-		match self
-			.store
-			.change_pause(database, NativeQueuePauseChange { scope, action })
-			.await
-		{
-			Ok(NativeQueueGroupOutcome::PauseChanged | NativeQueueGroupOutcome::Unchanged) => {
-				Ok(())
-			}
-			Ok(outcome) => Err(PgQueueError::new(Cause::UnexpectedOutcome(format!(
-				"{outcome:?}"
-			)))),
-			Err(error) => Err(PgQueueError::new(Cause::Group(error))),
-		}
-	}
-
-	/// Enqueues the job of the dead letter with `dead_letter_id` again as a new pending job with
-	/// the same task, payload, retry and timeout policy, and dedupe key, due as `options` says,
-	/// and deletes the dead letter. It fails with [`PgQueueErrorKind::DedupeKeyHeld`] when
-	/// another active job holds the dedupe key.
+	/// Atomically deletes `dead_letter_id` and inserts a new pending job with the dead letter's
+	/// task, payload, retry budget, timeout, and dedupe key. Fails with
+	/// [`ParanoidErrorKind::DedupeKeyHeld`](crate::ParanoidErrorKind::DedupeKeyHeld) if another
+	/// active job holds the same dedupe key.
 	pub async fn requeue_dead_letter(
 		&self,
-		database: impl WriteDatabase,
-		dead_letter_id: JobId,
-		options: PgRequeueOptions,
-	) -> Result<PgRequeueDeadLetterResult, PgQueueError> {
-		let new_job_id = JobId::generate()
-			.map_err(|error| PgQueueError::new(Cause::JobIdGeneration(error.to_string())))?;
-		match self
-			.store
-			.requeue_dead_letter(
-				database,
-				NativeQueueDeadLetterRequeue {
+		database: impl Database<Write>,
+		dead_letter_id: DeadLetterId,
+		run_at_or_after: Option<JobRunAtOrAfter>,
+	) -> Result<PgRequeueDeadLetterResult, ParanoidError> {
+		let _work = self
+			.ctx
+			.lifecycle
+			.enter_work()
+			.ok_or_else(ParanoidError::runtime_stopped)?;
+		let new_job_id = JobId::generate().map_err(|error| {
+			ParanoidError::internal_with_source("queue job id generation failed", error)
+		})?;
+		self.ctx
+			.write(database, c::QUEUE_REQUEUE_DEAD_LETTER_LABEL, async |tx| {
+				super::storage::maintenance::requeue_dead_letter(
+					tx,
+					&self.ctx,
 					dead_letter_id,
 					new_job_id,
-					schedule: requeue_schedule(options),
-				},
-			)
+					run_at_or_after,
+				)
+				.await
+			})
 			.await
-		{
-			Ok(NativeQueueGroupOutcome::DeadLetterRequeued { job_id }) => {
-				Ok(PgRequeueDeadLetterResult::Requeued { job_id })
-			}
-			Ok(NativeQueueGroupOutcome::Unchanged) => Ok(PgRequeueDeadLetterResult::NotFound),
-			Ok(outcome) => Err(PgQueueError::new(Cause::UnexpectedOutcome(format!(
-				"{outcome:?}"
-			)))),
-			Err(error) => Err(PgQueueError::new(Cause::Group(error))),
-		}
 	}
 
 	/// Deletes the dead letter with `dead_letter_id`.
 	pub async fn delete_dead_letter(
 		&self,
-		database: impl WriteDatabase,
-		dead_letter_id: JobId,
-	) -> Result<PgDeleteDeadLetterResult, PgQueueError> {
-		match self
-			.store
-			.delete_dead_letter(database, NativeQueueDeadLetterDeletion { dead_letter_id })
+		database: impl Database<Write>,
+		dead_letter_id: DeadLetterId,
+	) -> Result<PgDeleteDeadLetterResult, ParanoidError> {
+		let _work = self
+			.ctx
+			.lifecycle
+			.enter_work()
+			.ok_or_else(ParanoidError::runtime_stopped)?;
+		self.ctx
+			.write(database, c::QUEUE_DELETE_DEAD_LETTER_LABEL, async |tx| {
+				super::storage::maintenance::delete_dead_letter(tx, &self.ctx, dead_letter_id).await
+			})
 			.await
-		{
-			Ok(NativeQueueGroupOutcome::DeadLetterDeleted) => Ok(PgDeleteDeadLetterResult::Deleted),
-			Ok(NativeQueueGroupOutcome::Unchanged) => Ok(PgDeleteDeadLetterResult::NotFound),
-			Ok(outcome) => Err(PgQueueError::new(Cause::UnexpectedOutcome(format!(
-				"{outcome:?}"
-			)))),
-			Err(error) => Err(PgQueueError::new(Cause::Group(error))),
-		}
 	}
-}
 
-fn finished_deletion(options: PgCleanupOptions) -> Result<NativeFinishedDeletion, PgQueueError> {
-	let micros = |retention: Duration| {
-		i64::try_from(retention.as_micros())
-			.map_err(|_| PgQueueError::new(Cause::RetentionTooLarge))
-	};
-	Ok(NativeFinishedDeletion {
-		completed_retention_micros: micros(options.completed_jobs_older_than)?,
-		failed_retention_micros: micros(options.failed_jobs_older_than)?,
-		dead_letter_retention_micros: micros(options.dead_letter_jobs_older_than)?,
-		limit: options.batch_size.get(),
-	})
-}
-
-fn requeue_schedule(options: PgRequeueOptions) -> QueueRequeueSchedule {
-	match options.run_at_or_after {
-		None => QueueRequeueSchedule::ObservedNow,
-		Some(at) => QueueRequeueSchedule::At(at),
-	}
-}
-
-/// The polling, concurrency, heartbeat, and shutdown settings of a runtime worker. The stale
-/// threshold and the dead-letter choice come from the installation's Queue recovery settings.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct PgWorkerConfig {
-	/// How often an idle worker polls for due jobs. It must be positive.
-	pub poll_interval: Duration,
-	/// The largest random delay before the worker's first claim. `Duration::ZERO` starts at
-	/// once.
-	pub startup_jitter_max_delay: Duration,
-	/// The most jobs that one worker pass claims, from 1 to 1,000.
-	pub concurrency: u32,
-	/// How often the worker writes the heartbeat of each job that it runs. It must be positive
-	/// and shorter than the installation's stale threshold.
-	pub execution_heartbeat_interval: Duration,
-	/// The time that the worker gives running jobs to finish after it stops claiming.
-	/// It then cancels and joins remaining tasks and attempts to release their claims.
-	/// [`WorkerRunLoopSummary::shutdown`](crate::queue::WorkerRunLoopSummary::shutdown)
-	/// reports whether the grace period expired.
-	pub shutdown_grace_period: Duration,
-	/// The longest wait for one database operation of the worker. It must be positive and at most
-	/// [`MAX_WORKER_DATABASE_OPERATION_TIMEOUT`](crate::queue::MAX_WORKER_DATABASE_OPERATION_TIMEOUT),
-	/// because the worker sets PostgreSQL's `statement_timeout` from it.
-	pub database_operation_timeout: Duration,
-	/// The positive wait after the first retryable claim failure. Each consecutive retryable
-	/// failure doubles the wait up to `claim_error_max_backoff`. A successful claim resets it.
-	pub claim_error_min_backoff: Duration,
-	/// The longest wait after consecutive failed claims. It must be at least
-	/// `claim_error_min_backoff`.
-	pub claim_error_max_backoff: Duration,
-}
-
-/// The inputs of a long-running runtime worker.
-pub struct PgWorkerFields<'a> {
-	/// The pool for the worker's own transactions.
-	pub pool: WritePool,
-	/// The handlers of the tasks that this worker runs.
-	pub task_registry: crate::queue::TaskRegistry,
-	/// The worker's name, which prefixes the owner label of its claims.
-	pub worker_name: &'a WorkerName,
-	/// The worker's polling, concurrency, heartbeat, and shutdown settings.
-	pub config: PgWorkerConfig,
-	/// The interval between automatic stale-claim recovery attempts. It must be positive.
-	/// Workers of the same runtime share an in-progress pass. A completed pass with an equal
-	/// or larger batch also satisfies this worker's interval.
-	pub reclaim_interval: Duration,
-	/// The most jobs that one reclaim pass reclaims.
-	pub reclaim_batch_size: NonZeroU32,
-	/// Whether the worker deletes finished jobs and dead letters.
-	pub cleanup: PgWorkerCleanup,
-}
-
-/// Whether a worker deletes finished jobs and dead letters.
-pub enum PgWorkerCleanup {
-	/// The worker deletes nothing. Completed jobs, failed jobs, and dead letters stay until
-	/// [`PgQueue::cleanup`] or another worker's cleanup deletes them.
-	Disabled,
-	/// The worker contends for the installation's Queue cleanup leadership, a lease that one
-	/// process at a time holds, and while it holds the leadership, it cleans up at once and then
-	/// each time `interval` passes after the previous cleanup ended.
-	Periodic(PgWorkerCleanupFields),
-}
-
-/// The schedule, ages, and leadership options of a worker's cleanup.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PgWorkerCleanupFields {
-	/// The positive time between the end of one cleanup and the start of the next.
-	pub interval: Duration,
-	/// The ages and batch size of each cleanup pass. One cleanup runs passes until a pass
-	/// deletes fewer completed jobs, fewer failed jobs, and fewer dead letters than the batch
-	/// size.
-	pub options: PgCleanupOptions,
-	/// The wait between two passes of one cleanup.
-	pub delay_between_passes: Duration,
-	/// The lease options of the cleanup leadership.
-	pub lease_options: PgLeaseRunOptions,
-	/// The acquire retry delays while the cleanup cron waits for leadership.
-	pub acquire_wait_options: PgLeaseAcquireWaitOptions,
-}
-
-impl PgQueue {
-	/// Starts a long-running worker on this Queue. The worker reads the installation's Queue
-	/// recovery settings first. Beside the worker loop, the worker reclaims jobs when their newest
-	/// heartbeat is older than the installation's stale threshold, and it cleans up as
-	/// `fields.cleanup` directs. A reclaim or cleanup pass that times out or meets a transient
-	/// database failure runs again at its next interval. Other maintenance failures stop the
-	/// worker. If its job loop also fails, the result retains both failures.
-	pub async fn start_worker(
+	/// Pauses the selected operations without changing any other pause.
+	/// A pause applies to statements that see its commit. It does not cancel
+	/// work that a worker already claimed. V1 coexistence requires `Both`.
+	pub async fn pause(
 		&self,
-		fields: PgWorkerFields<'_>,
-	) -> Result<crate::queue::WorkerHandle, PgQueueError> {
-		if fields.reclaim_interval.is_zero() {
-			return Err(PgQueueError::new(Cause::ReclaimIntervalIsZero));
-		}
-		let cleanup = match fields.cleanup {
-			PgWorkerCleanup::Disabled => None,
-			PgWorkerCleanup::Periodic(cleanup) => {
-				let deletion = finished_deletion(cleanup.options)?;
-				let cron = PgCron::new(
-					PgCronFields {
-						key: CronKey::new(CLEANUP_CRON_KEY)
-							.expect("the Queue cleanup cron key is a valid cron key"),
-						interval: cleanup.interval,
-						lease_options: cleanup.lease_options,
-						acquire_wait_options: cleanup.acquire_wait_options,
-					},
-					self.cleanup_lease.clone(),
-					self.holder_prefix.clone(),
-				)
-				.map_err(|error| PgQueueError::new(Cause::CleanupSchedule(error)))?;
-				Some(crate::queue::NativeWorkerCleanup {
-					cron,
-					deletion,
-					delay_between_passes: cleanup.delay_between_passes,
-				})
-			}
-		};
-		let recovery = self
-			.store
-			.installed_recovery_policy(&fields.pool)
+		database: impl Database<Write>,
+		target: &PgQueuePauseTarget,
+		operations: PgQueuePause,
+	) -> Result<(), ParanoidError> {
+		self.change_pause(database, target, PauseChange::Pause(operations))
 			.await
-			.map_err(|error| PgQueueError::new(Cause::Group(error)))?;
-		let config =
-			crate::queue::WorkerConfig::new(fields.config, &recovery).map_err(|error| {
-				PgQueueError::new(Cause::StartWorker(crate::queue::StartWorkerError::Config(
-					error,
-				)))
-			})?;
-		Ok(crate::queue::start_native_worker(
-			self.store.clone(),
-			fields.pool,
-			fields.task_registry,
-			fields.worker_name,
-			config,
-			crate::queue::NativeWorkerRecovery {
-				interval: fields.reclaim_interval,
-				batch_size: fields.reclaim_batch_size.get(),
-			},
-			cleanup,
+	}
+
+	/// Resumes the selected operations for this target. A queue pause and a
+	/// task pause apply independently. V1 coexistence requires `Both`.
+	pub async fn resume(
+		&self,
+		database: impl Database<Write>,
+		target: &PgQueuePauseTarget,
+		operations: PgQueuePause,
+	) -> Result<(), ParanoidError> {
+		self.change_pause(database, target, PauseChange::Resume(operations))
+			.await
+	}
+
+	async fn change_pause(
+		&self,
+		database: impl Database<Write>,
+		target: &PgQueuePauseTarget,
+		change: PauseChange,
+	) -> Result<(), ParanoidError> {
+		let _work = self
+			.ctx
+			.lifecycle
+			.enter_work()
+			.ok_or_else(ParanoidError::runtime_stopped)?;
+		self.ctx
+			.write(database, c::QUEUE_PAUSE_LABEL, async |tx| {
+				super::storage::maintenance::change_pause(tx, &self.ctx, target, change).await
+			})
+			.await
+	}
+
+	/// Returns the operations that this target pauses, or `None` if it pauses neither.
+	pub async fn pause_state(
+		&self,
+		database: impl Database<Read>,
+		target: &PgQueuePauseTarget,
+	) -> Result<Option<PgQueuePause>, ParanoidError> {
+		self.reader().pause_state(database, target).await
+	}
+
+	/// Reclaims up to `limit` running jobs with an `execution_heartbeat_at` older than the
+	/// installation's stale threshold, oldest heartbeat first.
+	///
+	/// Unstarted claims return to pending without consuming a retry. Started claims consume one
+	/// retry and return to pending when retries remain, or mark failed / move to dead-letter
+	/// storage (`ExecutionExpired`) according to the installation's
+	/// [`QueueDeadLetterPolicy`](crate::installation::QueueDeadLetterPolicy).
+	pub async fn reclaim_stale_running_jobs(
+		&self,
+		database: impl Database<Write>,
+		limit: NonZeroU32,
+	) -> Result<u32, ParanoidError> {
+		let _work = self
+			.ctx
+			.lifecycle
+			.enter_work()
+			.ok_or_else(ParanoidError::runtime_stopped)?;
+		let reclaim = async |tx: &mut Tx<'_, Write>| {
+			super::storage::maintenance::reclaim_stale_running_jobs(tx, &self.ctx, limit.get())
+				.await
+		};
+		let label = c::QUEUE_RECLAIM_STALE_LABEL;
+		// Dead-letter recovery generates IDs in chunks. A later chunk can encounter
+		// an unsupported format after earlier chunks have changed jobs.
+		if self.ctx.queue_recovery.dead_letters() == QueueDeadLetterPolicy::MoveToDeadLetters
+			&& limit.get() > MAX_RECLAIM_BATCH
+		{
+			self.ctx
+				.write_with_savepoint(database, label, reclaim)
+				.await
+		} else {
+			self.ctx.write(database, label, reclaim).await
+		}
+	}
+
+	/// Deletes completed jobs, failed jobs, and dead letters older than their configured
+	/// retention durations according to the PostgreSQL database clock, bounded by
+	/// `options.max_deletions_per_category`.
+	pub async fn cleanup(
+		&self,
+		database: impl Database<Write>,
+		options: PgQueueCleanupOptions,
+	) -> Result<PgQueueCleanupResult, ParanoidError> {
+		let _work = self
+			.ctx
+			.lifecycle
+			.enter_work()
+			.ok_or_else(ParanoidError::runtime_stopped)?;
+		let pass = options.validated()?;
+		self.ctx
+			.write(database, c::QUEUE_CLEANUP_LABEL, async |tx| {
+				super::storage::maintenance::cleanup(tx, &self.ctx, pass).await
+			})
+			.await
+	}
+
+	/// Starts a long-running worker on this runtime's pools.
+	///
+	/// The worker automatically observes [`Paranoid::initiate_shutdown`](crate::runtime::Paranoid::initiate_shutdown)
+	/// and holds a runtime work guard until its in-flight jobs and maintenance tasks drain cleanly.
+	pub fn start_worker(&self, config: PgWorkerConfig) -> Result<WorkerHandle, ParanoidError> {
+		let work_guard = self
+			.ctx
+			.lifecycle
+			.enter_work()
+			.ok_or_else(ParanoidError::runtime_stopped)?;
+		let validated = ValidatedWorkerConfig::from_pg_config(&config, self.ctx.queue_recovery)?;
+		let tokio_handle = tokio::runtime::Handle::try_current().map_err(|_| {
+			ParanoidError::internal("queue worker requires an active Tokio runtime")
+		})?;
+		Ok(super::worker::steps::spawn_worker(
+			Arc::clone(&self.ctx),
+			&tokio_handle,
+			work_guard,
+			config.worker_name,
+			config.task_registry,
+			validated,
 		))
 	}
 }
 
-/// One claimed running job. Every operation is checked against the claim, so an operation after
-/// another worker has taken over the job fails with [`PgQueueErrorKind::ClaimLost`] and changes
-/// nothing.
+/// Inputs for [`PgQueue::claim_due`].
+pub struct PgClaimDueRequest<'a> {
+	/// Tasks that the caller can execute.
+	pub task_names: &'a [TaskName],
+	/// Logical worker name prefixing the diagnostic `WorkerOwnerId` label.
+	pub worker_name: &'a WorkerName,
+	/// Maximum number of due pending jobs to claim in this statement (capped at [`MAX_CLAIM_BATCH`]).
+	pub limit: NonZeroU32,
+}
+
+/// One claimed running job holding its private 32-byte claim capability.
 ///
-/// On an installation that imported a v10 Queue, the jobs stay in the v10 Queue tables until
-/// v10 writers retire, and v10 deployments identify a claim by its owner label alone. Until then
-/// the check compares the owner label; every claim that Paranoid makes has an owner label of its
-/// own, so a later claim of the same job never passes the check of an earlier one. After v10
-/// writers retire, the check compares the claim's private token, and a claim made before the
-/// retirement no longer holds its job (see
-/// [`PgRuntime::retire_v10`](crate::runtime::PgRuntime::retire_v10)).
+/// A missed heartbeat makes the job eligible for recovery. The holder retains
+/// authority until recovery or another transition revokes the claim.
+///
+/// Shutdown prevents new execution. During shutdown, callers may settle existing work
+/// until the runtime drains its last operation and closes cleanup admission.
+/// Every state transition checks the exact claim token, so an operation after another worker has
+/// reclaimed the job fails with
+/// [`ParanoidErrorKind::ClaimLost`](crate::ParanoidErrorKind::ClaimLost) without modifying the row.
 pub struct PgClaimedJob {
-	store: PgNativeQueueGroup,
+	ctx: Arc<RuntimeContext>,
 	claim: ClaimedJob,
 }
 
+impl fmt::Debug for PgClaimedJob {
+	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+		formatter
+			.debug_struct("PgClaimedJob")
+			.field("job", self.claim.job())
+			.field("worker_owner_id", self.claim.worker_owner_id())
+			.finish()
+	}
+}
+
 impl PgClaimedJob {
-	/// The job as it was claimed.
+	/// Returns the claimed job snapshot.
 	pub fn job(&self) -> &Job {
 		self.claim.job()
 	}
 
-	/// Records that the handler started running the job.
-	pub async fn start_execution(&self, database: impl WriteDatabase) -> Result<(), PgQueueError> {
-		self.apply(database, OwnedJobMutation::StartExecution).await
+	/// Returns the claimed job identifier.
+	pub fn job_id(&self) -> JobId {
+		self.claim.job_id()
 	}
 
-	/// Records that the handler is still running the job.
-	pub async fn heartbeat(&self, database: impl WriteDatabase) -> Result<(), PgQueueError> {
-		self.apply(database, OwnedJobMutation::Heartbeat).await
+	/// Returns the observable worker owner label attached to this claim.
+	pub fn worker_owner_id(&self) -> &WorkerOwnerId {
+		self.claim.worker_owner_id()
 	}
 
-	/// Marks the job completed and ends the claim.
-	pub async fn complete(&self, database: impl WriteDatabase) -> Result<(), PgQueueError> {
-		self.apply(database, OwnedJobMutation::Complete).await
+	/// Records that handler execution has started.
+	pub async fn start_execution(
+		&self,
+		database: impl Database<Write>,
+	) -> Result<(), ParanoidError> {
+		let _work = self
+			.ctx
+			.lifecycle
+			.enter_work()
+			.ok_or_else(ParanoidError::runtime_stopped)?;
+		let update = self
+			.ctx
+			.write(database, c::QUEUE_START_EXECUTION_LABEL, async |tx| {
+				super::storage::write::start_execution(tx, &self.ctx, &self.claim).await
+			})
+			.await?;
+		require_applied(update)
 	}
 
-	/// Returns the job to pending after `retry_after`, consumes one retry, and ends the claim.
+	/// Refreshes the running job's execution heartbeat monotonically.
+	pub async fn heartbeat(&self, database: impl Database<Write>) -> Result<(), ParanoidError> {
+		let _work = self
+			.ctx
+			.lifecycle
+			.enter_cleanup()
+			.ok_or_else(ParanoidError::runtime_stopped)?;
+		let update = self
+			.ctx
+			.write(database, c::QUEUE_HEARTBEAT_LABEL, async |tx| {
+				super::storage::write::heartbeat(tx, &self.ctx, &self.claim).await
+			})
+			.await?;
+		require_applied(update)
+	}
+
+	/// Marks the running job completed and releases its claim.
+	pub async fn complete(&self, database: impl Database<Write>) -> Result<(), ParanoidError> {
+		let _work = self
+			.ctx
+			.lifecycle
+			.enter_cleanup()
+			.ok_or_else(ParanoidError::runtime_stopped)?;
+		let update = self
+			.ctx
+			.write(database, c::QUEUE_COMPLETE_LABEL, async |tx| {
+				super::storage::write::complete(tx, &self.ctx, &self.claim).await
+			})
+			.await?;
+		require_applied(update)
+	}
+
+	/// Commits completion and the callback's database writes in one transaction.
+	///
+	/// Paranoid checks the claim and locks the job before invoking the callback.
+	/// If recovery won the race, this returns [`TaskError::ClaimLost`] without
+	/// invoking the callback. A callback error rolls back both completion and
+	/// its writes. Keep the callback short and perform external work separately.
+	/// If the commit outcome is unknown, Paranoid reports it without retrying.
+	pub async fn complete_with<R, E>(
+		&self,
+		pool: &Pool<Write>,
+		finalize_fn: impl AsyncFnOnce(&mut Tx<'_, Write>) -> Result<R, E>,
+	) -> Result<R, TaskError<E>> {
+		let _work = self
+			.ctx
+			.lifecycle
+			.enter_cleanup()
+			.ok_or_else(ParanoidError::runtime_stopped)?;
+		self.ctx
+			.write(pool, c::QUEUE_COMPLETE_LABEL, async |tx| {
+				super::storage::write::complete_with(tx, &self.ctx, &self.claim, finalize_fn).await
+			})
+			.await
+	}
+
+	/// Returns the claimed job (whether started or unstarted) to pending without consuming a retry.
+	pub async fn return_pending(
+		&self,
+		database: impl Database<Write>,
+	) -> Result<(), ParanoidError> {
+		let _work = self
+			.ctx
+			.lifecycle
+			.enter_cleanup()
+			.ok_or_else(ParanoidError::runtime_stopped)?;
+		let update = self
+			.ctx
+			.write(database, c::QUEUE_RETURN_PENDING_LABEL, async |tx| {
+				super::storage::write::return_pending(
+					tx,
+					&self.ctx,
+					&self.claim,
+					ReturnPendingFilter::Any,
+				)
+				.await
+			})
+			.await?;
+		require_applied(update)
+	}
+
+	/// Returns the job to pending due after `retry_after`, consumes one retry, records
+	/// `error_msg`, and releases the claim. Fractional microseconds round up.
 	pub async fn schedule_retry(
 		&self,
-		database: impl WriteDatabase,
+		database: impl Database<Write>,
 		retry_after: Duration,
 		error_msg: String,
-	) -> Result<(), PgQueueError> {
+	) -> Result<(), ParanoidError> {
 		let new_retry_count = self
 			.claim
 			.job()
 			.retry_count
 			.checked_add(1)
-			.filter(|&count| count <= super::MAX_RETRIES)
-			.ok_or_else(|| PgQueueError::new(Cause::RetryCountOverflow))?;
-		self.apply(
-			database,
-			OwnedJobMutation::ScheduleRetry {
-				new_retry_count,
-				retry_after,
-				error_msg,
-			},
-		)
-		.await
+			.filter(|&count| count <= MAX_RETRIES)
+			.ok_or_else(|| ParanoidError::overflow("queue retry count overflowed int4"))?;
+		let delay_micros = validate_retry_schedule(retry_after, &error_msg)?;
+		let _work = self
+			.ctx
+			.lifecycle
+			.enter_cleanup()
+			.ok_or_else(ParanoidError::runtime_stopped)?;
+		let update = self
+			.ctx
+			.write(database, c::QUEUE_SCHEDULE_RETRY_LABEL, async |tx| {
+				super::storage::write::schedule_retry(
+					tx,
+					&self.ctx,
+					&self.claim,
+					new_retry_count,
+					delay_micros,
+					&error_msg,
+				)
+				.await
+			})
+			.await?;
+		require_applied(update)
 	}
 
-	/// Marks the job failed, consumes the attempt, and ends the claim. When the installation's
-	/// Queue recovery settings move failed jobs to dead letters, the same transaction moves the
-	/// job to dead-letter storage with the reason [`DeadLetterReason::PermanentError`].
+	/// Terminally fails the running job, consuming one attempt and releasing the claim.
+	///
+	/// Under [`QueueDeadLetterPolicy::MoveToDeadLetters`](crate::installation::QueueDeadLetterPolicy::MoveToDeadLetters),
+	/// this atomically marks the job dead-lettered in `paranoid_queue_jobs` with a fresh
+	/// [`DeadLetterId`] and [`DeadLetterReason::PermanentError`] in a single SQL statement.
 	pub async fn fail(
 		&self,
-		database: impl WriteDatabase,
+		database: impl Database<Write>,
 		error_msg: String,
-	) -> Result<(), PgQueueError> {
-		crate::db::run_transaction_write(
-			database,
-			crate::contract::constants::DB_QUEUE_FAIL_LABEL,
-			async |tx| {
-				match self
-					.store
-					.reconcile_owned(
-						&mut *tx,
-						NativeQueueOwnedReconciliation {
-							authority: &self.claim,
-							mutation: OwnedJobMutation::Fail {
-								error_msg,
-								retry_consumption: RetryConsumption::ConsumeAttempt,
-							},
-						},
-					)
-					.await
-					.map_err(Cause::Group)?
-				{
-					NativeQueueGroupOutcome::Reconciled => {}
-					NativeQueueGroupOutcome::Unchanged => return Err(Cause::ClaimLost),
-					outcome => return Err(Cause::UnexpectedOutcome(format!("{outcome:?}"))),
-				}
-				let recovery = self
-					.store
-					.installed_recovery_policy(&mut *tx)
-					.await
-					.map_err(Cause::Group)?;
-				if recovery.dead_letters() != QueueDeadLetterPolicy::MoveToDeadLetters {
-					return Ok(());
-				}
-				let dead_letter_id =
-					JobId::generate().map_err(|error| Cause::ClaimMaterial(error.to_string()))?;
-				match self
-					.store
-					.move_to_dead_letter(
-						&mut *tx,
-						NativeQueueDeadLetterMove {
-							job_id: self.claim.job_id(),
-							dead_letter_id,
-							reason: DeadLetterReason::PermanentError,
-						},
-					)
-					.await
-					.map_err(Cause::Group)?
-				{
-					NativeQueueGroupOutcome::DeadLetterMoved { .. } => Ok(()),
-					outcome => Err(Cause::UnexpectedOutcome(format!("{outcome:?}"))),
-				}
-			},
-		)
-		.await
-		.map_err(PgQueueError::new)
-	}
-
-	async fn apply(
-		&self,
-		database: impl WriteDatabase,
-		mutation: OwnedJobMutation,
-	) -> Result<(), PgQueueError> {
-		match self
-			.store
-			.reconcile_owned(
-				database,
-				NativeQueueOwnedReconciliation {
-					authority: &self.claim,
-					mutation,
-				},
-			)
-			.await
-		{
-			Ok(NativeQueueGroupOutcome::Reconciled) => Ok(()),
-			Ok(NativeQueueGroupOutcome::Unchanged) => Err(PgQueueError::new(Cause::ClaimLost)),
-			Ok(outcome) => Err(PgQueueError::new(Cause::UnexpectedOutcome(format!(
-				"{outcome:?}"
-			)))),
-			Err(error) => Err(PgQueueError::new(Cause::Group(error))),
+	) -> Result<(), ParanoidError> {
+		if !is_error_msg_storable(&error_msg) {
+			return Err(ParanoidError::invalid_input(
+				"error_msg",
+				"queue error message must not contain null bytes",
+			));
 		}
-	}
-}
-
-/// The category of a Queue failure.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[non_exhaustive]
-pub enum PgQueueErrorKind {
-	/// The payload size limit is zero or larger than [`MAX_PAYLOAD_JSON_SIZE_LIMIT`].
-	InvalidPayloadLimit,
-	/// A job listing named no status.
-	EmptyStatusFilter,
-	/// A retention is longer than the database clock can represent.
-	RetentionTooLarge,
-	/// The task policy or payload cannot be stored.
-	Request,
-	/// The whole queue is paused.
-	QueuePaused,
-	/// The task is paused.
-	TaskPaused,
-	/// The runtime cannot operate on the Queue under the installation's recorded policy.
-	Admission,
-	/// A database statement or the transaction's own control failed.
-	Database,
-	/// Stored Queue state could not be interpreted or is inconsistent.
-	State,
-	/// Fresh claim material could not be generated.
-	ClaimMaterial,
-	/// The claim no longer holds the job, so the operation changed nothing.
-	ClaimLost,
-	/// The claim's retry count cannot grow further.
-	RetryCountOverflow,
-	/// The operation's own `COMMIT` failed, which means that the change may or may not have
-	/// committed. A claim of [`PgQueue::claim_due`] that ends this way is not delivered.
-	CommitOutcomeUnknown,
-	/// Concurrent operations on the same jobs or dedupe keys used up Paranoid's attempts.
-	/// Repeating the operation can succeed.
-	Contention,
-	/// Another active job holds the dedupe key of the job that the operation would make
-	/// pending, so the operation changed nothing.
-	DedupeKeyHeld,
-	/// A fresh job identifier could not be generated.
-	JobIdGeneration,
-	/// The worker configuration is invalid, or the worker could not start.
-	StartWorker,
-}
-
-enum Cause {
-	InvalidPayloadLimit,
-	EmptyStatusFilter,
-	RetentionTooLarge,
-	Cleanup(crate::queue::DeleteFinishedJobsError),
-	Request(EnqueueRequestError),
-	Rejected(NativeEnqueueRejection),
-	Group(NativeQueueGroupError),
-	UnexpectedOutcome(String),
-	ClaimMaterial(String),
-	JobIdGeneration(String),
-	Recovery(crate::queue::RecoverStaleClaimsError),
-	StartWorker(crate::queue::StartWorkerError),
-	ReclaimIntervalIsZero,
-	CleanupSchedule(crate::fleet::PgCronError),
-	ClaimLost,
-	RetryCountOverflow,
-	Protocol(crate::db::ProtocolError),
-	Database(DatabaseError),
-	RollbackFailed {
-		operation_error: Box<Cause>,
-		rollback_error: DatabaseError,
-	},
-}
-
-/// A failed Queue operation, with its complete cause chain.
-pub struct PgQueueError {
-	source: Box<Cause>,
-}
-
-impl PgQueueError {
-	fn new(source: Cause) -> Self {
-		Self {
-			source: Box::new(source),
-		}
-	}
-
-	/// The failure's category. A failure of the operation's own `COMMIT` is
-	/// [`PgQueueErrorKind::CommitOutcomeUnknown`] in every operation.
-	pub fn kind(&self) -> PgQueueErrorKind {
-		if self.commit_outcome_is_unknown() {
-			return PgQueueErrorKind::CommitOutcomeUnknown;
-		}
-		match self.source.as_ref() {
-			Cause::InvalidPayloadLimit => PgQueueErrorKind::InvalidPayloadLimit,
-			Cause::EmptyStatusFilter => PgQueueErrorKind::EmptyStatusFilter,
-			Cause::RetentionTooLarge => PgQueueErrorKind::RetentionTooLarge,
-			Cause::Cleanup(error) => cleanup_kind(error),
-			Cause::Request(_) => PgQueueErrorKind::Request,
-			Cause::Rejected(NativeEnqueueRejection::QueuePaused) => PgQueueErrorKind::QueuePaused,
-			Cause::Rejected(NativeEnqueueRejection::TaskPaused) => PgQueueErrorKind::TaskPaused,
-			Cause::Group(error) => native_kind(error),
-			Cause::UnexpectedOutcome(_) => PgQueueErrorKind::State,
-			Cause::ClaimMaterial(_) => PgQueueErrorKind::ClaimMaterial,
-			Cause::JobIdGeneration(_) => PgQueueErrorKind::JobIdGeneration,
-			Cause::ClaimLost => PgQueueErrorKind::ClaimLost,
-			Cause::Recovery(error) => recovery_kind(error),
-			Cause::StartWorker(_) | Cause::ReclaimIntervalIsZero | Cause::CleanupSchedule(_) => {
-				PgQueueErrorKind::StartWorker
-			}
-			Cause::RetryCountOverflow => PgQueueErrorKind::RetryCountOverflow,
-			Cause::Protocol(_) => PgQueueErrorKind::Admission,
-			Cause::Database(_) | Cause::RollbackFailed { .. } => PgQueueErrorKind::Database,
-		}
-	}
-
-	/// Whether the operation's own `COMMIT` failed, which means that the change may or may not
-	/// have committed.
-	pub fn commit_outcome_is_unknown(&self) -> bool {
-		self.source.commit_outcome_is_unknown()
-	}
-}
-
-/// The category of a cleanup failure, by its cause.
-fn cleanup_kind(error: &crate::queue::DeleteFinishedJobsError) -> PgQueueErrorKind {
-	use crate::queue::DeleteFinishedJobsError as Error;
-	match error {
-		Error::Runtime(error) => runtime_kind(error),
-		Error::Protocol(_) => PgQueueErrorKind::Admission,
-		Error::CommitTimedOut { .. } => PgQueueErrorKind::CommitOutcomeUnknown,
-		Error::TimedOut { .. } | Error::Database(_) | Error::RollbackFailed { .. } => {
-			PgQueueErrorKind::Database
-		}
-	}
-}
-
-/// The category of a reclaim failure, by its cause.
-fn recovery_kind(error: &crate::queue::RecoverStaleClaimsError) -> PgQueueErrorKind {
-	use crate::queue::RecoverStaleClaimsError as Error;
-	match error {
-		Error::JobIdGeneration(_) => PgQueueErrorKind::JobIdGeneration,
-		Error::Runtime(error) => runtime_kind(error),
-		Error::Protocol(_) => PgQueueErrorKind::Admission,
-		Error::CommitTimedOut { .. } => PgQueueErrorKind::CommitOutcomeUnknown,
-		Error::TimedOut { .. } | Error::Database(_) | Error::RollbackFailed { .. } => {
-			PgQueueErrorKind::Database
-		}
-	}
-}
-
-/// The category of a runtime failure of cleanup or reclaim: the category of the Queue failure
-/// that it holds, as in every other operation.
-fn runtime_kind(error: &crate::queue::QueueRuntimeError) -> PgQueueErrorKind {
-	native_kind(error.native())
-}
-
-/// The category of a Queue failure, the same in every operation. The first rule that applies
-/// decides:
-///
-/// 1. A failed `COMMIT` with an unknown outcome is
-///    [`CommitOutcomeUnknown`](PgQueueErrorKind::CommitOutcomeUnknown).
-/// 2. Any other database failure is [`Database`](PgQueueErrorKind::Database).
-/// 3. A failure that shows that the code or its layout support does not match what the
-///    installation records is [`Admission`](PgQueueErrorKind::Admission).
-/// 4. Concurrent work that used up Paranoid's attempts is
-///    [`Contention`](PgQueueErrorKind::Contention).
-/// 5. A dedupe key that another active job holds is
-///    [`DedupeKeyHeld`](PgQueueErrorKind::DedupeKeyHeld).
-/// 6. Every other failure, including a failure of the v10 Queue tables, is
-///    [`State`](PgQueueErrorKind::State).
-fn native_kind(error: &NativeQueueGroupError) -> PgQueueErrorKind {
-	use crate::queue::engine::NativeQueueErrorClass as Class;
-	match error.classify() {
-		Class::CommitOutcomeUnknown => PgQueueErrorKind::CommitOutcomeUnknown,
-		Class::Database => PgQueueErrorKind::Database,
-		Class::Admission => PgQueueErrorKind::Admission,
-		Class::Contention => PgQueueErrorKind::Contention,
-		Class::NativeDedupeConflict | Class::V10DedupeConflict => PgQueueErrorKind::DedupeKeyHeld,
-		Class::V10 | Class::State => PgQueueErrorKind::State,
-	}
-}
-
-impl fmt::Display for PgQueueError {
-	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-		self.source.fmt(formatter)
-	}
-}
-
-impl fmt::Display for Cause {
-	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-		match self {
-			Self::InvalidPayloadLimit => formatter.write_str(
-				"the Queue payload size limit must be positive and at most the maximum limit",
-			),
-			Self::EmptyStatusFilter => formatter.write_str("a job listing must name a status"),
-			Self::RetentionTooLarge => {
-				formatter.write_str("a retention is longer than the database clock can represent")
-			}
-			Self::Cleanup(_) => formatter.write_str("finished-job deletion failed"),
-			Self::Request(_) => formatter.write_str("queue request is invalid"),
-			Self::Rejected(NativeEnqueueRejection::QueuePaused) => {
-				formatter.write_str("the queue is paused")
-			}
-			Self::Rejected(NativeEnqueueRejection::TaskPaused) => {
-				formatter.write_str("the task is paused")
-			}
-			Self::Group(_) => formatter.write_str("queue operation failed"),
-			Self::UnexpectedOutcome(outcome) => write!(
-				formatter,
-				"queue operation returned an unexpected outcome: {outcome}"
-			),
-			Self::ClaimMaterial(error) => {
-				write!(
-					formatter,
-					"queue claim material could not be generated: {error}"
+		let _work = self
+			.ctx
+			.lifecycle
+			.enter_cleanup()
+			.ok_or_else(ParanoidError::runtime_stopped)?;
+		let update = self
+			.ctx
+			.write(database, c::QUEUE_FAIL_LABEL, async |tx| {
+				super::storage::write::fail(
+					tx,
+					&self.ctx,
+					&self.claim,
+					&error_msg,
+					RetryConsumption::ConsumeAttempt,
+					DeadLetterReason::PermanentError,
+					None,
 				)
-			}
-			Self::JobIdGeneration(error) => {
-				write!(
-					formatter,
-					"a job identifier could not be generated: {error}"
-				)
-			}
-			Self::Recovery(_) => formatter.write_str("reclaiming stale running jobs failed"),
-			Self::StartWorker(_) => formatter.write_str("the worker could not start"),
-			Self::ClaimLost => formatter.write_str("the claim no longer holds the job"),
-			Self::RetryCountOverflow => formatter.write_str("the job's retry count cannot grow"),
-			Self::ReclaimIntervalIsZero => {
-				formatter.write_str("the worker's reclaim interval is zero")
-			}
-			Self::CleanupSchedule(_) => {
-				formatter.write_str("the worker's cleanup schedule is invalid")
-			}
-			Self::Protocol(_) => {
-				formatter.write_str("the installation cannot admit the Queue operation")
-			}
-			Self::Database(_) => formatter.write_str("the Queue transaction failed"),
-			// The source is the rollback's failure, so the message holds the operation's own
-			// causes.
-			Self::RollbackFailed {
-				operation_error, ..
-			} => {
-				write!(formatter, "{operation_error}")?;
-				let mut source = operation_error.source_error();
-				while let Some(error) = source {
-					write!(formatter, ": {error}")?;
-					source = error.source();
-				}
-				formatter.write_str(", and the rollback also failed")
-			}
+				.await
+			})
+			.await?;
+		match update {
+			OwnedJobUpdate::Applied(_) => Ok(()),
+			OwnedJobUpdate::NotRunning => Err(ParanoidError::claim_lost(
+				"claimed queue job is no longer running",
+			)),
 		}
 	}
 }
 
-impl TransactionFailure for Cause {
-	fn from_protocol_error(error: crate::db::ProtocolError) -> Self {
-		Self::Protocol(error)
-	}
-	fn from_database_error(error: DatabaseError) -> Self {
-		Self::Database(error)
-	}
-	fn from_rollback_failure(operation_error: Self, rollback_error: DatabaseError) -> Self {
-		Self::RollbackFailed {
-			operation_error: Box::new(operation_error),
-			rollback_error,
-		}
-	}
-	fn involves_database_failure(&self) -> bool {
-		match self {
-			Self::Database(_) | Self::RollbackFailed { .. } => true,
-			Self::Group(error) => error.involves_database_failure(),
-			Self::Cleanup(error) => error.involves_database_failure(),
-			Self::Recovery(error) => error.involves_database_failure(),
-			_ => false,
-		}
-	}
-	fn commit_outcome_is_unknown(&self) -> bool {
-		match self {
-			Self::Database(error) => error.commit_outcome_is_unknown(),
-			Self::Group(error) => error.commit_outcome_is_unknown(),
-			Self::Cleanup(error) => error.commit_outcome_is_unknown(),
-			Self::Recovery(error) => error.commit_outcome_is_unknown(),
-			Self::RollbackFailed {
-				operation_error,
-				rollback_error,
-			} => {
-				operation_error.commit_outcome_is_unknown()
-					|| rollback_error.commit_outcome_is_unknown()
-			}
-			_ => false,
-		}
+fn require_applied<T>(update: OwnedJobUpdate<T>) -> Result<T, ParanoidError> {
+	match update {
+		OwnedJobUpdate::Applied(value) => Ok(value),
+		OwnedJobUpdate::NotRunning => Err(ParanoidError::claim_lost(
+			"claimed queue job is no longer running",
+		)),
 	}
 }
 
-impl fmt::Debug for PgQueueError {
-	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-		write!(formatter, "PgQueueError({:?}): {self}", self.kind())?;
-		let mut source = self.source();
-		while let Some(error) = source {
-			write!(formatter, ": {error}")?;
-			source = error.source();
-		}
-		Ok(())
-	}
-}
-
-impl Error for PgQueueError {
-	fn source(&self) -> Option<&(dyn Error + 'static)> {
-		self.source.source_error()
-	}
-}
-
-impl Cause {
-	fn source_error(&self) -> Option<&(dyn Error + 'static)> {
-		match self {
-			Cause::Request(error) => Some(error),
-			Cause::Group(error) => Some(error),
-			Cause::Protocol(error) => Some(error),
-			Cause::Database(error) => Some(error),
-			Cause::Recovery(error) => Some(error),
-			Cause::StartWorker(error) => Some(error),
-			Cause::CleanupSchedule(error) => Some(error),
-			Cause::Cleanup(error) => Some(error),
-			Cause::RollbackFailed { rollback_error, .. } => Some(rollback_error),
-			_ => None,
-		}
-	}
-}
-
-/// Read-only Queue operations. A reader grants no worker or mutation authority.
-///
-/// On an installation that imported a v10 Queue, a reader reads the v10 Queue tables while v10
-/// deployments still write. While `PgRuntime::retire_v10` moves the v10 data, a reader reads both
-/// stores and finds a job or a dead letter wherever the move has left it.
+/// Read-only Queue handle for inspecting jobs, dead letters, and pause states without granting
+/// mutation authority.
 #[derive(Clone)]
 pub struct PgQueueReader {
-	store: PgNativeQueueGroup,
+	layout: PgLayout,
+	v1_layout: V1LegacyLayout,
+	mode: SharedRuntimeMode,
+	lifecycle: Option<Arc<RuntimeLifecycle>>,
+}
+
+impl fmt::Debug for PgQueueReader {
+	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+		formatter
+			.debug_struct("PgQueueReader")
+			.field("schema", &self.layout.schema().as_str())
+			.finish()
+	}
 }
 
 impl PgQueueReader {
-	pub(crate) fn new(store: PgNativeQueueGroup) -> Self {
-		Self { store }
-	}
-	/// Lists jobs in job-identifier order. The listing reads the jobs in key order and filters
-	/// by status and task; it holds no lock and grants nothing.
-	pub async fn list_jobs(
-		&self,
-		database: impl Database,
-		options: PgListJobsOptions,
-	) -> Result<PgListJobsResult, PgQueueError> {
-		if options.statuses.is_empty() {
-			return Err(PgQueueError::new(Cause::EmptyStatusFilter));
+	/// Constructs a detached read-only Queue reader for
+	/// [`DetachedObserver`](crate::runtime::DetachedObserver).
+	pub(crate) fn from_observer(
+		layout: PgLayout,
+		v1_layout: V1LegacyLayout,
+		mode: SharedRuntimeMode,
+	) -> Self {
+		Self {
+			layout,
+			v1_layout,
+			mode,
+			lifecycle: None,
 		}
-		let task_name = match &options.task {
-			PgJobTaskFilter::AllTasks => None,
-			PgJobTaskFilter::Task(task) => Some(task),
-		};
-		self.store
-			.list_jobs(
+	}
+
+	/// Constructs a Queue reader bound to a live [`RuntimeContext`].
+	pub(crate) fn from_runtime(ctx: &Arc<RuntimeContext>) -> Self {
+		Self {
+			layout: ctx.layout.clone(),
+			v1_layout: ctx.v1_layout.clone(),
+			mode: ctx.mode.clone(),
+			lifecycle: Some(Arc::clone(&ctx.lifecycle)),
+		}
+	}
+
+	fn enter_runtime_work(
+		&self,
+	) -> Result<Option<crate::installation::lifecycle::RuntimeWorkGuard>, ParanoidError> {
+		match &self.lifecycle {
+			Some(lifecycle) => lifecycle
+				.enter_work()
+				.map(Some)
+				.ok_or_else(ParanoidError::runtime_stopped),
+			None => Ok(None),
+		}
+	}
+
+	/// Fetches the job with `job_id`, or `None` if absent.
+	pub async fn get_job(
+		&self,
+		database: impl Database<Read>,
+		job_id: JobId,
+	) -> Result<Option<Job>, ParanoidError> {
+		let _work = self.enter_runtime_work()?;
+		self.mode
+			.read(
 				database,
-				NativeJobListRequest {
-					statuses: &options.statuses,
-					task_name,
-					after: options.cursor_id,
-					limit: options.limit.get(),
+				c::QUEUE_READ_JOBS_LABEL,
+				&self.layout,
+				&self.v1_layout,
+				async |tx| {
+					super::storage::read::get_job(tx, &self.layout, &self.v1_layout, job_id).await
 				},
 			)
 			.await
-			.map(|page| PgListJobsResult {
-				jobs: page.jobs,
-				next_cursor_id: page.next_after,
-			})
-			.map_err(|error| PgQueueError::new(Cause::Group(error)))
 	}
-	/// Reads the job with `job_id`. `None` means that no job has this identifier: the job was
-	/// cancelled, moved to dead-letter storage, deleted by cleanup, or never existed. The read
-	/// holds no lock and grants nothing.
-	pub async fn fetch_job(
+
+	/// Lists jobs matching `options.statuses` and `options.task` in ascending job-ID order.
+	pub async fn list_jobs(
 		&self,
-		database: impl Database,
-		job_id: JobId,
-	) -> Result<Option<Job>, PgQueueError> {
-		self.store
-			.fetch_job(database, job_id)
+		database: impl Database<Read>,
+		options: PgListJobsOptions,
+	) -> Result<PgListJobsResult, ParanoidError> {
+		let _work = self.enter_runtime_work()?;
+		if options.statuses.is_empty() {
+			return Err(ParanoidError::invalid_input(
+				"statuses",
+				"queue job listing requires at least one status filter",
+			));
+		}
+		self.mode
+			.read(
+				database,
+				c::QUEUE_READ_JOBS_LABEL,
+				&self.layout,
+				&self.v1_layout,
+				async |tx| {
+					super::storage::read::list_jobs(tx, &self.layout, &self.v1_layout, &options)
+						.await
+				},
+			)
 			.await
-			.map_err(|error| PgQueueError::new(Cause::Group(error)))
 	}
-	/// Lists dead letters in identifier order. The listing holds no lock and grants nothing.
+
+	/// Fetches the dead letter with `dead_letter_id`, or `None` if absent.
+	pub async fn get_dead_letter(
+		&self,
+		database: impl Database<Read>,
+		dead_letter_id: DeadLetterId,
+	) -> Result<Option<DeadLetterJob>, ParanoidError> {
+		let _work = self.enter_runtime_work()?;
+		self.mode
+			.read(
+				database,
+				c::QUEUE_LIST_DEAD_LETTERS_LABEL,
+				&self.layout,
+				&self.v1_layout,
+				async |tx| {
+					super::storage::read::get_dead_letter(
+						tx,
+						&self.layout,
+						&self.v1_layout,
+						dead_letter_id,
+					)
+					.await
+				},
+			)
+			.await
+	}
+
+	/// Lists dead letters in ascending dead-letter-ID order.
 	pub async fn list_dead_letters(
 		&self,
-		database: impl Database,
+		database: impl Database<Read>,
 		options: PgListDeadLettersOptions,
-	) -> Result<PgListDeadLettersResult, PgQueueError> {
-		self.store
-			.list_dead_letters(database, options.cursor_id, options.limit)
+	) -> Result<PgListDeadLettersResult, ParanoidError> {
+		let _work = self.enter_runtime_work()?;
+		self.mode
+			.read(
+				database,
+				c::QUEUE_LIST_DEAD_LETTERS_LABEL,
+				&self.layout,
+				&self.v1_layout,
+				async |tx| {
+					super::storage::read::list_dead_letters(
+						tx,
+						&self.layout,
+						&self.v1_layout,
+						options.limit,
+						options.cursor_id,
+					)
+					.await
+				},
+			)
 			.await
-			.map(|page| PgListDeadLettersResult {
-				dead_letters: page.dead_letters,
-				next_cursor_id: page.next_after,
-			})
-			.map_err(|error| PgQueueError::new(Cause::Group(error)))
+	}
+
+	/// Returns the operations that this target pauses, or `None` if it pauses neither.
+	///
+	/// Queue pauses and task pauses are independent, so checking
+	/// [`PgQueuePauseTarget::Task`] inspects only that task's pause row.
+	pub async fn pause_state(
+		&self,
+		database: impl Database<Read>,
+		target: &PgQueuePauseTarget,
+	) -> Result<Option<PgQueuePause>, ParanoidError> {
+		let _work = self.enter_runtime_work()?;
+		self.mode
+			.read(
+				database,
+				c::QUEUE_PAUSE_LABEL,
+				&self.layout,
+				&self.v1_layout,
+				async |tx| {
+					super::storage::read::pause_state(tx, &self.layout, &self.v1_layout, target)
+						.await
+				},
+			)
+			.await
 	}
 }
 
-impl PgQueue {
-	/// Returns a reader that shares this handle's runtime admission and storage. The reader lists
-	/// and reads the Queue's jobs and dead letters.
-	pub fn reader(&self) -> PgQueueReader {
-		PgQueueReader::new(self.store.clone())
+// ---------------------------------------------------------------------------
+// Options, filters, and results
+// ---------------------------------------------------------------------------
+
+/// Which tasks' jobs a listing returns.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PgJobTaskFilter {
+	/// Jobs of every task.
+	AllTasks,
+	/// Jobs of one specific task.
+	Task(TaskName),
+}
+
+/// Filters and page bounds for [`PgQueueReader::list_jobs`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PgListJobsOptions {
+	/// Statuses to include. Must be non-empty.
+	pub statuses: Vec<JobStatus>,
+	/// Task filter.
+	pub task: PgJobTaskFilter,
+	/// Maximum number of jobs returned in one page.
+	pub limit: NonZeroU32,
+	/// Cursor job ID after which the page starts, or `None` to start from the first job.
+	pub cursor_id: Option<JobId>,
+}
+
+/// One page returned by [`PgQueueReader::list_jobs`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct PgListJobsResult {
+	/// Listed jobs ordered by ascending job ID.
+	pub jobs: Vec<Job>,
+	/// Cursor to fetch the next page, present when additional matching jobs exist.
+	pub next_cursor_id: Option<JobId>,
+}
+
+/// Page bounds for [`PgQueueReader::list_dead_letters`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PgListDeadLettersOptions {
+	/// Maximum number of dead letters returned in one page.
+	pub limit: NonZeroU32,
+	/// Cursor dead-letter ID after which the page starts, or `None` to start from the first row.
+	pub cursor_id: Option<DeadLetterId>,
+}
+
+/// One page returned by [`PgQueueReader::list_dead_letters`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct PgListDeadLettersResult {
+	/// Listed dead letters ordered by ascending dead-letter ID.
+	pub dead_letters: Vec<DeadLetterJob>,
+	/// Cursor to fetch the next page, present when additional dead letters exist.
+	pub next_cursor_id: Option<DeadLetterId>,
+}
+
+/// Retention ages and batch limit for [`PgQueue::cleanup`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PgQueueCleanupOptions {
+	/// Delete completed jobs with a `finished_at` timestamp older than this duration.
+	pub completed_jobs_older_than: Duration,
+	/// Delete failed jobs with a `finished_at` timestamp older than this duration.
+	pub failed_jobs_older_than: Duration,
+	/// Delete dead letters with a `dead_lettered_at` timestamp older than this duration.
+	pub dead_letter_jobs_older_than: Duration,
+	/// Maximum number of records deleted per category (completed, failed, dead letters).
+	pub max_deletions_per_category: NonZeroU32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct QueueCleanupPass {
+	pub(super) completed_retention_micros: i64,
+	pub(super) failed_retention_micros: i64,
+	pub(super) dead_letter_retention_micros: i64,
+	pub(super) max_deletions_per_category: NonZeroU32,
+}
+
+impl PgQueueCleanupOptions {
+	pub(super) fn validated(self) -> Result<QueueCleanupPass, crate::InvalidInputError> {
+		// Age is integral in microseconds. A strict age > threshold comparison is
+		// equivalent to age > floor(threshold), even for a sub-microsecond fraction.
+		let micros = |field: &'static str, duration: Duration| {
+			i64::try_from(duration.as_micros()).map_err(|_| {
+				crate::InvalidInputError::new(
+					field,
+					"queue cleanup retention duration exceeds signed 64-bit microseconds",
+				)
+			})
+		};
+		Ok(QueueCleanupPass {
+			completed_retention_micros: micros(
+				"completed_jobs_older_than",
+				self.completed_jobs_older_than,
+			)?,
+			failed_retention_micros: micros("failed_jobs_older_than", self.failed_jobs_older_than)?,
+			dead_letter_retention_micros: micros(
+				"dead_letter_jobs_older_than",
+				self.dead_letter_jobs_older_than,
+			)?,
+			max_deletions_per_category: self.max_deletions_per_category,
+		})
 	}
+}
+
+/// Number of records deleted by one [`PgQueue::cleanup`] pass.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct PgQueueCleanupResult {
+	/// Completed jobs deleted.
+	pub completed_count: u32,
+	/// Failed jobs deleted.
+	pub failed_count: u32,
+	/// Dead letters deleted.
+	pub dead_letter_count: u32,
+}
+
+/// Outcome of an operator job state change targeting one job ID.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum PgJobChangeResult {
+	/// The job changed as requested.
+	Changed,
+	/// No job exists with that identifier.
+	NotFound,
+	/// The job's status did not match what the operation required, so nothing changed.
+	StatusMismatch {
+		/// Observed job status.
+		actual: JobStatus,
+	},
+}
+
+/// Outcome of [`PgQueue::requeue_dead_letter`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum PgRequeueDeadLetterResult {
+	/// The dead letter was deleted and replaced with a new pending job.
+	Requeued {
+		/// Identifier of the new pending job.
+		job_id: JobId,
+	},
+	/// No dead letter exists with that identifier.
+	NotFound,
+}
+
+/// Outcome of [`PgQueue::delete_dead_letter`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum PgDeleteDeadLetterResult {
+	/// The dead letter was deleted.
+	Deleted,
+	/// No dead letter exists with that identifier.
+	NotFound,
+}
+
+/// Operations that an operator can pause independently.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(i64)]
+pub enum PgQueuePause {
+	/// Reject producer calls to [`PgQueue::enqueue`]. Workers can drain
+	/// pending jobs. Retries and explicit dead-letter recovery remain available.
+	Enqueue = c::QUEUE_PAUSE_ENQUEUE,
+	/// Stop workers from claiming pending jobs. Producers can still enqueue.
+	Claims = c::QUEUE_PAUSE_CLAIMS,
+	/// Pause both enqueueing and claiming.
+	Both = c::QUEUE_PAUSE_BOTH,
+}
+
+pub(super) enum PauseChange {
+	Pause(PgQueuePause),
+	Resume(PgQueuePause),
+}
+
+/// Scope targeted by [`PgQueue::pause`], [`PgQueue::resume`], and [`PgQueueReader::pause_state`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PgQueuePauseTarget {
+	/// The entire queue.
+	Queue,
+	/// One specific task.
+	Task(TaskName),
+}
+
+// ---------------------------------------------------------------------------
+// Worker configuration
+// ---------------------------------------------------------------------------
+
+/// Periodic stale-claim recovery schedule run alongside a Queue worker.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PgWorkerReclaimConfig {
+	/// Positive interval between stale-claim recovery passes.
+	pub interval: Duration,
+	/// Maximum number of stale running jobs reclaimed per pass.
+	pub batch_size: NonZeroU32,
+}
+
+/// Periodic finished-job and dead-letter cleanup configuration for a Queue worker.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PgWorkerCleanup {
+	/// This worker does not run periodic cleanup.
+	Disabled,
+	/// This worker competes for the installation's Queue cleanup lease and runs bounded cleanup
+	/// passes periodically while holding it.
+	Periodic(PgWorkerCleanupConfig),
+}
+
+/// Schedule, retention ages, and lease duration for periodic worker cleanup.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PgWorkerCleanupConfig {
+	/// Positive interval between completed cleanup cycles. Cleanup lease acquisition
+	/// applies ±25% jitter, so the full range must fit the local monotonic clock.
+	pub interval: Duration,
+	/// Retention ages and per-category deletion limit for each cleanup pass.
+	pub options: PgQueueCleanupOptions,
+	/// Delay inserted between consecutive full-limit passes within one cleanup cycle.
+	pub delay_between_passes: Duration,
+	/// Lease duration acquired on `background_pool` while running cleanup.
+	pub lease_duration: ClaimDuration,
+}
+
+/// Configuration for [`PgQueue::start_worker`].
+///
+/// Local waits and timeouts must fit the platform monotonic clock when the worker starts.
+/// PostgreSQL evaluates retention ages and retry schedules against its own clock.
+pub struct PgWorkerConfig {
+	/// Logical worker name prefixing diagnostic `WorkerOwnerId` labels.
+	pub worker_name: WorkerName,
+	/// Registered task handlers executed by this worker.
+	pub task_registry: TaskRegistry,
+	/// Positive interval between idle polls for due jobs.
+	pub poll_interval: Duration,
+	/// Maximum random startup delay before the first claim (`Duration::ZERO` disables jitter).
+	/// The maximum must fit the local monotonic clock.
+	pub startup_jitter_max_delay: Duration,
+	/// Maximum concurrent in-flight jobs (`1..=MAX_WORKER_CONCURRENCY`).
+	pub concurrency: u32,
+	/// Optional per-query claim batch cap (`1..=MAX_CLAIM_BATCH`). Defaults to
+	/// `concurrency.min(MAX_CLAIM_BATCH)`.
+	pub claim_batch_size: Option<NonZeroU32>,
+	/// Positive interval between execution heartbeats; must be strictly less than the
+	/// installation's `queue_recovery.stale_threshold()`.
+	pub execution_heartbeat_interval: Duration,
+	/// Maximum duration to wait for in-flight jobs to drain after shutdown before aborting
+	/// remaining job tasks and returning unsettled claims to pending.
+	pub shutdown_grace_period: Duration,
+	/// Optional timeout enforced locally and via transaction-local PostgreSQL `statement_timeout`
+	/// on each worker-owned database operation.
+	pub database_operation_timeout: Option<Duration>,
+	/// Positive backoff after the first retryable claim error.
+	pub claim_error_min_backoff: Duration,
+	/// Maximum backoff after consecutive retryable claim errors (must be at least
+	/// `claim_error_min_backoff`).
+	pub claim_error_max_backoff: Duration,
+	/// Optional periodic stale-claim recovery schedule.
+	pub reclaim: Option<PgWorkerReclaimConfig>,
+	/// Periodic finished-job and dead-letter cleanup configuration.
+	pub cleanup: PgWorkerCleanup,
 }

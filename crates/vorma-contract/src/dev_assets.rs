@@ -9,7 +9,8 @@ use crate::contract::{
 	CRITICAL_CSS_ELEMENT_ID, CSS_BUNDLE_ATTR, CSS_PRELOAD_ATTR, DEV_CONFIG_ELEMENT_ID,
 	DEV_CRITICAL_CSS_PATH, DEV_CSS_LINKS_EVENT, DEV_EVENT_CSS, DEV_EVENT_CSS_LINKS,
 	DEV_EVENT_ERROR, DEV_EVENT_READY, DEV_EVENT_REBUILDING, DEV_EVENT_RELOAD, DEV_EVENT_REVALIDATE,
-	DEV_OVERLAY_ELEMENT_ID, DEV_REVALIDATE_EVENT, HOST_HOOKS_SYMBOL_KEY,
+	DEV_EVENTS_ORIGIN_HEADER, DEV_OVERLAY_ELEMENT_ID, DEV_READINESS_PATH, DEV_REVALIDATE_EVENT,
+	DEV_SNAPSHOT_EVENT, HOST_HOOKS_SYMBOL_KEY,
 };
 
 /// Wire names for development Server-Sent Events `kind` discriminants.
@@ -39,6 +40,14 @@ pub struct DevEventKinds {
 pub struct DevBrowserConfig<'a> {
 	/// Loopback SSE URL for development updates.
 	pub events_url: &'a str,
+	/// SSE event name for the initial development state.
+	pub snapshot_event: &'static str,
+	/// Last development update included in this document.
+	pub revision: u64,
+	/// Same-origin development endpoint that identifies a new event server.
+	pub readiness_path: &'static str,
+	/// Response header containing the active event server origin.
+	pub events_origin_header: &'static str,
 	/// Element ID of the rebuild status overlay container.
 	pub overlay_id: &'static str,
 	/// Element ID of the inline critical CSS `<style>` element.
@@ -61,9 +70,13 @@ pub struct DevBrowserConfig<'a> {
 
 impl<'a> DevBrowserConfig<'a> {
 	/// Builds the runtime development browser configuration for `events_url`.
-	pub fn new(events_url: &'a str) -> Self {
+	pub fn new(events_url: &'a str, revision: u64) -> Self {
 		Self {
 			events_url,
+			snapshot_event: DEV_SNAPSHOT_EVENT,
+			revision,
+			readiness_path: DEV_READINESS_PATH,
+			events_origin_header: DEV_EVENTS_ORIGIN_HEADER,
 			overlay_id: DEV_OVERLAY_ELEMENT_ID,
 			critical_css_id: CRITICAL_CSS_ELEMENT_ID,
 			critical_css_query_prefix: format!("{DEV_CRITICAL_CSS_PATH}?"),
@@ -195,15 +208,37 @@ pub fn dev_client_script() -> &'static str {
 			window.dispatchEvent(new Event(CFG.cssLinksEvent));
 		}
 	}
-	events.onmessage = event => {
+	let revision = CFG.revision;
+	function applyUpdate(event, snapshot) {
 		let msg;
-		try { msg = JSON.parse(event.data); } catch { return; }
+		try {
+			msg = JSON.parse(event.data);
+		} catch {
+			return;
+		}
+		const next = Number(event.lastEventId);
+		if (msg.kind === CFG.kinds.error) {
+			console.error("[vorma dev] Build error:", msg.msg);
+			show(msg.msg, true);
+			return;
+		}
+		if (msg.kind === CFG.kinds.rebuilding) {
+			show("Rebuilding…", false);
+			return;
+		}
+		// The server can serve a document before the runner announces its revision.
+		if (next === revision && event.lastEventId !== "") {
+			clear();
+			return;
+		}
+		// A stylesheet replacement or revalidation is relative to the
+		// previous build. A larger gap requires a fresh document.
+		if (next !== revision + 1) {
+			window.location.reload();
+			return;
+		}
+		revision = next;
 		switch (msg.kind) {
-			case CFG.kinds.rebuilding: show("Rebuilding…", false); break;
-			case CFG.kinds.error:
-				console.error("[vorma dev] Build error:", msg.msg);
-				show("Build error. See the console for details.", true);
-				break;
 			case CFG.kinds.ready: clear(); break;
 			case CFG.kinds.css: swapCritical(); break;
 			case CFG.kinds.cssLinks: swapLinks(msg.replacements); break;
@@ -213,6 +248,8 @@ pub fn dev_client_script() -> &'static str {
 					const hooks = hostHooks();
 					if (hooks && typeof hooks.onDevRevalidate === "function") {
 						hooks.onDevRevalidate();
+					} else if (snapshot) {
+						window.location.reload();
 					} else {
 						window.dispatchEvent(new Event(CFG.revalidateEvent));
 					}
@@ -220,7 +257,25 @@ pub fn dev_client_script() -> &'static str {
 				break;
 			case CFG.kinds.reload: window.location.reload(); break;
 		}
+	}
+	// A restarted runner can choose a new loopback port. Only a new
+	// document can authorize that port under the development CSP.
+	events.onerror = async () => {
+		try {
+			const response = await fetch(CFG.readinessPath, {
+				cache: "no-store", redirect: "error", method: "HEAD",
+			});
+			const origin = response.headers.get(CFG.eventsOriginHeader);
+			if (response.ok && origin && origin !== new URL(CFG.eventsUrl).origin) {
+				events.close();
+				window.location.reload();
+			}
+		} catch {
+			// EventSource will retry while the application is unavailable.
+		}
 	};
+	events.addEventListener(CFG.snapshotEvent, event => applyUpdate(event, true));
+	events.onmessage = event => applyUpdate(event, false);
 })();
 "##;
 		let config_id = serde_json::to_string(DEV_CONFIG_ELEMENT_ID)
@@ -235,7 +290,7 @@ pub fn dev_client_script() -> &'static str {
 pub fn dev_overlay_css() -> &'static str {
 	static CSS: LazyLock<String> = LazyLock::new(|| {
 		format!(
-			r##"#{DEV_OVERLAY_ELEMENT_ID}{{position:fixed;bottom:16px;right:16px;z-index:2147483647;background:#222;color:#fff;padding:10px 16px;border-radius:4px;font:14px system-ui}}#{DEV_OVERLAY_ELEMENT_ID}[role="alert"]{{background:#700}}"##
+			r##"#{DEV_OVERLAY_ELEMENT_ID}{{position:fixed;bottom:16px;right:16px;left:16px;max-width:min(720px,calc(100vw - 32px));max-height:min(60vh,calc(100vh - 32px));margin-left:auto;overflow:auto;z-index:2147483647;background:#222;color:#fff;padding:10px 16px;border-radius:4px;font:13px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap;overflow-wrap:anywhere;box-sizing:border-box}}#{DEV_OVERLAY_ELEMENT_ID}[role="status"]{{left:auto;font:14px system-ui;white-space:normal}}#{DEV_OVERLAY_ELEMENT_ID}[role="alert"]{{background:#700}}"##
 		)
 	});
 	CSS.as_str()

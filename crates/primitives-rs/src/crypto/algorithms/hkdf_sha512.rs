@@ -28,6 +28,7 @@ pub fn derive_into(
 	if output.len() > MAX_OUTPUT_LEN {
 		return Err(crate::crypto::OutputLengthError {
 			actual: output.len(),
+			min: 0,
 			max: MAX_OUTPUT_LEN,
 		});
 	}

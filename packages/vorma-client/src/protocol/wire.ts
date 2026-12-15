@@ -4,13 +4,12 @@ import type {
 	CompiledNestedPattern,
 	PatternSegment,
 } from "primitives-ts/path-matcher";
-import type { RedirectStatus } from "./contract.ts";
+import type { RedirectStatus, TransitionMode } from "./contract.ts";
 import {
 	HTTP_PROTOCOL,
 	IMMEDIATE_PACK_PROTOCOL,
 	TRANSITION_MODE_PROTOCOL,
 } from "./contract.ts";
-import type { TransitionMode } from "./generated-types.ts";
 import type { SearchObjectShape, SearchShape } from "./search.ts";
 import { readClientOnlySearchShape, readSearchShape } from "./search.ts";
 
@@ -29,10 +28,12 @@ export type PayloadReadError = {
 	readonly expected: string;
 };
 
-export type HeadEl = {
+export type HeadElement = {
 	readonly tag: string;
 	readonly attrs?: Readonly<Record<string, string>>;
 	readonly html?: string;
+	/** Individual CSS rules for structured styles in navigation responses. */
+	readonly cssRules?: ReadonlyArray<string>;
 };
 
 /**
@@ -55,7 +56,7 @@ function checkCanonicalDestination(text: string): boolean {
 	return queryIndex === -1 || queryIndex < text.length - 1;
 }
 
-export type HeadItem = HeadEl | HeadRawHtml;
+export type HeadItem = HeadElement | HeadRawHtml;
 
 export type DocumentAttrs = {
 	readonly html: Readonly<Record<string, string>>;
@@ -114,7 +115,7 @@ export type RouteRecord = {
 	/** Whether this route position executes a Rust server loader. */
 	readonly hasServerLoader: boolean;
 	/** The loader output; absent for a position without one, and present as `null` for a JSON null output. */
-	readonly loaderOutput: RouteRecordField;
+	readonly serverOutput: RouteRecordField;
 };
 
 type PackResolution = typeof IMMEDIATE_PACK_PROTOCOL.resolution;
@@ -441,11 +442,11 @@ function readRouteRecord(
 			expected: "a boolean",
 		});
 	}
-	const loaderOutput = readRouteRecordField(fields, "loaderOutput");
+	const serverOutput = readRouteRecordField(fields, "serverOutput");
 	const hasServerLoader =
 		rawHasServerLoader !== undefined
 			? rawHasServerLoader
-			: loaderOutput.kind === "present";
+			: serverOutput.kind === "present";
 	const cssBundles = readOptionalStringArray(fields, "cssBundles", path);
 	if (Result.isFailure(cssBundles)) {
 		return Result.fail(cssBundles.failure);
@@ -468,7 +469,7 @@ function readRouteRecord(
 		moduleUrl,
 		transitionMode,
 		hasServerLoader,
-		loaderOutput,
+		serverOutput,
 	});
 }
 
@@ -896,7 +897,7 @@ function readPagePayload(
 function readElement(
 	value: unknown,
 	path: string,
-): Result.Result<HeadEl, PayloadReadError> {
+): Result.Result<HeadElement, PayloadReadError> {
 	const record = readRecord(value, path);
 	if (Result.isFailure(record)) {
 		return Result.fail(record.failure);
@@ -909,6 +910,19 @@ function readElement(
 	if (html !== undefined && typeof html !== "string") {
 		return failRead({ path: `${path}.html`, expected: "a string" });
 	}
+	const cssRules = readOptionalStringArray(record.success, "cssRules", path);
+	if (Result.isFailure(cssRules)) {
+		return Result.fail(cssRules.failure);
+	}
+	if (
+		record.success["cssRules"] !== undefined &&
+		(tag !== "style" || html !== undefined)
+	) {
+		return failRead({
+			path: `${path}.cssRules`,
+			expected: "rules on a style element without html",
+		});
+	}
 	const attrs =
 		record.success["attrs"] === undefined
 			? undefined
@@ -920,6 +934,9 @@ function readElement(
 		tag,
 		...(attrs === undefined ? {} : { attrs: attrs.success }),
 		...(html === undefined ? {} : { html }),
+		...(cssRules.success.length === 0
+			? {}
+			: { cssRules: cssRules.success }),
 	});
 }
 

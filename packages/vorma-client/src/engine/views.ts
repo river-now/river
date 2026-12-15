@@ -2,23 +2,24 @@ import type * as Effect from "effect/Effect";
 import type * as Option from "effect/Option";
 import type * as Scope from "effect/Scope";
 import { CLIENT_SYMBOL_KEYS } from "../protocol/contract.ts";
+import type { VormaClient } from "./coordinator.ts";
+import type { AppContract, RuntimeApp } from "./generated-types.ts";
 import type {
 	ClientServices,
 	NotFoundViewPattern,
 	NotFoundViewServerOutput,
-	OrUndefined,
 	PatternMatch,
 	ErrorViewPattern,
 	ErrorViewDeclaredErrorOf,
-	ViewClientOutputOf,
 	ViewClientOutputPropOf,
+	LayerDataState,
+	ViewTransitionModeOf,
 	ViewInputOf,
 	ViewPattern,
-	ViewServerLoaderPattern,
+	ViewServerOutputPattern,
 	ViewServerOutputOf,
 	ViewServerOutputPropOf,
-} from "../protocol/generated-types.ts";
-import type { VormaClient } from "./coordinator.ts";
+} from "./generated-types.ts";
 import type { RetainResourceFn } from "./resources.ts";
 import type {
 	CommitReason,
@@ -40,7 +41,7 @@ export const CancelPageCommit: unique symbol = Symbol(
 /** Type of the `CancelPageCommit` sentinel symbol. */
 export type CancelPageCommit = typeof CancelPageCommit;
 
-type ClientLoaderRoute = {
+type ClientLoaderRoute<App extends AppContract> = {
 	/** The destination URL. */
 	readonly href: string;
 	/** The destination history state, or undefined when absent. */
@@ -54,11 +55,11 @@ type ClientLoaderRoute = {
 	 */
 	readonly preparedRoute: Effect.Effect<PreparedRoute>;
 	/** Read a server output by pattern. Absent positions return Option.none(). */
-	readonly getServerOutput: <Target extends ViewServerLoaderPattern>(
+	readonly getServerOutput: <Target extends ViewServerOutputPattern<App>>(
 		pattern: Target,
-	) => Effect.Effect<Option.Option<ViewServerOutputOf<Target>>>;
+	) => Effect.Effect<Option.Option<ViewServerOutputOf<App, Target>>>;
 	/** The client loader and its mounted view share one hold per resource and key. */
-	readonly retainResource: RetainResourceFn;
+	readonly retainResource: RetainResourceFn<App>;
 };
 
 /**
@@ -88,38 +89,47 @@ type ClientLoaderRoute = {
  * from every layer that needs it. Superseding a navigation interrupts its
  * preparation work.
  */
-export type ClientLoaderCtx<Pattern extends ViewPattern = ViewPattern> =
-	ClientLoaderRoute & {
-		/** Route pattern of this view position. */
-		readonly pattern: Pattern;
-		/** Decoded named path parameters for this view position. */
-		readonly params: PatternMatch<Pattern>["params"];
-		/** Decoded splat path segments for this view position. */
-		readonly splatValues: ReadonlyArray<string>;
-		/** Decoded search and route input for this view position. */
-		readonly input: ViewInputOf<Pattern>;
-		/**
-		 * Resolves with this position's output, or undefined for a local route
-		 * without a server loader. If preparation excludes this position, the
-		 * effect stays pending until Vorma interrupts the client loader.
-		 */
-		readonly serverOutput: Effect.Effect<ViewServerOutputOf<Pattern>>;
-	};
+export type ClientLoaderCtx<
+	App extends AppContract,
+	Pattern extends ViewPattern<App> = ViewPattern<App>,
+> = ClientLoaderRoute<App> & {
+	/** Route pattern of this view position. */
+	readonly pattern: Pattern;
+	/** Decoded named path parameters for this view position. */
+	readonly params: PatternMatch<App, Pattern>["params"];
+	/** Decoded splat path segments for this view position. */
+	readonly splatValues: ReadonlyArray<string>;
+	/** Decoded search and route input for this view position. */
+	readonly input: ViewInputOf<App, Pattern>;
+	/**
+	 * Resolves with this position's output, or undefined for a local route
+	 * without a server loader. If preparation excludes this position, the
+	 * effect stays pending until Vorma interrupts the client loader.
+	 */
+	readonly serverOutput: Effect.Effect<ViewServerOutputOf<App, Pattern>>;
+};
 
-/** Effect-returning client loader function for a view position. */
+/**
+ * Prepares a view's client output. Vorma can run the loader repeatedly,
+ * including for prefetches that never commit and for revalidation. Avoid
+ * unconditional writes. A mutation can trigger another run, and
+ * `skipAutoRevalidate` does not prevent other runs.
+ */
 export type ClientLoaderFn<
-	Pattern extends ViewPattern = ViewPattern,
+	App extends AppContract,
+	Pattern extends ViewPattern<App> = ViewPattern<App>,
 	ClientOutput = unknown,
-	// oxlint-disable-next-line typescript/no-redundant-type-constituents -- ClientServices is augmented in generated app types.
-	R = Scope.Scope | VormaClient | ClientServices,
-> = (ctx: ClientLoaderCtx<Pattern>) => Effect.Effect<ClientOutput, unknown, R>;
+	R = Scope.Scope | VormaClient | ClientServices<App>,
+> = (
+	ctx: ClientLoaderCtx<App, Pattern>,
+) => Effect.Effect<ClientOutput, unknown, R>;
 
 /** Context passed to a `beforeLeave` pre-flight navigation guard. */
-export type BeforeLeaveCtx = {
+export type BeforeLeaveCtx<App extends AppContract> = {
 	/** Whether the leave was triggered by programmatic navigation or browser history traversal. */
 	readonly reason: "nav" | "popstate";
 	/** Committed page state before leaving. */
-	readonly current: PageState;
+	readonly current: PageState<App>;
 	/** Destination URL that the navigation targets. */
 	readonly destinationHref: string;
 };
@@ -130,13 +140,15 @@ export type BeforeLeaveCtx = {
  * Succeeding with `CancelPageCommit` cancels the navigation without sending
  * a network request.
  */
-// oxlint-disable-next-line typescript/no-redundant-type-constituents -- ClientServices is augmented in generated app types.
-export type BeforeLeaveFn<R = VormaClient | ClientServices> = (
-	ctx: BeforeLeaveCtx,
+export type BeforeLeaveFn<
+	App extends AppContract,
+	R = VormaClient | ClientServices<App>,
+> = (
+	ctx: BeforeLeaveCtx<App>,
 ) => Effect.Effect<void | CancelPageCommit, unknown, R>;
 
 /** Context passed to a `beforePageCommit` transition hook. */
-export type BeforePageCommitCtx = {
+export type BeforePageCommitCtx<App extends AppContract> = {
 	/** Cause of the pending page commit. */
 	readonly reason: Exclude<CommitReason, "boot">;
 	/**
@@ -145,9 +157,9 @@ export type BeforePageCommitCtx = {
 	 */
 	readonly presence: "leaving" | "arriving" | "staying";
 	/** Page state committed before this transition. */
-	readonly current: PageState;
+	readonly current: PageState<App>;
 	/** Prepared page state that will commit if the hook does not cancel. */
-	readonly next: PageState;
+	readonly next: PageState<App>;
 };
 
 /**
@@ -155,12 +167,19 @@ export type BeforePageCommitCtx = {
  * that defines `beforePageCommit`. Succeeding with `CancelPageCommit` cancels
  * the commit and restores browser history for a cancelled traversal.
  */
-// oxlint-disable-next-line typescript/no-redundant-type-constituents -- ClientServices is augmented in generated app types.
-export type BeforePageCommitFn<R = VormaClient | ClientServices> = (
-	ctx: BeforePageCommitCtx,
+export type BeforePageCommitFn<
+	App extends AppContract,
+	R = VormaClient | ClientServices<App>,
+> = (
+	ctx: BeforePageCommitCtx<App>,
 ) => Effect.Effect<void | CancelPageCommit, unknown, R>;
 
 const VIEW_MARKER: unique symbol = Symbol(CLIENT_SYMBOL_KEYS.view);
+
+/** Type-level brand matching objects stamped at runtime by `brandRendererNeutralView`. */
+export type BrandedView = {
+	readonly [VIEW_MARKER]: true;
+};
 
 type ViewRetention = {
 	/**
@@ -186,31 +205,33 @@ type ViewRetention = {
 
 /**
  * Single generic view definition shared by first-party and custom renderer
- * adapters. `Component` is the component type of the application's renderer.
+ * UI adapters. `Component` is the component type of the application's renderer.
  *
  * @vormaViewDef The build identifies view definitions through this declaration.
  */
 export type ViewDef<
-	Pattern extends ViewPattern = ViewPattern,
+	App extends AppContract,
+	Pattern extends ViewPattern<App> = ViewPattern<App>,
 	ClientOutput = unknown,
 	Component = unknown,
 	ChildErrorComponent = Component,
-> = ViewRetention & {
-	/** Route pattern matched by this view definition. */
-	readonly pattern: Pattern;
-	/** Absent for a pass-through view, which renders only its `Outlet`. */
-	readonly component?: Component;
-	/** Renders a descendant failure when no closer error component handles it. */
-	readonly childErrorComponent?: ChildErrorComponent;
-	/** Optional client loader executed during page preparation for this view position. */
-	readonly clientLoader?: (
-		ctx: never,
-	) => Effect.Effect<ClientOutput, unknown, any>;
-	/** Optional pre-flight guard run before leaving a committed page that contains this view. */
-	readonly beforeLeave?: BeforeLeaveFn<any>;
-	/** Optional hook run before committing a page transition involving this view. */
-	readonly beforePageCommit?: BeforePageCommitFn<any>;
-};
+> = ViewRetention &
+	BrandedView & {
+		/** Route pattern matched by this view definition. */
+		readonly pattern: Pattern;
+		/** Absent for a pass-through view, which renders only its `Outlet`. */
+		readonly component?: Component;
+		/** Renders a descendant failure when no closer error component handles it. */
+		readonly childErrorComponent?: ChildErrorComponent;
+		/** Optional client loader executed during page preparation for this view position. */
+		readonly clientLoader?: (
+			ctx: never,
+		) => Effect.Effect<ClientOutput, unknown, any>;
+		/** Optional pre-flight guard run before leaving a committed page that contains this view. */
+		readonly beforeLeave?: BeforeLeaveFn<App, any>;
+		/** Optional hook run before committing a page transition involving this view. */
+		readonly beforePageCommit?: BeforePageCommitFn<App, any>;
+	};
 
 /** A layout can handle errors from any descendant route. */
 export type ChildErrorProps = {
@@ -218,51 +239,101 @@ export type ChildErrorProps = {
 	readonly error: PageError<unknown>;
 };
 
-/** Options accepted by a renderer adapter's `createView`. */
-export type ViewOptions<Pattern extends ViewPattern = ViewPattern> =
-	ViewRetention & {
-		/** Route pattern matched by this view. */
-		readonly pattern: Pattern;
-		/** Optional pre-flight guard run before leaving a committed page that contains this view. */
-		readonly beforeLeave?: BeforeLeaveFn;
-		/** Optional hook run before committing a page transition involving this view. */
-		readonly beforePageCommit?: BeforePageCommitFn;
-	};
+/** Options accepted by a UI adapter's `createView`. */
+export type ViewOptions<
+	App extends AppContract,
+	Pattern extends ViewPattern<App> = ViewPattern<App>,
+> = ViewRetention & {
+	/** Route pattern matched by this view. */
+	readonly pattern: Pattern;
+	/** Optional pre-flight guard run before leaving a committed page that contains this view. */
+	readonly beforeLeave?: BeforeLeaveFn<App>;
+	/** Optional hook run before committing a page transition involving this view. */
+	readonly beforePageCommit?: BeforePageCommitFn<App>;
+};
 
-/** What a view's component receives for `Pattern` and its own `ClientOutput`. */
+declare const noClientLoader: unique symbol;
+
+/** Omitted loader in a view declaration, distinct from a loader returning `undefined` or `never`. */
+export type NoClientLoader = typeof noClientLoader;
+
+// A definition cannot read its own generated loader without circular inference.
+// Only the exact sentinel means absent. Both any and never are valid outputs.
+type OmitsClientLoader<Output> = 0 extends 1 & Output
+	? false
+	: [Output] extends [never]
+		? false
+		: [Output] extends [NoClientLoader]
+			? true
+			: false;
+
+type DeclaredClientOutput<
+	App extends AppContract,
+	Pattern extends ViewPattern<App>,
+	Output,
+> =
+	OmitsClientLoader<Output> extends true
+		? undefined
+		: ViewTransitionModeOf<App, Pattern> extends "immediate"
+			? LayerDataState<Output>
+			: Output;
+
+/** Component props while defining a view. Use `NoClientLoader` for a view without one. */
 export type ViewProps<
-	Pattern extends ViewPattern,
+	App extends AppContract,
+	Pattern extends ViewPattern<App>,
 	ClientOutput,
 	Outlet,
-	HasClientLoader extends boolean = [ClientOutput] extends [undefined]
-		? false
-		: true,
-> = Omit<RendererNeutralViewProps<Pattern, Outlet>, "clientOutput"> & {
-	/**
-	 * Value returned by this view's `clientLoader`, wrapped in `LayerDataState`
-	 * for `"immediate"` routes, or `undefined` when the view defines none.
-	 */
-	readonly clientOutput: ViewClientOutputPropOf<
-		Pattern,
-		ClientOutput,
-		HasClientLoader
-	>;
-};
+> = Pattern extends string
+	? Omit<RendererNeutralViewProps<App, Pattern, Outlet>, "clientOutput"> & {
+			/** The declaration's loader output, wrapped for immediate transitions. */
+			readonly clientOutput: DeclaredClientOutput<
+				App,
+				Pattern,
+				ClientOutput
+			>;
+		}
+	: never;
 
 /** An error component receives its own route's typed failure. */
-export type ErrorViewProps<Pattern extends ErrorViewPattern> = {
+export type ErrorViewProps<
+	App extends AppContract,
+	Pattern extends ErrorViewPattern<App>,
+> = {
 	/** The first failure at this route position. */
-	readonly error: PageError<ErrorViewDeclaredErrorOf<Pattern>>;
+	readonly error: PageError<ErrorViewDeclaredErrorOf<App, Pattern>>;
 };
 
-const ERROR_VIEW_MARKER = Symbol(CLIENT_SYMBOL_KEYS.errorView);
+/** The default error component handles errors from any route. */
+export type DefaultErrorProps<App extends AppContract> = ErrorViewProps<
+	App,
+	ErrorViewPattern<App>
+>;
+
+const ERROR_VIEW_MARKER: unique symbol = Symbol(CLIENT_SYMBOL_KEYS.errorView);
+
+/** Type-level brand matching objects stamped at runtime by `defineErrorView`. */
+export type BrandedErrorView = {
+	readonly [ERROR_VIEW_MARKER]: true;
+};
 
 /** Defines an error module independently of a route's successful view. */
 export function defineErrorView<
-	const Pattern extends ErrorViewPattern,
+	const Pattern extends ErrorViewPattern<RuntimeApp>,
 	Component,
->(def: { readonly pattern: Pattern; readonly component: Component }) {
-	return Object.defineProperty(def, ERROR_VIEW_MARKER, { value: true });
+>(def: {
+	readonly pattern: Pattern;
+	readonly component: Component;
+}): {
+	readonly pattern: Pattern;
+	readonly component: Component;
+} & BrandedErrorView {
+	return Object.defineProperty(def, ERROR_VIEW_MARKER, {
+		value: true,
+	}) as {
+		readonly pattern: Pattern;
+		readonly component: Component;
+	} & BrandedErrorView;
 }
 
 export function checkErrorView(
@@ -294,18 +365,21 @@ export type RendererNeutralViewDef<
 	readonly childErrorComponent?: ChildErrorComponent;
 	/** Optional client loader executed during page preparation for this view position. */
 	readonly clientLoader?: (
-		ctx: ClientLoaderCtx,
+		ctx: ClientLoaderCtx<RuntimeApp>,
 	) => Effect.Effect<unknown, unknown, any>;
 	/** Optional pre-flight guard run before leaving a committed page that contains this view. */
-	readonly beforeLeave?: BeforeLeaveFn<any>;
+	readonly beforeLeave?: BeforeLeaveFn<RuntimeApp, any>;
 	/** Optional hook run before committing a page transition involving this view. */
-	readonly beforePageCommit?: BeforePageCommitFn<any>;
+	readonly beforePageCommit?: BeforePageCommitFn<RuntimeApp, any>;
 };
 
 /** Marks a view definition so that a module's default export can be recognized as a view. */
-export function brandRendererNeutralView<Def extends object>(def: Def): Def {
-	Object.defineProperty(def, VIEW_MARKER, { value: true });
-	return def;
+export function brandRendererNeutralView<Def extends object>(
+	def: Def,
+): Def & BrandedView {
+	return Object.defineProperty(def, VIEW_MARKER, {
+		value: true,
+	}) as Def & BrandedView;
 }
 
 /** Returns whether `value` was branded as a view definition by `brandRendererNeutralView`. */
@@ -320,28 +394,35 @@ export function checkRendererNeutralView(
 }
 
 /** Context passed to a dedicated not-found view's `clientLoader`. */
-export type NotFoundClientLoaderCtx = ClientLoaderRoute & {
-	/** Reserved wire identity of the not-found view. */
-	readonly pattern: NotFoundViewPattern;
-	/** Empty dynamic params record. */
-	readonly params: Readonly<Record<never, string>>;
-	/** Empty splat segments array. */
-	readonly splatValues: ReadonlyArray<string>;
-	/** Always `undefined` because the not-found view takes no declared search input. */
-	readonly input: undefined;
-	/** Succeeds with the not-found server loader output, or `undefined` when client-only. */
-	readonly serverOutput: Effect.Effect<NotFoundViewServerOutput>;
-};
+export type NotFoundClientLoaderCtx<App extends AppContract> =
+	ClientLoaderRoute<App> & {
+		/** Reserved wire identity of the not-found view. */
+		readonly pattern: NotFoundViewPattern;
+		/** Empty dynamic params record. */
+		readonly params: Readonly<Record<never, string>>;
+		/** Empty splat segments array. */
+		readonly splatValues: ReadonlyArray<string>;
+		/** Always `undefined` because the not-found view takes no declared search input. */
+		readonly input: undefined;
+		/** Succeeds with the not-found server loader output, or `undefined` when client-only. */
+		readonly serverOutput: Effect.Effect<NotFoundViewServerOutput<App>>;
+	};
 
-/** Effect-returning client loader function for the dedicated not-found view. */
+/** Prepares the not-found view with the same repeatable execution as `ClientLoaderFn`, including speculative prefetch. */
 export type NotFoundClientLoaderFn<
+	App extends AppContract,
 	ClientOutput = unknown,
-	// oxlint-disable-next-line typescript/no-redundant-type-constituents -- ClientServices is augmented in generated app types.
-	R = Scope.Scope | VormaClient | ClientServices,
-> = (ctx: NotFoundClientLoaderCtx) => Effect.Effect<ClientOutput, unknown, R>;
+	R = Scope.Scope | VormaClient | ClientServices<App>,
+> = (
+	ctx: NotFoundClientLoaderCtx<App>,
+) => Effect.Effect<ClientOutput, unknown, R>;
 
 /** Generic definition of the dedicated not-found view. */
-export type NotFoundViewDef<ClientOutput = unknown, Component = unknown> = {
+export type NotFoundViewDef<
+	App extends AppContract,
+	ClientOutput = unknown,
+	Component = unknown,
+> = BrandedView & {
 	/** Reserved wire identity of the dedicated not-found view. */
 	readonly pattern: NotFoundViewPattern;
 	/** Component rendered for the dedicated not-found view. */
@@ -351,25 +432,25 @@ export type NotFoundViewDef<ClientOutput = unknown, Component = unknown> = {
 		ctx: never,
 	) => Effect.Effect<ClientOutput, unknown, any>;
 	/** Optional pre-flight guard run before leaving a committed not-found page. */
-	readonly beforeLeave?: BeforeLeaveFn<any>;
+	readonly beforeLeave?: BeforeLeaveFn<App, any>;
 	/** Optional hook run before committing a page transition involving the not-found view. */
-	readonly beforePageCommit?: BeforePageCommitFn<any>;
+	readonly beforePageCommit?: BeforePageCommitFn<App, any>;
 	/** Optional duration in milliseconds to retain a not-found page result for reuse. */
 	readonly staleTimeMillis?: number;
 };
 
-/** Options accepted by a renderer adapter's `createNotFoundView`. */
-export type NotFoundViewOptions = {
+/** Options accepted by a UI adapter's `createNotFoundView`. */
+export type NotFoundViewOptions<App extends AppContract> = {
 	/** Optional pre-flight guard run before leaving a committed not-found page. */
-	readonly beforeLeave?: BeforeLeaveFn;
+	readonly beforeLeave?: BeforeLeaveFn<App>;
 	/** Optional hook run before committing a page transition involving the not-found view. */
-	readonly beforePageCommit?: BeforePageCommitFn;
+	readonly beforePageCommit?: BeforePageCommitFn<App>;
 	/** Optional duration in milliseconds to retain a not-found page result for reuse. */
 	readonly staleTimeMillis?: number;
 };
 
 /** Props passed to a dedicated not-found view component. */
-export type NotFoundViewProps<ClientOutput, Outlet> = {
+export type NotFoundViewProps<App extends AppContract, ClientOutput, Outlet> = {
 	/** Reserved wire identity of the dedicated not-found view. */
 	readonly pattern: NotFoundViewPattern;
 	/** Empty dynamic params record. */
@@ -379,49 +460,55 @@ export type NotFoundViewProps<ClientOutput, Outlet> = {
 	/** Always `undefined` because the not-found view takes no declared search input. */
 	readonly input: undefined;
 	/** Output returned by the not-found server loader, or `undefined` when client-only. */
-	readonly serverOutput: NotFoundViewServerOutput;
+	readonly serverOutput: NotFoundViewServerOutput<App>;
 	/** Value returned by the not-found view's `clientLoader`, or `undefined` when absent. */
 	readonly clientOutput: ClientOutput;
 	/** Route-scoped Effect `Scope` owned by this mounted layer; closes strictly after unmount. */
 	readonly scope: Scope.Scope;
 	/** Ref-counted keyed resource helper shared between this layer's `clientLoader` and mounted view. */
-	readonly retainResource: RetainResourceFn;
+	readonly retainResource: RetainResourceFn<App>;
 	/** Renderer-specific outlet element or component. */
 	readonly Outlet: Outlet;
 };
 
 /** The data that a view's component reads. */
-export type RendererNeutralViewProps<Pattern extends ViewPattern, Outlet> = {
-	/** Route pattern of this view position. */
-	readonly pattern: Pattern;
-	/** Decoded named path parameters for this view position. */
-	readonly params: PatternMatch<Pattern>["params"];
-	/** Decoded splat path segments for this view position. */
-	readonly splatValues: ReadonlyArray<string>;
-	/** Decoded search and route input for this view position. */
-	readonly input: ViewInputOf<Pattern>;
-	/**
-	 * Output returned by this view position's server loader: a ready value on
-	 * `"blocking"` routes, a `LayerDataState` on `"immediate"` routes that have
-	 * a server loader, or `undefined` on client-only routes.
-	 */
-	readonly serverOutput: ViewServerOutputPropOf<Pattern>;
-	/**
-	 * Output returned by this view position's `clientLoader`: a ready value on
-	 * `"blocking"` routes, a `LayerDataState` on `"immediate"` routes, or
-	 * `undefined` when the view defines no `clientLoader`.
-	 */
-	readonly clientOutput: OrUndefined<ViewClientOutputOf<Pattern>>;
-	/**
-	 * Route-scoped Effect `Scope` owned by this mounted layer, provided to every
-	 * mounted view regardless of whether it defines a `clientLoader`. Stays open
-	 * while the layer remains mounted or retained in the route cache. The
-	 * frame releases its holds child first after unmount. Asynchronous
-	 * cleanup can overlap across layers.
-	 */
-	readonly scope: Scope.Scope;
-	/** The client loader and mounted view share one hold per declaration and key within a client generation. */
-	readonly retainResource: RetainResourceFn;
-	/** Renderer-specific outlet element or component that renders the matched child view. */
-	readonly Outlet: Outlet;
-};
+export type RendererNeutralViewProps<
+	App extends AppContract,
+	Pattern extends ViewPattern<App>,
+	Outlet,
+> = Pattern extends string
+	? {
+			/** Route pattern of this view position. */
+			readonly pattern: Pattern;
+			/** Decoded named path parameters for this view position. */
+			readonly params: PatternMatch<App, Pattern>["params"];
+			/** Decoded splat path segments for this view position. */
+			readonly splatValues: ReadonlyArray<string>;
+			/** Decoded search and route input for this view position. */
+			readonly input: ViewInputOf<App, Pattern>;
+			/**
+			 * Output returned by this view position's server loader: a ready value on
+			 * `"blocking"` routes, a `LayerDataState` on `"immediate"` routes that have
+			 * a server loader, or `undefined` on client-only routes.
+			 */
+			readonly serverOutput: ViewServerOutputPropOf<App, Pattern>;
+			/**
+			 * Output returned by this view position's `clientLoader`: a ready value on
+			 * `"blocking"` routes, a `LayerDataState` on `"immediate"` routes, or
+			 * `undefined` when the view defines no `clientLoader`.
+			 */
+			readonly clientOutput: ViewClientOutputPropOf<App, Pattern>;
+			/**
+			 * Route-scoped Effect `Scope` owned by this mounted layer, provided to every
+			 * mounted view regardless of whether it defines a `clientLoader`. Stays open
+			 * while the layer remains mounted or retained in the route cache. The
+			 * frame releases its holds child first after unmount. Asynchronous
+			 * cleanup can overlap across layers.
+			 */
+			readonly scope: Scope.Scope;
+			/** The client loader and mounted view share one hold per declaration and key within a client generation. */
+			readonly retainResource: RetainResourceFn<App>;
+			/** Renderer-specific outlet element or component that renders the matched child view. */
+			readonly Outlet: Outlet;
+		}
+	: never;

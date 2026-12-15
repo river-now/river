@@ -4,10 +4,10 @@ import * as Result from "effect/Result";
 export type RandomBytesError =
 	/** Runtime does not expose `globalThis.crypto.getRandomValues`. */
 	| { readonly kind: "random-unavailable" }
-	/** Underlying `crypto.getRandomValues` call threw an error. */
+	/** Accessing or calling `crypto.getRandomValues` threw an error. */
 	| {
 			readonly kind: "random-failed";
-			/** Underlying exception thrown by `crypto.getRandomValues`. */
+			/** Underlying platform exception. */
 			readonly cause: unknown;
 	  };
 
@@ -23,30 +23,32 @@ export function fillRandomBytes(
 	if (output.length === 0) {
 		return Result.succeed(undefined);
 	}
-	const crypto = globalThis.crypto;
-	if (crypto === undefined || typeof crypto.getRandomValues !== "function") {
-		output.fill(0);
-		return Result.fail({ kind: "random-unavailable" });
-	}
 	// Web Crypto reports platform failures by throwing; this adapter returns them.
-	const filled = Result.try({
-		try: () => {
-			for (let offset = 0; offset < output.length; offset += 65_536) {
-				crypto.getRandomValues(
-					output.subarray(offset, offset + 65_536),
-				);
-			}
-		},
-		catch: (cause): RandomBytesError => {
-			return {
-				kind: "random-failed",
-				cause,
-			};
-		},
-	});
+	const filled = Result.flatMap(
+		Result.try({
+			try: (): Result.Result<void, RandomBytesError> => {
+				const crypto = globalThis.crypto;
+				if (typeof crypto?.getRandomValues !== "function") {
+					return Result.fail({ kind: "random-unavailable" });
+				}
+				for (let offset = 0; offset < output.length; offset += 65_536) {
+					crypto.getRandomValues(
+						output.subarray(offset, offset + 65_536),
+					);
+				}
+				return Result.succeed(undefined);
+			},
+			catch: (cause): RandomBytesError => {
+				return {
+					kind: "random-failed",
+					cause,
+				};
+			},
+		}),
+		(result) => result,
+	);
 	if (Result.isFailure(filled)) {
 		output.fill(0);
-		return filled;
 	}
-	return Result.succeed(undefined);
+	return filled;
 }

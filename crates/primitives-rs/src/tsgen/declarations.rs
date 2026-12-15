@@ -331,8 +331,11 @@ impl TypeDef {
 
 	pub(crate) fn with_type_ref(&self, type_ref: TypeRef) -> Self {
 		Self {
+			key: self.key.clone(),
+			name: self.name.clone(),
 			type_ref,
-			..self.clone()
+			type_params: self.type_params.clone(),
+			docs: self.docs.clone(),
 		}
 	}
 
@@ -357,14 +360,19 @@ impl TypeDef {
 				type_args.len()
 			)));
 		}
+		let mut bindings = std::collections::HashMap::with_capacity(type_args.len());
+		for (parameter, argument) in self.type_params.iter().zip(type_args) {
+			if bindings.insert(parameter, argument).is_some() {
+				return Err(crate::tsgen::Error::new(format!(
+					"{} repeats type parameter {parameter}",
+					self.name
+				)));
+			}
+		}
 		Ok(self
 			.type_ref
 			.map_type_refs(&mut |reference| match reference {
-				TypeRef::Parameter(name) => self
-					.type_params
-					.iter()
-					.position(|param| param == name)
-					.map(|index| type_args[index].clone()),
+				TypeRef::Parameter(name) => bindings.get(name).copied().cloned(),
 				_ => None,
 			}))
 	}
@@ -731,9 +739,9 @@ fn nested_keys_compatible(serialize_key: &str, deserialize_key: &str) -> bool {
 			split_phase_key(deserialize_key),
 		),
 		(
-			Some((s_base, TypePhase::Serialize)),
-			Some((d_base, TypePhase::Deserialize)),
-		) if s_base == d_base
+			Some((serialize_base, TypePhase::Serialize)),
+			Some((deserialize_base, TypePhase::Deserialize)),
+		) if serialize_base == deserialize_base
 	)
 }
 
@@ -747,53 +755,89 @@ fn merge_phase_type_refs(
 	Ok(match (serialize, deserialize) {
 		(
 			TypeRef::Named {
-				key: s_key,
-				name: s,
-				type_args: sa,
+				key: serialize_key,
+				name: serialize_name,
+				type_args: serialize_type_args,
 			},
 			TypeRef::Named {
-				key: d_key,
-				name: d,
-				type_args: da,
+				key: deserialize_key,
+				name: deserialize_name,
+				type_args: deserialize_type_args,
 			},
-		) if s == d && nested_keys_compatible(s_key, d_key) => TypeRef::generic(
-			TypeIdentity {
-				registry_key: s_key,
-				export_name: s,
+		) if serialize_name == deserialize_name
+			&& nested_keys_compatible(serialize_key, deserialize_key) =>
+		{
+			TypeRef::generic(
+				TypeIdentity {
+					registry_key: serialize_key,
+					export_name: serialize_name,
+				},
+				merge_phase_type_ref_lists(serialize_type_args, deserialize_type_args)?,
+			)
+		}
+		(
+			TypeRef::Documented {
+				docs,
+				type_ref: serialize_type,
 			},
-			merge_phase_type_ref_lists(sa, da)?,
+			TypeRef::Documented {
+				type_ref: deserialize_type,
+				..
+			},
+		) => TypeRef::documented(
+			merge_phase_type_refs(serialize_type, deserialize_type)?,
+			docs,
 		),
-		(TypeRef::Documented { docs, type_ref: s }, TypeRef::Documented { type_ref: d, .. }) => {
-			TypeRef::documented(merge_phase_type_refs(s, d)?, docs)
+		(TypeRef::Array(serialize_type), TypeRef::Array(deserialize_type)) => {
+			TypeRef::array(merge_phase_type_refs(serialize_type, deserialize_type)?)
 		}
-		(TypeRef::Array(s), TypeRef::Array(d)) => TypeRef::array(merge_phase_type_refs(s, d)?),
-		(TypeRef::Nullable(s), TypeRef::Nullable(d)) => {
-			TypeRef::nullable(merge_phase_type_refs(s, d)?)
+		(TypeRef::Nullable(serialize_type), TypeRef::Nullable(deserialize_type)) => {
+			TypeRef::nullable(merge_phase_type_refs(serialize_type, deserialize_type)?)
 		}
-		(TypeRef::Record(s), TypeRef::Record(d)) => TypeRef::record(RecordType {
-			key: merge_phase_type_refs(&s.key, &d.key)?,
-			value: merge_phase_type_refs(&s.value, &d.value)?,
-		}),
-		(TypeRef::Union(s), TypeRef::Union(d)) => TypeRef::Union(merge_phase_type_ref_lists(s, d)?),
-		(TypeRef::Intersection(s), TypeRef::Intersection(d)) => {
-			TypeRef::Intersection(merge_phase_type_ref_lists(s, d)?)
+		(TypeRef::Record(serialize_type), TypeRef::Record(deserialize_type)) => {
+			TypeRef::record(RecordType {
+				key: merge_phase_type_refs(&serialize_type.key, &deserialize_type.key)?,
+				value: merge_phase_type_refs(&serialize_type.value, &deserialize_type.value)?,
+			})
 		}
-		(TypeRef::Tuple(s), TypeRef::Tuple(d)) => TypeRef::Tuple(merge_phase_type_ref_lists(s, d)?),
-		(TypeRef::Object(s), TypeRef::Object(d)) => TypeRef::Object(merge_phase_fields(s, d)?),
-		(TypeRef::Raw(s), TypeRef::Raw(d)) if s.len() == d.len() => TypeRef::Raw(
-			s.iter()
-				.zip(d)
-				.map(|parts| match parts {
-					(RawTsPart::Text(s), RawTsPart::Text(d)) if s == d => {
-						Ok(RawTsPart::Text(s.clone()))
-					}
-					(RawTsPart::TypeRef(s), RawTsPart::TypeRef(d)) => {
-						merge_phase_type_refs(s, d).map(RawTsPart::TypeRef)
-					}
-					_ => Err(SharedTypeNameConflict::DivergentPhaseShape { member_name: None }),
-				})
-				.collect::<Result<_, _>>()?,
+		(TypeRef::Union(serialize_types), TypeRef::Union(deserialize_types)) => TypeRef::Union(
+			merge_phase_type_ref_lists(serialize_types, deserialize_types)?,
 		),
+		(TypeRef::Intersection(serialize_types), TypeRef::Intersection(deserialize_types)) => {
+			TypeRef::Intersection(merge_phase_type_ref_lists(
+				serialize_types,
+				deserialize_types,
+			)?)
+		}
+		(TypeRef::Tuple(serialize_types), TypeRef::Tuple(deserialize_types)) => TypeRef::Tuple(
+			merge_phase_type_ref_lists(serialize_types, deserialize_types)?,
+		),
+		(TypeRef::Object(serialize_fields), TypeRef::Object(deserialize_fields)) => {
+			TypeRef::Object(merge_phase_fields(serialize_fields, deserialize_fields)?)
+		}
+		(TypeRef::Raw(serialize_parts), TypeRef::Raw(deserialize_parts))
+			if serialize_parts.len() == deserialize_parts.len() =>
+		{
+			TypeRef::Raw(
+				serialize_parts
+					.iter()
+					.zip(deserialize_parts)
+					.map(|parts| match parts {
+						(RawTsPart::Text(serialize_text), RawTsPart::Text(deserialize_text))
+							if serialize_text == deserialize_text =>
+						{
+							Ok(RawTsPart::Text(serialize_text.clone()))
+						}
+						(
+							RawTsPart::TypeRef(serialize_type),
+							RawTsPart::TypeRef(deserialize_type),
+						) => merge_phase_type_refs(serialize_type, deserialize_type)
+							.map(RawTsPart::TypeRef),
+						_ => Err(SharedTypeNameConflict::DivergentPhaseShape { member_name: None }),
+					})
+					.collect::<Result<_, _>>()?,
+			)
+		}
 		// Every pair of expressions that can contain a `Named` reference has
 		// an arm above, so equality decides the remaining pairs.
 		_ if serialize == deserialize => serialize.clone(),
@@ -811,7 +855,9 @@ fn merge_phase_type_ref_lists(
 	serialize
 		.iter()
 		.zip(deserialize)
-		.map(|(s, d)| merge_phase_type_refs(s, d))
+		.map(|(serialize_type, deserialize_type)| {
+			merge_phase_type_refs(serialize_type, deserialize_type)
+		})
 		.collect()
 }
 
@@ -824,7 +870,11 @@ fn merge_phase_fields(
 		// first field that only the longer phase has.
 		let member_name = (0..serialize.len().max(deserialize.len())).find_map(|index| {
 			match (serialize.get(index), deserialize.get(index)) {
-				(Some(s), Some(d)) if s.name == d.name => None,
+				(Some(serialize_field), Some(deserialize_field))
+					if serialize_field.name == deserialize_field.name =>
+				{
+					None
+				}
 				(Some(field), _) | (None, Some(field)) => Some(field.name.clone()),
 				(None, None) => None,
 			}
@@ -834,43 +884,47 @@ fn merge_phase_fields(
 	serialize
 		.iter()
 		.zip(deserialize)
-		.map(|(s, d)| {
-			if s.name != d.name {
+		.map(|(serialize_field, deserialize_field)| {
+			if serialize_field.name != deserialize_field.name {
 				return Err(SharedTypeNameConflict::DivergentPhaseShape {
-					member_name: Some(s.name.clone()),
+					member_name: Some(serialize_field.name.clone()),
 				});
 			}
-			let type_ref = match merge_phase_type_refs(&s.type_ref, &d.type_ref) {
-				Ok(type_ref) => type_ref,
-				// The deserialize phase accepts `T | null` where the serialize
-				// phase writes only `T`, so the merged field accepts both.
-				Err(conflict @ SharedTypeNameConflict::DivergentPhaseShape { .. }) => {
-					match &d.type_ref {
-						TypeRef::Nullable(d_inner) => TypeRef::nullable(
-							merge_phase_type_refs(&s.type_ref, d_inner)
-								.map_err(|conflict| name_divergent_field(conflict, &s.name))?,
-						),
-						_ => return Err(name_divergent_field(conflict, &s.name)),
+			let type_ref =
+				match merge_phase_type_refs(&serialize_field.type_ref, &deserialize_field.type_ref)
+				{
+					Ok(type_ref) => type_ref,
+					// The deserialize phase accepts `T | null` where the serialize
+					// phase writes only `T`, so the merged field accepts both.
+					Err(conflict @ SharedTypeNameConflict::DivergentPhaseShape { .. }) => {
+						match &deserialize_field.type_ref {
+							TypeRef::Nullable(deserialize_inner) => TypeRef::nullable(
+								merge_phase_type_refs(&serialize_field.type_ref, deserialize_inner)
+									.map_err(|conflict| {
+										name_divergent_field(conflict, &serialize_field.name)
+									})?,
+							),
+							_ => return Err(name_divergent_field(conflict, &serialize_field.name)),
+						}
 					}
-				}
-				Err(conflict) => return Err(conflict),
-			};
-			let presence = match (s.presence, d.presence) {
+					Err(conflict) => return Err(conflict),
+				};
+			let presence = match (serialize_field.presence, deserialize_field.presence) {
 				(FieldPresence::Required, FieldPresence::Required) => FieldPresence::Required,
 				(FieldPresence::Required | FieldPresence::Optional, FieldPresence::Optional) => {
 					FieldPresence::Optional
 				}
 				(FieldPresence::Optional, FieldPresence::Required) => {
 					return Err(SharedTypeNameConflict::FieldOptionalOnlyInSerializePhase {
-						field_name: s.name.clone(),
+						field_name: serialize_field.name.clone(),
 					});
 				}
 			};
 			Ok(FieldDef {
-				name: s.name.clone(),
+				name: serialize_field.name.clone(),
 				type_ref,
 				presence,
-				docs: s.docs.clone(),
+				docs: serialize_field.docs.clone(),
 			})
 		})
 		.collect()
@@ -1068,8 +1122,10 @@ impl TypeRef {
 					.iter()
 					.map(|field| {
 						Ok(FieldDef {
+							name: field.name.clone(),
 							type_ref: map_fn(&field.type_ref)?,
-							..field.clone()
+							presence: field.presence,
+							docs: field.docs.clone(),
 						})
 					})
 					.collect::<std::result::Result<_, _>>()?,

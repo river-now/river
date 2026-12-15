@@ -8,6 +8,9 @@ use super::*;
 use url::{Host, Url};
 
 pub(super) fn normalize_allowed_origins(origins: Vec<String>) -> Result<Vec<String>, Error> {
+	if origins.is_empty() {
+		return Err(Error::EmptyOriginAllowList);
+	}
 	if origins.len() > MAX_CSRF_ALLOWED_ORIGINS {
 		return Err(Error::AllowedOriginCountTooLarge {
 			actual: origins.len(),
@@ -57,7 +60,7 @@ pub(super) fn normalize_request_origin_header(
 /// appears in the returned error.
 pub(super) fn normalize_exact_origin(origin: &str, label: &'static str) -> Result<String, Error> {
 	let authority_and_path = validate_origin_prefix(origin, label, false)?;
-	if authority_and_path.ends_with(':') || authority_and_path.contains(['/', '?', '#']) {
+	if authority_and_path.contains(['/', '?', '#']) {
 		return Err(Error::OriginContainsNonOriginParts { label });
 	}
 	let parsed = Url::parse(origin).map_err(|source| Error::OriginParse { label, source })?;
@@ -95,14 +98,15 @@ fn validate_origin_prefix<'a>(
 	if before_query_or_fragment.as_bytes().contains(&b'\\') {
 		return Err(Error::OriginContainsNonOriginParts { label });
 	}
-	let (_, authority_and_path) = value
-		.split_once("://")
+	let authority_and_path = value
+		.split_once(':')
+		.and_then(|(_, rest)| rest.strip_prefix("//"))
 		.ok_or(Error::OriginContainsNonOriginParts { label })?;
 	let authority = authority_and_path
 		.split(['/', '?', '#'])
 		.next()
 		.unwrap_or_default();
-	if authority.is_empty() || authority.contains('@') {
+	if authority.is_empty() || authority.ends_with(':') || authority.contains('@') {
 		return Err(Error::OriginContainsNonOriginParts { label });
 	}
 	Ok(authority_and_path)

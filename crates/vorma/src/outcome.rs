@@ -17,7 +17,7 @@ use primitives_rs::serialization::json::FiniteFloats;
 use serde::Serialize;
 use serde_json::value::RawValue;
 
-use crate::document::{DocumentParts, HeadRules, PreparedDocument};
+use crate::document::{DocumentParts, DocumentRules, PreparedDocument};
 use crate::href::ResolvePageTarget;
 use crate::result::{
 	ApiEndpointRedirect, ApiEndpointResult, ApiEndpointTarget, Continue, ExtensionInserters,
@@ -58,7 +58,7 @@ pub(crate) trait ResolveTarget: ResolvePageTarget {
 pub(crate) enum ResponseTarget<'a> {
 	/// A page: a document or a navigation payload. Document contributions are
 	/// prepared with the head rules, and a success status must allow a body.
-	Page { head_rules: &'a HeadRules },
+	Page { document_rules: &'a DocumentRules },
 	/// An endpoint, which renders no document, so document contributions are
 	/// neither prepared nor validated, and have no effect.
 	ApiEndpoint,
@@ -210,31 +210,30 @@ impl Outcome {
 	}
 }
 
-/// What reports name: the handler's kind and its pattern, and the path of the
-/// request that it handles, without the query, which can contain secrets. Task
-/// middleware's pattern is its patterns joined with spaces.
+/// Reports identify handlers by their declarations. Request URLs can contain private data.
 #[derive(Clone, Debug)]
-pub(crate) struct HandlerLabel {
-	pub(crate) kind: HandlerKind,
-	pub(crate) pattern: std::sync::Arc<str>,
-	pub(crate) request_path: std::sync::Arc<str>,
+pub(crate) enum HandlerLabel {
+	TaskMiddleware(std::sync::Arc<str>),
+	ServerViewLoader(&'static str),
+	ApiEndpoint(&'static str),
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum HandlerKind {
-	TaskMiddleware,
-	ViewLoader,
-	ApiEndpoint,
-}
-
-use vorma_contract::contract::{SPAN_API_ENDPOINT, SPAN_TASK_MIDDLEWARE, SPAN_VIEW_LOADER};
-
-impl HandlerKind {
-	pub(crate) fn span_name(self) -> &'static str {
+impl HandlerLabel {
+	pub(crate) fn pattern(&self) -> &str {
 		match self {
-			Self::TaskMiddleware => SPAN_TASK_MIDDLEWARE,
-			Self::ViewLoader => SPAN_VIEW_LOADER,
-			Self::ApiEndpoint => SPAN_API_ENDPOINT,
+			Self::TaskMiddleware(pattern) => pattern,
+			Self::ServerViewLoader(pattern) | Self::ApiEndpoint(pattern) => pattern,
+		}
+	}
+
+	pub(crate) fn span_name(&self) -> &'static str {
+		use vorma_contract::contract::{
+			SPAN_API_ENDPOINT, SPAN_SERVER_VIEW_LOADER, SPAN_TASK_MIDDLEWARE,
+		};
+		match self {
+			Self::TaskMiddleware(_) => SPAN_TASK_MIDDLEWARE,
+			Self::ServerViewLoader(_) => SPAN_SERVER_VIEW_LOADER,
+			Self::ApiEndpoint(_) => SPAN_API_ENDPOINT,
 		}
 	}
 }
@@ -252,9 +251,8 @@ pub(crate) fn invalid_input_outcome() -> Outcome {
 /// Reports an invalid server result and answers 500 without a payload.
 pub(crate) fn invalid_server_result_outcome(label: &HandlerLabel, problem: &str) -> Outcome {
 	tracing::error!(
-		handler = label.kind.span_name(),
-		pattern = &*label.pattern,
-		path = &*label.request_path,
+		handler = label.span_name(),
+		pattern = label.pattern(),
 		problem,
 		"Vorma received an invalid server result",
 	);
@@ -299,46 +297,38 @@ fn nav_redirect_outcome(
 }
 
 fn validate_redirect_url(url: &str) -> Result<String, String> {
+	// The diagnostic goes to the server log. A redirect can contain credentials
+	// or a one-time token even when its URL is invalid.
 	if url.is_empty() {
 		return Err("the redirect URL must not be empty".to_owned());
 	}
 	if !url.is_ascii() {
-		return Err(format!(
-			"the redirect URL {url:?} has characters outside ASCII; percent-encode its path and query, and write an internationalized host in its ASCII form"
-		));
+		return Err("the redirect URL has characters outside ASCII, so percent-encode its path and query, and write an internationalized host in its ASCII form".to_owned());
 	}
 	if url
 		.bytes()
 		.any(|byte| byte <= 0x20 || byte == 0x7f || byte == b'\\')
 	{
-		return Err(format!(
-			"the redirect URL {url:?} contains ASCII control characters, whitespace, or a backslash"
-		));
+		return Err(
+			"the redirect URL contains ASCII control characters, whitespace, or a backslash"
+				.to_owned(),
+		);
 	}
-	if let Some(scheme) = url_scheme_prefix(url) {
-		if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
-			return Err(format!(
-				"the redirect URL {url:?} uses the {scheme:?} scheme, and only \"http\" and \"https\" schemes are allowed"
-			));
+	let authority_and_path = match url_scheme_prefix(url) {
+		Some(scheme)
+			if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") =>
+		{
+			Some(url[scheme.len()..].strip_prefix("://").ok_or_else(|| {
+				"an HTTP redirect URL must include :// after its scheme".to_owned()
+			})?)
 		}
-		if !has_non_empty_url_authority(url) {
-			return Err(format!(
-				"the redirect URL {url:?} uses the {scheme:?} scheme without a non-empty authority after \"://\""
-			));
-		}
+		Some(_) => return Err("only HTTP and HTTPS redirect schemes are allowed".to_owned()),
+		None => url.strip_prefix("//"),
+	};
+	if authority_and_path.is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?', '#'])) {
+		return Err("the redirect URL requires a non-empty authority after //".to_owned());
 	}
 	Ok(url.to_owned())
-}
-
-fn has_non_empty_url_authority(url: &str) -> bool {
-	let Some((_, after_colon)) = url.split_once(':') else {
-		return false;
-	};
-	let Some(after_slashes) = after_colon.strip_prefix("//") else {
-		return false;
-	};
-	let authority = after_slashes.split(['/', '?', '#']).next().unwrap_or("");
-	!authority.is_empty()
 }
 
 fn url_scheme_prefix(url: &str) -> Option<&str> {
@@ -426,8 +416,8 @@ fn prepare_document(
 	target: ResponseTarget<'_>,
 ) -> Result<PreparedDocument, String> {
 	match target {
-		ResponseTarget::Page { head_rules } => document
-			.prepare(head_rules)
+		ResponseTarget::Page { document_rules } => document
+			.prepare(document_rules)
 			.map_err(|error| error.to_string()),
 		ResponseTarget::ApiEndpoint => Ok(PreparedDocument::default()),
 	}
@@ -478,7 +468,10 @@ fn terminal_outcome<DeclaredError: Serialize>(
 	}
 }
 
-pub(crate) fn from_view_loader_result<Output: Serialize + 'static, DeclaredError: Serialize>(
+pub(crate) fn from_server_view_loader_result<
+	Output: Serialize + 'static,
+	DeclaredError: Serialize,
+>(
 	label: &HandlerLabel,
 	result: Result<Render<Output>, TerminalOutcome<DeclaredError>>,
 	resolver: &dyn ResolveTarget,
@@ -615,11 +608,9 @@ fn from_failure<DeclaredError: Serialize>(
 			{
 				Ok(public_error) => {
 					tracing::debug!(
-						handler = label.kind.span_name(),
-						pattern = &*label.pattern,
-						path = &*label.request_path,
+						handler = label.span_name(),
+						pattern = label.pattern(),
 						status = status.as_u16(),
-						error = public_error.get(),
 						"Vorma handler failed with a declared error",
 					);
 					Some(match declared_error_kind {
@@ -637,9 +628,8 @@ fn from_failure<DeclaredError: Serialize>(
 		}
 		FailureKind::Undeclared(error) => {
 			tracing::error!(
-				handler = label.kind.span_name(),
-				pattern = &*label.pattern,
-				path = &*label.request_path,
+				handler = label.span_name(),
+				pattern = label.pattern(),
 				status = status.as_u16(),
 				error = &*error as &(dyn std::error::Error + 'static),
 				"Vorma handler failed",

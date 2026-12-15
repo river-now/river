@@ -17,6 +17,7 @@ const FIRST_UNPRIVILEGED_PORT: u16 = 1024;
 
 use crate::contract::{
 	ASSOCIATED_RESERVATION_PREFIX, LOOPBACK_HOST, RESERVATION_FILE_PREFIX, RESERVATION_FILE_SUFFIX,
+	RESERVATION_UNLINKED_SUFFIX,
 };
 #[cfg(target_os = "linux")]
 use crate::contract::{AUTOMATIC_PORT_RANGE_FILE, HOST_PORT_CLAIM_PREFIX};
@@ -27,10 +28,12 @@ fn reservation_file_name(port: u16) -> String {
 
 /// The port of the reservation file with this name, or `None` for any other name.
 fn reservation_port(name: &str) -> Option<u16> {
-	name.strip_prefix(RESERVATION_FILE_PREFIX)?
+	let port = name
+		.strip_prefix(RESERVATION_FILE_PREFIX)?
 		.strip_suffix(RESERVATION_FILE_SUFFIX)?
 		.parse()
-		.ok()
+		.ok()?;
+	(name == reservation_file_name(port)).then_some(port)
 }
 
 /// How many random bytes end a harness identifier. They make the identifier, and with it the
@@ -394,11 +397,17 @@ impl Drop for PortReservation {
 /// no harness removes.
 fn create_locked_reservation_file(lock_dir: &Path, path: &Path) -> std::io::Result<Option<File>> {
 	let own_path = lock_dir.join(format!(
-		"{RESERVATION_FILE_PREFIX}{}-{:016x}.unlinked",
+		"{RESERVATION_FILE_PREFIX}{}-{:016x}{RESERVATION_UNLINKED_SUFFIX}",
 		std::process::id(),
 		std::hash::RandomState::new().hash_one(path)
 	));
-	let file = OpenOptions::new()
+	let mut options = OpenOptions::new();
+	#[cfg(unix)]
+	{
+		use std::os::unix::fs::OpenOptionsExt;
+		options.mode(0o600);
+	}
+	let file = options
 		.read(true)
 		.append(true)
 		.create_new(true)
@@ -569,45 +578,67 @@ impl AutomaticPortRange {
 		(first <= last).then_some(Self { first, last })
 	}
 
-	/// The unprivileged ports that the kernel never assigns automatically: the ports above the
-	/// range, or the ports below it when none is above it. `None` when the range leaves neither.
+	/// The unprivileged ports that the kernel never assigns automatically: every unprivileged port
+	/// above `last` and every unprivileged port below `first`, or `None` when the automatic range
+	/// covers the entire unprivileged port space.
 	fn other_ports(self) -> Option<OtherPorts> {
-		if self.last < u16::MAX {
-			Some(OtherPorts {
-				first: self.last + 1,
-				last: u16::MAX,
-			})
-		} else if self.first > FIRST_UNPRIVILEGED_PORT {
-			Some(OtherPorts {
-				first: FIRST_UNPRIVILEGED_PORT,
-				last: self.first - 1,
-			})
-		} else {
+		let upper = (self.last < u16::MAX).then(|| {
+			(
+				self.last.saturating_add(1).max(FIRST_UNPRIVILEGED_PORT),
+				u16::MAX,
+			)
+		});
+		let lower = (self.first > FIRST_UNPRIVILEGED_PORT)
+			.then(|| (FIRST_UNPRIVILEGED_PORT, self.first - 1));
+		if upper.is_none() && lower.is_none() {
 			None
+		} else {
+			Some(OtherPorts { upper, lower })
 		}
 	}
 }
 
-/// Unprivileged ports outside the kernel's automatic range, from `first` to `last`.
+/// Unprivileged ports outside the kernel's automatic range, represented as up to two disjoint
+/// inclusive intervals: ports above the automatic range (`upper`) and ports below it (`lower`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct OtherPorts {
-	first: u16,
-	last: u16,
+	upper: Option<(u16, u16)>,
+	lower: Option<(u16, u16)>,
 }
 
 impl OtherPorts {
-	/// The first value that `try_port` returns as `Some`, testing each port once, from the port
-	/// that `start` selects upward and then from `first`. `None` when no port matches.
+	fn interval_len(interval: Option<(u16, u16)>) -> u64 {
+		interval.map_or(0, |(first, last)| u64::from(last - first) + 1)
+	}
+
+	fn port_at(self, index: u64) -> u16 {
+		let upper_len = Self::interval_len(self.upper);
+		if let Some((first, _)) = self.upper
+			&& index < upper_len
+		{
+			return first
+				+ u16::try_from(index).expect("an index below the upper port count fits u16");
+		}
+		let (first, _) = self
+			.lower
+			.expect("index outside upper interval must fall in lower interval");
+		first
+			+ u16::try_from(index - upper_len)
+				.expect("an index below the lower port count fits u16")
+	}
+
+	/// The first value that `try_port` returns as `Some`, testing each port once across both
+	/// unprivileged intervals, starting from the offset selected by `start` and wrapping around.
+	/// `None` when no port matches.
 	fn find_map_from<T, E>(
 		self,
 		start: u64,
 		mut try_port: impl FnMut(u16) -> Result<Option<T>, E>,
 	) -> Result<Option<T>, E> {
-		let count = u64::from(self.last - self.first) + 1;
+		let count = Self::interval_len(self.upper) + Self::interval_len(self.lower);
 		for offset in 0..count {
 			let index = (start % count + offset) % count;
-			let port = self.first
-				+ u16::try_from(index).expect("an index below the port count fits a port number");
+			let port = self.port_at(index);
 			if let Some(found) = try_port(port)? {
 				return Ok(Some(found));
 			}

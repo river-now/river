@@ -15,7 +15,7 @@ pub struct ObservationOptions {
 pub struct ObservationOptionsError;
 impl fmt::Display for ObservationOptionsError {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		f.write_str("task event capacity exceeds usize::MAX / 2")
+		f.write_str("task event capacity exceeds addressable broadcast storage")
 	}
 }
 impl std::error::Error for ObservationOptionsError {}

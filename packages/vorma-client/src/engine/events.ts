@@ -1,6 +1,8 @@
-import * as PubSub from "effect/PubSub";
+import * as Stream from "effect/Stream";
+import { createBoundedBroadcast } from "primitives-ts/__internal";
 import type { ClientCtx } from "./ctx.ts";
 import type { NavError } from "./errors.ts";
+import type { RuntimeApp } from "./generated-types.ts";
 import { getCoreState } from "./state.ts";
 import type {
 	ClientEvent,
@@ -10,16 +12,29 @@ import type {
 
 const reportedNavErrors = new WeakSet<NavError>();
 const navFailureReporters = new WeakMap<
-	VormaClientService,
+	VormaClientService<RuntimeApp>,
 	(error: NavError) => void
 >();
 
-/** Delivers an event to `eventsPubSub` while the client is not disposed. */
-export function publishEvent(ctx: ClientCtx, event: ClientEvent): void {
-	if (getCoreState(ctx).lifecycle === "disposed") {
-		return;
+type PublishedEvent = Exclude<ClientEvent, { kind: "events-missed" }>;
+
+export function createClientEvents() {
+	const broadcast = createBoundedBroadcast<PublishedEvent>();
+	const events = broadcast.deliveries.pipe(
+		Stream.map(({ value, missed }): Array<ClientEvent> => {
+			return missed === 0
+				? [value]
+				: [{ kind: "events-missed", count: missed }, value];
+		}),
+		Stream.flattenIterable,
+	);
+	return { events, publish: broadcast.publish, shutdown: broadcast.shutdown };
+}
+
+export function publishEvent(ctx: ClientCtx, event: PublishedEvent): void {
+	if (getCoreState(ctx).lifecycle !== "disposed") {
+		ctx.clientEvents.publish(event);
 	}
-	PubSub.publishUnsafe(ctx.eventsPubSub, event);
 }
 
 /**
@@ -38,7 +53,7 @@ export function reportFailure(
 
 /** Associates a client instance with its `"nav"` failure reporting callback. */
 export function registerNavFailureReporter(
-	client: VormaClientService,
+	client: VormaClientService<RuntimeApp>,
 	reporterFn: (error: NavError) => void,
 ): void {
 	navFailureReporters.set(client, reporterFn);
@@ -55,7 +70,7 @@ export function markNavErrorReported(error: NavError): NavError {
  * unless the navigation engine already reported that exact error.
  */
 export function reportUnhandledNavError(
-	client: VormaClientService,
+	client: VormaClientService<RuntimeApp>,
 	error: NavError,
 ): void {
 	if (reportedNavErrors.has(error)) {

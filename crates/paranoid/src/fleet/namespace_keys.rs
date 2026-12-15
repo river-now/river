@@ -1,156 +1,85 @@
-use super::{
-	COALESCING_CACHE_EPOCH_KEY_PART, COALESCING_CACHE_MUTEX_KEY_PART,
-	COALESCING_CACHE_VALUE_KEY_PART, CoalescingCacheKey, CoordinationKeyError, CounterKey, CronKey,
-	FLEET_CACHE_KEY_PART, FLEET_COUNTER_KEY_PART, FLEET_CRON_KEY_PART, FLEET_MUTEX_KEY_PART,
-	FLEET_ONCE_COMPLETION_KEY_PART, FLEET_ONCE_KEY_PART, FLEET_ONCE_MUTEX_KEY_PART,
-	FLEET_SEMAPHORE_KEY_PART, FLEET_SEMAPHORE_SLOTS_KEY_PART, FLEET_THROTTLER_KEY_PART,
-	FLEET_TOPIC_KEY_PART, KvKeyError, KvKeyPrefix, LeaseKey, MutexKey, OnceKey, RootKey,
-	SemaphoreKey, SubscriptionKey, TOPIC_CURSOR_KEY_PART, TOPIC_EVENTS_KEY_PART,
-	TOPIC_POLLING_MUTEX_KEY_PART, TOPIC_SEQUENCE_KEY_PART, TOPIC_SUBSCRIPTIONS_KEY_PART,
-	ThrottlerKey, TopicKey,
-};
+use crate::contract::constants as c;
+use crate::invalid_input::InvalidInputError;
 
-pub(super) fn build_counter_prefix(
-	root_key: &RootKey,
-	counter_key: &CounterKey,
-) -> Result<KvKeyPrefix, KvKeyError> {
-	KvKeyPrefix::from_parts([
-		root_key.as_str(),
-		FLEET_COUNTER_KEY_PART,
-		counter_key.as_str(),
-	])
+use super::{CoalescingCacheKey, CronKey, KvKeyPrefix, LeaseKey, MutexKey, OnceKey};
+
+pub(crate) fn mutex_lease_key(mutex_key: &MutexKey) -> LeaseKey {
+	LeaseKey::from_parts([c::MUTEX_LEASE_KEY_PREFIX, mutex_key.as_str()])
+		.expect("a validated MutexKey always yields a valid LeaseKey")
 }
 
-pub(super) fn build_topic_sequence_prefix(
-	root_key: &RootKey,
-	topic_key: &TopicKey,
-) -> Result<KvKeyPrefix, KvKeyError> {
-	KvKeyPrefix::from_parts([
-		root_key.as_str(),
-		FLEET_TOPIC_KEY_PART,
-		topic_key.as_str(),
-		TOPIC_SEQUENCE_KEY_PART,
-	])
+pub(crate) fn cron_lease_key(cron_key: &CronKey) -> LeaseKey {
+	LeaseKey::from_parts([c::CRON_LEASE_KEY_PREFIX, cron_key.as_str()])
+		.expect("a validated CronKey always yields a valid LeaseKey")
 }
 
-pub(super) fn build_topic_events_prefix(
-	root_key: &RootKey,
-	topic_key: &TopicKey,
-) -> Result<KvKeyPrefix, KvKeyError> {
-	KvKeyPrefix::from_parts([
-		root_key.as_str(),
-		FLEET_TOPIC_KEY_PART,
-		topic_key.as_str(),
-		TOPIC_EVENTS_KEY_PART,
-	])
+pub(crate) fn once_lease_key(once_key: &OnceKey) -> LeaseKey {
+	let once_key = once_key.as_str();
+	LeaseKey::from_parts_or_digest(
+		[c::ONCE_LEASE_KEY_PREFIX, once_key],
+		c::ONCE_DIGEST_LEASE_KEY_PREFIX,
+		|| {
+			let mut framed =
+				Vec::with_capacity(c::ONCE_LEASE_KEY_PREFIX.len() + 1 + once_key.len());
+			framed.extend_from_slice(c::ONCE_LEASE_KEY_PREFIX.as_bytes());
+			framed.push(0);
+			framed.extend_from_slice(once_key.as_bytes());
+			framed
+		},
+	)
+	.expect("a validated OnceKey always yields a valid LeaseKey")
 }
 
-pub(super) fn build_subscription_cursor_prefix(
-	root_key: &RootKey,
-	topic_key: &TopicKey,
-	subscription_key: &SubscriptionKey,
-) -> Result<KvKeyPrefix, KvKeyError> {
-	KvKeyPrefix::from_parts([
-		root_key.as_str(),
-		FLEET_TOPIC_KEY_PART,
-		topic_key.as_str(),
-		TOPIC_SUBSCRIPTIONS_KEY_PART,
-		subscription_key.as_str(),
-		TOPIC_CURSOR_KEY_PART,
-	])
-}
-
-pub(super) fn build_subscription_polling_mutex_lease_key(
-	root_key: &RootKey,
-	topic_key: &TopicKey,
-	subscription_key: &SubscriptionKey,
-) -> Result<LeaseKey, CoordinationKeyError> {
-	LeaseKey::from_parts([
-		root_key.as_str(),
-		FLEET_TOPIC_KEY_PART,
-		topic_key.as_str(),
-		TOPIC_SUBSCRIPTIONS_KEY_PART,
-		subscription_key.as_str(),
-		TOPIC_POLLING_MUTEX_KEY_PART,
-	])
-}
-
-pub(crate) fn build_mutex_lease_key(
-	root_key: &RootKey,
-	mutex_key: &MutexKey,
-) -> Result<LeaseKey, CoordinationKeyError> {
-	LeaseKey::from_parts([root_key.as_str(), FLEET_MUTEX_KEY_PART, mutex_key.as_str()])
-}
-
-pub(crate) fn native_fresh_mutex_lease_key(
-	mutex_key: &MutexKey,
-) -> Result<LeaseKey, CoordinationKeyError> {
-	LeaseKey::from_parts([
-		crate::contract::constants::NATIVE_MUTEX_LEASE_KEY_PREFIX,
-		mutex_key.as_str(),
-	])
-}
-
-pub(crate) fn build_cron_mutex_lease_key(
-	root_key: &RootKey,
-	cron_key: &CronKey,
-) -> Result<LeaseKey, CoordinationKeyError> {
-	LeaseKey::from_parts([root_key.as_str(), FLEET_CRON_KEY_PART, cron_key.as_str()])
-}
-
-pub(crate) fn native_fresh_cron_lease_key(
-	cron_key: &CronKey,
-) -> Result<LeaseKey, CoordinationKeyError> {
-	LeaseKey::from_parts([
-		crate::contract::constants::NATIVE_CRON_LEASE_KEY_PREFIX,
-		cron_key.as_str(),
-	])
-}
-
-pub(super) fn build_coalescing_cache_entry_prefix(
-	root_key: &RootKey,
+/// The cache and its lease share a bounded storage key. The cache name and
+/// the entry tuple can each fit the key limit while their concatenation
+/// exceeds PostgreSQL's index entry limit.
+pub(crate) fn cache_lease_key(
 	cache_key: &CoalescingCacheKey,
-) -> Result<KvKeyPrefix, KvKeyError> {
-	KvKeyPrefix::from_parts([
-		root_key.as_str(),
-		FLEET_CACHE_KEY_PART,
-		cache_key.as_str(),
-		COALESCING_CACHE_VALUE_KEY_PART,
-	])
+	entry_parts: &[String],
+) -> Result<LeaseKey, InvalidInputError> {
+	let mut parts = Vec::with_capacity(2 + entry_parts.len());
+	parts.push(c::CACHE_LEASE_KEY_PREFIX);
+	parts.push(cache_key.as_str());
+	for part in entry_parts {
+		parts.push(part.as_str());
+	}
+	LeaseKey::from_parts_or_digest(
+		parts.iter().copied(),
+		c::CACHE_DIGEST_LEASE_KEY_PREFIX,
+		|| {
+			let mut framed = Vec::new();
+			framed.extend_from_slice(c::CACHE_LEASE_KEY_PREFIX.as_bytes());
+			framed.push(0);
+			framed.extend_from_slice(cache_key.as_str().as_bytes());
+			for part in entry_parts {
+				framed.push(0);
+				framed.extend_from_slice(part.as_bytes());
+			}
+			framed
+		},
+	)
 }
 
-pub(super) fn build_coalescing_cache_epoch_prefix(
-	root_key: &RootKey,
-	cache_key: &CoalescingCacheKey,
-) -> Result<KvKeyPrefix, KvKeyError> {
-	KvKeyPrefix::from_parts([
-		root_key.as_str(),
-		FLEET_CACHE_KEY_PART,
-		cache_key.as_str(),
-		COALESCING_CACHE_EPOCH_KEY_PART,
-	])
+/// The namespace stores the cache name. Keep the leading separator on a
+/// literal suffix so that no suffix can equal a digest lease key. Storing
+/// the full literal lease key would duplicate a potentially long name in
+/// every index and could exceed PostgreSQL's index tuple size limit.
+pub(crate) fn cache_record_key(lease: &LeaseKey) -> &[u8] {
+	let key = lease.as_str();
+	let (prefix, rest) = key
+		.split_once(c::KEY_SEPARATOR)
+		.expect("cache lease prefix");
+	if prefix == c::CACHE_DIGEST_LEASE_KEY_PREFIX {
+		return key.as_bytes();
+	}
+	debug_assert_eq!(prefix, c::CACHE_LEASE_KEY_PREFIX);
+	let end = rest.find(c::KEY_SEPARATOR).expect("cache name terminator");
+	&rest.as_bytes()[end..]
 }
 
-pub(super) fn build_coalescing_cache_mutex_lease_key<S, I>(
-	root_key: &RootKey,
-	cache_key: &CoalescingCacheKey,
+pub(super) fn validated_cache_key_parts<S, I>(
 	key_parts: I,
-) -> Result<LeaseKey, CoordinationKeyError>
-where
-	S: AsRef<str>,
-	I: IntoIterator<Item = S>,
-{
-	let mut parts = vec![
-		root_key.as_str().to_owned(),
-		FLEET_CACHE_KEY_PART.to_owned(),
-		cache_key.as_str().to_owned(),
-		COALESCING_CACHE_MUTEX_KEY_PART.to_owned(),
-	];
-	parts.extend(key_parts.into_iter().map(|part| part.as_ref().to_owned()));
-	LeaseKey::from_parts(parts)
-}
-
-pub(super) fn validated_cache_key_parts<S, I>(key_parts: I) -> Result<Vec<String>, KvKeyError>
+) -> Result<Vec<String>, InvalidInputError>
 where
 	S: AsRef<str>,
 	I: IntoIterator<Item = S>,
@@ -159,56 +88,8 @@ where
 		.into_iter()
 		.map(|part| part.as_ref().to_owned())
 		.collect::<Vec<_>>();
-	KvKeyPrefix::from_parts(
-		std::iter::once(crate::contract::constants::FLEET_KEY_VALIDATION_PART)
-			.chain(key_parts.iter().map(String::as_str)),
-	)?;
+	if !key_parts.is_empty() {
+		KvKeyPrefix::from_parts(key_parts.iter().map(String::as_str))?;
+	}
 	Ok(key_parts)
-}
-
-pub(super) fn build_semaphore_slots_prefix(
-	root_key: &RootKey,
-	semaphore_key: &SemaphoreKey,
-) -> Result<KvKeyPrefix, KvKeyError> {
-	KvKeyPrefix::from_parts([
-		root_key.as_str(),
-		FLEET_SEMAPHORE_KEY_PART,
-		FLEET_SEMAPHORE_SLOTS_KEY_PART,
-		semaphore_key.as_str(),
-	])
-}
-
-pub(super) fn build_throttler_state_prefix(
-	root_key: &RootKey,
-	throttler_key: &ThrottlerKey,
-) -> Result<KvKeyPrefix, KvKeyError> {
-	KvKeyPrefix::from_parts([
-		root_key.as_str(),
-		FLEET_THROTTLER_KEY_PART,
-		throttler_key.as_str(),
-	])
-}
-
-pub(super) fn build_once_completion_prefix(
-	root_key: &RootKey,
-	once_key: &OnceKey,
-) -> Result<KvKeyPrefix, KvKeyError> {
-	KvKeyPrefix::from_parts([
-		root_key.as_str(),
-		FLEET_ONCE_KEY_PART,
-		FLEET_ONCE_COMPLETION_KEY_PART,
-		once_key.as_str(),
-	])
-}
-
-pub(super) fn build_once_mutex_lease_key(
-	root_key: &RootKey,
-	once_key: &OnceKey,
-) -> Result<LeaseKey, CoordinationKeyError> {
-	LeaseKey::from_parts([
-		root_key.as_str(),
-		FLEET_ONCE_KEY_PART,
-		FLEET_ONCE_MUTEX_KEY_PART,
-		once_key.as_str(),
-	])
 }

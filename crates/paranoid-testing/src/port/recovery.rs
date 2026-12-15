@@ -167,7 +167,7 @@ fn same_file(_open: &Metadata, _named: &Metadata) -> bool {
 #[cfg(unix)]
 fn same_owner_regular(candidate: &Metadata, owner: &Metadata) -> bool {
 	use std::os::unix::fs::MetadataExt;
-	candidate.is_file() && candidate.uid() == owner.uid()
+	candidate.is_file() && candidate.uid() == owner.uid() && candidate.nlink() == 1
 }
 
 #[cfg(not(unix))]
@@ -263,6 +263,14 @@ fn take_unheld_reservation(
 	}
 	if !file_at_path(&file, path)
 		.map_err(|error| file_error("check the identity of leftover reservation", path, error))?
+	{
+		return Ok(None);
+	}
+	if file
+		.metadata()
+		.map_err(|error| file_error("inspect leftover reservation", path, error))?
+		.len()
+		> MAX_RESERVATION_TEXT_LEN
 	{
 		return Ok(None);
 	}

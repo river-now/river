@@ -1,12 +1,13 @@
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
+import { canonicalizeRequestPath } from "../protocol/path.ts";
+import type { RuntimeApp } from "./generated-types.ts";
 import type {
 	NavTarget,
 	PatternMatch,
 	RawTarget,
 	ViewPattern,
-} from "../protocol/generated-types.ts";
-import { canonicalizeRequestPath } from "../protocol/path.ts";
+} from "./generated-types.ts";
 import { DEFAULT_BASE_HREF, resolveTargetHref } from "./targets.ts";
 import type { ClientState } from "./types.ts";
 
@@ -105,7 +106,9 @@ export function parseLinkMatchFacts(input: {
 		committed: committed.success,
 		committedPatterns: input.committedPatterns,
 		pending:
-			pendingResult !== undefined && Result.isSuccess(pendingResult)
+			pendingResult !== undefined &&
+			Result.isSuccess(pendingResult) &&
+			pendingResult.success.url.origin === committed.success.url.origin
 				? pendingResult.success
 				: undefined,
 	};
@@ -179,8 +182,8 @@ export function computeLinkStateWithCurrentPage(input: {
  * neither active nor pending.
  */
 export function getLinkState(
-	state: ClientState,
-	target: NavTarget,
+	state: ClientState<RuntimeApp>,
+	target: NavTarget<RuntimeApp>,
 	rules?: LinkStateRules,
 ): LinkState {
 	const runtimeTarget = target as RawTarget;
@@ -202,12 +205,12 @@ export function getLinkState(
 }
 
 /** The match for a pattern in the committed page, with its exact types. */
-export function getPatternMatch<Pattern extends ViewPattern>(
-	state: ClientState,
+export function getPatternMatch<Pattern extends ViewPattern<RuntimeApp>>(
+	state: ClientState<RuntimeApp>,
 	pattern: Pattern,
-): Option.Option<PatternMatch<Pattern>> {
+): Option.Option<PatternMatch<RuntimeApp, Pattern>> {
 	const found = state.page.matches.find(
 		(match) => match.pattern === pattern,
-	) as PatternMatch<Pattern> | undefined;
+	) as PatternMatch<RuntimeApp, Pattern> | undefined;
 	return Option.fromNullishOr(found);
 }

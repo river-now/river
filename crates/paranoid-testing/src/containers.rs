@@ -1,4 +1,4 @@
-use crate::config::{ImageReference, ParsedConfig};
+use crate::config::{ImageReference, ParsedConfig, ParsedPgBouncerConfig};
 use crate::error::{PgTestHarnessError, PgTestHarnessPhase};
 use crate::harness::PgTestHarnessPooler;
 use crate::port::{CreationTarget, PortReservation, RecordedContainer};
@@ -20,19 +20,25 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 use crate::contract::{
-	CONTAINER_NAME_PREFIX, DOCKER_DEFAULT_PLATFORM_ENV_VAR, DOCKER_HOST_ENV_VAR,
-	DOCKER_TLS_VERIFY_ENV_VAR, DOCKER_TLS_VERIFY_REJECTION, HOST_NETWORK_MODE, LANG_ENV_VAR,
-	LC_ALL_ENV_VAR, LOOPBACK_HOST, PGBOUNCER_CONFIG_PATH,
+	CONTAINER_NAME_PREFIX, DATABASE_NAME, DOCKER_DEFAULT_PLATFORM_ENV_VAR,
+	DOCKER_HOME_DESKTOP_SOCKET_REL_PATH, DOCKER_HOME_RUN_SOCKET_REL_PATH, DOCKER_HOST_ENV_VAR,
+	DOCKER_ROOTLESS_SOCKET_FILE_NAME, DOCKER_SCHEME_HTTP, DOCKER_SCHEME_TCP, DOCKER_SCHEME_UNIX,
+	DOCKER_SCHEME_UNIX_PREFIX, DOCKER_SYSTEM_SOCKET_PATH, DOCKER_TLS_VERIFY_ENV_VAR,
+	DOCKER_TLS_VERIFY_REJECTION, HOST_NETWORK_MODE, LANG_ENV_VAR, LC_ALL_ENV_VAR, LOOPBACK_HOST,
+	PGBOUNCER_AUTH_TYPE_PLAIN, PGBOUNCER_CONFIG_KEY_ADMIN_USERS, PGBOUNCER_CONFIG_KEY_AUTH_FILE,
+	PGBOUNCER_CONFIG_KEY_AUTH_TYPE, PGBOUNCER_CONFIG_KEY_DEFAULT_POOL_SIZE,
+	PGBOUNCER_CONFIG_KEY_LISTEN_ADDR, PGBOUNCER_CONFIG_KEY_LISTEN_PORT,
+	PGBOUNCER_CONFIG_KEY_MAX_CLIENT_CONN, PGBOUNCER_CONFIG_KEY_MAX_PREPARED_STATEMENTS,
+	PGBOUNCER_CONFIG_KEY_POOL_MODE, PGBOUNCER_CONFIG_KEY_UNIX_SOCKET_DIR, PGBOUNCER_CONFIG_PATH,
+	PGBOUNCER_CONFIG_SECTION_DATABASES, PGBOUNCER_CONFIG_SECTION_PGBOUNCER,
 	PGBOUNCER_STATEMENT_CONTAINER_SERVER_SUFFIX, PGBOUNCER_TRANSACTION_CONTAINER_SERVER_SUFFIX,
 	PGBOUNCER_UP_LOG_MARKER, PGBOUNCER_USERLIST_PATH, POSIX_C_LOCALE,
 	POSTGRES_CONTAINER_SERVER_SUFFIX, POSTGRES_DATA_MOUNT_PATH, POSTGRES_DB_ENV_VAR,
 	POSTGRES_EPHEMERAL_SERVER_SETTINGS, POSTGRES_INITDB_ARGS_ENV_VAR,
 	POSTGRES_PASSWORD_FILE_ENV_VAR, POSTGRES_READY_LOG_MARKER, POSTGRES_TMPFS_OPTIONS,
-	POSTGRES_USER_ENV_VAR, RUN_LABEL, SUPERUSER_PASSWORD_PATH, XDG_RUNTIME_DIR_ENV_VAR,
-};
-pub(crate) use crate::contract::{
-	DATABASE_NAME, PGBOUNCER_ADMIN_DATABASE_NAME, READ_ONLY_ROLE_NAME, STATEMENT_TIMEOUT_ROLE_NAME,
-	SUBJECT_TO_ROW_SECURITY_ROLE_NAME, SUPERUSER_ROLE_NAME, WRITER_ROLE_NAME,
+	POSTGRES_USER_ENV_VAR, READ_ONLY_ROLE_NAME, RUN_LABEL, STATEMENT_TIMEOUT_ROLE_NAME,
+	SUBJECT_TO_ROW_SECURITY_ROLE_NAME, SUPERUSER_PASSWORD_PATH, SUPERUSER_ROLE_NAME,
+	WRITER_ROLE_NAME, XDG_RUNTIME_DIR_ENV_VAR,
 };
 /// The roles that PgBouncer accepts: every role of [`crate::PgTestHarnessRole`].
 const PGBOUNCER_ROLE_NAMES: [&str; 4] = [
@@ -85,7 +91,7 @@ impl Deadline {
 			.map_err(|_| self.elapsed_error(phase))
 	}
 
-	pub(crate) fn elapsed_error(self, phase: PgTestHarnessPhase) -> PgTestHarnessError {
+	fn elapsed_error(self, phase: PgTestHarnessPhase) -> PgTestHarnessError {
 		PgTestHarnessError::new(phase, format!("the {} elapsed", self.setting))
 	}
 }
@@ -165,15 +171,15 @@ impl ContainerRuntime {
 }
 
 /// The sockets of Docker, rootless Docker, and Docker Desktop, in the order in which the harness
-/// looks for them when `DOCKER_HOST` is not set.
+/// looks for them when `DOCKER_HOST` is not set or empty.
 fn default_runtime_sockets() -> Vec<PathBuf> {
-	let mut sockets = vec![PathBuf::from("/var/run/docker.sock")];
-	if let Some(dir) = std::env::var_os(XDG_RUNTIME_DIR_ENV_VAR) {
-		sockets.push(PathBuf::from(dir).join(".docker/run/docker.sock"));
+	let mut sockets = vec![PathBuf::from(DOCKER_SYSTEM_SOCKET_PATH)];
+	if let Some(dir) = std::env::var_os(XDG_RUNTIME_DIR_ENV_VAR).filter(|value| !value.is_empty()) {
+		sockets.push(PathBuf::from(dir).join(DOCKER_ROOTLESS_SOCKET_FILE_NAME));
 	}
 	if let Some(home) = std::env::home_dir() {
-		sockets.push(home.join(".docker/run/docker.sock"));
-		sockets.push(home.join(".docker/desktop/docker.sock"));
+		sockets.push(home.join(DOCKER_HOME_RUN_SOCKET_REL_PATH));
+		sockets.push(home.join(DOCKER_HOME_DESKTOP_SOCKET_REL_PATH));
 	}
 	sockets
 }
@@ -185,17 +191,17 @@ pub(crate) fn resolve_runtime_address() -> Result<RuntimeAddress, PgTestHarnessE
 		return Err(environment_error(DOCKER_TLS_VERIFY_REJECTION.to_owned()));
 	}
 	match std::env::var(DOCKER_HOST_ENV_VAR) {
-		Ok(address) => Ok(RuntimeAddress(address)),
+		Ok(address) if !address.is_empty() => Ok(RuntimeAddress(address)),
 		Err(std::env::VarError::NotUnicode(_)) => Err(environment_error(format!(
 			"{DOCKER_HOST_ENV_VAR} is not valid Unicode"
 		))),
-		Err(std::env::VarError::NotPresent) => {
+		Ok(_) | Err(std::env::VarError::NotPresent) => {
 			let sockets = default_runtime_sockets();
 			sockets
 				.iter()
 				.filter(|socket| socket.exists())
 				.find_map(|socket| socket.to_str())
-				.map(|socket| RuntimeAddress(format!("unix://{socket}")))
+				.map(|socket| RuntimeAddress(format!("{DOCKER_SCHEME_UNIX_PREFIX}{socket}")))
 				.ok_or_else(|| {
 					environment_error(format!(
 						"{DOCKER_HOST_ENV_VAR} is not set, and none of the default container runtime sockets exists: {}",
@@ -213,15 +219,17 @@ pub(crate) fn resolve_runtime_address() -> Result<RuntimeAddress, PgTestHarnessE
 fn connect_runtime(address: &str, request_timeout_secs: u64) -> Result<Docker, PgTestHarnessError> {
 	let connected = match address.split_once("://").map(|(scheme, _)| scheme) {
 		#[cfg(unix)]
-		Some("unix") => Docker::connect_with_unix(address, request_timeout_secs, API_DEFAULT_VERSION),
-		Some("tcp" | "http") => {
+		Some(DOCKER_SCHEME_UNIX) => {
+			Docker::connect_with_unix(address, request_timeout_secs, API_DEFAULT_VERSION)
+		}
+		Some(DOCKER_SCHEME_TCP | DOCKER_SCHEME_HTTP) => {
 			Docker::connect_with_http(address, request_timeout_secs, API_DEFAULT_VERSION)
 		}
 		_ => {
 			return Err(PgTestHarnessError::new(
 				PgTestHarnessPhase::Environment,
 				format!(
-					"the container runtime address {address} does not start with unix://, tcp://, or http://"
+					"the container runtime address {address} does not start with {DOCKER_SCHEME_UNIX_PREFIX}, {DOCKER_SCHEME_TCP}://, or {DOCKER_SCHEME_HTTP}://"
 				),
 			));
 		}
@@ -313,7 +321,7 @@ pub(crate) struct ContainerStartup<'a> {
 	pub(crate) end: Deadline,
 }
 
-pub(crate) fn pgbouncer_target(pooler: PgTestHarnessPooler) -> CreationTarget {
+fn pgbouncer_target(pooler: PgTestHarnessPooler) -> CreationTarget {
 	match pooler {
 		PgTestHarnessPooler::Transaction => CreationTarget::PgBouncerTransaction,
 		PgTestHarnessPooler::Statement => CreationTarget::PgBouncerStatement,
@@ -353,11 +361,21 @@ pub(crate) fn container_name(run_id: &str, target: CreationTarget) -> String {
 
 /// The platform of created containers and pulled images: `DOCKER_DEFAULT_PLATFORM`, or the
 /// runtime's choice when the variable is unset or empty.
-fn default_platform() -> String {
-	std::env::var(DOCKER_DEFAULT_PLATFORM_ENV_VAR)
-		.ok()
-		.filter(|platform| !platform.trim().is_empty())
-		.unwrap_or_default()
+fn default_platform() -> Result<String, PgTestHarnessError> {
+	match std::env::var(DOCKER_DEFAULT_PLATFORM_ENV_VAR) {
+		Ok(value) if value.trim() == value => Ok(value),
+		Err(std::env::VarError::NotPresent) => Ok(String::new()),
+		_ => Err(PgTestHarnessError::new(
+			PgTestHarnessPhase::Environment,
+			format!(
+				"{DOCKER_DEFAULT_PLATFORM_ENV_VAR} must be Unicode without surrounding whitespace"
+			),
+		)),
+	}
+}
+
+fn full_container_id(id: &str) -> bool {
+	id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 pub(crate) async fn start_pg(
@@ -450,7 +468,7 @@ pub(crate) struct PgBouncerPorts {
 }
 
 pub(crate) async fn start_pgbouncer(
-	config: &ParsedConfig,
+	config: &ParsedPgBouncerConfig,
 	ports: PgBouncerPorts,
 	pooler: PgTestHarnessPooler,
 	startup: &ContainerStartup<'_>,
@@ -458,7 +476,7 @@ pub(crate) async fn start_pgbouncer(
 ) -> Result<(), PgTestHarnessError> {
 	let phase = PgTestHarnessPhase::PgBouncerStart;
 	let body = ContainerCreateBody {
-		image: Some(config.pgbouncer_image.reference.clone()),
+		image: Some(config.image.reference.clone()),
 		cmd: Some(vec![PGBOUNCER_CONFIG_PATH.to_owned()]),
 		..container_body(startup.run_id)
 	};
@@ -467,7 +485,7 @@ pub(crate) async fn start_pgbouncer(
 			startup,
 			lifecycle,
 			pgbouncer_target(pooler),
-			&config.pgbouncer_image,
+			&config.image,
 			body,
 			phase,
 		)
@@ -488,11 +506,8 @@ pub(crate) async fn start_pgbouncer(
 			phase,
 		)
 		.await?;
-		let ready_end = Deadline::after(
-			config.pgbouncer_startup_timeout,
-			"pgbouncer_startup_timeout",
-		)?
-		.min(startup.end);
+		let ready_end =
+			Deadline::after(config.startup_timeout, "pgbouncer_startup_timeout")?.min(startup.end);
 		start_and_wait(
 			startup.docker,
 			container,
@@ -529,9 +544,10 @@ async fn create_container<'a>(
 	phase: PgTestHarnessPhase,
 ) -> Result<&'a HarnessContainer, PgTestHarnessError> {
 	let docker = startup.docker;
+	let platform = default_platform()?;
 	let options = CreateContainerOptionsBuilder::new()
 		.name(&container_name(startup.run_id, target))
-		.platform(&default_platform())
+		.platform(&platform)
 		.build();
 	begin_creation(startup.record, lifecycle, target, phase)?;
 	let mut response = docker
@@ -547,11 +563,15 @@ async fn create_container<'a>(
 		// The runtime does not have the image, so it created nothing.
 		settle_not_created(startup.record, lifecycle, target)
 			.map_err(|error| record_error(phase, error))?;
-		pull_image(docker, image, phase).await?;
+		pull_image(docker, image, &platform, phase).await?;
 		begin_creation(startup.record, lifecycle, target, phase)?;
 		response = docker.create_container(Some(options), body).await;
 	}
 	match response {
+		Ok(created) if !full_container_id(&created.id) => Err(PgTestHarnessError::new(
+			phase,
+			"the runtime returned an invalid container ID",
+		)),
 		Ok(created) => Ok(lifecycle.enter_created(HarnessContainer { id: created.id })),
 		Err(error) => {
 			if establishes_non_creation(&error) {
@@ -631,7 +651,7 @@ pub(crate) async fn ensure_image(
 			Ok(_) => Ok(()),
 			Err(DockerError::DockerResponseServerError {
 				status_code: 404, ..
-			}) => pull_image(docker, image, phase).await,
+			}) => pull_image(docker, image, &default_platform()?, phase).await,
 			Err(error) => Err(operation_error(phase, "could not inspect the image", error)),
 		}
 	})
@@ -641,6 +661,7 @@ pub(crate) async fn ensure_image(
 async fn pull_image(
 	docker: &Docker,
 	image: &ImageReference,
+	platform: &str,
 	phase: PgTestHarnessPhase,
 ) -> Result<(), PgTestHarnessError> {
 	let credentials = credentials_for_image(&image.reference)
@@ -654,7 +675,7 @@ async fn pull_image(
 		})?;
 	let options = CreateImageOptionsBuilder::new()
 		.from_image(&image.reference)
-		.platform(&default_platform())
+		.platform(platform)
 		.build();
 	let mut stream = docker.create_image(Some(options), None, credentials);
 	while let Some(next) = stream.next().await {
@@ -701,20 +722,65 @@ async fn upload_files(
 		.map_err(|error| operation_error(phase, "could not copy files into the container", error))
 }
 
+/// Size of a POSIX ustar archive block in bytes.
+const USTAR_BLOCK_SIZE: usize = 512;
+/// Maximum archive entry path length stored in the ustar `name` field.
+const USTAR_MAX_NAME_LEN: usize = 100;
+/// Largest file size expressible as 11 octal digits in a POSIX ustar header.
+const USTAR_MAX_FILE_SIZE: u64 = 0o77_777_777_777;
+
 fn create_archive(files: &[ContainerFile<'_>]) -> Result<Vec<u8>, std::io::Error> {
-	let mut archive = tar::Builder::new(Vec::new());
+	let mut archive = Vec::new();
 	for file in files {
-		let mut header = tar::Header::new_gnu();
-		header.set_size(file.content.len() as u64);
-		header.set_mode(0o600);
-		header.set_cksum();
-		archive.append_data(
-			&mut header,
-			file.path.trim_start_matches('/'),
-			file.content.as_bytes(),
-		)?;
+		let name = file.path.trim_start_matches('/').as_bytes();
+		if name.is_empty() || name.len() > USTAR_MAX_NAME_LEN || name.contains(&0) {
+			return Err(std::io::Error::new(
+				std::io::ErrorKind::InvalidInput,
+				format!("invalid container archive path {:?}", file.path),
+			));
+		}
+		let content = file.content.as_bytes();
+		if content.len() as u64 > USTAR_MAX_FILE_SIZE {
+			return Err(std::io::Error::new(
+				std::io::ErrorKind::InvalidInput,
+				format!(
+					"container archive entry {:?} exceeds POSIX ustar size limit",
+					file.path
+				),
+			));
+		}
+		let mut header = [0u8; USTAR_BLOCK_SIZE];
+		header[..name.len()].copy_from_slice(name);
+		header[100..108].copy_from_slice(b"0000600\0");
+		header[108..116].copy_from_slice(b"0000000\0");
+		header[116..124].copy_from_slice(b"0000000\0");
+		write_octal_field(&mut header[124..136], content.len() as u64);
+		header[136..148].copy_from_slice(b"00000000000\0");
+		header[148..156].fill(b' ');
+		header[156] = b'0';
+		header[257..263].copy_from_slice(b"ustar\0");
+		header[263..265].copy_from_slice(b"00");
+		let checksum: u32 = header.iter().map(|&byte| u32::from(byte)).sum();
+		write_octal_field(&mut header[148..155], u64::from(checksum));
+		header[155] = b' ';
+		archive.extend_from_slice(&header);
+		archive.extend_from_slice(content);
+		let remainder = content.len() % USTAR_BLOCK_SIZE;
+		if remainder != 0 {
+			archive.resize(archive.len() + (USTAR_BLOCK_SIZE - remainder), 0);
+		}
 	}
-	archive.into_inner()
+	archive.resize(archive.len() + 2 * USTAR_BLOCK_SIZE, 0);
+	Ok(archive)
+}
+
+fn write_octal_field(slot: &mut [u8], mut value: u64) {
+	let digits = slot.len() - 1;
+	slot[digits] = 0;
+	for byte in slot[..digits].iter_mut().rev() {
+		*byte = b'0' + (value & 7) as u8;
+		value >>= 3;
+	}
 }
 
 /// How many of the last bytes of each output stream of a container a readiness error shows.
@@ -835,7 +901,7 @@ pub(crate) struct ContainerCleanup<'a> {
 /// This constant bounds how long cleanup of an interrupted create request in the same harness
 /// polls for the container runtime to materialize the container before leaving the creation
 /// uncertain.
-pub(crate) const UNCERTAIN_CREATION_SETTLE_BUDGET: Duration = Duration::from_secs(2);
+const UNCERTAIN_CREATION_SETTLE_BUDGET: Duration = Duration::from_secs(2);
 
 /// This constant bounds how long leftover recovery for an earlier harness polls for an
 /// in-flight create request to materialize before counting a missing container as absent.
@@ -860,7 +926,7 @@ fn interpret_stop_container_result(
 
 /// Removes the container of `target` according to its lifecycle and returns the failures. A
 /// created container is removed by its identifier. A container with an uncertain creation is
-/// removed by its name, polling briefly in case an interrupted create request finishes in the
+/// located by name and removed by verified ID. Poll briefly in case a create request finishes in the
 /// runtime after cancellation. When the runtime still has no container of that name, the
 /// creation stays uncertain, and the next harness that starts settles it.
 pub(crate) async fn remove_container(
@@ -936,14 +1002,14 @@ pub(crate) async fn remove_container(
 				.map_err(|error| {
 					PgTestHarnessError::with_source(
 						phase,
-						format!("could not remove the {label} container by its name"),
+						format!("could not verify and remove the {label} container"),
 						error,
 					)
 				})
 			})
 			.await;
 			match removal {
-				Ok(NameRemoval::Removed) => Ok(()),
+				Ok(NameRemoval::Removed | NameRemoval::OtherContainer) => Ok(()),
 				Ok(NameRemoval::NoContainer) => Err(PgTestHarnessError::new(
 					phase,
 					format!(
@@ -975,14 +1041,15 @@ pub(crate) async fn remove_container(
 	failures
 }
 
-/// The outcome of a removal by name.
+/// The outcome of looking up a container after an interrupted creation.
 pub(crate) enum NameRemoval {
 	Removed,
+	OtherContainer,
 	/// The runtime has no container with the name.
 	NoContainer,
 }
 
-/// This function removes a container that has an uncertain creation by its name, and it polls
+/// Locate an uncertain creation by name and verify its identity before removal. Poll
 /// within `settle_budget` and `deadline` so that it also removes a container that the container
 /// runtime creates shortly after an initial `404` response.
 pub(crate) async fn remove_uncertain_container_by_name(
@@ -996,7 +1063,7 @@ pub(crate) async fn remove_uncertain_container_by_name(
 		.map_or(deadline.end, |candidate| candidate.min(deadline.end));
 	loop {
 		match remove_container_by_name(docker, run_id, target).await? {
-			NameRemoval::Removed => return Ok(NameRemoval::Removed),
+			outcome @ (NameRemoval::Removed | NameRemoval::OtherContainer) => return Ok(outcome),
 			NameRemoval::NoContainer => {
 				let Some(remaining) = poll_deadline.remaining_at(runtime_now()) else {
 					return Ok(NameRemoval::NoContainer);
@@ -1007,15 +1074,41 @@ pub(crate) async fn remove_uncertain_container_by_name(
 	}
 }
 
-/// Removes the container of `target` of the harness with the identifier `run_id` by its name.
+/// A replacement can reuse the name between inspection and deletion. Only
+/// delete the immutable ID from the same response as the run label and target.
 async fn remove_container_by_name(
 	docker: &Docker,
 	run_id: &str,
 	target: CreationTarget,
 ) -> Result<NameRemoval, DockerError> {
+	let name = container_name(run_id, target);
+	let found = match docker.inspect_container(&name, None).await {
+		Ok(found) => found,
+		Err(DockerError::DockerResponseServerError {
+			status_code: 404, ..
+		}) => return Ok(NameRemoval::NoContainer),
+		Err(error) => return Err(error),
+	};
+	let recorded_run = found
+		.config
+		.as_ref()
+		.and_then(|config| config.labels.as_ref())
+		.and_then(|labels| labels.get(RUN_LABEL));
+	if recorded_run.map(String::as_str) != Some(run_id)
+		|| found
+			.name
+			.as_deref()
+			.map(|n| n.strip_prefix('/').unwrap_or(n))
+			!= Some(name.as_str())
+	{
+		return Ok(NameRemoval::OtherContainer);
+	}
+	let id = found.id.filter(|id| full_container_id(id)).ok_or_else(|| {
+		std::io::Error::new(std::io::ErrorKind::InvalidData, "missing full container ID")
+	})?;
 	match docker
 		.remove_container(
-			&container_name(run_id, target),
+			&id,
 			Some(
 				RemoveContainerOptionsBuilder::new()
 					.force(true)
@@ -1038,7 +1131,7 @@ async fn remove_container_by_name(
 /// database is created. Its only listener is its TCP port: when PgBouncer cannot bind that port,
 /// it has no listener.
 fn create_pgbouncer_config(
-	config: &ParsedConfig,
+	config: &ParsedPgBouncerConfig,
 	ports: PgBouncerPorts,
 	pooler: PgTestHarnessPooler,
 ) -> String {
@@ -1047,25 +1140,25 @@ fn create_pgbouncer_config(
 		pgbouncer_port,
 	} = ports;
 	format!(
-		"[databases]
+		"[{PGBOUNCER_CONFIG_SECTION_DATABASES}]
 * = host={LOOPBACK_HOST} port={pg_port}
 
-[pgbouncer]
-listen_addr = {LOOPBACK_HOST}
-listen_port = {pgbouncer_port}
-unix_socket_dir =
-auth_type = plain
-auth_file = {PGBOUNCER_USERLIST_PATH}
-admin_users = {WRITER_ROLE_NAME}
-pool_mode = {}
-max_prepared_statements = {}
-max_client_conn = {}
-default_pool_size = {}
+[{PGBOUNCER_CONFIG_SECTION_PGBOUNCER}]
+{PGBOUNCER_CONFIG_KEY_LISTEN_ADDR} = {LOOPBACK_HOST}
+{PGBOUNCER_CONFIG_KEY_LISTEN_PORT} = {pgbouncer_port}
+{PGBOUNCER_CONFIG_KEY_UNIX_SOCKET_DIR} =
+{PGBOUNCER_CONFIG_KEY_AUTH_TYPE} = {PGBOUNCER_AUTH_TYPE_PLAIN}
+{PGBOUNCER_CONFIG_KEY_AUTH_FILE} = {PGBOUNCER_USERLIST_PATH}
+{PGBOUNCER_CONFIG_KEY_ADMIN_USERS} = {WRITER_ROLE_NAME}
+{PGBOUNCER_CONFIG_KEY_POOL_MODE} = {}
+{PGBOUNCER_CONFIG_KEY_MAX_PREPARED_STATEMENTS} = {}
+{PGBOUNCER_CONFIG_KEY_MAX_CLIENT_CONN} = {}
+{PGBOUNCER_CONFIG_KEY_DEFAULT_POOL_SIZE} = {}
 ",
 		pooler.pool_mode(),
-		config.pgbouncer_max_prepared_statements,
-		config.pgbouncer_max_clients,
-		config.pgbouncer_pool_size,
+		config.max_prepared_statements,
+		config.max_clients,
+		config.pool_size,
 	)
 }
 
@@ -1076,34 +1169,4 @@ fn create_pgbouncer_userlist(password: &str) -> String {
 		.iter()
 		.map(|role| format!("\"{role}\" \"{password}\"\n"))
 		.collect()
-}
-
-/// The settings that keep PostgreSQL from writing any statement text of the session that
-/// creates the roles to its log: the text of a failing statement (`log_min_error_statement`),
-/// every statement (`log_statement`), and statements that run long or that a sample selects
-/// (`log_min_duration_statement`, `log_min_duration_sample`, and
-/// `log_transaction_sample_rate`). Only a superuser can change them. The session sends them in
-/// a message of their own before the message that contains the role password because
-/// PostgreSQL parses a whole message before it runs any statement of it, and logs the whole
-/// message when the parse fails.
-pub(crate) const UNLOGGED_SESSION_SQL: &str = "SET log_min_error_statement = panic; SET log_statement = none; SET log_min_duration_statement = -1; SET log_min_duration_sample = -1; SET log_transaction_sample_rate = 0";
-
-/// The statements, run as the superuser in the database `test`, that create the writer role,
-/// make it the owner of `test`, and then, as the writer, create the three scenario roles so
-/// that the writer administers them.
-pub(crate) fn create_role_provisioning_sql(
-	statement_timeout_millis: u32,
-	password: &str,
-) -> String {
-	format!(
-		"CREATE ROLE {WRITER_ROLE_NAME} LOGIN CREATEROLE BYPASSRLS PASSWORD '{password}';
-ALTER DATABASE {DATABASE_NAME} OWNER TO {WRITER_ROLE_NAME};
-SET ROLE {WRITER_ROLE_NAME};
-CREATE ROLE {SUBJECT_TO_ROW_SECURITY_ROLE_NAME} LOGIN PASSWORD '{password}';
-CREATE ROLE {READ_ONLY_ROLE_NAME} LOGIN PASSWORD '{password}';
-ALTER ROLE {READ_ONLY_ROLE_NAME} SET default_transaction_read_only = on;
-CREATE ROLE {STATEMENT_TIMEOUT_ROLE_NAME} LOGIN PASSWORD '{password}';
-ALTER ROLE {STATEMENT_TIMEOUT_ROLE_NAME} SET statement_timeout = '{statement_timeout_millis}ms';
-"
-	)
 }

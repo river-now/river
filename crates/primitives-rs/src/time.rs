@@ -173,3 +173,20 @@ impl Deadline {
 		self.remaining_at(now).ok_or(DeadlineElapsedError)
 	}
 }
+
+/// Waits for the full duration from construction on Tokio's monotonic clock.
+/// Dropping the future cancels the wait.
+#[cfg(feature = "tokio-time")]
+pub fn sleep_for(duration: Duration) -> impl Future<Output = ()> {
+	let start = tokio::time::Instant::now();
+	async move {
+		// Tokio can shorten a relative sleep to fit a portable deadline. Measure
+		// from the original start so late wakeups count toward the next wait.
+		while let Some(remaining) = duration.checked_sub(start.elapsed()) {
+			if remaining.is_zero() {
+				break;
+			}
+			tokio::time::sleep(remaining).await;
+		}
+	}
+}

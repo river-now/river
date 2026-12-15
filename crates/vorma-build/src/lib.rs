@@ -1,8 +1,17 @@
 //! Rolldown and LightningCSS build and development pipeline for Vorma applications.
 //!
 //! Applications invoke `vorma-build` through an ordinary Cargo binary entrypoint
-//! (for example `cargo run --bin vorma -- build`, `gen`, or `dev`), keeping
+//! (for example `cargo run --bin vorma -- build`, `tsgen`, or `dev`), keeping
 //! `vorma-build` out of the production server binary.
+//!
+//! [`VormaBuildConfig::from_dir`] reads `vorma.toml` from the directory that
+//! the application selects. Use [`VormaBuildConfig::from_toml_file`] when
+//! several configurations share a directory.
+//!
+//! Run `tsgen` before type-checking. Each application imports its own operations
+//! and UI adapter from `vorma.gen.ts`, its Rust types through `ServerTypes` in that
+//! module, and its named asset URLs from `vorma.gen.assets.ts`. Set
+//! [`ClientConfig::tsgen_out_dir`] if the entry directory cannot hold both files.
 //!
 //! # Build Guarantees
 //!
@@ -48,14 +57,14 @@ mod public_assets;
 mod publication;
 mod tsgen;
 
-pub use build::{BuildSummary, GenSummary, build, build_with_verifier, generate};
+pub use build::{BuildSummary, TsgenSummary, build, build_with_verifier, generate_typescript};
 pub use config::{
 	ClientConfig, CommandHook, ContractSource, DEFAULT_ASSET_URL_PREFIX, DevAction, DevConfig,
 	DevOnChangeRule, DevServerConfig, JsxMode, ProdSourcemapMode, StaticPublicAssetsConfig,
-	VormaBuildConfig,
+	UiAdapter, ViewFileMapFn, VormaBuildConfig,
 };
 pub use contract::{
-	CLI_BUILD_SUBCOMMAND, CLI_DEV_SUBCOMMAND, CLI_GEN_SUBCOMMAND, DEFAULT_DEV_PORT,
+	CLI_BUILD_SUBCOMMAND, CLI_DEV_SUBCOMMAND, CLI_TSGEN_SUBCOMMAND, DEFAULT_DEV_PORT,
 	DEFAULT_DIST_DIR, DEV_SERVER_PORT_ENV_VAR, EXPORT_CONTRACT_ARG,
 };
 pub use dev::dev;
@@ -73,25 +82,26 @@ pub mod __internal {
 	}
 }
 
-/// Runs a minimal `gen` / `build` / `dev` CLI entrypoint using `std::env::args()`.
+/// Runs a minimal `tsgen` / `build` / `dev` CLI entrypoint using `std::env::args()`.
 ///
-/// Accepts `gen` (runs [`generate`]), `build` (runs [`build`]), or `dev` (runs
+/// Accepts `tsgen` (runs [`generate_typescript`]), `build` (runs [`build`]), or `dev` (runs
 /// [`dev`]) as the first positional argument. Applications can call this
 /// directly from `src/bin/vorma.rs`.
 pub async fn run_cli(config: &VormaBuildConfig) -> Result<(), BuildError> {
 	let mut args = std::env::args().skip(1);
 	let subcommand = args.next();
 	match subcommand.as_deref() {
-		Some(CLI_GEN_SUBCOMMAND) => {
+		Some(CLI_TSGEN_SUBCOMMAND) => {
 			if let Some(extra) = args.next() {
 				return Err(BuildError::InvalidConfig(format!(
-					"unexpected argument after `{CLI_GEN_SUBCOMMAND}`: {extra:?}"
+					"unexpected argument after `{CLI_TSGEN_SUBCOMMAND}`: {extra:?}"
 				)));
 			}
-			let summary = generate(config).await?;
+			let summary = generate_typescript(config).await?;
 			eprintln!(
-				"[vorma {CLI_GEN_SUBCOMMAND}] wrote {} ({} views, {} assets, {} ms)",
-				summary.ts_gen_out_file.display(),
+				"[vorma {CLI_TSGEN_SUBCOMMAND}] wrote {} and {} ({} views, {} assets, {} ms)",
+				summary.client_module_out_file.display(),
+				summary.asset_module_out_file.display(),
 				summary.view_count,
 				summary.asset_count,
 				summary.duration_millis,
@@ -123,10 +133,10 @@ pub async fn run_cli(config: &VormaBuildConfig) -> Result<(), BuildError> {
 			dev(config).await
 		}
 		Some(other) => Err(BuildError::InvalidConfig(format!(
-			"unknown subcommand {other:?}; expected `{CLI_GEN_SUBCOMMAND}`, `{CLI_BUILD_SUBCOMMAND}`, or `{CLI_DEV_SUBCOMMAND}`"
+			"unknown subcommand {other:?}; expected `{CLI_TSGEN_SUBCOMMAND}`, `{CLI_BUILD_SUBCOMMAND}`, or `{CLI_DEV_SUBCOMMAND}`"
 		))),
 		None => Err(BuildError::InvalidConfig(format!(
-			"missing subcommand; expected `{CLI_GEN_SUBCOMMAND}`, `{CLI_BUILD_SUBCOMMAND}`, or `{CLI_DEV_SUBCOMMAND}`"
+			"missing subcommand; expected `{CLI_TSGEN_SUBCOMMAND}`, `{CLI_BUILD_SUBCOMMAND}`, or `{CLI_DEV_SUBCOMMAND}`"
 		))),
 	}
 }

@@ -23,11 +23,13 @@ use vorma_contract::{
 	PathWireError, compile_api_pattern, compile_view_pattern, decode_path_segment,
 };
 
-use crate::build_output::{BuildOutputError, BuildSnapshot, ClientModule, RuntimeMode};
+use crate::build_output::{
+	BuildAssets, BuildOutputError, BuildSnapshot, ClientModule, RuntimeMode,
+};
 use crate::declarations::{
 	ApiEndpoint, ApiEndpointInputKind, ApiEndpointKind, FormInputLimits, ImmediatePackDeclaration,
 	MiddlewarePatternFilter, NotFoundView, NotFoundViewKind, ServerNotFoundLoader,
-	ServerViewLoader, TaskMiddleware, ViewLoader, ViewLoaderKind,
+	ServerViewLoader, TaskMiddleware, View, ViewDeclarationKind,
 };
 use crate::pattern::DecodedMatch;
 use crate::search::SearchShape;
@@ -35,7 +37,7 @@ use crate::search::SearchShape;
 /// The application's declarations, shared by every plan.
 pub(crate) struct Declarations<State> {
 	pub(crate) task_middlewares: Vec<TaskMiddleware<State>>,
-	pub(crate) view_loaders: Vec<ViewLoader<State>>,
+	pub(crate) views: Vec<View<State>>,
 	pub(crate) not_found_view: Option<NotFoundView<State>>,
 	pub(crate) api_endpoints: Vec<ApiEndpoint<State>>,
 	pub(crate) immediate_packs: Vec<ImmediatePackDeclaration>,
@@ -48,19 +50,19 @@ pub(crate) struct NotFoundViewNode<State> {
 
 /// What defines a compiled not-found view position.
 pub(crate) enum NotFoundViewNodeKind<State> {
-	Loader(Arc<ServerNotFoundLoader<State>>),
+	ServerLoader(Arc<ServerNotFoundLoader<State>>),
 	ClientView(ClientModule),
-	LoaderAndClientView {
-		loader: Arc<ServerNotFoundLoader<State>>,
+	ServerLoaderAndClientView {
+		server_loader: Arc<ServerNotFoundLoader<State>>,
 		client_view_module: ClientModule,
 	},
 }
 
 impl<State> NotFoundViewNode<State> {
-	pub(crate) fn loader(&self) -> Option<&Arc<ServerNotFoundLoader<State>>> {
+	pub(crate) fn server_loader(&self) -> Option<&Arc<ServerNotFoundLoader<State>>> {
 		match &self.kind {
-			NotFoundViewNodeKind::Loader(loader)
-			| NotFoundViewNodeKind::LoaderAndClientView { loader, .. } => Some(loader),
+			NotFoundViewNodeKind::ServerLoader(server_loader)
+			| NotFoundViewNodeKind::ServerLoaderAndClientView { server_loader, .. } => Some(server_loader),
 			NotFoundViewNodeKind::ClientView(_) => None,
 		}
 	}
@@ -68,17 +70,17 @@ impl<State> NotFoundViewNode<State> {
 	pub(crate) fn client_view_module(&self) -> Option<&ClientModule> {
 		match &self.kind {
 			NotFoundViewNodeKind::ClientView(module)
-			| NotFoundViewNodeKind::LoaderAndClientView {
+			| NotFoundViewNodeKind::ServerLoaderAndClientView {
 				client_view_module: module,
 				..
 			} => Some(module),
-			NotFoundViewNodeKind::Loader(_) => None,
+			NotFoundViewNodeKind::ServerLoader(_) => None,
 		}
 	}
 }
 
-/// A view loader with its server handler metadata and search shape.
-pub(crate) struct ViewLoaderNode<State> {
+/// A server view loader with its server handler metadata and search shape.
+pub(crate) struct ServerViewLoaderNode<State> {
 	pub(crate) pattern: &'static str,
 	location: &'static std::panic::Location<'static>,
 	pub(crate) server: ServerViewLoader<State>,
@@ -105,7 +107,7 @@ pub(crate) struct ViewNode<State> {
 	pub(crate) kind: ViewKind<State>,
 	/// The loaders at and above this position with search fields that compose
 	/// into its input, outermost first.
-	pub(crate) search_owners: Vec<Arc<ViewLoaderNode<State>>>,
+	pub(crate) search_owners: Vec<Arc<ServerViewLoaderNode<State>>>,
 	/// Validated client-only search contract declared on this view position.
 	pub(crate) client_only_search: Option<Arc<ClientOnlySearchNode>>,
 	/// The client-only search contracts at and above this position, outermost first.
@@ -119,21 +121,22 @@ pub(crate) struct ViewNode<State> {
 
 /// What defines a view position.
 pub(crate) enum ViewKind<State> {
-	/// A view loader without a view module in the build.
-	Loader(Arc<ViewLoaderNode<State>>),
-	/// A view module of the build without a view loader.
+	/// A server view loader without a view module in the build.
+	ServerLoader(Arc<ServerViewLoaderNode<State>>),
+	/// A view module of the build without a server view loader.
 	ClientView(ClientModule),
-	/// A view loader and the build's view module of its pattern.
-	LoaderAndClientView {
-		loader: Arc<ViewLoaderNode<State>>,
+	/// A server view loader and the build's view module of its pattern.
+	ServerLoaderAndClientView {
+		server_loader: Arc<ServerViewLoaderNode<State>>,
 		client_view_module: ClientModule,
 	},
 }
 
 impl<State> ViewKind<State> {
-	pub(crate) fn loader(&self) -> Option<&Arc<ViewLoaderNode<State>>> {
+	pub(crate) fn server_loader(&self) -> Option<&Arc<ServerViewLoaderNode<State>>> {
 		match self {
-			Self::Loader(loader) | Self::LoaderAndClientView { loader, .. } => Some(loader),
+			Self::ServerLoader(server_loader)
+			| Self::ServerLoaderAndClientView { server_loader, .. } => Some(server_loader),
 			Self::ClientView(_) => None,
 		}
 	}
@@ -141,10 +144,10 @@ impl<State> ViewKind<State> {
 	pub(crate) fn client_view_module(&self) -> Option<&ClientModule> {
 		match self {
 			Self::ClientView(client_view_module)
-			| Self::LoaderAndClientView {
+			| Self::ServerLoaderAndClientView {
 				client_view_module, ..
 			} => Some(client_view_module),
-			Self::Loader(_) => None,
+			Self::ServerLoader(_) => None,
 		}
 	}
 }
@@ -212,7 +215,7 @@ pub(crate) enum ClassifiedRequest<'plan, State> {
 	},
 }
 
-pub(crate) struct Plan<State> {
+pub(crate) struct ServingPlan<State> {
 	pub(crate) snapshot: Arc<BuildSnapshot>,
 	view_nodes: Vec<ViewNode<State>>,
 	view_matcher: NestedMatcher<usize>,
@@ -226,10 +229,10 @@ pub(crate) struct Plan<State> {
 
 /// The plan for the current build, shared by the handler and the loaded app.
 /// In development, a new build gets a new plan when the handler first sees it.
-pub(crate) struct CurrentPlan<State>(PlanSource<State>);
+pub(crate) struct CurrentServingPlan<State>(ServingPlanSource<State>);
 
-enum PlanSource<State> {
-	Production(Arc<Plan<State>>),
+enum ServingPlanSource<State> {
+	Production(Arc<ServingPlan<State>>),
 	Development {
 		declarations: Declarations<State>,
 		state: Mutex<PlanState<State>>,
@@ -238,11 +241,11 @@ enum PlanSource<State> {
 
 enum PlanState<State> {
 	/// The latest build that a request read has this plan.
-	Ready { plan: Arc<Plan<State>> },
+	Ready { plan: Arc<ServingPlan<State>> },
 	/// The latest build that a request read cannot be served. `plan` is the
 	/// plan of the build before it.
 	Rejected {
-		plan: Arc<Plan<State>>,
+		plan: Arc<ServingPlan<State>>,
 		rejection: BuildRejection,
 	},
 }
@@ -275,48 +278,39 @@ enum BuildRejection {
 	Build(Arc<BuildOutputError>),
 	/// It cannot form a plan. The snapshot and the error are kept so that
 	/// Vorma neither plans nor reports the same snapshot again.
-	Plan {
+	ServingPlan {
 		snapshot: Arc<BuildSnapshot>,
-		error: Arc<PlanError>,
+		error: Arc<ServingPlanError>,
 	},
 }
 
 impl<State> PlanState<State> {
-	fn plan(&self) -> &Arc<Plan<State>> {
+	fn plan(&self) -> &Arc<ServingPlan<State>> {
 		match self {
 			Self::Ready { plan } | Self::Rejected { plan, .. } => plan,
 		}
 	}
 }
 
-impl<State: Send + Sync + 'static> CurrentPlan<State> {
-	pub(crate) fn new(plan: Arc<Plan<State>>, declarations: Declarations<State>) -> Self {
-		Self(match plan.snapshot.metadata.runtime_mode {
-			RuntimeMode::Prod => PlanSource::Production(plan),
-			RuntimeMode::Dev => PlanSource::Development {
+impl<State: Send + Sync + 'static> CurrentServingPlan<State> {
+	pub(crate) fn new(plan: Arc<ServingPlan<State>>, declarations: Declarations<State>) -> Self {
+		Self(match plan.snapshot.metadata.runtime_mode() {
+			Some(RuntimeMode::Dev) => ServingPlanSource::Development {
 				declarations,
 				state: Mutex::new(PlanState::Ready { plan }),
 			},
+			Some(RuntimeMode::Prod) | None => ServingPlanSource::Production(plan),
 		})
-	}
-
-	/// Returns the most recent valid plan without failing on a rejected
-	/// development build. In production the loaded plan is immutable.
-	pub(crate) fn read_latest_valid_plan(&self) -> Arc<Plan<State>> {
-		match &self.0 {
-			PlanSource::Production(plan) => Arc::clone(plan),
-			PlanSource::Development { state, .. } => {
-				Arc::clone(state.lock().unwrap_or_else(PoisonError::into_inner).plan())
-			}
-		}
 	}
 
 	/// The plan of the latest build that a request read, or the reason that
 	/// Vorma rejects that build.
-	pub(crate) fn read_serving_plan(&self) -> Result<Arc<Plan<State>>, UnavailableBuildError> {
+	pub(crate) fn read_serving_plan(
+		&self,
+	) -> Result<Arc<ServingPlan<State>>, UnavailableBuildError> {
 		let state = match &self.0 {
-			PlanSource::Production(plan) => return Ok(Arc::clone(plan)),
-			PlanSource::Development { state, .. } => {
+			ServingPlanSource::Production(plan) => return Ok(Arc::clone(plan)),
+			ServingPlanSource::Development { state, .. } => {
 				state.lock().unwrap_or_else(PoisonError::into_inner)
 			}
 		};
@@ -329,7 +323,7 @@ impl<State: Send + Sync + 'static> CurrentPlan<State> {
 				cause: error.clone(),
 			}),
 			PlanState::Rejected {
-				rejection: BuildRejection::Plan { error, .. },
+				rejection: BuildRejection::ServingPlan { error, .. },
 				..
 			} => Err(UnavailableBuildError {
 				cause: error.clone(),
@@ -344,10 +338,10 @@ impl<State: Send + Sync + 'static> CurrentPlan<State> {
 	pub(crate) fn update(
 		&self,
 		build: Result<Arc<BuildSnapshot>, Arc<BuildOutputError>>,
-	) -> Option<Arc<Plan<State>>> {
+	) -> Option<Arc<ServingPlan<State>>> {
 		let (mut state, declarations) = match &self.0 {
-			PlanSource::Production(plan) => return Some(Arc::clone(plan)),
-			PlanSource::Development {
+			ServingPlanSource::Production(plan) => return Some(Arc::clone(plan)),
+			ServingPlanSource::Development {
 				state,
 				declarations,
 			} => (
@@ -375,7 +369,7 @@ impl<State: Send + Sync + 'static> CurrentPlan<State> {
 			return Some(plan);
 		}
 		if let PlanState::Rejected {
-			rejection: BuildRejection::Plan {
+			rejection: BuildRejection::ServingPlan {
 				snapshot: failed, ..
 			},
 			..
@@ -384,7 +378,7 @@ impl<State: Send + Sync + 'static> CurrentPlan<State> {
 		{
 			return None;
 		}
-		match Plan::compile(declarations, Arc::clone(&snapshot)) {
+		match ServingPlan::compile(declarations, Arc::clone(&snapshot)) {
 			Ok(plan) => {
 				let plan = Arc::new(plan);
 				*state = PlanState::Ready {
@@ -397,7 +391,7 @@ impl<State: Send + Sync + 'static> CurrentPlan<State> {
 				let error = Arc::new(error);
 				*state = PlanState::Rejected {
 					plan: Arc::clone(state.plan()),
-					rejection: BuildRejection::Plan { snapshot, error },
+					rejection: BuildRejection::ServingPlan { snapshot, error },
 				};
 				None
 			}
@@ -407,11 +401,11 @@ impl<State: Send + Sync + 'static> CurrentPlan<State> {
 
 /// The declarations or the build's client views cannot form a plan.
 #[derive(Debug)]
-pub(crate) struct PlanError {
+pub(crate) struct ServingPlanError {
 	pub(crate) problems: Vec<String>,
 }
 
-impl fmt::Display for PlanError {
+impl fmt::Display for ServingPlanError {
 	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
 		formatter.write_str("the Vorma app's declarations are invalid:")?;
 		for problem in &self.problems {
@@ -421,7 +415,7 @@ impl fmt::Display for PlanError {
 	}
 }
 
-impl std::error::Error for PlanError {}
+impl std::error::Error for ServingPlanError {}
 
 /// Methods that an endpoint may declare. A `HEAD` request is answered as the
 /// `GET` request for its URL.
@@ -469,10 +463,10 @@ fn compile_endpoints<State>(
 		if !crate::declarations::endpoint_requires_cross_origin_protection(
 			declaration.kind,
 			&declaration.method,
-		) && declaration.allow_cross_origin
+		) && declaration.dangerous_allow_cross_origin
 		{
 			problems.push(format!(
-				"{}: allow_cross_origin applies only to a mutation or non-safe-method endpoint",
+				"{}: dangerous_allow_cross_origin applies only to a mutation or non-safe-method endpoint",
 				describe_declaration()
 			));
 		}
@@ -675,6 +669,7 @@ fn check_unused_middlewares<State>(
 	declarations: &[TaskMiddleware<State>],
 	middleware_patterns: &[MiddlewareFilterCheck<'_>],
 	view_nodes: &[ViewNode<State>],
+	has_not_found_view: bool,
 	endpoints: &[ApiEndpointNode<State>],
 	problems: &mut Vec<String>,
 ) {
@@ -691,8 +686,11 @@ fn check_unused_middlewares<State>(
 		}
 		if let Some(methods) = &declaration.methods
 			&& !methods.is_empty()
-			&& !has_target_for_methods(declaration, view_nodes, endpoints)
-		{
+			&& !has_target_for_methods(
+				declaration,
+				has_not_found_view || !view_nodes.is_empty(),
+				endpoints,
+			) {
 			let method_names: Vec<_> = methods.iter().map(Method::as_str).collect();
 			let pages = if methods.contains(&Method::GET) {
 				"and no page exists"
@@ -767,7 +765,7 @@ fn check_get_endpoint_view_ties<State>(
 	}
 }
 
-struct CompiledPlanParts<State> {
+struct CompiledServingPlanParts<State> {
 	packs: Vec<ImmediatePackContract>,
 	view_nodes: Vec<ViewNode<State>>,
 	view_matcher: NestedMatcher<usize>,
@@ -779,40 +777,65 @@ struct CompiledPlanParts<State> {
 	middleware: Vec<MiddlewareNode<State>>,
 }
 
-impl<State> Plan<State> {
+impl<State> ServingPlan<State> {
 	pub(crate) fn compile(
 		declarations: &Declarations<State>,
 		snapshot: Arc<BuildSnapshot>,
-	) -> Result<Self, PlanError> {
-		let errors = &snapshot.metadata.error_views;
-		let declared = declarations
-			.view_loaders
-			.iter()
-			.filter(|view| view.error_view_file.is_some())
-			.map(|view| view.pattern)
-			.chain(
-				declarations
-					.not_found_view
+	) -> Result<Self, ServingPlanError> {
+		let empty_views = BTreeMap::new();
+		let empty_packs = BTreeMap::new();
+		let (client_views, not_found_view, immediate_packs) = match &snapshot.metadata.assets {
+			BuildAssets::Browser(browser) => {
+				let errors = &browser.error_views;
+				let declared = declarations
+					.views
 					.iter()
 					.filter(|view| view.error_view_file.is_some())
-					.map(|_| vorma_contract::contract::NOT_FOUND_VIEW_PATTERN),
-			);
-		if declared.clone().count() != errors.len()
-			|| declared
-				.into_iter()
-				.any(|pattern| !errors.contains_key(pattern))
-		{
-			return Err(PlanError {
-				problems: vec![
-					"The build's error views do not match the declared routes.".to_owned(),
-				],
-			});
-		}
+					.map(|view| view.pattern)
+					.chain(
+						declarations
+							.not_found_view
+							.iter()
+							.filter(|view| view.error_view_file.is_some())
+							.map(|_| vorma_contract::contract::NOT_FOUND_VIEW_PATTERN),
+					);
+				if declared.clone().count() != errors.len()
+					|| declared
+						.into_iter()
+						.any(|pattern| !errors.contains_key(pattern))
+				{
+					return Err(ServingPlanError {
+						problems: vec![
+							"The build's error views do not match the declared routes.".to_owned(),
+						],
+					});
+				}
+				(
+					&browser.client_views,
+					browser.not_found_view.as_ref(),
+					&browser.immediate_packs,
+				)
+			}
+			BuildAssets::ApiOnly => {
+				if !declarations.views.is_empty()
+					|| declarations.not_found_view.is_some()
+					|| !declarations.immediate_packs.is_empty()
+				{
+					return Err(ServingPlanError {
+						problems: vec![
+							"An API-only application cannot declare browser views or immediate packs."
+								.to_owned(),
+						],
+					});
+				}
+				(&empty_views, None, &empty_packs)
+			}
+		};
 		let mut parts = Self::compile_parts(
 			declarations,
-			&snapshot.metadata.client_views,
-			snapshot.metadata.not_found_view.as_ref(),
-			Some(&snapshot.metadata.immediate_packs),
+			client_views,
+			not_found_view,
+			Some(immediate_packs),
 		)?;
 		for pack in std::mem::take(&mut parts.packs) {
 			let shell = parts.view_by_authored_pattern[pack.shell_pattern.as_str()];
@@ -837,7 +860,7 @@ impl<State> Plan<State> {
 		declarations: &Declarations<State>,
 		client_views: &std::collections::BTreeMap<String, ClientModule>,
 		not_found_view_module: Option<&ClientModule>,
-	) -> Result<(), PlanError> {
+	) -> Result<(), ServingPlanError> {
 		Self::compile_parts(declarations, client_views, not_found_view_module, None).map(|_| ())
 	}
 
@@ -846,10 +869,9 @@ impl<State> Plan<State> {
 		client_views: &std::collections::BTreeMap<String, ClientModule>,
 		not_found_view_module: Option<&ClientModule>,
 		immediate_packs_metadata: Option<&BTreeMap<String, ImmediatePackMetadata>>,
-	) -> Result<CompiledPlanParts<State>, PlanError> {
+	) -> Result<CompiledServingPlanParts<State>, ServingPlanError> {
 		let mut problems = Vec::new();
-		let mut view_nodes =
-			build_view_nodes(&declarations.view_loaders, client_views, &mut problems);
+		let mut view_nodes = build_view_nodes(&declarations.views, client_views, &mut problems);
 		let not_found_view = build_not_found_view_node(
 			declarations.not_found_view.as_ref(),
 			not_found_view_module,
@@ -882,7 +904,7 @@ impl<State> Plan<State> {
 			check_chain_search_collisions(&view_nodes, &chains, &mut problems);
 		}
 		let packs = validate_packs(
-			&declarations.view_loaders,
+			&declarations.views,
 			&declarations.api_endpoints,
 			&declarations.immediate_packs,
 			Some(client_views),
@@ -893,6 +915,7 @@ impl<State> Plan<State> {
 			&declarations.task_middlewares,
 			&middleware_patterns,
 			&view_nodes,
+			not_found_view.is_some(),
 			&endpoints,
 			&mut problems,
 		);
@@ -929,7 +952,7 @@ impl<State> Plan<State> {
 			.collect();
 		check_get_endpoint_view_ties(&view_nodes, &endpoints, &mut problems);
 		if !problems.is_empty() {
-			return Err(PlanError { problems });
+			return Err(ServingPlanError { problems });
 		}
 
 		let Ok(view_matcher) = view_matcher else {
@@ -950,7 +973,7 @@ impl<State> Plan<State> {
 			node.guaranteed_prefix_length = length;
 		}
 		let api_endpoint_nodes = endpoints;
-		Ok(CompiledPlanParts {
+		Ok(CompiledServingPlanParts {
 			packs,
 			view_by_authored_pattern: view_nodes
 				.iter()
@@ -978,7 +1001,7 @@ impl<State> Plan<State> {
 
 	/// A request belongs to the endpoint with the method and pattern that match it. A
 	/// `GET` request can also belong to a view pattern; when both match, the more
-	/// specific pattern wins, by [`compare_matching_patterns`]. Plan
+	/// specific pattern wins, by [`compare_matching_patterns`]. Serving plan
 	/// compilation rejects a `GET` endpoint and a view pattern that can match
 	/// one path and that are equally specific, so no tie occurs.
 	/// `None` for a request that matches no pattern.
@@ -1088,19 +1111,17 @@ impl<State> Plan<State> {
 /// page. Middleware without a list of methods selects every method.
 fn has_target_for_methods<State>(
 	middleware: &TaskMiddleware<State>,
-	view_nodes: &[ViewNode<State>],
+	has_page: bool,
 	endpoints: &[ApiEndpointNode<State>],
 ) -> bool {
-	(middleware.selects_method(&Method::GET) && !view_nodes.is_empty())
+	(middleware.selects_method(&Method::GET) && has_page)
 		|| endpoints
 			.iter()
 			.any(|node| middleware.selects_method(&node.declaration.method))
 }
 
-/// Whether a request that reaches the middleware can match `filter`. Every
-/// such request matches a view position, for a `GET` request, or an endpoint
-/// pattern with the request's method. The check holds when the filter and
-/// one of those patterns can match one path.
+/// A path filter must overlap a registered route. The not-found service
+/// has no registered path, so it cannot establish that a filter is valid.
 fn is_filter_applicable<State>(
 	middleware: &TaskMiddleware<State>,
 	filter: &Pattern,
@@ -1140,7 +1161,7 @@ fn decode_match(
 
 /// Joins the application’s view declarations with their built browser modules.
 fn build_view_nodes<State>(
-	declarations: &[ViewLoader<State>],
+	declarations: &[View<State>],
 	client_views: &std::collections::BTreeMap<String, ClientModule>,
 	problems: &mut Vec<String>,
 ) -> Vec<ViewNode<State>> {
@@ -1160,12 +1181,8 @@ fn build_view_nodes<State>(
 			}
 		};
 		if !registered.insert(compiled_pattern.as_pattern().as_str().to_owned()) {
-			let kind = match &declaration.kind {
-				ViewLoaderKind::ServerLoader { .. } => "loader",
-				ViewLoaderKind::ClientOnly(_) => "declaration",
-			};
 			problems.push(format!(
-				"{}: another view {kind} has the same pattern",
+				"{}: another view declaration has the same pattern",
 				declaration.describe()
 			));
 			continue;
@@ -1177,7 +1194,7 @@ fn build_view_nodes<State>(
 			));
 		}
 		let kind = match &declaration.kind {
-			ViewLoaderKind::ServerLoader { server, .. } => {
+			ViewDeclarationKind::ServerLoader { server, .. } => {
 				let search = match (server.derive_search_shape_fn)() {
 					Ok(search) => search,
 					Err(error) => {
@@ -1188,21 +1205,21 @@ fn build_view_nodes<State>(
 						continue;
 					}
 				};
-				let loader = Arc::new(ViewLoaderNode {
+				let server_loader = Arc::new(ServerViewLoaderNode {
 					pattern: declaration.pattern,
 					location: declaration.location,
 					server: server.clone(),
 					search,
 				});
 				match module {
-					Some(module) => ViewKind::LoaderAndClientView {
-						loader,
+					Some(module) => ViewKind::ServerLoaderAndClientView {
+						server_loader,
 						client_view_module: module.clone(),
 					},
-					None => ViewKind::Loader(loader),
+					None => ViewKind::ServerLoader(server_loader),
 				}
 			}
-			ViewLoaderKind::ClientOnly(_) => match module {
+			ViewDeclarationKind::ClientOnly(_) => match module {
 				Some(module) => ViewKind::ClientView(module.clone()),
 				None => continue,
 			},
@@ -1267,13 +1284,13 @@ fn build_not_found_view_node<State>(
 	}
 	let kind = match &declaration.kind {
 		NotFoundViewKind::ServerLoader { server, .. } => {
-			let loader = Arc::new(server.clone());
+			let server_loader = Arc::new(server.clone());
 			match module {
-				Some(module) => NotFoundViewNodeKind::LoaderAndClientView {
-					loader,
+				Some(module) => NotFoundViewNodeKind::ServerLoaderAndClientView {
+					server_loader,
 					client_view_module: module.clone(),
 				},
-				None => NotFoundViewNodeKind::Loader(loader),
+				None => NotFoundViewNodeKind::ServerLoader(server_loader),
 			}
 		}
 		NotFoundViewKind::ClientOnly(_) => NotFoundViewNodeKind::ClientView(module?.clone()),
@@ -1291,19 +1308,23 @@ fn check_chain_search_collisions<State>(
 	chains: &[Vec<usize>],
 	problems: &mut Vec<String>,
 ) {
-	let loader_locations: Vec<Option<String>> = nodes
+	let server_loader_locations: Vec<Option<String>> = nodes
 		.iter()
-		.map(|node| node.kind.loader().map(|loader| loader.location.to_string()))
+		.map(|node| {
+			node.kind
+				.server_loader()
+				.map(|server_loader| server_loader.location.to_string())
+		})
 		.collect();
 	let chain_owners = nodes.iter().zip(chains).map(|(node, chain)| {
 		let mut owners = Vec::new();
 		for &index in chain {
-			if let Some(loader) = nodes[index].kind.loader()
-				&& let Some(shape) = loader.search.as_ref()
+			if let Some(server_loader) = nodes[index].kind.server_loader()
+				&& let Some(shape) = server_loader.search.as_ref()
 			{
 				owners.push(ChainSearchOwner {
-					pattern: loader.pattern,
-					location: loader_locations[index].as_deref(),
+					pattern: server_loader.pattern,
+					location: server_loader_locations[index].as_deref(),
 					kind: SearchOwnerKind::Server,
 					shape,
 				});
@@ -1331,8 +1352,8 @@ fn link_search_owners<State>(nodes: &mut [ViewNode<State>], chains: &[Vec<usize>
 		.iter()
 		.map(|node| {
 			node.kind
-				.loader()
-				.filter(|loader| loader.search.is_some())
+				.server_loader()
+				.filter(|server_loader| server_loader.search.is_some())
 				.cloned()
 		})
 		.collect();
@@ -1391,7 +1412,7 @@ fn check_chain_param_names<State>(
 }
 
 pub(crate) fn validate_packs<State>(
-	view_loaders: &[ViewLoader<State>],
+	views: &[View<State>],
 	endpoints: &[ApiEndpoint<State>],
 	immediate_packs: &[ImmediatePackDeclaration],
 	client_views: Option<&BTreeMap<String, ClientModule>>,
@@ -1402,7 +1423,7 @@ pub(crate) fn validate_packs<State>(
 		return Vec::new();
 	}
 	let registry = match vorma_contract::packs::ViewRegistry::new(
-		view_loaders
+		views
 			.iter()
 			.map(|view| (view.pattern, view.transition_mode)),
 	) {
@@ -1416,11 +1437,9 @@ pub(crate) fn validate_packs<State>(
 	for pack in immediate_packs {
 		let mut routes = BTreeMap::new();
 		for pattern in &pack.route_patterns {
-			let strict = registry.chain(pattern).is_some_and(|chain| {
-				chain
-					.iter()
-					.any(|&i| view_loaders[i].reject_unknown_search_params)
-			});
+			let strict = registry
+				.chain(pattern)
+				.is_some_and(|chain| chain.iter().any(|&i| views[i].reject_unknown_search_params));
 			let resolution = if strict {
 				PackResolution::StrictSearch
 			} else {

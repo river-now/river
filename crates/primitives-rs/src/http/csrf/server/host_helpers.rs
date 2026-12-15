@@ -73,20 +73,24 @@ fn parse_loopback_authority(
 		.parse::<Authority>()
 		.map_err(|_| Error::DevModeInvalidRequestAuthority { label })?;
 	let port_suffix = &authority.as_str()[authority.host().len()..];
-	if (!port_suffix.is_empty() && !port_suffix.starts_with(':'))
-		|| port_suffix == ":"
-		|| (!port_suffix.is_empty() && authority.port_u16().is_none())
-		|| authority.port_u16() == Some(0)
-	{
-		return Err(Error::DevModeInvalidRequestAuthority { label });
-	}
+	let port = match port_suffix {
+		"" => None,
+		suffix => Some(
+			suffix
+				.strip_prefix(':')
+				.filter(|digits| digits.bytes().all(|byte| byte.is_ascii_digit()))
+				.and_then(|digits| digits.parse::<u16>().ok())
+				.filter(|&port| port != 0)
+				.ok_or(Error::DevModeInvalidRequestAuthority { label })?,
+		),
+	};
 	let host =
 		parse_loopback_host(authority.host()).ok_or_else(|| Error::DevModeNonLocalhostHost {
 			host: rendered.to_owned(),
 		})?;
 	Ok(LoopbackAuthority {
 		host,
-		port: authority.port_u16(),
+		port,
 		rendered: rendered.to_owned(),
 	})
 }

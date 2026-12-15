@@ -21,6 +21,10 @@ cd react
 pnpm install
 ```
 
+Run `pnpm run tsgen` before type-checking a fresh checkout. Vorma generates
+`client/vorma.gen.ts` for the selected renderer and `client/vorma.gen.assets.ts`
+for named public asset imports. Both `dev` and `build` generate these files.
+
 ## Run in development
 
 Run the `dev` script from the chosen renderer directory:

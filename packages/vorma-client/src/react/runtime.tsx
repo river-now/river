@@ -12,29 +12,29 @@ import {
 	useMemo,
 } from "react";
 import type { ComponentProps, ComponentType, ReactNode } from "react";
+import { createBrowserHost } from "../browser/index.ts";
+import { createStartupRenderer } from "../browser/startup.ts";
+import type { StartupFallbackOptions } from "../browser/startup.ts";
+import type { AppContract, RuntimeApp } from "../engine/generated-types.ts";
+import type { LinkBehaviorProps } from "../engine/ui-adapter-shared/link.ts";
 import {
 	committedFrameAtom,
-	createClientDefinitionWithAdapter,
+	createClientDefinitionWithUiAdapter,
 	selectErrorComponents,
 	toBrowserPageError,
-} from "../adapter/index.ts";
+} from "../ui-adapter/index.ts";
 import type {
-	CoreOptions,
-	Frame,
+	SharedClientOptions,
+	DefaultErrorProps,
+	UiAdapterFrame,
 	FrameError,
 	MountRootTeardown,
 	PageError,
 	RetainResourceFn,
 	RouteEntry,
-	VormaAdapterHost,
+	VormaUiAdapterHost,
 	VormaClientDefinition,
-} from "../adapter/index.ts";
-import { createBrowserHost } from "../browser/index.ts";
-import type { LinkBehaviorProps } from "../engine/adapter-shared/link.ts";
-import type {
-	ErrorViewDeclaredErrorOf,
-	ErrorViewPattern,
-} from "../engine/public-client.ts";
+} from "../ui-adapter/index.ts";
 
 /** Default props shared by every React `Link`; props on an individual `Link` take precedence. */
 export type DefaultLinkProps = Partial<
@@ -47,37 +47,40 @@ export type ReactErrorComponent = ComponentType<{
 
 /** Options for creating a Vorma React client definition (`{ layer, boot }`). */
 export type VormaClientOptions<
+	App extends AppContract,
 	Services = never,
 	ServicesError = never,
-> = CoreOptions<Services, ServicesError, HTMLElement> & {
-	/** Optional explicit mount root element; defaults to `#vorma-root` when using the browser host. */
-	readonly rootElement?: HTMLElement;
-	/**
-	 * Vorma calls this once after the first page commits to mount `RootOutlet`
-	 * into `rootElement` and returns the unmount function called on disposal.
-	 */
-	readonly renderFn: (args: {
-		readonly RootOutlet: ComponentType;
-		readonly rootElement: HTMLElement;
-	}) => MountRootTeardown;
-	/** Handles boot failures and failures without a working route error component. */
-	readonly defaultErrorComponent: ComponentType<{
-		readonly error: PageError<ErrorViewDeclaredErrorOf<ErrorViewPattern>>;
-	}>;
-	/** Props that every `Link` starts from; a prop on the link wins. */
-	readonly defaultLinkProps?: DefaultLinkProps;
-};
+> = SharedClientOptions<App, Services, ServicesError, HTMLElement> &
+	StartupFallbackOptions & {
+		/** Optional explicit mount root element; defaults to `#vorma-root` when using the browser host. */
+		readonly rootElement?: HTMLElement;
+		/**
+		 * Vorma calls this once after the first page commits to mount `RootOutlet`
+		 * into `rootElement`. Return the unmount function for normal disposal.
+		 * Register partial resources in `scope` if setup can throw before returning.
+		 * Vorma closes the scope after unmount or when setup fails.
+		 */
+		readonly renderFn: (args: {
+			readonly RootOutlet: ComponentType;
+			readonly rootElement: HTMLElement;
+			readonly scope: Scope.Scope;
+		}) => MountRootTeardown;
+		/** Handles page errors without a working route error component. */
+		readonly defaultErrorComponent: ComponentType<DefaultErrorProps<App>>;
+		/** Props that every `Link` starts from; a prop on the link wins. */
+		readonly defaultLinkProps?: DefaultLinkProps;
+	};
 
-export type ReactAdapterCtx = {
-	readonly host: VormaAdapterHost;
+export type ReactUiAdapterCtx = {
+	readonly host: VormaUiAdapterHost;
 	readonly defaultErrorComponent: ReactErrorComponent;
 	readonly defaultLinkProps: DefaultLinkProps | undefined;
 };
 
-export const AdapterContext = createContext<ReactAdapterCtx | null>(null);
+export const UiAdapterContext = createContext<ReactUiAdapterCtx | null>(null);
 
-export function useAdapterCtx(): ReactAdapterCtx {
-	const ctx = useContext(AdapterContext);
+export function useUiAdapterCtx(): ReactUiAdapterCtx {
+	const ctx = useContext(UiAdapterContext);
 	if (ctx === null) {
 		throw new Error(
 			"A Vorma React component renders only inside the tree that createVormaClient mounts.",
@@ -86,7 +89,7 @@ export function useAdapterCtx(): ReactAdapterCtx {
 	return ctx;
 }
 
-function useCommittedFrame(): Frame | undefined {
+function useCommittedFrame(): UiAdapterFrame | undefined {
 	return useAtomValue(committedFrameAtom);
 }
 
@@ -95,7 +98,7 @@ type BoundaryCaughtState =
 	| { readonly kind: "caught"; readonly cause: unknown };
 
 type BaseBoundaryProps = {
-	readonly host: VormaAdapterHost;
+	readonly host: VormaUiAdapterHost;
 	readonly positionIndex: number;
 	readonly pattern: string | undefined;
 	readonly revision: number;
@@ -108,7 +111,7 @@ type FallbackBoundaryProps = BaseBoundaryProps & {
 
 type PositionBoundaryProps = BaseBoundaryProps & {
 	readonly frameFailure: FrameError | undefined;
-	readonly frame: Frame;
+	readonly frame: UiAdapterFrame;
 	readonly defaultErrorComponent: ReactErrorComponent;
 };
 
@@ -236,7 +239,7 @@ type RuntimeViewComponent = ComponentType<{
 	readonly serverOutput: unknown;
 	readonly clientOutput: unknown;
 	readonly scope: Scope.Scope;
-	readonly retainResource: RetainResourceFn;
+	readonly retainResource: RetainResourceFn<RuntimeApp>;
 	readonly Outlet: ComponentType;
 }>;
 
@@ -298,7 +301,7 @@ function EntryAtPosition(props: { readonly positionIndex: number }) {
 export function ViewOutlet(props: {
 	readonly positionIndex: number;
 }): ReactNode {
-	const { host, defaultErrorComponent } = useAdapterCtx();
+	const { host, defaultErrorComponent } = useUiAdapterCtx();
 	const frame = useCommittedFrame();
 	const revision = frame?.revision;
 	useLayoutEffect(() => {
@@ -333,8 +336,8 @@ export function ViewOutlet(props: {
 
 /** Creates an inert Vorma React client definition (`{ layer, boot }`). */
 export function createVormaClient<Services = never, ServicesError = never>(
-	options: VormaClientOptions<Services, ServicesError>,
-): VormaClientDefinition<Services, ServicesError> {
+	options: VormaClientOptions<RuntimeApp, Services, ServicesError>,
+): VormaClientDefinition<RuntimeApp, Services, ServicesError> {
 	const {
 		renderFn,
 		defaultErrorComponent,
@@ -353,7 +356,7 @@ export function createVormaClient<Services = never, ServicesError = never>(
 				: { loadModuleFn: coreOptions.loadModuleFn }),
 		});
 	const resolvedMountTarget = mountTarget ?? rootElement;
-	return createClientDefinitionWithAdapter({
+	return createClientDefinitionWithUiAdapter({
 		options: {
 			...coreOptions,
 			host: navigationHost,
@@ -362,9 +365,10 @@ export function createVormaClient<Services = never, ServicesError = never>(
 				: { mountTarget: resolvedMountTarget }),
 		},
 		scheduleTask,
-		adapter: {
-			mountRoot: ({ target, host }) => {
-				const adapterCtx: ReactAdapterCtx = {
+		uiAdapter: {
+			renderStartupFailure: createStartupRenderer(options),
+			mountRoot: ({ target, host, scope }) => {
+				const uiAdapterCtx: ReactUiAdapterCtx = {
 					host,
 					defaultErrorComponent:
 						defaultErrorComponent as ReactErrorComponent,
@@ -373,13 +377,13 @@ export function createVormaClient<Services = never, ServicesError = never>(
 				function RootOutlet() {
 					return (
 						<RegistryContext.Provider value={host.registry}>
-							<AdapterContext.Provider value={adapterCtx}>
+							<UiAdapterContext.Provider value={uiAdapterCtx}>
 								<ViewOutlet positionIndex={0} />
-							</AdapterContext.Provider>
+							</UiAdapterContext.Provider>
 						</RegistryContext.Provider>
 					);
 				}
-				return renderFn({ RootOutlet, rootElement: target });
+				return renderFn({ RootOutlet, rootElement: target, scope });
 			},
 			awaitCommit: ({ frame, host }) =>
 				host.awaitFrameCommit(frame.revision),

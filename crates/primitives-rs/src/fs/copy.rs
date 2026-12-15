@@ -138,11 +138,12 @@ impl Dir {
 
 	/// Copies regular files and directories from `source` into this dir.
 	///
-	/// A bounded source inventory is collected before destination mutations. Links,
-	/// special files, identical roots, and a destination inside the source tree are
-	/// rejected. Each file is published atomically, but a later failure can leave
-	/// completed copies. Existing destination files that have no source counterpart
-	/// remain untouched. Source permissions are not copied implicitly.
+	/// This method collects a bounded source inventory before it changes the destination.
+	/// It copies hard-linked source files independently and rejects destination files with
+	/// multiple hard links. It also rejects symbolic links, special files, identical roots,
+	/// and a destination inside the source tree. Each file copy is atomic, but a later
+	/// failure can leave completed copies. The method preserves unrelated destination
+	/// files and does not implicitly copy source permissions.
 	/// Applications must exclude concurrent changes to source dir structure.
 	pub fn copy_dir(
 		&self,
@@ -216,7 +217,7 @@ impl Dir {
 				},
 				CopyEntry::File(path) => match self.open_parent_dir(path) {
 					Ok((parent, name)) => match parent.symlink_metadata(name) {
-						Ok(metadata) if !metadata.is_file() => {
+						Ok(metadata) if !metadata.is_file() || metadata.nlink() != 1 => {
 							return Err(super::invalid_entry().into());
 						}
 						Ok(_) => {}

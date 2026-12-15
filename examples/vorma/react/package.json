@@ -3,15 +3,15 @@
 	"private": true,
 	"type": "module",
 	"scripts": {
-		"gen": "cargo run --manifest-path ../build/Cargo.toml -- react gen",
+		"tsgen": "cargo run --manifest-path ../build/Cargo.toml -- react tsgen",
 		"dev": "cargo run --manifest-path ../build/Cargo.toml -- react dev",
-		"build": "pnpm run gen && tsc -p client/tsconfig.json && cargo run --manifest-path ../build/Cargo.toml -- react build"
+		"build": "pnpm run tsgen && tsc -p client/tsconfig.json && cargo run --manifest-path ../build/Cargo.toml -- react build"
 	},
 	"devDependencies": {
 		"@effect/atom-react": "^4.2.1",
 		"@types/react": "^19.3.3",
 		"@types/react-dom": "^19.3.0",
-		"@vorma/client": "0.86.0-pre.15",
+		"@vorma/client": "0.86.0-pre.16",
 		"effect": "^4.2.1",
 		"react": "19.3.1",
 		"react-dom": "19.3.1",

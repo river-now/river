@@ -12,8 +12,9 @@ use http::StatusCode;
 use serde_json::value::RawValue;
 use tokio::task::{AbortHandle, JoinSet};
 use tracing::Instrument;
+use vorma_contract::contract::{SPAN_API_ENDPOINT, SPAN_SERVER_VIEW_LOADER, SPAN_TASK_MIDDLEWARE};
 
-use crate::outcome::{Contribution, HandlerKind, HandlerLabel, Outcome, PublicError, Redirection};
+use crate::outcome::{Contribution, HandlerLabel, Outcome, PublicError, Redirection};
 
 /// One handler's work in a phase.
 pub(crate) struct PhaseInvocation {
@@ -60,16 +61,16 @@ pub(crate) enum PhaseResult<PositionKey> {
 }
 
 fn create_span(label: &HandlerLabel) -> tracing::Span {
-	let pattern = &*label.pattern;
-	match label.kind {
-		HandlerKind::TaskMiddleware => {
-			tracing::info_span!("vorma.task_middleware", vorma.pattern = pattern)
+	let pattern = label.pattern();
+	match label {
+		HandlerLabel::TaskMiddleware(_) => {
+			tracing::info_span!(SPAN_TASK_MIDDLEWARE, vorma.pattern = pattern)
 		}
-		HandlerKind::ViewLoader => {
-			tracing::info_span!("vorma.view_loader", vorma.pattern = pattern)
+		HandlerLabel::ServerViewLoader(_) => {
+			tracing::info_span!(SPAN_SERVER_VIEW_LOADER, vorma.pattern = pattern)
 		}
-		HandlerKind::ApiEndpoint => {
-			tracing::info_span!("vorma.api_endpoint", vorma.pattern = pattern)
+		HandlerLabel::ApiEndpoint(_) => {
+			tracing::info_span!(SPAN_API_ENDPOINT, vorma.pattern = pattern)
 		}
 	}
 }
@@ -85,9 +86,8 @@ fn describe_panic(payload: &(dyn Any + Send)) -> &str {
 /// A panic is a defect: the position fails with status 500 and no payload.
 fn panic_outcome(label: &HandlerLabel, payload: &(dyn Any + Send)) -> Outcome {
 	tracing::error!(
-		handler = label.kind.span_name(),
-		pattern = &*label.pattern,
-		path = &*label.request_path,
+		handler = label.span_name(),
+		pattern = label.pattern(),
 		panic = describe_panic(payload),
 		"Vorma handler panicked",
 	);
@@ -111,7 +111,7 @@ enum PhasePosition {
 	/// The position's handler finished and waits for the earlier positions
 	/// to commit.
 	Ready { outcome: Outcome },
-	/// An earlier position's terminal outcome aborted the position's task.
+	/// An earlier terminal outcome made this position irrelevant.
 	Cancelled,
 	/// The position's contribution is merged.
 	Committed,
@@ -152,6 +152,7 @@ pub(crate) async fn run_phase<PositionKey>(
 	let mut contribution = initial;
 	let mut committed = Vec::with_capacity(count);
 	let mut next = 0;
+	let mut relevant_end = count;
 	loop {
 		while next < count {
 			if matches!(positions[next], PhasePosition::Running { .. }) {
@@ -246,14 +247,15 @@ pub(crate) async fn run_phase<PositionKey>(
 			Err(error) => panic_outcome(label, &*error.into_panic()),
 		};
 		if outcome.is_terminal() {
-			// Aborting later handlers drops their task participation; earlier
-			// positions retain their resources and still contribute in order.
-			for position in &mut positions[index + 1..] {
+			// Drop buffered results as well as cancelling running handlers.
+			// An earlier handler can still take arbitrarily long to finish.
+			for position in &mut positions[index + 1..relevant_end] {
 				if let PhasePosition::Running { abort, .. } = position {
 					abort.abort();
-					*position = PhasePosition::Cancelled;
 				}
+				*position = PhasePosition::Cancelled;
 			}
+			relevant_end = index + 1;
 		}
 		positions[index] = PhasePosition::Ready { outcome };
 	}

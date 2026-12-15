@@ -2,7 +2,7 @@ use super::operations::{check_size, sql_size_limit};
 use super::{RecordError, RecordField, RecordStore};
 use crate::db::records::{RecordKey, RecordKeyRange, RecordNamespace};
 use crate::db::sqlite::QueryOptions;
-use rusqlite::types::{Value, ValueRef};
+use rusqlite::types::{ToSqlOutput, ValueRef};
 use std::num::NonZeroUsize;
 use std::ops::{Bound, ControlFlow};
 
@@ -163,12 +163,13 @@ impl RecordStore<'_, '_> {
 				" FROM main.{} WHERE namespace = ?1",
 				crate::contract::SQLITE_RECORDS_TABLE
 			));
-			let mut params = vec![
-				Value::Blob(request.namespace.as_bytes().to_vec()),
-				Value::Integer(sql_size_limit(limits.max_key_size)),
-				Value::Integer(sql_size_limit(limits.max_value_size)),
-				Value::Integer(sql_size_limit(request.max_payload_size)),
-			];
+			let mut params = Vec::with_capacity(7);
+			params.extend([
+				ToSqlOutput::from(request.namespace.as_bytes()),
+				sql_size_limit(limits.max_key_size).into(),
+				sql_size_limit(limits.max_value_size).into(),
+				sql_size_limit(request.max_payload_size).into(),
+			]);
 			let lower = request
 				.cursor
 				.map_or(request.range.lower_bound(), |cursor| {
@@ -177,7 +178,7 @@ impl RecordStore<'_, '_> {
 			append_bound(&mut sql, &mut params, lower, true);
 			append_bound(&mut sql, &mut params, request.range.upper_bound(), false);
 			let row_limit = request.max_records.get().saturating_add(1);
-			params.push(Value::Integer(sql_size_limit(row_limit)));
+			params.push(sql_size_limit(row_limit).into());
 			sql.push_str(&format!(" ORDER BY key LIMIT ?{}", params.len()));
 			let mut records = Vec::new();
 			let mut payload_size = 0usize;
@@ -283,13 +284,18 @@ impl RecordStore<'_, '_> {
 	}
 }
 
-fn append_bound(sql: &mut String, params: &mut Vec<Value>, bound: Bound<&RecordKey>, lower: bool) {
+fn append_bound<'a>(
+	sql: &mut String,
+	params: &mut Vec<ToSqlOutput<'a>>,
+	bound: Bound<&'a RecordKey>,
+	lower: bool,
+) {
 	let (key, inclusive) = match bound {
 		Bound::Included(key) => (key, true),
 		Bound::Excluded(key) => (key, false),
 		Bound::Unbounded => return,
 	};
-	params.push(Value::Blob(key.as_bytes().to_vec()));
+	params.push(key.as_bytes().into());
 	let comparison = match (lower, inclusive) {
 		(true, true) => ">=",
 		(true, false) => ">",

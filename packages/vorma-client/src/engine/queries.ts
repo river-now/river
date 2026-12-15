@@ -8,11 +8,6 @@ import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
 import * as Result from "effect/Result";
 import { compareValuesForStructuralEquality } from "primitives-ts/value-comparison";
-import type {
-	QueryApiEndpointCall,
-	RawApiEndpointCall,
-	RejectUndeclaredOptions,
-} from "../protocol/generated-types.ts";
 import { applicationContextsAtom, writableRefreshEpochAtom } from "./atoms.ts";
 import { buildCacheKey } from "./client-cache.ts";
 import { VormaInternalCtx } from "./coordinator.ts";
@@ -28,12 +23,17 @@ import {
 	callApiEndpointEffect,
 	setCallState,
 } from "./endpoints.ts";
-import type { QueryEndpointError } from "./errors.ts";
+import type { ClientUnavailableError, QueryEndpointError } from "./errors.ts";
 import {
-	ClientUnavailableError,
+	clientUnavailableError,
 	InvalidEndpointInputError,
 	RevalidationError,
 } from "./errors.ts";
+import type { RuntimeApp } from "./generated-types.ts";
+import type {
+	QueryApiEndpointCall,
+	RawApiEndpointCall,
+} from "./generated-types.ts";
 import { getCoreState } from "./state.ts";
 import type {
 	ApiEndpointCallId,
@@ -114,7 +114,12 @@ function readFreshCachedExit(input: {
 	readonly ctx: ClientCtx;
 	readonly cacheKey: string;
 	readonly staleTimeMillis: number;
-}): Exit.Exit<QueryEndpointSuccess, QueryEndpointError> | undefined {
+}):
+	| Exit.Exit<
+			QueryEndpointSuccess<RuntimeApp>,
+			QueryEndpointError<RuntimeApp>
+	  >
+	| undefined {
 	if (input.staleTimeMillis <= 0) {
 		return undefined;
 	}
@@ -184,7 +189,10 @@ export function refreshActiveQueries(
 }
 
 function exitToRevalidationOutcome(
-	exit: Exit.Exit<QueryEndpointSuccess, QueryEndpointError>,
+	exit: Exit.Exit<
+		QueryEndpointSuccess<RuntimeApp>,
+		QueryEndpointError<RuntimeApp>
+	>,
 ): RevalidationExit {
 	if (Exit.isSuccess(exit)) {
 		return Exit.succeed({ kind: "revalidated" });
@@ -220,21 +228,62 @@ function equalsQueryCallOption(
 	if (Option.isNone(left) || Option.isNone(right)) {
 		return Option.isNone(left) && Option.isNone(right);
 	}
-	return compareValuesForStructuralEquality({
-		left: left.value,
-		right: right.value,
-	});
+	if (
+		!compareValuesForStructuralEquality({
+			left: left.value,
+			right: right.value,
+		})
+	) {
+		return false;
+	}
+	// Fetch also reads non-enumerable dictionary fields. Compare them without
+	// invoking getters before the request is built.
+	const leftOptionsDescriptor = Object.getOwnPropertyDescriptor(
+		left.value,
+		"requestOptions",
+	);
+	const rightOptionsDescriptor = Object.getOwnPropertyDescriptor(
+		right.value,
+		"requestOptions",
+	);
+	if (
+		leftOptionsDescriptor === undefined &&
+		rightOptionsDescriptor === undefined
+	) {
+		return true;
+	}
+	if (
+		leftOptionsDescriptor === undefined ||
+		rightOptionsDescriptor === undefined ||
+		!("value" in leftOptionsDescriptor) ||
+		!("value" in rightOptionsDescriptor)
+	) {
+		return left.value === right.value;
+	}
+	return (
+		leftOptionsDescriptor.value === rightOptionsDescriptor.value ||
+		(leftOptionsDescriptor.value != null &&
+			rightOptionsDescriptor.value != null &&
+			compareValuesForStructuralEquality({
+				left: Object.getOwnPropertyDescriptors(
+					leftOptionsDescriptor.value,
+				),
+				right: Object.getOwnPropertyDescriptors(
+					rightOptionsDescriptor.value,
+				),
+			}))
+	);
 }
 
 type SharedFetchState =
 	| {
 			readonly kind: "starting";
-			readonly showWorkIndicator: boolean;
+			readonly includeInWorkIndicator: boolean;
 	  }
 	| {
 			readonly kind: "running";
 			readonly callId: ApiEndpointCallId;
-			readonly showWorkIndicator: boolean;
+			readonly includeInWorkIndicator: boolean;
 	  }
 	| { readonly kind: "settled" };
 
@@ -247,15 +296,15 @@ type SharedFetchState =
  * fetching). Composes directly with `Atom.setIdleTTL`, `Atom.keepAlive`,
  * `Atom.swr`, `Atom.family`, `@effect/atom-react`, and `UiAtom.share`.
  */
-export function createQueryAtom<const Call extends QueryApiEndpointCall>(
-	input:
-		| (Call & RejectUndeclaredOptions<Call>)
-		| Atom.Atom<Option.Option<Call & RejectUndeclaredOptions<Call>>>,
+export function createQueryAtom<
+	const Call extends QueryApiEndpointCall<RuntimeApp>,
+>(
+	input: Call | Atom.Atom<Option.Option<Call>>,
 	options: QueryAtomOptions = {},
 ): Atom.Atom<
 	AsyncResult.AsyncResult<
-		QueryEndpointSuccess<Call>,
-		QueryEndpointError<Call> | ClientUnavailableError
+		QueryEndpointSuccess<RuntimeApp, Call>,
+		QueryEndpointError<RuntimeApp, Call> | ClientUnavailableError
 	>
 > {
 	const validatedStaleTime = validateStaleTimeMillis(options.staleTimeMillis);
@@ -280,15 +329,15 @@ export function createQueryAtom<const Call extends QueryApiEndpointCall>(
 	>();
 
 	type QueryAtomResult = AsyncResult.AsyncResult<
-		QueryEndpointSuccess<Call>,
-		QueryEndpointError<Call> | ClientUnavailableError
+		QueryEndpointSuccess<RuntimeApp, Call>,
+		QueryEndpointError<RuntimeApp, Call> | ClientUnavailableError
 	>;
 
 	const queryAtom: Atom.Atom<QueryAtomResult> = Atom.make((get) => {
 		if (Result.isFailure(validatedStaleTime)) {
 			return AsyncResult.fail<
-				QueryEndpointError<Call> | ClientUnavailableError,
-				QueryEndpointSuccess<Call>
+				QueryEndpointError<RuntimeApp, Call> | ClientUnavailableError,
+				QueryEndpointSuccess<RuntimeApp, Call>
 			>(validatedStaleTime.failure);
 		}
 		const staleTimeMillis = validatedStaleTime.success;
@@ -299,26 +348,25 @@ export function createQueryAtom<const Call extends QueryApiEndpointCall>(
 
 		if (Option.isNone(resolvedCall)) {
 			return AsyncResult.initial<
-				QueryEndpointSuccess<Call>,
-				QueryEndpointError<Call> | ClientUnavailableError
+				QueryEndpointSuccess<RuntimeApp, Call>,
+				QueryEndpointError<RuntimeApp, Call> | ClientUnavailableError
 			>(false);
 		}
 		const call = resolvedCall.value;
 		const contextsOption = get(applicationContextsAtom);
 		if (Option.isNone(contextsOption)) {
 			return AsyncResult.fail<
-				QueryEndpointError<Call> | ClientUnavailableError,
-				QueryEndpointSuccess<Call>
-			>(
-				new ClientUnavailableError({
-					msg: "No mounted Vorma client is available in this AtomRegistry.",
-				}),
-			);
+				QueryEndpointError<RuntimeApp, Call> | ClientUnavailableError,
+				QueryEndpointSuccess<RuntimeApp, Call>
+			>(clientUnavailableError());
 		}
 		const ctx = Context.get(
 			contextsOption.value as Context.Context<VormaInternalCtx>,
 			VormaInternalCtx,
 		);
+		if (getCoreState(ctx).lifecycle === "disposed") {
+			return AsyncResult.fail(clientUnavailableError());
+		}
 		const generation = ctx.generation;
 		const previous = get.self<QueryAtomResult>();
 		const { cacheKey, builtRequest } = normalizeQueryCacheIdentity(
@@ -393,6 +441,11 @@ export function createQueryAtom<const Call extends QueryApiEndpointCall>(
 			invalidate: () => ctx.registry.refresh(queryAtom),
 			awaitRefresh: awaitThisRun,
 			stop: () => {
+				// The renderer can still observe this atom while unmounting.
+				// Never strand a read in its waiting state during teardown.
+				if (!Deferred.isDoneUnsafe(runOutcome)) {
+					publish(AsyncResult.fail(clientUnavailableError()));
+				}
 				runState = { kind: "stopped" };
 				resolveWaiters(Exit.succeed({ kind: "revalidated" }));
 			},
@@ -409,11 +462,14 @@ export function createQueryAtom<const Call extends QueryApiEndpointCall>(
 		}
 
 		function onQueryExit(
-			exit: Exit.Exit<QueryEndpointSuccess, QueryEndpointError>,
+			exit: Exit.Exit<
+				QueryEndpointSuccess<RuntimeApp>,
+				QueryEndpointError<RuntimeApp>
+			>,
 		): void {
 			const typedExit = exit as Exit.Exit<
-				QueryEndpointSuccess<Call>,
-				QueryEndpointError<Call>
+				QueryEndpointSuccess<RuntimeApp, Call>,
+				QueryEndpointError<RuntimeApp, Call>
 			>;
 			resolveWaiters(exitToRevalidationOutcome(exit));
 			if (runState.kind === "stopped" || generation !== ctx.generation) {
@@ -441,7 +497,7 @@ export function createQueryAtom<const Call extends QueryApiEndpointCall>(
 			if (shared === undefined) {
 				let sharedState: SharedFetchState = {
 					kind: "starting",
-					showWorkIndicator: call.skipWorkIndicator !== true,
+					includeInWorkIndicator: call.skipWorkIndicator !== true,
 				};
 				const listeners: SharedQueryFetch["listeners"] = new Set([
 					listener,
@@ -453,13 +509,14 @@ export function createQueryAtom<const Call extends QueryApiEndpointCall>(
 						if (sharedState.kind !== "starting") {
 							return;
 						}
-						const showWorkIndicator = sharedState.showWorkIndicator;
+						const includeInWorkIndicator =
+							sharedState.includeInWorkIndicator;
 						sharedState = {
 							kind: "running",
 							callId,
-							showWorkIndicator,
+							includeInWorkIndicator,
 						};
-						if (showWorkIndicator && call.skipWorkIndicator) {
+						if (includeInWorkIndicator && call.skipWorkIndicator) {
 							setCallState(ctx, callId, {
 								skipWorkIndicator: false,
 							});
@@ -473,15 +530,15 @@ export function createQueryAtom<const Call extends QueryApiEndpointCall>(
 						if (sharedState.kind === "starting") {
 							sharedState = {
 								kind: "starting",
-								showWorkIndicator: true,
+								includeInWorkIndicator: true,
 							};
 						} else if (
 							sharedState.kind === "running" &&
-							!sharedState.showWorkIndicator
+							!sharedState.includeInWorkIndicator
 						) {
 							sharedState = {
 								...sharedState,
-								showWorkIndicator: true,
+								includeInWorkIndicator: true,
 							};
 							setCallState(ctx, sharedState.callId, {
 								skipWorkIndicator: false,
@@ -497,8 +554,8 @@ export function createQueryAtom<const Call extends QueryApiEndpointCall>(
 					onExit: (exit) => {
 						sharedState = { kind: "settled" };
 						const typedExit = exit as Exit.Exit<
-							QueryEndpointSuccess,
-							QueryEndpointError
+							QueryEndpointSuccess<RuntimeApp>,
+							QueryEndpointError<RuntimeApp>
 						>;
 						const snapshot = Array.from(listeners);
 						listeners.clear();
@@ -547,8 +604,8 @@ export function createQueryAtom<const Call extends QueryApiEndpointCall>(
 				onExit: (exit) => {
 					onQueryExit(
 						exit as Exit.Exit<
-							QueryEndpointSuccess,
-							QueryEndpointError
+							QueryEndpointSuccess<RuntimeApp>,
+							QueryEndpointError<RuntimeApp>
 						>,
 					);
 				},

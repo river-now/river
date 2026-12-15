@@ -368,16 +368,16 @@ fn encode_base32_no_padding_lower_array(
 	bytes: &[u8; SORTABLE_ID_LEN],
 ) -> [u8; SORTABLE_ID_TEXT_LEN] {
 	let mut out = [0_u8; SORTABLE_ID_TEXT_LEN];
-	for (chunk_idx, &[b0, b1, b2, b3, b4]) in bytes[..15].as_chunks::<5>().0.iter().enumerate() {
-		let dst = &mut out[chunk_idx * 8..(chunk_idx + 1) * 8];
-		dst[0] = BASE32_LOWER_ALPHABET[usize::from(b0 >> 3)];
-		dst[1] = BASE32_LOWER_ALPHABET[usize::from(((b0 & 0x07) << 2) | (b1 >> 6))];
-		dst[2] = BASE32_LOWER_ALPHABET[usize::from((b1 >> 1) & 0x1f)];
-		dst[3] = BASE32_LOWER_ALPHABET[usize::from(((b1 & 0x01) << 4) | (b2 >> 4))];
-		dst[4] = BASE32_LOWER_ALPHABET[usize::from(((b2 & 0x0f) << 1) | (b3 >> 7))];
-		dst[5] = BASE32_LOWER_ALPHABET[usize::from((b3 >> 2) & 0x1f)];
-		dst[6] = BASE32_LOWER_ALPHABET[usize::from(((b3 & 0x03) << 3) | (b4 >> 5))];
-		dst[7] = BASE32_LOWER_ALPHABET[usize::from(b4 & 0x1f)];
+	for (chunk_index, &[b0, b1, b2, b3, b4]) in bytes[..15].as_chunks::<5>().0.iter().enumerate() {
+		let output_chunk = &mut out[chunk_index * 8..(chunk_index + 1) * 8];
+		output_chunk[0] = BASE32_LOWER_ALPHABET[usize::from(b0 >> 3)];
+		output_chunk[1] = BASE32_LOWER_ALPHABET[usize::from(((b0 & 0x07) << 2) | (b1 >> 6))];
+		output_chunk[2] = BASE32_LOWER_ALPHABET[usize::from((b1 >> 1) & 0x1f)];
+		output_chunk[3] = BASE32_LOWER_ALPHABET[usize::from(((b1 & 0x01) << 4) | (b2 >> 4))];
+		output_chunk[4] = BASE32_LOWER_ALPHABET[usize::from(((b2 & 0x0f) << 1) | (b3 >> 7))];
+		output_chunk[5] = BASE32_LOWER_ALPHABET[usize::from((b3 >> 2) & 0x1f)];
+		output_chunk[6] = BASE32_LOWER_ALPHABET[usize::from(((b3 & 0x03) << 3) | (b4 >> 5))];
+		output_chunk[7] = BASE32_LOWER_ALPHABET[usize::from(b4 & 0x1f)];
 	}
 	let last = bytes[15];
 	out[24] = BASE32_LOWER_ALPHABET[usize::from(last >> 3)];

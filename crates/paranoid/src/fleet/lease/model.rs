@@ -1,19 +1,23 @@
-use super::{
-	ClaimDurationError, CoordinationKeyError, HolderIdError, HolderPrefixError, LEASE_TOKEN_LEN,
-	MAX_HOLDER_ID_LEN, MIN_CLAIM_DURATION, PersistedLeaseError, RandomnessError, StdDuration,
-};
 use primitives_rs::encoding::binary_to_text::ByteEncoding;
 use primitives_rs::id::time_sortable as id;
 use primitives_rs::secret_bytes::SecretToken32;
 use primitives_rs::time::duration_to_ceil_micros_i64;
 use subtle::ConstantTimeEq;
-use zeroize::Zeroizing;
+
+use crate::contract::constants::HOLDER_SEPARATOR;
+use crate::error::ParanoidError;
+use crate::invalid_input::InvalidInputError;
+
+use super::{
+	LEASE_TOKEN_LEN, MAX_CLAIM_DURATION, MAX_HOLDER_ID_LEN, MAX_LEASE_KEY_LEN, MIN_CLAIM_DURATION,
+	StdDuration,
+};
 
 /// Validated persisted coordination key.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct LeaseKey(pub(super) String);
 
-/// Diagnostic label on a coordination claim, Semaphore slot or Throttler permit.
+/// Diagnostic label on a coordination claim, Semaphore slot, or Throttler permit.
 ///
 /// [`HolderPrefix::generate_holder_id`] generates a label for one acquisition from an explicit
 /// prefix and a new sortable identifier. Labels and snapshots grant no authority; private
@@ -47,37 +51,30 @@ pub(crate) struct Token(SecretToken32);
 /// Validated coordination claim duration.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ClaimDuration {
-	positive_duration: StdDuration,
 	positive_micros: i64,
-}
-
-/// Current coordination claim returned by a successful claim or renewal.
-#[derive(Debug, Eq, PartialEq)]
-pub struct Claim {
-	pub(super) key: LeaseKey,
-	pub(super) holder_id: HolderId,
-	pub(super) fencing_token: FencingToken,
-	pub(super) lease_token: Token,
-	pub(super) expires_at_unix_micros: i64,
-}
-
-/// Non-secret view of the current live holder for a coordination key.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct HolderSnapshot {
-	pub(super) key: LeaseKey,
-	pub(super) holder_id: HolderId,
-	pub(super) fencing_token: FencingToken,
-	pub(super) expires_at_unix_micros: i64,
 }
 
 impl LeaseKey {
 	/// Validates and joins key parts into a persisted coordination key.
-	pub fn from_parts<S, I>(parts: I) -> Result<Self, CoordinationKeyError>
+	pub fn from_parts<S, I>(parts: I) -> Result<Self, InvalidInputError>
 	where
 		S: AsRef<str>,
 		I: IntoIterator<Item = S>,
 	{
-		Ok(Self(build_key_from_parts(parts)?))
+		crate::records::key_parts::join_key_parts(
+			String::new(),
+			parts,
+			MAX_LEASE_KEY_LEN,
+			|actual, _| {
+				Err(InvalidInputError::new(
+					"lease_key",
+					format!(
+						"coordination key is at least {actual} bytes, maximum is {MAX_LEASE_KEY_LEN}"
+					),
+				))
+			},
+		)
+		.map(Self)
 	}
 
 	/// Returns the persisted key text.
@@ -94,30 +91,38 @@ impl LeaseKey {
 		parts: I,
 		digest_label: &'static str,
 		framed_identity_fn: impl FnOnce() -> B,
-	) -> Result<Self, CoordinationKeyError>
+	) -> Result<Self, InvalidInputError>
 	where
 		S: AsRef<str>,
 		I: IntoIterator<Item = S>,
 		B: AsRef<[u8]>,
 	{
-		match Self::from_parts(parts) {
-			Err(CoordinationKeyError::TooLong { .. }) => {
+		crate::records::key_parts::join_key_parts(
+			String::new(),
+			parts,
+			MAX_LEASE_KEY_LEN,
+			|_, remaining| {
+				for part in remaining {
+					crate::records::key_parts::validate_key_part(part.as_ref())?;
+				}
 				let digest = blake3::hash(framed_identity_fn().as_ref());
 				Self::from_parts([
 					digest_label,
 					ByteEncoding::HexLower.encode(digest.as_bytes()).as_str(),
 				])
-			}
-			present => present,
-		}
+				.map(|key| key.0)
+			},
+		)
+		.map(Self)
 	}
 }
 
 impl HolderId {
 	/// Validates and copies a coordination holder identifier.
-	pub(crate) fn new(input: impl AsRef<str>) -> Result<Self, HolderIdError> {
-		validate_holder_id(input.as_ref())?;
-		Ok(Self(input.as_ref().to_owned()))
+	pub(crate) fn new(input: impl AsRef<str>) -> Result<Self, InvalidInputError> {
+		let input = input.as_ref();
+		validate_holder_id(input)?;
+		Ok(Self(input.to_owned()))
 	}
 
 	/// Returns the holder identifier text.
@@ -131,19 +136,28 @@ impl HolderPrefix {
 	///
 	/// The name must be non-empty, must not contain null bytes, and must leave room for the
 	/// separator and a sortable identifier within a holder ID's limit of 512 bytes.
-	pub fn new(input: impl AsRef<str>) -> Result<Self, HolderPrefixError> {
+	pub fn new(input: impl AsRef<str>) -> Result<Self, InvalidInputError> {
 		let input = input.as_ref();
 		if input.is_empty() {
-			return Err(HolderPrefixError::Empty);
+			return Err(InvalidInputError::new(
+				"holder_prefix",
+				"Fleet holder prefix must not be empty",
+			));
 		}
 		if input.as_bytes().contains(&0) {
-			return Err(HolderPrefixError::ContainsNullByte);
+			return Err(InvalidInputError::new(
+				"holder_prefix",
+				"Fleet holder prefix must not contain null bytes",
+			));
 		}
 		if input.len() > MAX_HOLDER_PREFIX_LEN {
-			return Err(HolderPrefixError::TooLong {
-				actual: input.len(),
-				max: MAX_HOLDER_PREFIX_LEN,
-			});
+			return Err(InvalidInputError::new(
+				"holder_prefix",
+				format!(
+					"Fleet holder prefix is {} bytes, maximum is {MAX_HOLDER_PREFIX_LEN}",
+					input.len()
+				),
+			));
 		}
 		Ok(Self(input.to_owned()))
 	}
@@ -155,15 +169,23 @@ impl HolderPrefix {
 
 	/// Generates a holder identifier for one acquisition: the prefix, a separator, and a new
 	/// sortable identifier.
-	pub fn generate_holder_id(&self) -> Result<HolderId, RandomnessError> {
-		let id = id::SortableId::generate().map_err(RandomnessError::HolderId)?;
-		let holder_id = format!("{}{HOLDER_SEPARATOR}{}", self.0, id.to_text());
+	pub fn generate_holder_id(&self) -> Result<HolderId, ParanoidError> {
+		Self::generate_holder_id_for_prefix(&self.0)
+	}
+
+	/// Generates a holder identifier from an already-validated prefix string.
+	pub(crate) fn generate_holder_id_for_prefix(prefix: &str) -> Result<HolderId, ParanoidError> {
+		let id = id::SortableId::generate().map_err(|error| {
+			ParanoidError::internal_with_source(
+				"failed to generate a Fleet holder identifier",
+				error,
+			)
+		})?;
+		let holder_id = format!("{prefix}{HOLDER_SEPARATOR}{}", id.to_text());
 		Ok(HolderId::new(holder_id)
 			.expect("a valid prefix, a separator, and a sortable identifier form a valid holder"))
 	}
 }
-
-use crate::contract::constants::HOLDER_SEPARATOR;
 
 /// Maximum accepted holder prefix length, in bytes.
 pub const MAX_HOLDER_PREFIX_LEN: usize =
@@ -175,36 +197,32 @@ impl FencingToken {
 		self.0
 	}
 
-	pub(crate) fn from_i64(value: i64) -> Result<Self, PersistedLeaseError> {
+	pub(crate) fn from_i64(value: i64) -> Result<Self, ParanoidError> {
 		if value <= 0 {
-			return Err(PersistedLeaseError::FencingToken { value });
+			return Err(ParanoidError::invalid_state(format!(
+				"persisted coordination fencing token must be positive, got {value}"
+			)));
 		}
 		Ok(Self(value))
 	}
 }
 
 impl Token {
-	pub(super) fn generate() -> Result<Self, RandomnessError> {
-		SecretToken32::generate()
-			.map(Self)
-			.map_err(RandomnessError::LeaseToken)
+	pub(crate) fn generate() -> Result<Self, ParanoidError> {
+		SecretToken32::generate().map(Self).map_err(|error| {
+			ParanoidError::internal_with_source(
+				"failed to generate a coordination claim token",
+				error,
+			)
+		})
 	}
 
+	#[cfg(test)]
 	pub(super) fn from_bytes(bytes: [u8; LEASE_TOKEN_LEN]) -> Self {
 		Self(SecretToken32::from_array(bytes))
 	}
 
-	pub(super) fn from_persisted_bytes(bytes: Vec<u8>) -> Result<Self, PersistedLeaseError> {
-		let bytes = Zeroizing::new(bytes);
-		SecretToken32::from_slice(&bytes)
-			.map(Self)
-			.map_err(|_| PersistedLeaseError::TokenLength {
-				actual: bytes.len(),
-				expected: LEASE_TOKEN_LEN,
-			})
-	}
-
-	pub(super) fn as_bytes(&self) -> &[u8; LEASE_TOKEN_LEN] {
+	pub(crate) fn as_bytes(&self) -> &[u8; LEASE_TOKEN_LEN] {
 		self.0.expose_secret()
 	}
 }
@@ -218,112 +236,59 @@ impl PartialEq for Token {
 impl Eq for Token {}
 
 impl ClaimDuration {
-	/// Validates a positive coordination claim duration.
-	pub fn new(duration: StdDuration) -> Result<Self, ClaimDurationError> {
-		if duration.is_zero() {
-			return Err(ClaimDurationError::Zero);
+	/// Validates a coordination claim duration. The local monotonic clock must
+	/// support the deadline after rounding up to whole microseconds.
+	pub fn new(duration: StdDuration) -> Result<Self, InvalidInputError> {
+		if !(MIN_CLAIM_DURATION..=MAX_CLAIM_DURATION).contains(&duration) {
+			return Err(InvalidInputError::new(
+				"claim_duration",
+				format!(
+					"coordination claim duration must be between {MIN_CLAIM_DURATION:?} and {MAX_CLAIM_DURATION:?} inclusive"
+				),
+			));
 		}
-		if duration < MIN_CLAIM_DURATION {
-			return Err(ClaimDurationError::below_minimum());
-		}
-		let positive_micros = duration_to_rounded_micros(duration)?;
-		Ok(Self {
-			positive_duration: duration,
-			positive_micros,
-		})
+		let positive_micros =
+			duration_to_ceil_micros_i64(duration).expect("validated claim duration");
+		let claim = Self { positive_micros };
+		claim.deadline()?;
+		Ok(claim)
 	}
 
-	/// Returns the validated positive coordination claim duration.
+	pub(crate) fn deadline(self) -> Result<tokio::time::Instant, InvalidInputError> {
+		crate::invalid_input::local_deadline("claim_duration", self.as_duration())
+	}
+
+	/// Returns the claim duration rounded up to whole database microseconds.
 	pub fn as_duration(self) -> StdDuration {
-		self.positive_duration
+		StdDuration::from_micros(self.positive_micros as u64)
 	}
 
-	pub(super) fn positive_micros(self) -> i64 {
+	pub(crate) fn positive_micros(self) -> i64 {
 		self.positive_micros
 	}
 }
 
-impl Claim {
-	/// Returns the coordination key.
-	pub fn key(&self) -> &LeaseKey {
-		&self.key
-	}
-
-	/// Returns the holder identifier.
-	pub fn holder_id(&self) -> &HolderId {
-		&self.holder_id
-	}
-
-	/// Returns this claim's fencing token.
-	pub fn fencing_token(&self) -> FencingToken {
-		self.fencing_token
-	}
-
-	/// Returns the claim expiration timestamp as Unix microseconds.
-	pub fn expires_at_unix_micros(&self) -> i64 {
-		self.expires_at_unix_micros
-	}
-}
-
-impl HolderSnapshot {
-	/// Returns the coordination key.
-	pub fn key(&self) -> &LeaseKey {
-		&self.key
-	}
-
-	/// Returns the holder identifier.
-	pub fn holder_id(&self) -> &HolderId {
-		&self.holder_id
-	}
-
-	/// Returns the holder's fencing token.
-	pub fn fencing_token(&self) -> FencingToken {
-		self.fencing_token
-	}
-
-	/// Returns the holder snapshot expiration timestamp as Unix microseconds.
-	pub fn expires_at_unix_micros(&self) -> i64 {
-		self.expires_at_unix_micros
-	}
-}
-
-fn build_key_from_parts<S, I>(parts: I) -> Result<String, CoordinationKeyError>
-where
-	S: AsRef<str>,
-	I: IntoIterator<Item = S>,
-{
-	crate::records::v10_key::build_key_from_parts(parts).map_err(|error| match error {
-		crate::records::v10_key::KeyError::Empty => CoordinationKeyError::Empty,
-		crate::records::v10_key::KeyError::EmptyPart => CoordinationKeyError::EmptyPart,
-		crate::records::v10_key::KeyError::PartContainsSeparatorByte => {
-			CoordinationKeyError::PartContainsSeparatorByte
-		}
-		crate::records::v10_key::KeyError::PartContainsNullByte => {
-			CoordinationKeyError::PartContainsNullByte
-		}
-		crate::records::v10_key::KeyError::TooLong { actual, .. } => {
-			CoordinationKeyError::too_long(actual)
-		}
-		crate::records::v10_key::KeyError::MissingFinalSeparator => {
-			unreachable!("build_key_from_parts always appends the final separator")
-		}
-	})
-}
-
-fn validate_holder_id(holder_id: &str) -> Result<(), HolderIdError> {
+fn validate_holder_id(holder_id: &str) -> Result<(), InvalidInputError> {
 	if holder_id.is_empty() {
-		return Err(HolderIdError::Empty);
+		return Err(InvalidInputError::new(
+			"holder_id",
+			"coordination holder identifier must not be empty",
+		));
 	}
 	if holder_id.as_bytes().contains(&0) {
-		return Err(HolderIdError::ContainsNullByte);
+		return Err(InvalidInputError::new(
+			"holder_id",
+			"coordination holder identifier must not contain null bytes",
+		));
 	}
 	let actual = holder_id.len();
 	if actual > MAX_HOLDER_ID_LEN {
-		return Err(HolderIdError::too_long(actual));
+		return Err(InvalidInputError::new(
+			"holder_id",
+			format!(
+				"coordination holder identifier is {actual} bytes, maximum is {MAX_HOLDER_ID_LEN}"
+			),
+		));
 	}
 	Ok(())
-}
-
-pub(super) fn duration_to_rounded_micros(duration: StdDuration) -> Result<i64, ClaimDurationError> {
-	duration_to_ceil_micros_i64(duration).map_err(|_| ClaimDurationError::TooLarge)
 }

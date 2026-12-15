@@ -26,25 +26,26 @@ pub(super) fn submitted_token<'a>(
 	Ok(token)
 }
 
-/// Appends one `Set-Cookie` header for each cookie, in order, and marks the
-/// response `Cache-Control: private, no-store`. An empty list changes nothing.
-/// When the response already sets a cookie with the name of any listed cookie,
-/// the response owns that cookie and this function leaves `headers` unchanged.
+/// Prepare all values before invoking the application's response callback.
+pub(super) fn renewal_headers(cookies: &[Cookie<'_>]) -> Result<Vec<HeaderValue>, Error> {
+	cookies
+		.iter()
+		.map(|cookie| {
+			crate::http::cookies::headers::to_set_cookie_header(cookie).map_err(Error::from)
+		})
+		.collect()
+}
+
+/// All renewal headers use the same token cookie name. An application
+/// response that already sets that name owns it.
 pub(super) fn append_set_cookie_headers(
 	headers: &mut HeaderMap,
-	cookies: &[Cookie<'_>],
-) -> Result<(), Error> {
-	if cookies.is_empty()
-		|| cookies
-			.iter()
-			.any(|cookie| response_already_sets_cookie(headers, cookie.name()))
-	{
-		return Ok(());
+	name: &str,
+	values: Vec<HeaderValue>,
+) {
+	if values.is_empty() || response_already_sets_cookie(headers, name) {
+		return;
 	}
-	let values = cookies
-		.iter()
-		.map(crate::http::cookies::headers::to_set_cookie_header)
-		.collect::<Result<Vec<_>, _>>()?;
 	headers.insert(
 		http::header::CACHE_CONTROL,
 		HeaderValue::from_static(crate::contract::CSRF_TOKEN_CACHE_CONTROL),
@@ -52,7 +53,6 @@ pub(super) fn append_set_cookie_headers(
 	for value in values {
 		headers.append(SET_COOKIE, value);
 	}
-	Ok(())
 }
 
 fn response_already_sets_cookie(headers: &HeaderMap, name: &str) -> bool {

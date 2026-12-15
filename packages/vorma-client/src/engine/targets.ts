@@ -1,8 +1,9 @@
 import * as Result from "effect/Result";
 import { resolveRedirectUrl } from "primitives-ts/http/redirects";
-import type { NavTarget, RawTarget } from "../protocol/generated-types.ts";
 import { buildHref } from "../protocol/href.ts";
 import { InvalidTargetError } from "./errors.ts";
+import type { RuntimeApp } from "./generated-types.ts";
+import type { NavTarget, RawTarget } from "./generated-types.ts";
 
 /** Default base URL used when validating relative hrefs outside an active host. */
 export const DEFAULT_BASE_HREF = "http://localhost/";
@@ -31,8 +32,12 @@ export function resolveTargetHref(
 	target: RawTarget,
 	baseHref: string = DEFAULT_BASE_HREF,
 ): Result.Result<string, string> {
-	if (target.href !== undefined) {
-		const url = Result.try(() => new URL(target.href, baseHref));
+	const href = target.href;
+	if (href !== undefined) {
+		if (typeof href !== "string") {
+			return Result.fail("a target href must be a string");
+		}
+		const url = Result.try(() => new URL(href, baseHref));
 		if (Result.isFailure(url)) {
 			return Result.fail("a target href must be a valid URL");
 		}
@@ -41,7 +46,7 @@ export function resolveTargetHref(
 				`a target does not accept a ${url.success.protocol} URL`,
 			);
 		}
-		return Result.succeed(target.href);
+		return Result.succeed(href);
 	}
 	if (typeof target.pattern !== "string") {
 		return Result.fail("a target needs an href or a pattern");
@@ -61,7 +66,7 @@ export function resolveTargetHref(
 
 /** Resolves a `NavTarget` to a validated href string, or fails with `InvalidTargetError`. */
 export function toTargetHref(
-	target: NavTarget,
+	target: NavTarget<RuntimeApp>,
 ): Result.Result<string, InvalidTargetError> {
 	const href = resolveTargetHref(target as RawTarget);
 	return Result.isSuccess(href)

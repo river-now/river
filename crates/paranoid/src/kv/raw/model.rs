@@ -1,9 +1,4 @@
-pub(crate) mod aggregate;
-pub(crate) mod cleanup;
-pub(crate) mod delete;
+//! Pure request, response, and encryption models for Raw KV operations.
+
 pub(crate) mod encryption;
-pub(crate) mod many;
-pub(crate) mod namespace;
-pub(crate) mod page;
-pub(crate) mod slot;
-pub(crate) mod slot_preparation;
+pub(crate) mod types;

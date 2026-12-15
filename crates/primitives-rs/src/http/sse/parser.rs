@@ -60,12 +60,11 @@ struct FrameBuffer {
 	data_size: usize,
 	/// The input bytes of this frame's last `event` line, including its line break.
 	event_type_size: usize,
-	/// The input bytes of this frame's last accepted `id` line, including its line break.
-	id_size: usize,
+	/// Only an accepted `id` line changes the cursor at the next blank line.
+	pending_id: Option<(String, usize)>,
 	line: Vec<u8>,
 	data: String,
 	event_type: String,
-	id_buffer: String,
 	line_position: LinePosition,
 }
 
@@ -86,11 +85,10 @@ impl Parser {
 			state: ParserState::Reading(FrameBuffer {
 				data_size: 0,
 				event_type_size: 0,
-				id_size: 0,
+				pending_id: None,
 				line: Vec::new(),
 				data: String::new(),
 				event_type: String::new(),
-				id_buffer: initial_event_id.to_owned(),
 				line_position: LinePosition::InitialLine,
 			}),
 			last_event_id: initial_event_id.to_owned(),
@@ -192,8 +190,9 @@ impl FrameBuffer {
 			self.line.clear();
 			self.data_size = 0;
 			self.event_type_size = 0;
-			self.id_size = 0;
-			last_event_id.clone_from(&self.id_buffer);
+			if let Some((id, _)) = self.pending_id.take() {
+				*last_event_id = id;
+			}
 			let event = if self.data.is_empty() {
 				None
 			} else {
@@ -227,9 +226,7 @@ impl FrameBuffer {
 					self.event_type_size = line_size;
 				}
 				SSE_FIELD_ID if !value.contains('\0') => {
-					self.id_buffer.clear();
-					self.id_buffer.push_str(value);
-					self.id_size = line_size;
+					self.pending_id = Some((value.to_owned(), line_size));
 				}
 				SSE_FIELD_RETRY
 					if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) =>
@@ -247,6 +244,9 @@ impl FrameBuffer {
 	/// The input bytes that count toward the frame limit: the retained lines
 	/// and the current line without its line break.
 	fn size(&self) -> usize {
-		self.data_size + self.event_type_size + self.id_size + self.line.len()
+		self.data_size
+			+ self.event_type_size
+			+ self.pending_id.as_ref().map_or(0, |(_, size)| *size)
+			+ self.line.len()
 	}
 }

@@ -6,10 +6,8 @@ import * as Result from "effect/Result";
 import * as Stream from "effect/Stream";
 import * as Subscription from "effect/ui/Subscription";
 import { compareValuesForStructuralEquality } from "primitives-ts/value-comparison";
-import {
-	reportUnhandledNavError,
-	resolveTargetHref,
-} from "../adapter/index.ts";
+import type { AppContract, RuntimeApp } from "../engine/generated-types.ts";
+import type { RawTarget } from "../engine/generated-types.ts";
 import { clientStateAtom, VormaClient } from "../engine/public-client.ts";
 import type {
 	ClientEvent,
@@ -19,15 +17,19 @@ import type {
 	SyncUrlOptions,
 	ViewPattern,
 } from "../engine/public-client.ts";
-import type { RawTarget } from "../protocol/generated-types.ts";
+import {
+	reportUnhandledNavError,
+	resolveTargetHref,
+} from "../ui-adapter/index.ts";
 import { EFFECT_UI_CONTRACT } from "./contract.ts";
 
 /** Options accepted by `urlSyncSubscription`. */
 export type UrlSyncSubscriptionOptions<
-	Pattern extends ViewPattern = ViewPattern,
+	App extends AppContract,
+	Pattern extends ViewPattern<App> = ViewPattern<App>,
 	Msg = never,
-> = PageTarget<Pattern> &
-	Omit<SyncUrlOptions<never, never>, "targets"> & {
+> = PageTarget<App, Pattern> &
+	Omit<SyncUrlOptions<App, never, never>, "targets"> & {
 		/** Disables synchronization while false. Defaults to true. */
 		readonly enabled?: boolean;
 		/** Optional custom subscription name passed to Effect UI's `Subscription.direct`. */
@@ -49,7 +51,7 @@ function normalizeDeps(
 
 /**
  * Subscribes to a selected slice of `ClientState` from `AtomRegistry`,
- * dispatching `toMessage` initially and whenever the selected value changes
+ * dispatching `toMsgFn` initially and whenever the selected value changes
  * under structural equality. For pure view rendering, prefer reading
  * `VormaClientState`, `VormaPageState`, `VormaNavState`, or another `UiAtom`
  * directly in `reads`.
@@ -57,15 +59,15 @@ function normalizeDeps(
 export function clientStateSubscription<Selected, Msg>(options: {
 	readonly name?: string;
 	readonly key?: Subscription.Deps;
-	readonly select: (state: ClientState) => Selected;
-	readonly toMessage: (selected: Selected) => Msg;
+	readonly selectFn: (state: ClientState<RuntimeApp>) => Selected;
+	readonly toMsgFn: (selected: Selected) => Msg;
 }): Subscription.Subscription<Msg, AtomRegistry.AtomRegistry> {
 	const name =
 		options.name ?? EFFECT_UI_CONTRACT.subscriptionNames.clientState;
 	return Subscription.direct(
 		name,
 		options.key,
-		{ select: options.select, toMessage: options.toMessage },
+		{ selectFn: options.selectFn, toMsgFn: options.toMsgFn },
 		(context, controls) => {
 			const registry = Context.get(context, AtomRegistry.AtomRegistry);
 			let last:
@@ -74,12 +76,14 @@ export function clientStateSubscription<Selected, Msg>(options: {
 				kind: "unset",
 			};
 
-			function publish(stateOption: Option.Option<ClientState>): void {
+			function publish(
+				stateOption: Option.Option<ClientState<RuntimeApp>>,
+			): void {
 				if (Option.isNone(stateOption)) {
 					return;
 				}
 				controls.enter((latest) => {
-					const selected = latest.select(stateOption.value);
+					const selected = latest.selectFn(stateOption.value);
 					if (
 						last.kind === "set" &&
 						compareValuesForStructuralEquality({
@@ -90,7 +94,7 @@ export function clientStateSubscription<Selected, Msg>(options: {
 						return;
 					}
 					last = { kind: "set", value: selected };
-					controls.emit(latest.toMessage(selected));
+					controls.emit(latest.toMsgFn(selected));
 				});
 			}
 
@@ -112,21 +116,21 @@ export function clientStateSubscription<Selected, Msg>(options: {
 export function clientEventsSubscription<Msg>(options: {
 	readonly name?: string;
 	readonly key?: Subscription.Deps;
-	readonly toMessage: (event: ClientEvent) => Msg | undefined;
+	readonly toMsgFn: (event: ClientEvent) => Msg | undefined;
 }): Subscription.Subscription<Msg, VormaClient> {
 	const name =
 		options.name ?? EFFECT_UI_CONTRACT.subscriptionNames.clientEvents;
 	return Subscription.direct(
 		name,
 		options.key,
-		{ toMessage: options.toMessage },
+		{ toMsgFn: options.toMsgFn },
 		(context, controls) => {
 			const client = Context.get(context, VormaClient);
 			const fiber = Effect.runForkWith(context)(
 				Stream.runForEach(client.events, (event) => {
 					return Effect.sync(() => {
 						controls.enter((latest) => {
-							const msg = latest.toMessage(event);
+							const msg = latest.toMsgFn(event);
 							if (msg !== undefined) {
 								controls.emit(msg);
 							}
@@ -143,14 +147,14 @@ export function clientEventsSubscription<Msg>(options: {
 
 /**
  * Synchronizes the browser URL with a typed Vorma page target while subscribed.
- * Set `enabled: false` (or omit the subscription from the array) to disable
- * synchronization cleanly.
+ * Each distinct target uses the options in effect when it was supplied.
+ * Set `enabled: false` or omit the subscription to withdraw a pending update.
  */
 export function urlSyncSubscription<
-	const Pattern extends ViewPattern,
+	const Pattern extends ViewPattern<RuntimeApp>,
 	Msg = never,
 >(
-	options: UrlSyncSubscriptionOptions<Pattern, Msg>,
+	options: UrlSyncSubscriptionOptions<RuntimeApp, Pattern, Msg>,
 ): Subscription.Subscription<Msg, VormaClient> {
 	const {
 		name,
@@ -164,7 +168,7 @@ export function urlSyncSubscription<
 		onErrorFn,
 		...target
 	} = options as RawTarget &
-		Omit<SyncUrlOptions<never, never>, "targets"> & {
+		Omit<SyncUrlOptions<RuntimeApp, never, never>, "targets"> & {
 			readonly enabled?: boolean;
 			readonly name?: string;
 			readonly key?: Subscription.Deps;
@@ -197,7 +201,7 @@ export function urlSyncSubscription<
 			const fiber = Effect.runForkWith(context)(
 				Effect.catch(
 					client.syncUrl({
-						targets: Stream.make(target as PageTarget),
+						targets: Stream.make(target as PageTarget<RuntimeApp>),
 						...(debounceMillis === undefined
 							? {}
 							: { debounceMillis }),

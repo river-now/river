@@ -1,28 +1,31 @@
+//! Worker summary accounting and [`WorkerHandle`] lifecycle methods.
+
+use crate::error::ParanoidError;
+
 use super::job::queue_worker_run_loop_result_from_join_result;
 use super::model::{ProcessedJobOutcome, WorkerHandle, WorkerRunLoopSummary, WorkerTaskState};
-use crate::queue::WorkerRunError;
 
 impl WorkerRunLoopSummary {
-	/// Adds one claim batch's size to this summary's claimed total.
 	pub(in crate::queue) fn record_claimed_count(
 		&mut self,
 		claimed_count: usize,
-	) -> Result<(), WorkerRunError> {
-		let claimed_count: u32 = claimed_count
+	) -> Result<(), ParanoidError> {
+		let claimed_count: u64 = claimed_count
 			.try_into()
-			.expect("a worker claims at most its concurrency, which is below 2^32");
+			.expect("worker claim batch size fits u64");
 		self.claimed_count = self
 			.claimed_count
 			.checked_add(claimed_count)
-			.ok_or(WorkerRunError::SummaryCounterOverflow)?;
+			.ok_or_else(|| {
+				ParanoidError::overflow("queue worker summary counter overflowed u64")
+			})?;
 		Ok(())
 	}
 
-	/// Folds one processed job's outcome into this summary's counters.
 	pub(in crate::queue) fn record_processed_job_outcome(
 		&mut self,
 		outcome: ProcessedJobOutcome,
-	) -> Result<(), WorkerRunError> {
+	) -> Result<(), ParanoidError> {
 		let counter = match outcome {
 			ProcessedJobOutcome::Succeeded => &mut self.succeeded_count,
 			ProcessedJobOutcome::Retried => &mut self.retried_count,
@@ -30,15 +33,15 @@ impl WorkerRunLoopSummary {
 			ProcessedJobOutcome::DeadLettered => &mut self.dead_lettered_count,
 			ProcessedJobOutcome::LostOwnership => &mut self.lost_ownership_count,
 		};
-		*counter = counter
-			.checked_add(1)
-			.ok_or(WorkerRunError::SummaryCounterOverflow)?;
+		*counter = counter.checked_add(1).ok_or_else(|| {
+			ParanoidError::overflow("queue worker summary counter overflowed u64")
+		})?;
 		Ok(())
 	}
 }
 
 impl WorkerHandle {
-	/// Requests graceful worker shutdown. Returns true if shutdown had not already been requested.
+	/// Requests graceful worker shutdown. Returns `true` if shutdown had not already been requested.
 	pub fn request_stop(&self) -> bool {
 		self.worker_shutdown_signal.request_cancellation()
 	}
@@ -51,11 +54,8 @@ impl WorkerHandle {
 		}
 	}
 
-	/// Waits until the worker task has finished, and keeps the worker's result for
-	/// [`wait`](Self::wait) or [`stop_and_wait`](Self::stop_and_wait).
-	///
-	/// The handle stays usable, so an application can wait for the first of several workers to
-	/// finish and then stop the others. Dropping the returned future loses nothing.
+	/// Waits until the worker task finishes and caches its result for [`wait`](Self::wait) or
+	/// [`stop_and_wait`](Self::stop_and_wait).
 	pub async fn wait_until_finished(&mut self) {
 		if let WorkerTaskState::Running(join_handle) = &mut self.task {
 			let join_result = join_handle.await;
@@ -65,24 +65,19 @@ impl WorkerHandle {
 		}
 	}
 
-	/// Waits for the worker task to finish, and returns the worker's result.
-	/// A successful result can include forced job cancellation; inspect
-	/// [`WorkerRunLoopSummary::shutdown`] to determine whether any tasks required cancellation.
-	pub async fn wait(mut self) -> Result<WorkerRunLoopSummary, WorkerRunError> {
+	/// Waits for the worker task to finish and returns its summary or terminal error.
+	pub async fn wait(mut self) -> Result<WorkerRunLoopSummary, ParanoidError> {
 		self.wait_until_finished().await;
 		match std::mem::replace(&mut self.task, WorkerTaskState::Consumed) {
 			WorkerTaskState::Finished(result) => result,
 			WorkerTaskState::Running(_) | WorkerTaskState::Consumed => {
-				unreachable!("the worker task has finished and retains its result")
+				unreachable!("worker task has finished and retained its result")
 			}
 		}
 	}
 
 	/// Requests graceful worker shutdown, then waits for the worker task to finish.
-	/// After the grace period expires, the worker cancels and joins remaining job
-	/// tasks and returns their claims to pending where it still holds them. A successful
-	/// result reports that path through [`WorkerRunLoopSummary::shutdown`].
-	pub async fn stop_and_wait(self) -> Result<WorkerRunLoopSummary, WorkerRunError> {
+	pub async fn stop_and_wait(self) -> Result<WorkerRunLoopSummary, ParanoidError> {
 		self.request_stop();
 		self.wait().await
 	}
@@ -90,6 +85,6 @@ impl WorkerHandle {
 
 impl Drop for WorkerHandle {
 	fn drop(&mut self) {
-		let _stop_requested = self.worker_shutdown_signal.request_cancellation();
+		let _ = self.worker_shutdown_signal.request_cancellation();
 	}
 }

@@ -3,6 +3,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Result from "effect/Result";
 import type * as Scope from "effect/Scope";
+import { FETCH_MODE_NO_CORS } from "primitives-ts/__internal";
 import { fetchScoped } from "primitives-ts/http/fetch";
 import type { RedirectStatus } from "../protocol/contract.ts";
 import { HTTP_PROTOCOL } from "../protocol/contract.ts";
@@ -12,6 +13,17 @@ import type { ClientCtx } from "./ctx.ts";
 import type { ApiEndpointCallId, RequestKind } from "./types.ts";
 
 const RESPONSE_HEADERS = HTTP_PROTOCOL.responseHeaders;
+
+/** A media type is case-insensitive and excludes any parameters. */
+export function responseMediaType(headers: Headers): string {
+	return (
+		headers
+			.get(RESPONSE_HEADERS.contentType)
+			?.split(";", 1)[0]
+			?.trim()
+			.toLowerCase() ?? ""
+	);
+}
 
 export type PreparedRequestResult =
 	| {
@@ -62,14 +74,28 @@ export function sendPreparedRequest(
 				};
 			}
 			request = prepared.value;
-		}
-		if (input.onBeforeFetch?.() === false) {
-			return yield* Effect.interrupt;
+			if (request.mode === FETCH_MODE_NO_CORS) {
+				return {
+					kind: "failed",
+					cause: new TypeError(
+						"The prepared request mode prevents Fetch from sending Vorma headers.",
+					),
+				};
+			}
 		}
 		const sent = yield* Effect.exit(
 			fetchScoped({
 				request,
-				fetchFn: ctx.host.fetch,
+				fetchFn: (outgoing) => {
+					// Request construction and preflight cancellation can fail
+					// before Vorma hands a mutation to the host.
+					if (input.onBeforeFetch?.() === false) {
+						return Promise.reject(
+							new DOMException("Call cancelled", "AbortError"),
+						);
+					}
+					return ctx.host.fetch(outgoing);
+				},
 				...(input.redirect === undefined
 					? {}
 					: { options: { redirect: input.redirect } }),

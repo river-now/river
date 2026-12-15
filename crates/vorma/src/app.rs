@@ -17,14 +17,16 @@ use crate::build_output::{
 };
 use crate::csp::{CspPolicy, DefaultCsp};
 use crate::declarations::{
-	ApiEndpoint, ImmediatePackDeclaration, NotFoundView, TaskMiddleware, ViewLoader,
+	ApiEndpoint, ImmediatePackDeclaration, NotFoundView, TaskMiddleware, View,
 };
 use crate::declarations_export::{
 	ContractError, DeclarationDescription, describe, write_contract_file,
 };
-use crate::document::{HeadDedupeRule, HeadRules};
+use crate::document::{DocumentRules, HeadDedupeRule};
 use crate::href::PageHrefs;
-use crate::plan::{CurrentPlan, Declarations, Plan, PlanError, UnavailableBuildError};
+use crate::plan::{
+	CurrentServingPlan, Declarations, ServingPlan, ServingPlanError, UnavailableBuildError,
+};
 use crate::service::{AppService, AppServiceInner, NotFoundPageService, StaticPublicAssetsLayer};
 use vorma_contract::contract::{
 	DEV_BUILD_DIR_NAME, DEV_DIST_DIR_ENV_VAR, DEV_SERVER_PORT_ENV_VAR, EXPORT_CONTRACT_ARG,
@@ -73,12 +75,12 @@ pub struct App<State> {
 	/// middleware's contributions (its status, headers, cookies, and document
 	/// changes) follows this order, whatever order the middleware finishes in.
 	pub task_middlewares: Vec<TaskMiddleware<State>>,
-	/// View loaders.
-	pub view_loaders: Vec<ViewLoader<State>>,
+	/// All view declarations, including client-only views.
+	pub views: Vec<View<State>>,
 	/// Dedicated in-layout not-found view rendered by [`NotFoundPageService`]
 	/// when mounted explicitly by the host server.
 	pub not_found_view: Option<NotFoundView<State>>,
-	/// Authorized, layout-scoped immediate transition packs.
+	/// Layout-scoped immediate transition packs.
 	pub immediate_packs: Vec<ImmediatePackDeclaration>,
 	/// Whether the server returns asset URLs for asset-only page requests.
 	/// The server disables this feature by default.
@@ -118,7 +120,7 @@ pub struct App<State> {
 	/// By default, Vorma rejects cross-site and same-site cross-origin browser
 	/// requests to mutation and non-safe API endpoints using W3C Fetch Metadata
 	/// (`Sec-Fetch-Site`) and an `Origin`-versus-`Host` fallback, unless the
-	/// endpoint opts out with [`ApiEndpoint::allow_cross_origin`]. Non-browser
+	/// endpoint opts out with [`ApiEndpoint::dangerous_allow_cross_origin`]. Non-browser
 	/// requests that omit both `Sec-Fetch-Site` and `Origin` are allowed.
 	pub trusted_origins: Vec<TrustedOrigin>,
 	/// Transport scheme policy applied during `Origin`-versus-authority fallback
@@ -129,7 +131,7 @@ pub struct App<State> {
 	/// `http://` on loopback hosts for local development and local previews.
 	pub cross_origin_scheme_policy: OriginSchemePolicy,
 	/// Default `Content-Security-Policy` header configuration emitted on HTML
-	/// document responses when no task middleware or view loader explicitly sets
+	/// document responses when no task middleware or server view loader explicitly sets
 	/// a `Content-Security-Policy` header.
 	///
 	/// [`App::builder`] defaults to [`DefaultCsp::Strict`].
@@ -153,7 +155,7 @@ impl<State> App<State> {
 			app: App {
 				dist_dir: dist_dir.into(),
 				task_middlewares: Vec::new(),
-				view_loaders: Vec::new(),
+				views: Vec::new(),
 				not_found_view: None,
 				immediate_packs: Vec::new(),
 				asset_preloading: false,
@@ -170,15 +172,15 @@ impl<State> App<State> {
 }
 
 impl<State> AppBuilder<State> {
-	/// Registers one [`ViewLoader`].
-	pub fn view(mut self, loader: ViewLoader<State>) -> Self {
-		self.app.view_loaders.push(loader);
+	/// Registers one [`View`].
+	pub fn view(mut self, view: View<State>) -> Self {
+		self.app.views.push(view);
 		self
 	}
 
-	/// Registers multiple [`ViewLoader`]s.
-	pub fn views(mut self, loaders: impl IntoIterator<Item = ViewLoader<State>>) -> Self {
-		self.app.view_loaders.extend(loaders);
+	/// Registers multiple [`View`]s.
+	pub fn views(mut self, views: impl IntoIterator<Item = View<State>>) -> Self {
+		self.app.views.extend(views);
 		self
 	}
 
@@ -230,16 +232,27 @@ impl<State> AppBuilder<State> {
 	/// view modules, dependencies, and stylesheets without running server or
 	/// client loaders.
 	///
-	/// Enable this only when task middleware and the page's search policy
-	/// suffice to authorize disclosure of those URLs. A server loader that denies
-	/// access during navigation cannot prevent a preload from naming the
-	/// matching views. Protect sensitive data and operations on the server.
+	/// Preloads follow task middleware and search policy. They can include
+	/// views that a server loader would reject during navigation. Treat browser
+	/// assets as public and protect sensitive data and operations on the server.
 	///
 	/// By default, page requests with the reserved `vorma-assets` key receive
 	/// a uniform 404 before middleware, search validation, or build-skew checks.
 	/// This setting does not affect API endpoints or normal page navigation.
 	pub fn enable_asset_preloading(mut self) -> Self {
 		self.app.asset_preloading = true;
+		self
+	}
+
+	/// Registers one additional [`HeadDedupeRule`].
+	pub fn head_dedupe_rule(mut self, rule: HeadDedupeRule) -> Self {
+		self.app.head_dedupe_rules.push(rule);
+		self
+	}
+
+	/// Registers multiple additional [`HeadDedupeRule`]s.
+	pub fn head_dedupe_rules(mut self, rules: impl IntoIterator<Item = HeadDedupeRule>) -> Self {
+		self.app.head_dedupe_rules.extend(rules);
 		self
 	}
 
@@ -267,18 +280,6 @@ impl<State> AppBuilder<State> {
 		middlewares: impl IntoIterator<Item = TaskMiddleware<State>>,
 	) -> Self {
 		self.app.task_middlewares.extend(middlewares);
-		self
-	}
-
-	/// Registers one additional [`HeadDedupeRule`].
-	pub fn head_dedupe_rule(mut self, rule: HeadDedupeRule) -> Self {
-		self.app.head_dedupe_rules.push(rule);
-		self
-	}
-
-	/// Registers multiple additional [`HeadDedupeRule`]s.
-	pub fn head_dedupe_rules(mut self, rules: impl IntoIterator<Item = HeadDedupeRule>) -> Self {
-		self.app.head_dedupe_rules.extend(rules);
 		self
 	}
 
@@ -332,12 +333,12 @@ impl<State> AppBuilder<State> {
 	}
 
 	/// Customizes the default `Content-Security-Policy` header emitted on HTML
-	/// document responses when no task middleware or view loader sets
+	/// document responses when no task middleware or server view loader sets
 	/// `Content-Security-Policy`.
 	///
 	/// `policy_fn` receives each HTML document response's [`CspSources`], which
 	/// combines build-derived sources with SHA-512 hashes of surviving
-	/// framework-managed structured `<style>` head elements (`HeadEl`). Start
+	/// framework-managed structured `<style>` head elements (`HeadElement`). Start
 	/// from `sources.strict_policy()` and extend only the directives that your
 	/// application requires (for example `img-src` for external avatars or
 	/// `connect-src` for third-party APIs).
@@ -359,6 +360,226 @@ impl<State> AppBuilder<State> {
 	/// Finishes constructing the [`App`].
 	pub fn build(self) -> App<State> {
 		self.app
+	}
+}
+
+/// An independent Vorma API application that serves [`ApiEndpoint`]s and
+/// [`TaskMiddleware`]s without a browser build or a distribution directory.
+///
+/// Use [`ApiApp::builder`] to register endpoints and middleware, export the
+/// typed declaration contract with [`ApiApp::export_contract`] (or its JSON and
+/// file variants), and validate and load the runtime service synchronously with
+/// [`ApiApp::load`].
+pub struct ApiApp<State> {
+	/// Task middleware, in the order in which its contributions apply.
+	pub task_middlewares: Vec<TaskMiddleware<State>>,
+	/// API endpoints.
+	pub api_endpoints: Vec<ApiEndpoint<State>>,
+	/// The largest request body, in bytes, that Vorma reads for an API
+	/// endpoint with JSON or form input, including uploaded files.
+	pub max_request_body_size: usize,
+	/// Additional cross-origin origins that are allowed to submit browser
+	/// requests to [`ApiEndpointKind::Mutation`](crate::ApiEndpointKind::Mutation)
+	/// endpoints.
+	pub trusted_origins: Vec<TrustedOrigin>,
+	/// Transport scheme policy applied during `Origin`-versus-authority fallback
+	/// checks when `Sec-Fetch-Site` is absent.
+	pub cross_origin_scheme_policy: OriginSchemePolicy,
+}
+
+/// Builds an [`ApiApp`] with a 1 MiB body limit and empty registrations.
+#[must_use]
+pub struct ApiAppBuilder<State> {
+	app: ApiApp<State>,
+}
+
+impl<State> ApiApp<State> {
+	/// Starts building an independent [`ApiApp`] without a browser build or a
+	/// distribution directory.
+	pub fn builder() -> ApiAppBuilder<State> {
+		ApiAppBuilder {
+			app: ApiApp {
+				task_middlewares: Vec::new(),
+				api_endpoints: Vec::new(),
+				max_request_body_size: DEFAULT_MAX_REQUEST_BODY_SIZE,
+				trusted_origins: Vec::new(),
+				cross_origin_scheme_policy: OriginSchemePolicy::HttpsOrLoopbackHttp,
+			},
+		}
+	}
+}
+
+impl<State> ApiAppBuilder<State> {
+	/// Registers one [`ApiEndpoint`].
+	pub fn endpoint(mut self, endpoint: ApiEndpoint<State>) -> Self {
+		self.app.api_endpoints.push(endpoint);
+		self
+	}
+
+	/// Registers multiple [`ApiEndpoint`]s.
+	pub fn endpoints(mut self, endpoints: impl IntoIterator<Item = ApiEndpoint<State>>) -> Self {
+		self.app.api_endpoints.extend(endpoints);
+		self
+	}
+
+	/// Registers one [`TaskMiddleware`] in commit order.
+	pub fn middleware(mut self, middleware: TaskMiddleware<State>) -> Self {
+		self.app.task_middlewares.push(middleware);
+		self
+	}
+
+	/// Registers multiple [`TaskMiddleware`]s in commit order.
+	pub fn middlewares(
+		mut self,
+		middlewares: impl IntoIterator<Item = TaskMiddleware<State>>,
+	) -> Self {
+		self.app.task_middlewares.extend(middlewares);
+		self
+	}
+
+	/// Sets [`ApiApp::max_request_body_size`].
+	pub fn max_request_body_size(mut self, bytes: usize) -> Self {
+		self.app.max_request_body_size = bytes;
+		self
+	}
+
+	/// Adds one cross-origin [`TrustedOrigin`] allowed to call mutation endpoints.
+	pub fn trusted_origin(mut self, origin: TrustedOrigin) -> Self {
+		self.app.trusted_origins.push(origin);
+		self
+	}
+
+	/// Adds multiple cross-origin [`TrustedOrigin`]s allowed to call mutation endpoints.
+	pub fn trusted_origins(mut self, origins: impl IntoIterator<Item = TrustedOrigin>) -> Self {
+		self.app.trusted_origins.extend(origins);
+		self
+	}
+
+	/// Sets [`ApiApp::cross_origin_scheme_policy`].
+	pub fn cross_origin_scheme_policy(mut self, policy: OriginSchemePolicy) -> Self {
+		self.app.cross_origin_scheme_policy = policy;
+		self
+	}
+
+	/// Finishes constructing the [`ApiApp`].
+	pub fn build(self) -> ApiApp<State> {
+		self.app
+	}
+}
+
+impl<State: Send + Sync + 'static> ApiApp<State> {
+	fn describe_declarations(&self) -> Result<DeclarationDescription, ContractError> {
+		describe(&[], None, &self.api_endpoints, &[], false)
+	}
+
+	/// Computes the BLAKE3 hash of this API application's client-visible
+	/// declarations.
+	pub fn declarations_hash(&self) -> Result<String, StartupError> {
+		self.describe_declarations()
+			.map(DeclarationDescription::into_declarations_hash)
+			.map_err(|error| StartupError::from_error(StartupErrorKind::Declarations, error))
+	}
+
+	/// Builds this API application's typed declaration contract synchronously
+	/// without serializing JSON or ending the process.
+	pub fn export_contract(&self) -> Result<crate::DeclarationContract, StartupError> {
+		self.describe_declarations()
+			.map(DeclarationDescription::into_build_contract)
+			.map_err(|error| StartupError::from_error(StartupErrorKind::Declarations, error))
+	}
+
+	/// Serializes this API application's declaration contract JSON synchronously.
+	pub fn export_contract_json(&self) -> Result<String, StartupError> {
+		self.describe_declarations()
+			.map(|description| description.to_json_string())
+			.map_err(|error| StartupError::from_error(StartupErrorKind::Declarations, error))
+	}
+
+	/// Atomically writes this API application's declaration contract JSON to `path`.
+	pub fn export_contract_to_file(&self, path: &Path) -> Result<(), StartupError> {
+		let contract_json = self.export_contract_json()?;
+		write_contract_file(path, &contract_json)
+			.map_err(|message| StartupError::from_message(StartupErrorKind::Config, message))
+	}
+
+	/// Handles the standard `--export-contract <path>` argument convention.
+	/// Returns `true` after writing the contract and `false` for other arguments.
+	pub fn export_contract_if_requested(
+		&self,
+		args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+	) -> Result<bool, StartupError> {
+		let mut args = args.into_iter();
+		if !args
+			.next()
+			.is_some_and(|arg| arg.as_ref() == EXPORT_CONTRACT_ARG)
+		{
+			return Ok(false);
+		}
+		let (Some(path), None) = (args.next(), args.next()) else {
+			return Err(StartupError::from_message(
+				StartupErrorKind::Config,
+				format!("{EXPORT_CONTRACT_ARG} requires one output path"),
+			));
+		};
+		self.export_contract_to_file(Path::new(path.as_ref()))?;
+		Ok(true)
+	}
+
+	/// Validates the declarations and returns a [`LoadedApiApp`] ready to build
+	/// an [`AppService`]. Because an API-only application has no browser asset
+	/// build, its declarations hash serves as both the contract version and the
+	/// response build identifier; implementation-only edits preserve that ID.
+	pub fn load(self) -> Result<LoadedApiApp<State>, StartupError> {
+		let app = App {
+			dist_dir: PathBuf::new(),
+			task_middlewares: self.task_middlewares,
+			views: Vec::new(),
+			not_found_view: None,
+			immediate_packs: Vec::new(),
+			asset_preloading: false,
+			theme: None,
+			api_endpoints: self.api_endpoints,
+			head_dedupe_rules: Vec::new(),
+			max_request_body_size: self.max_request_body_size,
+			trusted_origins: self.trusted_origins,
+			cross_origin_scheme_policy: self.cross_origin_scheme_policy,
+			default_csp: DefaultCsp::Strict,
+		};
+		let mut app = app;
+		let description = app.describe_declarations();
+		let declarations = app.take_declarations();
+		let description = description.map_err(|err| {
+			report_description_error(err, &declarations, Some(&Default::default()), None)
+		})?;
+		let metadata =
+			crate::build_output::BuildMetadata::api_only(description.into_declarations_hash())
+				.map_err(|err| {
+					StartupError::from_message(StartupErrorKind::DeclarationsMismatch, err)
+				})?;
+		let snapshot = Arc::new(BuildSnapshot::new(metadata, None));
+		let build = BuildOutput::from_snapshot(Arc::clone(&snapshot));
+		let loaded = app.finish_load(declarations, build, snapshot)?;
+		Ok(LoadedApiApp { loaded })
+	}
+}
+
+/// An [`ApiApp`] whose declarations and policies have been validated. It makes
+/// the [`AppService`] that the host server mounts without exposing browser-only
+/// asset or page-href APIs.
+pub struct LoadedApiApp<State> {
+	loaded: LoadedApp<State>,
+}
+
+impl<State: Send + Sync + 'static> LoadedApiApp<State> {
+	/// Returns the wire-contract version (the BLAKE3 hash of this API
+	/// application's client-visible declarations).
+	pub fn contract_version(&self) -> &str {
+		self.loaded.contract_version()
+	}
+
+	/// Makes the Tower [`AppService`] that the host application mounts.
+	pub fn service(&self, task_runtime: TaskRuntime<State>) -> AppService<State> {
+		self.loaded.service(task_runtime)
 	}
 }
 
@@ -428,7 +649,7 @@ pub enum StartupErrorKind {
 	DeclarationsMismatch,
 	/// The declarations and the build directory's client views do not make a
 	/// valid request plan.
-	Plan,
+	ServingPlan,
 }
 
 impl StartupError {
@@ -457,7 +678,7 @@ impl StartupError {
 impl<State: Send + Sync + 'static> App<State> {
 	fn describe_declarations(&self) -> Result<DeclarationDescription, ContractError> {
 		describe(
-			&self.view_loaders,
+			&self.views,
 			self.not_found_view.as_ref(),
 			&self.api_endpoints,
 			&self.immediate_packs,
@@ -468,7 +689,7 @@ impl<State: Send + Sync + 'static> App<State> {
 	fn take_declarations(&mut self) -> Declarations<State> {
 		Declarations {
 			task_middlewares: std::mem::take(&mut self.task_middlewares),
-			view_loaders: std::mem::take(&mut self.view_loaders),
+			views: std::mem::take(&mut self.views),
 			not_found_view: self.not_found_view.take(),
 			api_endpoints: std::mem::take(&mut self.api_endpoints),
 			immediate_packs: std::mem::take(&mut self.immediate_packs),
@@ -631,17 +852,23 @@ impl<State: Send + Sync + 'static> App<State> {
 					&declarations,
 					snapshot
 						.as_ref()
-						.map(|snapshot| &snapshot.metadata.client_views),
+						.and_then(|snapshot| snapshot.metadata.browser())
+						.map(|browser| &browser.client_views),
 					snapshot
 						.as_ref()
-						.and_then(|snapshot| snapshot.metadata.not_found_view.as_ref()),
+						.and_then(|snapshot| snapshot.metadata.browser())
+						.and_then(|browser| browser.not_found_view.as_ref()),
 				));
 			}
 		};
 		let (build, snapshot) = BuildOutput::load(build_dir, self.theme.as_ref())
 			.await
 			.map_err(|error| StartupError::from_error(StartupErrorKind::BuildOutput, error))?;
-		match (snapshot.metadata.runtime_mode, expected_mode) {
+		let loaded_mode = snapshot
+			.metadata
+			.runtime_mode()
+			.expect("disk build metadata always represents a browser build");
+		match (loaded_mode, expected_mode) {
 			(RuntimeMode::Dev, Some(RuntimeMode::Prod)) => {
 				return Err(StartupError::from_message(
 					StartupErrorKind::BuildOutput,
@@ -706,7 +933,7 @@ impl<State: Send + Sync + 'static> App<State> {
 		let declarations = self.take_declarations();
 		let client_view_patterns = || {
 			declarations
-				.view_loaders
+				.views
 				.iter()
 				.filter(|view| view.client_view_file().is_some())
 				.map(|view| view.pattern)
@@ -771,12 +998,23 @@ impl<State: Send + Sync + 'static> App<State> {
 	) -> Result<LoadedApp<State>, StartupError> {
 		let contract_version = snapshot.metadata.declarations_hash.as_str().to_owned();
 		let has_not_found_view = declarations.not_found_view.is_some();
-		if let DefaultCsp::Custom(policy_fn) = &self.default_csp {
-			http::HeaderValue::try_from(policy_fn(&snapshot.page_csp_sources))
-				.map_err(|error| StartupError::from_error(StartupErrorKind::Config, error))?;
+		match &self.default_csp {
+			DefaultCsp::Strict => {
+				if let Err(error) = &snapshot.default_strict_csp_header {
+					return Err(StartupError::from_error(
+						StartupErrorKind::BuildOutput,
+						error.clone(),
+					));
+				}
+			}
+			DefaultCsp::Custom(policy_fn) => {
+				http::HeaderValue::try_from(policy_fn(&snapshot.page_csp_sources))
+					.map_err(|error| StartupError::from_error(StartupErrorKind::Config, error))?;
+			}
+			DefaultCsp::DangerousDisabled => {}
 		}
-		let plan = Plan::compile(&declarations, snapshot)
-			.map_err(|error| StartupError::from_error(StartupErrorKind::Plan, error))?;
+		let plan = ServingPlan::compile(&declarations, snapshot)
+			.map_err(|error| StartupError::from_error(StartupErrorKind::ServingPlan, error))?;
 		let cross_origin_protection =
 			CrossOriginProtection::new(self.cross_origin_scheme_policy, self.trusted_origins)
 				.map_err(|error| StartupError::from_error(StartupErrorKind::Config, error))?;
@@ -784,9 +1022,12 @@ impl<State: Send + Sync + 'static> App<State> {
 			contract_version,
 			has_not_found_view,
 			asset_preloading: self.asset_preloading,
-			head_rules: Arc::new(HeadRules::new(&self.head_dedupe_rules)),
+			document_rules: Arc::new(
+				DocumentRules::new(self.head_dedupe_rules, self.theme.is_some())
+					.map_err(|msg| StartupError::from_message(StartupErrorKind::Config, msg))?,
+			),
 			build: Arc::new(build),
-			plan: Arc::new(CurrentPlan::new(Arc::new(plan), declarations)),
+			plan: Arc::new(CurrentServingPlan::new(Arc::new(plan), declarations)),
 			max_request_body_size: self.max_request_body_size,
 			cross_origin_protection: Arc::new(cross_origin_protection),
 			default_csp: self.default_csp,
@@ -804,8 +1045,9 @@ fn report_description_error<State: Send + Sync + 'static>(
 	client_views: Option<&std::collections::BTreeMap<String, ClientModule>>,
 	not_found_view: Option<&ClientModule>,
 ) -> StartupError {
-	let plan_error = client_views
-		.and_then(|views| Plan::check_declarations(declarations, views, not_found_view).err());
+	let plan_error = client_views.and_then(|views| {
+		ServingPlan::check_declarations(declarations, views, not_found_view).err()
+	});
 	let mut message = error.to_string();
 	if let Some(plan_error) = plan_error {
 		let unreported: Vec<String> = plan_error
@@ -816,7 +1058,7 @@ fn report_description_error<State: Send + Sync + 'static>(
 		if !unreported.is_empty() {
 			message.push('\n');
 			message.push_str(
-				&PlanError {
+				&ServingPlanError {
 					problems: unreported,
 				}
 				.to_string(),
@@ -836,9 +1078,9 @@ pub struct LoadedApp<State> {
 	contract_version: String,
 	has_not_found_view: bool,
 	asset_preloading: bool,
-	head_rules: Arc<HeadRules>,
+	document_rules: Arc<DocumentRules>,
 	build: Arc<BuildOutput>,
-	plan: Arc<CurrentPlan<State>>,
+	plan: Arc<CurrentServingPlan<State>>,
 	max_request_body_size: usize,
 	cross_origin_protection: Arc<CrossOriginProtection>,
 	default_csp: DefaultCsp,
@@ -855,7 +1097,7 @@ impl<State: Send + Sync + 'static> LoadedApp<State> {
 		AppServiceInner {
 			has_not_found_view: self.has_not_found_view,
 			asset_preloading: self.asset_preloading,
-			head_rules: Arc::clone(&self.head_rules),
+			document_rules: Arc::clone(&self.document_rules),
 			build: Arc::clone(&self.build),
 			plan: Arc::clone(&self.plan),
 			max_request_body_size: self.max_request_body_size,
@@ -905,20 +1147,10 @@ impl<State: Send + Sync + 'static> LoadedApp<State> {
 		PageHrefs::new(self.plan.clone())
 	}
 
-	/// Returns the asset URL map for the loaded build without returning a
-	/// development-only error. In production this map is immutable; in
-	/// development it returns the most recent valid planned map.
-	pub fn static_public_assets(&self) -> Arc<StaticPublicAssets> {
-		let plan = self.plan.read_latest_valid_plan();
-		Arc::clone(&plan.snapshot.metadata.static_public_asset_urls)
-	}
-
 	/// Returns the asset URL map for the latest build that the service
 	/// inspected, or [`UnavailableBuildError`] in development if the service
 	/// rejected the latest development build.
-	pub fn try_static_public_assets(
-		&self,
-	) -> Result<Arc<StaticPublicAssets>, UnavailableBuildError> {
+	pub fn static_public_assets(&self) -> Result<Arc<StaticPublicAssets>, UnavailableBuildError> {
 		let plan = self.plan.read_serving_plan()?;
 		Ok(Arc::clone(&plan.snapshot.metadata.static_public_asset_urls))
 	}

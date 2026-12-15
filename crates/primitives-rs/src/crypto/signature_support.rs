@@ -1,12 +1,21 @@
 use crate::crypto::RandomError;
 
 /// A message and its explicit application context.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct SignatureMsg<'a> {
 	/// The context bytes; algorithm-specific APIs accept at most 255 bytes.
 	pub context: &'a [u8],
 	/// The message bytes.
 	pub msg: &'a [u8],
+}
+
+impl std::fmt::Debug for SignatureMsg<'_> {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("SignatureMsg")
+			.field("context_len", &self.context.len())
+			.field("msg_len", &self.msg.len())
+			.finish()
+	}
 }
 
 /// A signature input, verification, or entropy failure.

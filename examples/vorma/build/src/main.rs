@@ -2,10 +2,10 @@
 //! Vorma renderer examples.
 //!
 //! Run from `examples/vorma/react` or `examples/vorma/effect-ui`:
-//! - `cargo run --manifest-path ../build/Cargo.toml -- react gen`
+//! - `cargo run --manifest-path ../build/Cargo.toml -- react tsgen`
 //! - `cargo run --manifest-path ../build/Cargo.toml -- react build`
 //! - `cargo run --manifest-path ../build/Cargo.toml -- react dev`
-//! - `cargo run --manifest-path ../build/Cargo.toml -- effect-ui gen`
+//! - `cargo run --manifest-path ../build/Cargo.toml -- effect-ui tsgen`
 //! - `cargo run --manifest-path ../build/Cargo.toml -- effect-ui build`
 //! - `cargo run --manifest-path ../build/Cargo.toml -- effect-ui dev`
 
@@ -14,10 +14,10 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use vorma_build::{
-	BuildError, CLI_BUILD_SUBCOMMAND, CLI_DEV_SUBCOMMAND, CLI_GEN_SUBCOMMAND, ClientConfig,
+	BuildError, CLI_BUILD_SUBCOMMAND, CLI_DEV_SUBCOMMAND, CLI_TSGEN_SUBCOMMAND, ClientConfig,
 	ContractSource, DEFAULT_DEV_PORT, DEFAULT_DIST_DIR, DevConfig, DevServerConfig,
-	EXPORT_CONTRACT_ARG, JsxMode, ProdSourcemapMode, StaticPublicAssetsConfig, VormaBuildConfig,
-	build_with_verifier, dev, generate,
+	EXPORT_CONTRACT_ARG, ProdSourcemapMode, StaticPublicAssetsConfig, ViewFileMapFn,
+	VormaBuildConfig, build_with_verifier, dev, generate_typescript,
 };
 use vorma_renderer_example::declare_app;
 
@@ -26,50 +26,34 @@ async fn main() -> ExitCode {
 	let args: Vec<String> = std::env::args().skip(1).collect();
 	let [renderer, command] = args.as_slice() else {
 		eprintln!(
-			"Usage: vorma-renderer-example-build <react|effect-ui> <{CLI_GEN_SUBCOMMAND}|{CLI_BUILD_SUBCOMMAND}|{CLI_DEV_SUBCOMMAND}>"
+			"Usage: vorma-renderer-example-build <react|effect-ui> <{CLI_TSGEN_SUBCOMMAND}|{CLI_BUILD_SUBCOMMAND}|{CLI_DEV_SUBCOMMAND}>"
 		);
 		return ExitCode::FAILURE;
-	};
-
-	let (jsx, preferred_port, entry_file, client_views) = match renderer.as_str() {
-		"react" => (
-			JsxMode::React,
-			DEFAULT_DEV_PORT,
-			PathBuf::from("client/main.tsx"),
-			BTreeMap::new(),
-		),
-		"effect-ui" => (
-			JsxMode::None,
-			DEFAULT_DEV_PORT + 2,
-			PathBuf::from("client/main.ts"),
-			BTreeMap::from([
-				("/".to_owned(), PathBuf::from("client/views/root.ts")),
-				("/_index".to_owned(), PathBuf::from("client/views/home.ts")),
-				("/about".to_owned(), PathBuf::from("client/views/about.ts")),
-				(
-					"/workspace".to_owned(),
-					PathBuf::from("client/views/workspace.ts"),
-				),
-				(
-					"/workspace/:section".to_owned(),
-					PathBuf::from("client/views/workspace-section.ts"),
-				),
-				(
-					"/workspace/notes".to_owned(),
-					PathBuf::from("client/views/workspace-notes.ts"),
-				),
-			]),
-		),
-		other => {
-			eprintln!("Unknown renderer {other:?}; expected \"react\" or \"effect-ui\".");
-			return ExitCode::FAILURE;
-		}
 	};
 
 	let contract = match declare_app().export_contract() {
 		Ok(contract) => contract,
 		Err(err) => {
 			eprintln!("Failed to export Vorma declaration contract: {err}");
+			return ExitCode::FAILURE;
+		}
+	};
+
+	let (ui_adapter, preferred_port, entry_file, map_view_file_fn) = match renderer.as_str() {
+		"react" => (
+			vorma_build::UiAdapter::React,
+			DEFAULT_DEV_PORT,
+			PathBuf::from("client/main.tsx"),
+			None,
+		),
+		"effect-ui" => (
+			vorma_build::UiAdapter::EffectUi,
+			DEFAULT_DEV_PORT + 2,
+			PathBuf::from("client/main.ts"),
+			Some(ViewFileMapFn::new(|path| path.with_extension("ts"))),
+		),
+		other => {
+			eprintln!("Unknown renderer {other:?}; expected \"react\" or \"effect-ui\".");
 			return ExitCode::FAILURE;
 		}
 	};
@@ -82,18 +66,22 @@ async fn main() -> ExitCode {
 		verify_server_cmd: None,
 		client: ClientConfig {
 			entry_file,
-			ts_gen_out_file: PathBuf::from("client/vorma.gen.ts"),
+			tsgen_out_dir: None,
+			ui_adapter,
 			critical_css_file: Some(PathBuf::from("client/critical.css")),
-			client_views,
-			jsx,
-			prod_sourcemap: ProdSourcemapMode::None,
-			target: None,
-			define: BTreeMap::new(),
-			external: Vec::new(),
+			client_views: BTreeMap::new(),
+			map_view_file_fn,
+			jsx_mode: None,
+			prod_sourcemap_mode: ProdSourcemapMode::None,
+			js_target: None,
+			compile_time_defines: BTreeMap::new(),
+			external_modules: Vec::new(),
 			extra_rolldown_plugins: Vec::new(),
 		},
 		pre_build_hooks: Vec::new(),
 		dev: Some(DevConfig {
+			config_file: None,
+			live_view_updates: true,
 			server: DevServerConfig {
 				cargo_manifest_file: PathBuf::from("../server/Cargo.toml"),
 				cargo_bin: "vorma-renderer-example".to_owned(),
@@ -108,7 +96,7 @@ async fn main() -> ExitCode {
 	};
 
 	let result = match command.as_str() {
-		CLI_GEN_SUBCOMMAND => generate(&config).await.map(|summary| {
+		CLI_TSGEN_SUBCOMMAND => generate_typescript(&config).await.map(|summary| {
 			eprintln!(
 				"Generated types for {renderer} example ({} views, {} assets) in {} ms.",
 				summary.view_count, summary.asset_count, summary.duration_millis,
@@ -133,7 +121,7 @@ async fn main() -> ExitCode {
 		CLI_DEV_SUBCOMMAND => dev(&config).await,
 		other => {
 			eprintln!(
-				"Unknown command {other:?}; expected \"{CLI_GEN_SUBCOMMAND}\", \"{CLI_BUILD_SUBCOMMAND}\", or \"{CLI_DEV_SUBCOMMAND}\"."
+				"Unknown command {other:?}; expected \"{CLI_TSGEN_SUBCOMMAND}\", \"{CLI_BUILD_SUBCOMMAND}\", or \"{CLI_DEV_SUBCOMMAND}\"."
 			);
 			return ExitCode::FAILURE;
 		}

@@ -243,14 +243,20 @@ where
 	Fut: Future<Output = Result<(), E>> + Send + 'static,
 	E: Send + 'static,
 {
-	if options.buffer_capacity.get() > tokio::sync::Semaphore::MAX_PERMITS
-		|| options.keepalive_interval.is_some_and(|interval| {
-			interval.is_zero()
-				|| Instant::now().checked_add(interval).is_none()
-				|| options.max_frame_size.get() < SSE_KEEPALIVE_FRAME.len()
-		}) {
+	if options.buffer_capacity.get() > tokio::sync::Semaphore::MAX_PERMITS {
 		return Err(ServerOptionsError);
 	}
+	let keepalive = if let Some(interval) = options.keepalive_interval {
+		if interval.is_zero() || options.max_frame_size.get() < SSE_KEEPALIVE_FRAME.len() {
+			return Err(ServerOptionsError);
+		}
+		let deadline = Instant::now()
+			.checked_add(interval)
+			.ok_or(ServerOptionsError)?;
+		Some((interval, Box::pin(tokio::time::sleep_until(deadline))))
+	} else {
+		None
+	};
 	let delivery_cancel = options.cancellation_token.child_token();
 	let task_cancel = delivery_cancel.child_token();
 	let (sender, receiver) = mpsc::channel(options.buffer_capacity.get());
@@ -272,9 +278,7 @@ where
 			delivery: BodyDelivery {
 				receiver,
 				cancelled: Box::pin(delivery_cancel.clone().cancelled_owned()),
-				keepalive: options
-					.keepalive_interval
-					.map(|interval| (interval, Box::pin(tokio::time::sleep(interval)))),
+				keepalive,
 			},
 			producer: ProducerState::Running(producer),
 		},

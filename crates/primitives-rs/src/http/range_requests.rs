@@ -15,7 +15,7 @@
 //!
 //! ```
 //! use std::num::NonZeroUsize;
-//! use http::{HeaderMap, HeaderValue, header::RANGE};
+//! use http::{HeaderMap, HeaderValue, Method, header::RANGE};
 //! use primitives_rs::http::range_requests::{
 //!     RangeLimits, RangeRepresentation, RangeSelection, select_byte_ranges,
 //! };
@@ -24,7 +24,7 @@
 //! headers.insert(RANGE, HeaderValue::from_static("bytes=2-5"));
 //! let representation = RangeRepresentation { length: 10, etag: None };
 //! let limits = RangeLimits { max_range_count: NonZeroUsize::MIN };
-//! let RangeSelection::Ranges(ranges) = select_byte_ranges(&headers, representation, limits) else {
+//! let RangeSelection::Ranges(ranges) = select_byte_ranges(&Method::GET, &headers, representation, limits) else {
 //!     panic!("the range overlaps the representation");
 //! };
 //! assert_eq!(ranges[0].start(), 2);
@@ -34,7 +34,7 @@
 use std::num::{NonZeroU64, NonZeroUsize};
 
 use http::header::{IF_RANGE, RANGE};
-use http::{HeaderMap, HeaderValue};
+use http::{HeaderMap, HeaderValue, Method};
 
 use crate::http::entity_tag_syntax::{EntityTag, parse_entity_tag};
 use crate::http::syntax::{
@@ -97,9 +97,9 @@ fn to_header_value(text: String) -> HeaderValue {
 /// representation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RangeSelection {
-	/// The request has no `Range` field, or it has an `If-Range` field that
+	/// The method is not GET, the request has no `Range` field, or an `If-Range` field
 	/// does not match the representation's current entity tag. RFC 9110
-	/// requires the whole representation in both cases. This function also
+	/// requires the server to ignore ranges in these cases. This function also
 	/// selects the whole representation for a valid range set that includes
 	/// a positive suffix when the representation is empty.
 	Whole,
@@ -146,6 +146,10 @@ pub struct RangeLimits {
 
 /// Reads a request's `Range` and `If-Range` fields against a representation.
 ///
+/// Only GET supports ranges under RFC 9110 section 14.2. For all other
+/// methods this function returns [`RangeSelection::Whole`]. The caller
+/// must still omit the body on HEAD and evaluate preconditions before ranges.
+///
 /// When the request has an `If-Range` field, the ranges apply only when the
 /// field holds one strong entity tag that equals the representation's strong
 /// current entity tag, byte for byte. An `If-Range` field with a weak entity
@@ -172,10 +176,14 @@ pub struct RangeLimits {
 /// [`RangeLimits::max_range_count`] ranges in memory, and its time is in
 /// proportion to the length of the field.
 pub fn select_byte_ranges(
+	method: &Method,
 	request_headers: &HeaderMap,
 	representation: RangeRepresentation<'_>,
 	limits: RangeLimits,
 ) -> RangeSelection {
+	if *method != Method::GET {
+		return RangeSelection::Whole;
+	}
 	let mut range_lines = request_headers.get_all(RANGE).iter();
 	let Some(range) = range_lines.next() else {
 		return RangeSelection::Whole;

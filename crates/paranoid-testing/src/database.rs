@@ -1,5 +1,5 @@
 use crate::client::{ConnectionTarget, HarnessClient, Login};
-use crate::containers::{DATABASE_NAME, PGBOUNCER_ADMIN_DATABASE_NAME, WRITER_ROLE_NAME};
+use crate::contract::{DATABASE_NAME, PGBOUNCER_ADMIN_DATABASE_NAME, WRITER_ROLE_NAME};
 use crate::error::{PgTestHarnessError, PgTestHarnessPhase};
 use crate::harness::{
 	PgTestHarnessEndpoint, PgTestHarnessPoolSettings, PgTestHarnessRole, create_pool_config,
@@ -254,17 +254,19 @@ impl PgTestHarnessDatabase {
 		self.client.close(connection, removed).await
 	}
 
-	/// The connection URL for a role on an endpoint. It contains the role's password.
+	/// The connection URL for a role on an endpoint, or `None` when that endpoint's pooler was not
+	/// enabled in [`PgTestHarnessConfig::poolers`](crate::PgTestHarnessConfig::poolers). It
+	/// contains the role's password.
 	pub fn connection_url(
 		&self,
 		endpoint: PgTestHarnessEndpoint,
 		role: PgTestHarnessRole,
-	) -> SecretString {
-		self.client.connection_url(ConnectionTarget {
-			port: self.client.port(endpoint),
+	) -> Option<SecretString> {
+		Some(self.client.connection_url(ConnectionTarget {
+			port: self.client.port(endpoint)?,
 			login: Login::Role(role),
 			database: self.name.as_str(),
-		})
+		}))
 	}
 
 	/// The URL of a direct connection to the database as the cluster's superuser,
@@ -282,15 +284,20 @@ impl PgTestHarnessDatabase {
 			.connection_url(self.client.superuser_target(self.name.as_str()))
 	}
 
-	/// A complete pool configuration for a role on an endpoint, with TLS disabled. The harness
-	/// chooses the URL and the application chooses `settings`.
+	/// A complete pool configuration for a role on an endpoint, with TLS disabled, or `None` when
+	/// that endpoint's pooler was not enabled in
+	/// [`PgTestHarnessConfig::poolers`](crate::PgTestHarnessConfig::poolers). The harness chooses
+	/// the URL and the application chooses `settings`.
 	pub fn pool_config(
 		&self,
 		endpoint: PgTestHarnessEndpoint,
 		role: PgTestHarnessRole,
 		settings: PgTestHarnessPoolSettings,
-	) -> PoolConfig {
-		create_pool_config(self.connection_url(endpoint, role), settings)
+	) -> Option<PoolConfig> {
+		Some(create_pool_config(
+			self.connection_url(endpoint, role)?,
+			settings,
+		))
 	}
 
 	/// Opens a connection to the database in PostgreSQL itself, for tests that inspect the

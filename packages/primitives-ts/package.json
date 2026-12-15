@@ -1,6 +1,6 @@
 {
 	"name": "primitives-ts",
-	"version": "0.0.1-pre.16",
+	"version": "0.0.1-pre.17",
 	"private": true,
 	"release": {
 		"family": "primitives",
@@ -10,7 +10,7 @@
 	"scripts": {
 		"build": "tsc --build tsconfig.json"
 	},
-	"description": "Foundational Effect-first TypeScript primitives for encoding, HTTP, browser events, theme, randomness, and matching.",
+	"description": "Foundational Effect-first TypeScript primitives for encoding, HTTP, browser events, randomness, and matching.",
 	"type": "module",
 	"license": "MIT OR Apache-2.0",
 	"author": "Samuel J. Cook",

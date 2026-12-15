@@ -139,7 +139,7 @@ impl Totp {
 		if secret.len() < MIN_SECRET_LEN {
 			return Err(Error::InvalidSecret);
 		}
-		let secret = SecretBytes::from_slice(secret).map_err(|_| Error::InvalidSecret)?;
+		let secret = SecretBytes::from_slice(secret).map_err(|_| Error::AllocationFailed)?;
 		Ok(Self { secret, config })
 	}
 
@@ -173,10 +173,10 @@ impl Totp {
 			.remove(b'.')
 			.remove(b'~');
 		let issuer_encoded_len = utf8_percent_encode(labels.issuer, RESERVED)
-			.try_fold(0usize, |acc, part| acc.checked_add(part.len()))
+			.try_fold(0usize, |total_len, part| total_len.checked_add(part.len()))
 			.ok_or(Error::AllocationFailed)?;
 		let account_encoded_len = utf8_percent_encode(labels.account, RESERVED)
-			.try_fold(0usize, |acc, part| acc.checked_add(part.len()))
+			.try_fold(0usize, |total_len, part| total_len.checked_add(part.len()))
 			.ok_or(Error::AllocationFailed)?;
 		let digits = match self.config.digits {
 			Digits::Six => "",
@@ -326,13 +326,17 @@ impl Totp {
 			.and_then(|difference| difference.checked_add(1))
 			.filter(|count| *count <= u64::from(interval.step_limit))
 			.ok_or(Error::IntervalLimitExceeded)?;
-		Ok((start..=end)
-			.take(count as usize)
-			.map(|step| StepCode {
+		let mut codes = Vec::new();
+		codes
+			.try_reserve_exact(count as usize)
+			.map_err(|_| Error::AllocationFailed)?;
+		for step in start..=end {
+			codes.push(StepCode {
 				step,
 				code: self.code_for_step(step),
-			})
-			.collect())
+			});
+		}
+		Ok(codes)
 	}
 }
 
@@ -380,7 +384,7 @@ impl fmt::Debug for ProvisioningLabels<'_> {
 pub enum Error {
 	/// The code has the wrong length or contains a non-ASCII digit.
 	InvalidCode,
-	/// The secret is shorter than [`MIN_SECRET_LEN`] or could not be stored.
+	/// The secret is shorter than [`MIN_SECRET_LEN`].
 	InvalidSecret,
 	/// The interval ends before it starts.
 	InvalidInterval,
@@ -388,7 +392,7 @@ pub enum Error {
 	IntervalLimitExceeded,
 	/// An enrollment label cannot be encoded in the provisioning URI.
 	InvalidProvisioningLabels,
-	/// The provisioning URI could not be allocated.
+	/// Storage for the secret, generated codes or provisioning URI could not be allocated.
 	AllocationFailed,
 }
 
@@ -400,7 +404,7 @@ impl fmt::Display for Error {
 			Self::InvalidInterval => "invalid TOTP time interval",
 			Self::IntervalLimitExceeded => "TOTP interval exceeds the step limit",
 			Self::InvalidProvisioningLabels => "invalid TOTP provisioning labels",
-			Self::AllocationFailed => "TOTP provisioning URI allocation failed",
+			Self::AllocationFailed => "TOTP allocation failed",
 		})
 	}
 }

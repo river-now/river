@@ -2,8 +2,6 @@
 members = [
 	"crates/labs-rs",
 	"crates/paranoid",
-	"crates/paranoid-macros",
-	"crates/paranoid-sql-lexer",
 	"crates/paranoid-testing",
 	"crates/primitives-rs",
 	"crates/primitives-rs-macros",

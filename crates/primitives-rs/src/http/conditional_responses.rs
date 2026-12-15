@@ -270,13 +270,7 @@ where
 				return Ok(response.map(EtagBody::passthrough));
 			};
 			let (mut parts, body) = response.into_parts();
-			let buffered = body::buffer_body(
-				body,
-				expected_size,
-				config.max_buffer_size,
-				config.buffer_timeout,
-			)
-			.await;
+			let buffered = body::buffer_body(body, expected_size, config.buffer_timeout).await;
 			let bytes = match buffered {
 				body::BufferingOutcome::Completed(bytes) => bytes,
 				body::BufferingOutcome::Interrupted(body) => {
@@ -371,7 +365,7 @@ fn buffering_size<B: Body>(response: &Response<B>, max_buffer_size: usize) -> Op
 		return None;
 	}
 	let size = usize::try_from(hint.or(declared_size)?).ok()?;
-	(size <= max_buffer_size).then_some(size)
+	(size <= max_buffer_size && size <= isize::MAX as usize).then_some(size)
 }
 
 fn generate_etag(bytes: &[u8], headers: &HeaderMap, config: &EtagConfig) -> HeaderValue {

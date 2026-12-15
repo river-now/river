@@ -1,4 +1,10 @@
-import * as Result from "effect/Result";
+import type * as Result from "effect/Result";
+import {
+	HEX_LOWER_ALPHABET,
+	BASE64URL_ALPHABET,
+	RANDOM_LOWERCASE_ALPHANUMERIC,
+	RANDOM_MIXED_CASE_ALPHANUMERIC,
+} from "../../contract.ts";
 import { fillRandomBytes } from "../../random/secure-bytes/index.ts";
 import { generateRandomTextIdWithSource } from "./generation.ts";
 import type {
@@ -17,42 +23,15 @@ export type {
 
 /** Explicit alphabet choices; custom alphabets use parseRandomTextIdAlphabet. */
 export const RANDOM_TEXT_ID_ALPHABETS = {
-	lowercaseHex: "0123456789abcdef" as RandomTextIdAlphabet,
+	lowercaseHex: HEX_LOWER_ALPHABET as RandomTextIdAlphabet,
 	lowercaseAlphanumeric:
-		"0123456789abcdefghijklmnopqrstuvwxyz" as RandomTextIdAlphabet,
+		RANDOM_LOWERCASE_ALPHANUMERIC as RandomTextIdAlphabet,
 	mixedCaseAlphanumeric:
-		"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz" as RandomTextIdAlphabet,
-	base64Url:
-		"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_" as RandomTextIdAlphabet,
+		RANDOM_MIXED_CASE_ALPHANUMERIC as RandomTextIdAlphabet,
+	base64Url: BASE64URL_ALPHABET as RandomTextIdAlphabet,
 } as const;
 
-/**
- * Parses distinct ASCII characters without normalization or case conversion.
- * Explicit whitespace and control characters are allowed. Duplicate characters
- * are rejected so that each character has the same sampling probability.
- */
-export function parseRandomTextIdAlphabet(
-	symbols: string,
-): Result.Result<RandomTextIdAlphabet, RandomTextIdAlphabetError> {
-	if (symbols.length < 2 || symbols.length > 128) {
-		return Result.fail({ kind: "invalid-alphabet-length" });
-	}
-	const seen = new Set<number>();
-	for (let index = 0; index < symbols.length; index += 1) {
-		const code = symbols.charCodeAt(index);
-		if (code > 127) {
-			return Result.fail({ kind: "non-ascii-alphabet", index });
-		}
-		if (seen.has(code)) {
-			return Result.fail({
-				kind: "duplicate-alphabet-character",
-				index,
-			});
-		}
-		seen.add(code);
-	}
-	return Result.succeed(symbols as RandomTextIdAlphabet);
-}
+export { parseRandomTextIdAlphabet } from "./generation.ts";
 
 /**
  * Generates exactly length characters with unbiased secure sampling. The result

@@ -5,46 +5,6 @@ use std::error::Error as StdError;
 use std::fmt;
 use std::sync::Arc;
 
-/// The protocol state of a Paranoid 0.0.0-pre.10 installation does not admit this release to
-/// import it or to work beside it.
-#[derive(Debug, thiserror::Error)]
-pub enum ProtocolError {
-	/// The active epoch or its immutable definition is unsupported by this release.
-	#[error(
-		"Paranoid protocol epoch {active_epoch} is incompatible with supported epoch {supported_epoch}: {reason}"
-	)]
-	Incompatible {
-		/// Active database compatibility epoch.
-		active_epoch: i32,
-		/// Compatibility epoch implemented by this release.
-		supported_epoch: i32,
-		/// Exact compatibility mismatch.
-		reason: &'static str,
-	},
-	/// The protocol relation does not exist. Either the location names no Paranoid 0.0.0-pre.10
-	/// installation, for example because its schema name is not the one that 0.0.0-pre.10 used, or
-	/// the 0.0.0-pre.10 `protocol` table of an installation that imported 0.0.0-pre.10 was dropped.
-	/// Every opening of such an installation reads that table, including after 0.0.0-pre.10 data
-	/// retirement.
-	#[error("Paranoid protocol relation {relation} does not exist")]
-	RelationAbsent {
-		/// The quoted, schema-qualified name of the protocol relation.
-		relation: String,
-	},
-	/// Required protocol metadata or transaction semantics are invalid.
-	#[error("Paranoid protocol state is invalid: {reason}")]
-	State {
-		/// Reason why admission cannot safely proceed.
-		reason: &'static str,
-	},
-	/// An installation or an upgrade definition is configured inconsistently.
-	#[error("Paranoid protocol configuration is invalid: {reason}")]
-	Config {
-		/// Reason why the configuration is rejected.
-		reason: &'static str,
-	},
-}
-
 /// The phase of a failed transaction-control statement.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TransactionPhase {
@@ -82,7 +42,7 @@ impl TransactionPhase {
 /// policy: whether to repeat work depends on whether the work is safe to repeat.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RetryClassification {
-	/// Repeating the work without a change cannot succeed, or its outcome is unknown.
+	/// No transient cause was identified.
 	NotRetryable,
 	/// A concurrent transaction conflicted with this one (SQLSTATE `40001`).
 	SerializationFailure,
@@ -150,8 +110,8 @@ impl RetryClassification {
 /// [`portable_query`](super::portable_query).
 ///
 /// The error names the Paranoid operation that was running and, when a statement failed, the
-/// statement as its template with `$n` placeholders. The template never contains values, so
-/// the error is safe to log. When a transaction control statement failed, the error names its
+/// statement as its template with `$n` placeholders. When a transaction control statement failed,
+/// the error names its
 /// phase. When PostgreSQL reported a SQLSTATE, the error carries it, together with a
 /// [`RetryClassification`]. When PostgreSQL reported the names of the constraint, table,
 /// column, schema, or data type that the failure concerns, the error carries them too.
@@ -159,16 +119,10 @@ impl RetryClassification {
 /// PostgreSQL's messages and details can contain row values, and Paranoid's portable queries
 /// carry values as literals in the statement text. The error therefore does not print or
 /// expose the driver's error by default: [`source`](StdError::source) returns `None`, and
-/// neither `Display` nor `Debug` shows the driver's message or detail. The identifiers that
-/// PostgreSQL reports are names and never values. [`driver_error`](Self::driver_error)
-/// returns the driver's error.
-///
-/// In a test, the fault hook of a
-/// [`DatabaseOperationObserver`](super::DatabaseOperationObserver) can fail an operation that
-/// Paranoid then does not send.
-/// [`faulted_operation_label`](Self::faulted_operation_label) identifies such a
-/// failure, which has no SQLSTATE and the retry classification that the fault hook chose in
-/// its [`DatabaseOperationFault`](super::DatabaseOperationFault).
+/// neither `Display` nor `Debug` includes statement text, driver details or identifiers.
+/// A template can contain inline literals, and PostgreSQL functions can include row data
+/// in reported identifiers. Inspect those fields and [`driver_error`](Self::driver_error)
+/// only where it is safe to expose their contents.
 pub struct DatabaseError(Arc<DatabaseErrorDetails>);
 
 #[derive(Clone)]
@@ -332,20 +286,6 @@ impl DatabaseError {
 		self
 	}
 
-	/// Names `phase` as the transaction control phase that failed. A commit-phase failure keeps
-	/// its recorded commit attempt, and a failure that gets the commit phase follows an
-	/// attempted `COMMIT`.
-	pub(crate) fn with_phase(mut self, phase: TransactionPhase) -> Self {
-		let details = Arc::make_mut(&mut self.0);
-		if !matches!(
-			(phase, details.phase),
-			(TransactionPhase::Commit, Some(FailedPhase::Commit { .. }))
-		) {
-			details.phase = Some(FailedPhase::new(phase));
-		}
-		self
-	}
-
 	/// Records whether Paranoid asked the driver to send the `COMMIT` of this commit-phase
 	/// failure, from the actual owned transaction path and not from operation labels. The
 	/// failure must have the commit phase.
@@ -357,6 +297,14 @@ impl DatabaseError {
 			unreachable!("only a commit-phase failure records a commit attempt");
 		};
 		*recorded = attempted;
+		self
+	}
+
+	/// Transitions a statement failure that prevented commit (such as a `before_commit` hook
+	/// failure) into a commit-phase failure while preserving its statement, SQLSTATE, retry
+	/// classification, and driver error.
+	pub(super) fn into_commit_phase(mut self, attempted: bool) -> Self {
+		Arc::make_mut(&mut self.0).phase = Some(FailedPhase::Commit { attempted });
 		self
 	}
 
@@ -406,7 +354,7 @@ impl DatabaseError {
 		self.0.operation_label
 	}
 
-	/// The statement that failed, as its template with `$n` placeholders and without values.
+	/// The statement template with `$n` placeholders. Inline literals are preserved.
 	/// `None` when no statement failed, such as when a connection could not be established.
 	pub fn statement(&self) -> Option<&str> {
 		self.0.statement.as_deref()
@@ -431,29 +379,36 @@ impl DatabaseError {
 		self.0.sql_state.as_ref()
 	}
 
-	/// The retry classification of the failure.
+	/// Why repeating the work might succeed. This considers only the primary database
+	/// failure, even when a connection failed during COMMIT. In that case the work may
+	/// already have committed and [`Self::is_transient`] returns false.
 	pub fn retry(&self) -> RetryClassification {
 		self.0.retry
 	}
 
-	/// The label of the database operation that a fault hook failed, when the fault hook of a
-	/// [`DatabaseOperationObserver`](super::DatabaseOperationObserver) caused this failure. `None`
-	/// for every failure that the database or the driver reported.
-	///
-	/// The label is the [`label`](super::DatabaseOperationRecord::label) of the record that the
-	/// fault hook received, such as `db.state_storage.write_point` or `db.tx.commit`. It names
-	/// the one database operation that Paranoid did not send, and
-	/// [`operation_label`](Self::operation_label) names the Paranoid operation that was running.
-	/// See [`DatabaseOperationObserver::with_operation_fault_hook`](super::DatabaseOperationObserver::with_operation_fault_hook).
-	pub fn faulted_operation_label(&self) -> Option<&'static str> {
+	/// Worker maintenance can repeat after an uncertain commit, but every
+	/// failure in the chain must permit another attempt.
+	pub(crate) fn permits_worker_retry(&self) -> bool {
+		self.retry() != RetryClassification::NotRetryable
+			&& self.rollback_error().is_none_or(Self::permits_worker_retry)
+	}
+
+	/// Whether this failure and any rollback failure are transient, and the commit
+	/// outcome is known. Inspect [`Self::retry`] for the primary failure alone.
+	pub fn is_transient(&self) -> bool {
+		!self.commit_outcome_is_unknown()
+			&& self.0.retry != RetryClassification::NotRetryable
+			&& self.rollback_error().is_none_or(Self::is_transient)
+	}
+
+	/// The label of the database operation that an internal fault hook failed, when a fault
+	/// hook caused this failure. `None` for every failure that the database or driver reported.
+	pub(crate) fn faulted_operation_label(&self) -> Option<&'static str> {
 		OperationFaultError::label_in_driver_error(&self.0.driver_error)
 	}
 
 	/// An unexpected failure of the statement that aborts a fault-injected transaction.
-	/// The original fault remains primary. Expected divide-by-zero and already-aborted
-	/// responses return `None`. This cause differs from a rollback failure
-	/// and does not establish that COMMIT was attempted.
-	pub fn abort_statement_error(&self) -> Option<&DatabaseError> {
+	pub(crate) fn abort_statement_error(&self) -> Option<&DatabaseError> {
 		OperationFaultError::abort_statement_error_in_driver_error(&self.0.driver_error)
 	}
 
@@ -487,11 +442,6 @@ impl DatabaseError {
 	/// The driver's message and detail can contain the values of the rows that the statement
 	/// read or wrote, and the statement text of a portable query contains its values as
 	/// literals. Do not write this error to logs that are not allowed to hold such values.
-	///
-	/// The driver returned no error for a failure that a fault hook caused (see
-	/// [`faulted_operation_label`](Self::faulted_operation_label)). For such a
-	/// failure this method returns an [`sqlx::Error::Configuration`] with a message that
-	/// names the fault hook and the operation.
 	pub fn driver_error(&self) -> &sqlx::Error {
 		&self.0.driver_error
 	}
@@ -502,16 +452,10 @@ impl fmt::Debug for DatabaseError {
 		formatter
 			.debug_struct("DatabaseError")
 			.field("operation_label", &self.0.operation_label)
-			.field("statement", &self.0.statement)
 			.field("phase", &self.phase())
 			.field("sql_state", &self.0.sql_state)
 			.field("retry", &self.0.retry)
 			.field("faulted_operation_label", &self.faulted_operation_label())
-			.field("constraint", &self.constraint())
-			.field("table", &self.table())
-			.field("column", &self.column())
-			.field("schema", &self.schema())
-			.field("data_type", &self.data_type())
 			.field("rollback_error", &self.rollback_error())
 			.field("abort_statement_error", &self.abort_statement_error())
 			.finish_non_exhaustive()
@@ -530,9 +474,6 @@ impl fmt::Display for DatabaseError {
 		}
 		if let Some(sql_state) = &self.0.sql_state {
 			write!(formatter, " (SQLSTATE {sql_state})")?;
-		}
-		if let Some(constraint) = self.constraint() {
-			write!(formatter, " (constraint {constraint})")?;
 		}
 		if let Some(label) = self.faulted_operation_label() {
 			write!(
@@ -553,7 +494,7 @@ impl fmt::Display for DatabaseError {
 impl StdError for DatabaseError {}
 
 /// A failure returned by [`Pool::run_read_transaction`](super::Pool::run_read_transaction) or
-/// [`WritePool::run_write_transaction`](super::WritePool::run_write_transaction).
+/// [`Pool::run_write_transaction`](super::Pool::run_write_transaction).
 #[derive(Debug)]
 pub enum TransactionError<E> {
 	/// Starting the transaction failed before the closure ran.
@@ -649,34 +590,9 @@ impl<E: StdError + 'static> StdError for TransactionError<E> {
 	}
 }
 
-/// Admission of a transaction under the installation's protocol failed. Every operation that
-/// admits converts this into its own error type.
-#[derive(Debug)]
-pub enum AdmissionError {
-	/// The installation's protocol state cannot admit this release.
-	Protocol(ProtocolError),
-	/// Reading the protocol relation failed.
-	Database(DatabaseError),
-}
-
-impl From<ProtocolError> for AdmissionError {
-	fn from(error: ProtocolError) -> Self {
-		Self::Protocol(error)
-	}
-}
-
-impl From<DatabaseError> for AdmissionError {
-	fn from(error: DatabaseError) -> Self {
-		Self::Database(error)
-	}
-}
-
 /// The failures of an operation that owns its transaction, as the operation's error type
 /// builds them. Implemented through `impl_transaction_failure!`.
 pub trait TransactionFailure: Sized {
-	/// The installation's protocol state cannot admit this release.
-	fn from_protocol_error(error: ProtocolError) -> Self;
-
 	/// Beginning, committing, or rolling back the operation's own transaction failed.
 	fn from_database_error(error: DatabaseError) -> Self;
 
@@ -692,223 +608,33 @@ pub trait TransactionFailure: Sized {
 	fn commit_outcome_is_unknown(&self) -> bool;
 }
 
-/// Implements `From<AdmissionError>` and [`TransactionFailure`] for an error enum with the
-/// variants `Protocol(ProtocolError)`, `Database(DatabaseError)`, and
-/// `RollbackFailed { operation_error: Box<Self>, rollback_error: DatabaseError }`. An optional
-/// second argument is a pattern for a further variant that also holds a database failure, such
-/// as `Self::CleanupFailed { .. }`.
-macro_rules! impl_transaction_failure {
-	($error:ty; cleanup $cleanup_failed:ident) => {
-		$crate::db::impl_transaction_failure!(@generate $error; [] [$cleanup_failed]);
-	};
-	($error:ty $(, $extra_failure:pat)?) => {
-		$crate::db::impl_transaction_failure!(@generate $error; [$($extra_failure)?] []);
-	};
-	(@generate $error:ty; [$($extra_failure:pat)?] [$($cleanup_failed:ident)?]) => {
-		impl From<$crate::db::AdmissionError> for $error {
-			fn from(error: $crate::db::AdmissionError) -> Self {
-				match error {
-					$crate::db::AdmissionError::Protocol(error) => Self::Protocol(error),
-					$crate::db::AdmissionError::Database(error) => Self::Database(error),
-				}
-			}
-		}
+/// Timeout-aware extension of [`TransactionFailure`] for bounded-timeout write transactions.
+pub(crate) trait BoundedTransactionFailure: TransactionFailure {
+	/// A pool acquisition, statement, or rollback exceeded `timeout`.
+	fn from_operation_timeout(operation_label: &'static str, timeout: std::time::Duration) -> Self;
 
-		impl $crate::db::TransactionFailure for $error {
-			fn from_protocol_error(error: $crate::db::ProtocolError) -> Self {
-				Self::Protocol(error)
-			}
+	/// Committing the transaction exceeded `timeout`, leaving the commit outcome unknown.
+	fn from_commit_timeout(operation_label: &'static str, timeout: std::time::Duration) -> Self;
 
-			fn from_database_error(error: $crate::db::DatabaseError) -> Self {
-				Self::Database(error)
-			}
-
-			fn from_rollback_failure(
-				operation_error: Self,
-				rollback_error: $crate::db::DatabaseError,
-			) -> Self {
-				Self::RollbackFailed {
-					operation_error: Box::new(operation_error),
-					rollback_error,
-				}
-			}
-
-			fn involves_database_failure(&self) -> bool {
-				matches!(
-					self,
-					Self::Database(_) | Self::RollbackFailed { .. } $(| $extra_failure)? $(| Self::$cleanup_failed { .. })?
-				)
-			}
-
-			fn commit_outcome_is_unknown(&self) -> bool {
-				match self {
-					Self::Database(error) => error.commit_outcome_is_unknown(),
-					Self::RollbackFailed { operation_error, .. } => operation_error.commit_outcome_is_unknown(),
-					$(Self::$cleanup_failed { operation_error, .. } => operation_error.commit_outcome_is_unknown(),)?
-					_ => false,
-				}
-			}
-		}
-	};
+	/// Whether this error represents a PostgreSQL query cancellation (`SQLSTATE 57014`),
+	/// including `statement_timeout`.
+	fn is_query_canceled(&self) -> bool;
 }
 
-/// A portable-query SQL template cannot be used.
-///
-/// The template is malformed, such as an unterminated string literal or a dollar-quoted
-/// string, or the number of bound values does not match the template's parameters.
-#[derive(Clone, Debug, thiserror::Error)]
-#[error("portable_query SQL template error: {reason}")]
-pub struct PortableQueryTemplateError {
-	reason: String,
-}
-
-impl PortableQueryTemplateError {
-	pub(crate) fn new(reason: impl Into<String>) -> Self {
-		Self {
-			reason: reason.into(),
-		}
+impl TransactionFailure for DatabaseError {
+	fn from_database_error(error: DatabaseError) -> Self {
+		error
 	}
 
-	/// Why the template cannot be used.
-	pub fn reason(&self) -> &str {
-		&self.reason
-	}
-}
-
-/// A value cannot be rendered as a safe Postgres literal.
-#[derive(Clone, Debug, thiserror::Error)]
-#[error("Postgres literal encoding failed: {reason}")]
-pub struct LiteralEncodingError {
-	reason: &'static str,
-}
-
-impl LiteralEncodingError {
-	pub(crate) fn new(reason: &'static str) -> Self {
-		Self { reason }
+	fn from_rollback_failure(operation_error: Self, rollback_error: DatabaseError) -> Self {
+		operation_error.with_rollback_error(rollback_error)
 	}
 
-	/// Why the value cannot be rendered.
-	pub fn reason(&self) -> &'static str {
-		self.reason
-	}
-}
-
-/// A value cannot be bound to a portable query.
-#[derive(Clone, Debug, thiserror::Error)]
-pub enum PortableQueryBindError {
-	/// The value bound in place of `$position` cannot be rendered as a Postgres literal.
-	#[error("the value bound in place of ${position} cannot be rendered as a Postgres literal")]
-	Encoding {
-		/// The placeholder index that the value was bound for, starting at 1.
-		position: usize,
-		/// Why the value cannot be rendered.
-		source: LiteralEncodingError,
-	},
-	/// Every parameter of the template already has a value.
-	#[error(
-		"portable_query SQL template takes {param_count} bind value(s), but a further `.bind()` call was supplied"
-	)]
-	TooManyValues {
-		/// The number of parameters that the template has.
-		param_count: usize,
-	},
-}
-
-/// Validating a schema, or changing a component schema or the active protocol, failed.
-#[derive(Debug, thiserror::Error)]
-pub enum SchemaError {
-	/// The installation's protocol state cannot admit this release.
-	#[error("Paranoid protocol rejected database work")]
-	Protocol(#[from] ProtocolError),
-	/// A database operation failed.
-	#[error("database work failed")]
-	Database(#[from] DatabaseError),
-	/// The schema in the database does not match what Paranoid requires.
-	#[error("Postgres schema mismatch: {reason}")]
-	SchemaMismatch {
-		/// Human-readable reason.
-		reason: String,
-	},
-	/// The operation failed, and rolling back its transaction also failed.
-	#[error("schema work failed, then transaction rollback failed")]
-	RollbackFailed {
-		/// The failure that required the rollback.
-		#[source]
-		operation_error: Box<SchemaError>,
-		/// The failure of the rollback.
-		rollback_error: DatabaseError,
-	},
-}
-
-impl SchemaError {
-	/// Returns the underlying database error when this failure involved one.
-	pub fn database_error(&self) -> Option<&DatabaseError> {
-		match self {
-			Self::Database(source) => Some(source),
-			Self::RollbackFailed {
-				operation_error,
-				rollback_error,
-			} => operation_error.database_error().or(Some(rollback_error)),
-			_ => None,
-		}
+	fn involves_database_failure(&self) -> bool {
+		true
 	}
 
-	pub(crate) fn mismatch(reason: impl Into<String>) -> Self {
-		Self::SchemaMismatch {
-			reason: reason.into(),
-		}
+	fn commit_outcome_is_unknown(&self) -> bool {
+		self.commit_outcome_is_unknown()
 	}
-}
-
-impl_transaction_failure!(SchemaError);
-
-/// Defines an error enum for an operation that owns database work and can report its
-/// failures. The macro appends the variants `Protocol`, `Database`, and `RollbackFailed` after the
-/// operation's own variants, and implements `From<AdmissionError>` and [`TransactionFailure`].
-macro_rules! database_work_error {
-	(
-		$(#[$meta:meta])*
-		$(@also_database_failure [$cleanup_failed:ident])?
-		pub enum $name:ident {
-			$($variants:tt)*
-		}
-	) => {
-		$(#[$meta])*
-		#[derive(Debug, thiserror::Error)]
-		pub enum $name {
-			$($variants)*
-			/// The installation's protocol state cannot admit this release.
-			#[error("Paranoid protocol rejected database work")]
-			Protocol(#[from] $crate::db::ProtocolError),
-			/// A database operation failed.
-			#[error("database work failed")]
-			Database(#[from] $crate::db::DatabaseError),
-			/// The operation failed, and rolling back its transaction also failed.
-			#[error("database operation failed, then transaction rollback failed")]
-			RollbackFailed {
-				/// The failure that required the rollback.
-				#[source]
-				operation_error: Box<$name>,
-				/// The failure of the rollback.
-				rollback_error: $crate::db::DatabaseError,
-			},
-		}
-
-		$crate::db::impl_transaction_failure!($name $(; cleanup $cleanup_failed)?);
-	};
-}
-
-pub(crate) use {database_work_error, impl_transaction_failure};
-
-/// Whether a database failure in `error`'s source chain is one that repeating the attempt can
-/// overcome.
-pub fn is_transient_database_failure(error: &(dyn StdError + 'static)) -> bool {
-	let mut current = Some(error);
-	while let Some(error) = current {
-		if let Some(database) = error.downcast_ref::<DatabaseError>() {
-			return database.retry() != RetryClassification::NotRetryable;
-		}
-		current = error.source();
-	}
-	false
 }

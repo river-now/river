@@ -459,21 +459,21 @@ fn encode_base32_ct(bytes: &[u8], map_fn: fn(u8) -> u8, padded: bool, output: &m
 
 /// Branchless, lookup-table-free unpadded Base64url decoder for secret material.
 ///
-/// Always inspects every input byte without early exit and clears `output` on
-/// any length, alphabet, or non-zero trailing-bit error.
+/// For an admissible input length and sufficient output capacity, inspects
+/// every byte without early exit. Clears `output` on every error.
 #[cfg(feature = "crypto")]
 pub(crate) fn decode_base64url_unpadded_constant_time(
 	text: &str,
 	output: &mut [u8],
 ) -> Result<usize, ()> {
 	let bytes = text.as_bytes();
-	let rem = bytes.len() % 4;
-	if rem == 1 {
+	let remainder = bytes.len() % 4;
+	if remainder == 1 {
 		output.zeroize();
 		return Err(());
 	}
 	let decoded_len = (bytes.len() / 4) * 3
-		+ match rem {
+		+ match remainder {
 			0 => 0,
 			2 => 1,
 			3 => 2,
@@ -545,8 +545,11 @@ fn ct_base64url_value(byte: u8) -> (u8, u8) {
 	let dash = ct_in_range(byte, b'-', b'-');
 	let under = ct_in_range(byte, b'_', b'_');
 	let valid = upper | lower | digit | dash | under;
-	let b = i16::from(byte);
-	let value =
-		(upper & (b - 65)) | (lower & (b - 71)) | (digit & (b + 4)) | (dash & 62) | (under & 63);
+	let widened_byte = i16::from(byte);
+	let value = (upper & (widened_byte - 65))
+		| (lower & (widened_byte - 71))
+		| (digit & (widened_byte + 4))
+		| (dash & 62)
+		| (under & 63);
 	(value as u8, valid as u8)
 }

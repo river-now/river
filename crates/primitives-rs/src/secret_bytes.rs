@@ -86,7 +86,16 @@ impl SecretBytes {
 		self.secret.as_mut_slice()
 	}
 
-	/// Compares two secret byte buffers in constant time.
+	#[cfg(feature = "crypto")]
+	pub(crate) fn retain_range(&mut self, range: std::ops::Range<usize>) {
+		let len = range.len();
+		self.secret.copy_within(range, 0);
+		self.secret[len..].zeroize();
+		self.secret.truncate(len);
+	}
+
+	/// Compares equal-length buffers in constant time. Different lengths
+	/// return false immediately. The lengths are public.
 	pub fn constant_time_eq(&self, other: &Self) -> bool {
 		bool::from(self.ct_eq(other))
 	}

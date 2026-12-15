@@ -2,30 +2,66 @@
 //! wire payloads and rendering of the initial HTML document.
 
 use std::collections::HashSet;
+use vorma_contract::contract::JSON_MEDIA_TYPE;
 
 use primitives_rs::html::escaping::escape_json_text_for_html_script;
 use vorma_contract::contract::{
 	CRITICAL_CSS_ELEMENT_ID, CSS_BUNDLE_ATTR, CSS_PERSISTENT_ATTR, DATA_ELEMENT_ID,
 	HEAD_MARKER_NAME, HEAD_REGION_ASSETS, HEAD_REGION_ITEMS, ROOT_ELEMENT_ID,
 };
-use vorma_contract::wire::{DocumentAttrsWire, HeadElWire, HeadItemWire, OrderedObject};
+use vorma_contract::wire::{DocumentAttrsWire, HeadElementWire, HeadItemWire, OrderedObject};
 
 use crate::build_output::ClientModule;
 use crate::document::{
-	AttrSettings, PreparedDocument, PreparedEl, PreparedHead, PreparedHeadItem,
+	AttrSettings, PreparedDocument, PreparedElement, PreparedHead, PreparedHeadItem,
 	create_raw_head_html_key, render_head_item,
 };
 
-fn to_el_wire(el: &PreparedEl) -> HeadElWire<'_> {
-	HeadElWire {
-		tag: el.tag(),
+// CSSStyleSheet.insertRule accepts one rule at a time. Tokenize only the
+// top level so strings, comments, functions, and nested blocks stay intact.
+// The browser parses each rule, including imports, in its document context.
+fn style_rules(css: &str) -> Vec<&str> {
+	use cssparser::{Delimiter, Parser, Token};
+
+	let mut parser = Parser::new(css);
+	let mut rules = Vec::new();
+	loop {
+		let start = parser.state();
+		let end = match parser.next() {
+			Err(_) => break,
+			Ok(Token::CDO | Token::CDC) => continue,
+			Ok(Token::AtKeyword(_)) => Delimiter::Semicolon | Delimiter::CurlyBracketBlock,
+			Ok(_) => Delimiter::CurlyBracketBlock,
+		};
+		parser.reset(&start);
+		parser
+			.parse_until_after::<_, _, ()>(end, |prelude| {
+				while prelude.next().is_ok() {}
+				Ok(())
+			})
+			.expect("consuming a rule prelude always exhausts it");
+		rules.push(parser.slice_from(start.position()));
+	}
+	rules
+}
+
+fn to_element_wire(element: &PreparedElement) -> HeadElementWire<'_> {
+	let (html, css_rules) = if element.tag() == "style" {
+		("", style_rules(element.inner_html()))
+	} else {
+		(element.inner_html(), Vec::new())
+	};
+	HeadElementWire {
+		tag: element.tag(),
 		attrs: OrderedObject(
-			el.attrs()
+			element
+				.attrs()
 				.iter()
 				.map(|(name, value)| (name.as_str(), value.as_str()))
 				.collect(),
 		),
-		html: el.inner_html(),
+		html,
+		css_rules,
 	}
 }
 
@@ -33,7 +69,7 @@ pub(crate) fn to_head_wire(head: &PreparedHead) -> Vec<HeadItemWire<'_>> {
 	head.items
 		.iter()
 		.map(|item| match item {
-			PreparedHeadItem::El(el) => HeadItemWire::El(to_el_wire(el)),
+			PreparedHeadItem::Element(element) => HeadItemWire::Element(to_element_wire(element)),
 			PreparedHeadItem::RawHtml(raw_html) => HeadItemWire::RawHtml {
 				raw_html,
 				key: create_raw_head_html_key(raw_html),
@@ -118,22 +154,23 @@ fn render_start_tag(tag: &str, attrs: &AttrSettings) -> String {
 	html
 }
 
-fn el(tag: &str, attrs: &[(&str, &str)]) -> primitives_rs::html::El {
-	use primitives_rs::html::{AttrValue, El};
-	let mut el = El::new(tag);
+fn element(tag: &str, attrs: &[(&str, &str)]) -> primitives_rs::html::Element {
+	use primitives_rs::html::{AttrValue, Element};
+	let mut element = Element::new(tag);
 	for (name, value) in attrs {
 		// Build-generated asset URLs may use any application-configured scheme.
 		let value = match *name {
 			"href" | "src" => AttrValue::DangerousRawUrl((*value).to_owned()),
 			_ => AttrValue::Text((*value).to_owned()),
 		};
-		el = el.set_attr(*name, value);
+		element = element.set_attr(*name, value);
 	}
-	el
+	element
 }
 
-fn render_asset_el(el: primitives_rs::html::El) -> String {
-	el.render()
+fn render_asset_element(element: primitives_rs::html::Element) -> String {
+	element
+		.render()
 		.expect("framework element names and attribute contexts are valid")
 }
 
@@ -142,9 +179,11 @@ pub(crate) fn render_document(input: DocumentInput<'_>) -> String {
 	let mut assets = Vec::new();
 	if !input.critical_css.is_empty() {
 		// Critical CSS is the build's own compiled output.
-		assets.push(el("style", &[("id", CRITICAL_CSS_ELEMENT_ID)]).add_child(
-			primitives_rs::html::Child::DangerousRawCss(input.critical_css.to_owned()),
-		));
+		assets.push(
+			element("style", &[("id", CRITICAL_CSS_ELEMENT_ID)]).add_child(
+				primitives_rs::html::Child::DangerousRawCss(input.critical_css.to_owned()),
+			),
+		);
 	}
 	let mut seen_css = HashSet::new();
 	for (href, entry) in input.entry_css.iter().map(|url| (url, true)).chain(
@@ -164,11 +203,11 @@ pub(crate) fn render_document(input: DocumentInput<'_>) -> String {
 			if entry {
 				attrs.push((CSS_PERSISTENT_ATTR, ""));
 			}
-			assets.push(el("link", &attrs));
+			assets.push(element("link", &attrs));
 		}
 	}
 	for href in &input.module_preload_urls {
-		assets.push(el("link", &[("rel", "modulepreload"), ("href", href)]));
+		assets.push(element("link", &[("rel", "modulepreload"), ("href", href)]));
 	}
 	let join = |items: Vec<String>| items.join("\n");
 	let sections = [
@@ -178,13 +217,13 @@ pub(crate) fn render_document(input: DocumentInput<'_>) -> String {
 		),
 		(
 			HEAD_REGION_ASSETS,
-			join(assets.into_iter().map(render_asset_el).collect()),
+			join(assets.into_iter().map(render_asset_element).collect()),
 		),
 	];
 	let head_html = sections
 		.iter()
 		.map(|(region, content)| {
-			let marker = render_asset_el(el(
+			let marker = render_asset_element(element(
 				"meta",
 				&[("name", HEAD_MARKER_NAME), ("content", *region)],
 			));
@@ -193,21 +232,21 @@ pub(crate) fn render_document(input: DocumentInput<'_>) -> String {
 		.collect::<Vec<_>>()
 		.join("\n");
 	let body_html = [
-		el("div", &[("id", ROOT_ELEMENT_ID)]),
-		el(
+		element("div", &[("id", ROOT_ELEMENT_ID)]),
+		element(
 			"script",
-			&[("id", DATA_ELEMENT_ID), ("type", "application/json")],
+			&[("id", DATA_ELEMENT_ID), ("type", JSON_MEDIA_TYPE)],
 		)
 		.add_child(primitives_rs::html::Child::DangerousRawJs(
 			escape_json_text_for_html_script(input.payload_json),
 		)),
-		el(
+		element(
 			"script",
 			&[("type", "module"), ("src", input.entry_import_url)],
 		),
 	]
 	.into_iter()
-	.map(render_asset_el)
+	.map(render_asset_element)
 	.collect::<Vec<_>>()
 	.join("\n");
 	[

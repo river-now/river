@@ -103,7 +103,7 @@ impl PgTestHarnessError {
 	}
 
 	pub(crate) fn with_cleanup_failures(mut self, cleanup_failures: Vec<Self>) -> Self {
-		self.cleanup_failures = cleanup_failures;
+		self.cleanup_failures.extend(cleanup_failures);
 		self
 	}
 

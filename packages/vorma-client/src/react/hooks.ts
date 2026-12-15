@@ -1,16 +1,10 @@
 import { useAtomValue } from "@effect/atom-react/Hooks";
-import type * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
-import type * as Fiber from "effect/Fiber";
-import * as Queue from "effect/Queue";
 import * as Result from "effect/Result";
 import * as Stream from "effect/Stream";
-import { useEffect, useRef, useMemo } from "react";
-import {
-	linkSnapshotAtomFamily,
-	makeLinkAtomKey,
-	reportUnhandledNavError,
-} from "../adapter/index.ts";
+import { useEffect, useLayoutEffect, useRef, useMemo } from "react";
+import type { AppContract, RuntimeApp } from "../engine/generated-types.ts";
+import type { RawTarget } from "../engine/generated-types.ts";
 import type {
 	InvalidTargetError,
 	LinkState,
@@ -24,8 +18,12 @@ import type {
 } from "../engine/public-client.ts";
 import { activeThemeAtom } from "../engine/theme.ts";
 import type { ThemePreference } from "../engine/theme.ts";
-import type { RawTarget } from "../protocol/generated-types.ts";
-import { useAdapterCtx } from "./runtime.tsx";
+import {
+	linkSnapshotAtomFamily,
+	makeLinkAtomKey,
+	reportUnhandledNavError,
+} from "../ui-adapter/index.ts";
+import { useUiAdapterCtx } from "./runtime.tsx";
 
 const INVALID_LINK_KEY = makeLinkAtomKey({
 	href: undefined,
@@ -34,18 +32,20 @@ const INVALID_LINK_KEY = makeLinkAtomKey({
 });
 
 /** Options accepted by `useUrlSync`. */
-export type UseUrlSyncOptions<Pattern extends ViewPattern = ViewPattern> =
-	PageTarget<Pattern> &
-		Omit<SyncUrlOptions<never, never>, "targets"> & {
-			/** Disables synchronization while false. Defaults to true. */
-			readonly enabled?: boolean;
-			/** Optional callback invoked when URL synchronization fails with a `NavError`. */
-			readonly onErrorFn?: (error: NavError) => void;
-		};
+export type UseUrlSyncOptions<
+	App extends AppContract,
+	Pattern extends ViewPattern<App> = ViewPattern<App>,
+> = PageTarget<App, Pattern> &
+	Omit<SyncUrlOptions<App, never, never>, "targets"> & {
+		/** Disables synchronization while false. Defaults to true. */
+		readonly enabled?: boolean;
+		/** Optional callback invoked when URL synchronization fails with a `NavError`. */
+		readonly onErrorFn?: (error: NavError) => void;
+	};
 
 /** Returns the mounted `VormaClientService` for calling Effect commands or passing to `Effect.runFork`. */
-export function useVormaClient(): VormaClientService {
-	return useAdapterCtx().host.client;
+export function useVormaClient(): VormaClientService<RuntimeApp> {
+	return useUiAdapterCtx().host.client;
 }
 
 /**
@@ -68,10 +68,10 @@ export function useTheme() {
 
 /** Subscribes to a single link's active and pending state via `linkSnapshotAtomFamily`. */
 export function useLinkState(
-	target: NavTarget,
+	target: NavTarget<RuntimeApp>,
 	rules?: LinkStateRules,
 ): Result.Result<LinkState, InvalidTargetError> {
-	const { host } = useAdapterCtx();
+	const { host } = useUiAdapterCtx();
 	const resolved = host.client.toHref(target);
 	const linkKey = Result.isSuccess(resolved)
 		? makeLinkAtomKey({
@@ -86,20 +86,15 @@ export function useLinkState(
 		: Result.fail(resolved.failure);
 }
 
-type UrlSyncSession = {
-	readonly queue: Queue.Queue<PageTarget, Cause.Done>;
-	readonly fiber: Fiber.Fiber<void, never>;
-	readonly status: { exited: boolean };
-};
-
 /**
  * Keeps the browser URL synchronized with a typed Vorma page target from React
- * state. Set `enabled: false` to pause synchronization cleanly.
+ * state. Each distinct target uses the options in effect when it was supplied.
+ * Set `enabled: false` to withdraw a pending update and pause synchronization.
  */
-export function useUrlSync<const Pattern extends ViewPattern>(
-	options: UseUrlSyncOptions<Pattern>,
+export function useUrlSync<const Pattern extends ViewPattern<RuntimeApp>>(
+	options: UseUrlSyncOptions<RuntimeApp, Pattern>,
 ): void {
-	const { host } = useAdapterCtx();
+	const { host } = useUiAdapterCtx();
 	const {
 		enabled = true,
 		debounceMillis,
@@ -110,38 +105,31 @@ export function useUrlSync<const Pattern extends ViewPattern>(
 		onErrorFn,
 		...target
 	} = options as RawTarget &
-		Omit<SyncUrlOptions<never, never>, "targets"> & {
+		Omit<SyncUrlOptions<RuntimeApp, never, never>, "targets"> & {
 			readonly enabled?: boolean;
 			readonly onErrorFn?: (error: NavError) => void;
 		};
 
-	const resolved = host.client.toHref(target as NavTarget);
+	const resolved = host.client.toHref(target as NavTarget<RuntimeApp>);
 	const targetIdentity = Result.isSuccess(resolved)
 		? `href\0${resolved.success}`
 		: `invalid\0${resolved.failure.msg}`;
 
-	const latestRef = useRef({
-		target: target as PageTarget,
-		targetIdentity,
-		onErrorFn,
-	});
-	latestRef.current = {
-		target: target as PageTarget,
-		targetIdentity,
-		onErrorFn,
-	};
+	const errorHandler = useRef(onErrorFn);
+	useLayoutEffect(() => {
+		errorHandler.current = onErrorFn;
+	}, [onErrorFn]);
 
-	const sessionRef = useRef<UrlSyncSession | undefined>(undefined);
-	const lastSyncedTargetRef = useRef<string | undefined>(undefined);
-
-	function startSession(): UrlSyncSession {
-		stopSession();
-		const queue = Effect.runSync(Queue.unbounded<PageTarget, Cause.Done>());
-		const status = { exited: false };
+	// A change to options alone must neither discard a pending target nor
+	// reapply a previous target after an independent navigation.
+	useEffect(() => {
+		if (!enabled) {
+			return;
+		}
 		const fiber = Effect.runForkWith(host.getServices())(
 			Effect.catch(
 				host.client.syncUrl({
-					targets: Stream.fromQueue(queue),
+					targets: Stream.make(target as PageTarget<RuntimeApp>),
 					...(debounceMillis === undefined ? {} : { debounceMillis }),
 					...(replace === undefined ? {} : { replace }),
 					...(scrollToTop === undefined ? {} : { scrollToTop }),
@@ -152,95 +140,17 @@ export function useUrlSync<const Pattern extends ViewPattern>(
 				}),
 				(error) => {
 					return Effect.sync(() => {
-						status.exited = true;
-						if (latestRef.current.onErrorFn !== undefined) {
-							latestRef.current.onErrorFn(error);
+						if (errorHandler.current !== undefined) {
+							errorHandler.current(error);
 						} else {
 							reportUnhandledNavError(host.client, error);
 						}
 					});
 				},
-			).pipe(
-				Effect.ensuring(
-					Effect.sync(() => {
-						status.exited = true;
-					}),
-				),
 			),
 		);
-		const activeSession: UrlSyncSession = {
-			queue,
-			fiber,
-			status,
-		};
-		sessionRef.current = activeSession;
-		return activeSession;
-	}
-
-	function stopSession(): void {
-		const session = sessionRef.current;
-		sessionRef.current = undefined;
-		if (session === undefined) {
-			return;
-		}
-		Queue.endUnsafe(session.queue);
-		session.fiber.interruptUnsafe();
-	}
-
-	useEffect(() => {
-		if (!enabled) {
-			lastSyncedTargetRef.current = undefined;
-		}
 		return () => {
-			lastSyncedTargetRef.current = undefined;
+			fiber.interruptUnsafe();
 		};
-	}, [host, enabled]);
-
-	useEffect(() => {
-		if (!enabled) {
-			stopSession();
-			return;
-		}
-		const session = startSession();
-		if (lastSyncedTargetRef.current !== latestRef.current.targetIdentity) {
-			lastSyncedTargetRef.current = latestRef.current.targetIdentity;
-			Queue.offerUnsafe(session.queue, latestRef.current.target);
-		}
-		return () => {
-			stopSession();
-		};
-	}, [
-		host,
-		enabled,
-		debounceMillis,
-		replace,
-		scrollToTop,
-		scrollToHash,
-		skipWorkIndicator,
-	]);
-
-	useEffect(() => {
-		if (!enabled) {
-			return;
-		}
-		if (lastSyncedTargetRef.current === targetIdentity) {
-			return;
-		}
-		const current = sessionRef.current;
-		const session =
-			current === undefined || current.status.exited
-				? startSession()
-				: current;
-		lastSyncedTargetRef.current = targetIdentity;
-		Queue.offerUnsafe(session.queue, latestRef.current.target);
-	}, [
-		host,
-		enabled,
-		debounceMillis,
-		replace,
-		scrollToTop,
-		scrollToHash,
-		skipWorkIndicator,
-		targetIdentity,
-	]);
+	}, [host, enabled, targetIdentity]);
 }

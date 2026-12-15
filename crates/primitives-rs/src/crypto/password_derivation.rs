@@ -1,13 +1,15 @@
 //! Hedged password-derived root keys with stored parameters and explicit resource limits.
 //!
 //! Each derivation runs two fundamentally unrelated memory-hard password-hashing
-//! algorithms in parallel over the same password, salt, and optional secret:
+//! algorithms on the same password, salt, and optional secret:
 //! Argon2id version 19 (BLAKE2b ARX) and Balloon Hashing over SHA3-512 (Keccak
 //! sponge with password-independent memory indexing). Each branch feeds the shared
 //! hedged KDF (`HKDF-SHA512 XOR KMAC256`) with distinct domain separation and the
 //! encoded parameters, and the two 32-byte branch outputs are combined with XOR
-//! into the final root key. Memory-hard password-stretching cost holds while
-//! either Argon2id or Balloon(SHA3-512) remains memory-hard.
+//! into the final root key. The branches run sequentially, releasing the
+//! Argon2id workspace before allocating the Balloon workspace. Retaining a
+//! branch's stretching cost assumes its derived key remains hard to compute
+//! given the other branch's output.
 //!
 //! Choose costs for the target devices and bound concurrent invocations. There
 //! is no implicit profile, automatic calibration, or downgrade. Applications must
@@ -75,7 +77,7 @@ pub struct BalloonCosts {
 	pub time_rounds: u32,
 }
 
-/// Explicit resource costs for both parallel branches of hedged password derivation.
+/// Explicit resource costs for both branches of hedged password derivation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Costs {
 	/// Resource costs for the Argon2id (BLAKE2b) branch.
@@ -180,7 +182,8 @@ pub struct ResourceLimits {
 	pub max_balloon_space_blocks: u32,
 	/// Maximum Balloon(SHA3-512) mixing rounds.
 	pub max_balloon_time_rounds: u32,
-	/// Maximum password length in bytes, checked before either algorithm executes.
+	/// Maximum password length in bytes. Both algorithms also require the length
+	/// to fit in a `u32`.
 	pub max_password_len: usize,
 }
 impl ResourceLimits {
@@ -195,7 +198,7 @@ impl ResourceLimits {
 		{
 			return Err(Error::ResourceLimitExceeded);
 		}
-		if password_len > self.max_password_len {
+		if password_len > self.max_password_len || password_len > u32::MAX as usize {
 			return Err(Error::PasswordTooLong);
 		}
 		Ok(())
@@ -329,7 +332,7 @@ pub enum Error {
 	InvalidParameters,
 	/// At least one cost exceeds the caller's resource budget.
 	ResourceLimitExceeded,
-	/// The password length exceeds the caller's limit.
+	/// The password length exceeds the caller's limit or the algorithms' bound.
 	PasswordTooLong,
 	/// The Argon2id branch rejected an input or could not complete.
 	Argon2id(argon2id::Error),

@@ -3,7 +3,10 @@
 //! Each version's decoder converts encoded bytes into one working value type.
 //! Writers require an explicit version; registration order selects no writer.
 //! Byte representations carry no envelope. JSON documents record their schema,
-//! version, and state without converting the payload through a JSON value tree.
+//! version, and state as fields of an object without converting the payload
+//! through a JSON value tree. Standalone document operations allow 128 nested
+//! containers including this outer object. Deserializing a nested
+//! [`EncodedStateDocument`] relies on the enclosing decoder's depth limit.
 //!
 //! This facility performs no I/O, migration scheduling, encryption, or runtime
 //! compatibility negotiation. A caller selects the writer that its storage or
@@ -33,12 +36,12 @@
 //! # }
 //! ```
 
-use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
-use std::borrow::Cow;
 
 mod document;
-pub use document::{EncodedStateDocument, StateDocumentError};
+pub use document::{
+	EncodedStateDocument, ParsedStateDocument, StateDocumentError, encode_state_document,
+};
 
 /// A function that decodes one stored format into the value type.
 pub type StateDecoder<T, E> = fn(&[u8]) -> Result<T, E>;
@@ -115,23 +118,6 @@ impl StateSchemaCapabilities<'_> {
 			std::ptr::from_ref(self.declaration).cast::<()>(),
 			std::ptr::from_ref(other.declaration).cast::<()>(),
 		)
-	}
-}
-
-/// A schema-matched JSON document's version and borrowed state, before reader dispatch.
-pub struct ParsedStateDocument<'a> {
-	version: u32,
-	state: &'a [u8],
-}
-
-impl ParsedStateDocument<'_> {
-	/// Returns the encoded version without asserting that a reader supports it.
-	pub fn version(&self) -> u32 {
-		self.version
-	}
-	/// Returns the exact JSON payload bytes without decoding them.
-	pub fn state(&self) -> &[u8] {
-		self.state
 	}
 }
 
@@ -231,22 +217,6 @@ impl<T, E> RegisteredSchemaCapabilities for StateSchema<T, E> {
 	}
 }
 
-/// Maximum nesting depth allowed in unparameterized document envelopes.
-/// `serde_json`'s default recursion limit accepts payloads nested up to 127
-/// levels deep; adding the outer `{schema, version, state}` object yields 128.
-pub(super) const DEFAULT_ENVELOPE_MAX_DEPTH: usize = 128;
-
-/// The JSON envelope. The selected schema reader interprets its state.
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct StateDocument<'a> {
-	#[serde(borrow)]
-	schema: Cow<'a, str>,
-	version: u32,
-	#[serde(borrow)]
-	state: &'a RawValue,
-}
-
 /// The inputs of a state schema.
 pub struct StateSchemaFields<T, E> {
 	/// The schema's identifier, which JSON document operations include in the envelope.
@@ -315,30 +285,13 @@ impl<T, E> StateSchema<T, E> {
 		&self,
 		bytes: &'a [u8],
 	) -> Result<ParsedStateDocument<'a>, StateSchemaError<E>> {
-		if crate::serialization::limits::exceeds_max_nesting_depth(
-			bytes,
-			DEFAULT_ENVELOPE_MAX_DEPTH,
-		) {
-			return Err(StateSchemaError::TooDeep {
-				max: DEFAULT_ENVELOPE_MAX_DEPTH,
-			});
-		}
-		let mut deserializer = serde_json::Deserializer::from_slice(bytes);
-		deserializer.disable_recursion_limit();
-		let document = StateDocument::deserialize(&mut deserializer).map_err(document_error)?;
-		deserializer.end().map_err(document_error)?;
-		if document.schema.as_ref() != self.identifier {
+		let document = ParsedStateDocument::from_slice(bytes).map_err(document_error)?;
+		if document.schema_identifier() != self.identifier {
 			return Err(StateSchemaError::WrongSchema {
 				expected: self.identifier,
 			});
 		}
-		if document.version == 0 {
-			return Err(StateSchemaError::VersionIsZero);
-		}
-		Ok(ParsedStateDocument {
-			version: document.version,
-			state: document.state.get().as_bytes(),
-		})
+		Ok(document)
 	}
 
 	/// Parses a JSON envelope and returns its representation version and decoded value.
@@ -361,13 +314,10 @@ impl<T, E> StateSchema<T, E> {
 			return Err(StateSchemaError::NotJsonRepresentation { version });
 		}
 		let state = encode(value).map_err(StateSchemaError::Codec)?;
-		let state: &RawValue = serde_json::from_slice(&state).map_err(document_error)?;
-		serde_json::to_vec(&StateDocument {
-			schema: Cow::Borrowed(self.identifier),
-			version,
-			state,
-		})
-		.map_err(document_error)
+		let state: &RawValue = serde_json::from_slice(&state)
+			.map_err(document::json_error)
+			.map_err(document_error)?;
+		encode_state_document(self.identifier, version, state).map_err(document_error)
 	}
 
 	fn reader(&self, version: u32) -> Result<&StateVersion<T, E>, StateSchemaError<E>> {
@@ -393,10 +343,24 @@ impl<T, E> StateSchema<T, E> {
 	}
 }
 
-fn document_error<E>(error: serde_json::Error) -> StateSchemaError<E> {
-	StateSchemaError::InvalidDocument {
-		category: error.classify(),
-		line: error.line(),
-		column: error.column(),
+fn document_error<E>(error: StateDocumentError) -> StateSchemaError<E> {
+	match error {
+		StateDocumentError::EmptySchema => StateSchemaError::EmptyIdentifier,
+		StateDocumentError::VersionIsZero => StateSchemaError::VersionIsZero,
+		StateDocumentError::TooDeep { max } => StateSchemaError::TooDeep { max },
+		StateDocumentError::NonUtf8 => StateSchemaError::InvalidDocument {
+			category: serde_json::error::Category::Syntax,
+			line: 0,
+			column: 0,
+		},
+		StateDocumentError::Json {
+			category,
+			line,
+			column,
+		} => StateSchemaError::InvalidDocument {
+			category,
+			line,
+			column,
+		},
 	}
 }

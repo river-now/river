@@ -1,6 +1,6 @@
 [package]
 name = "vorma"
-version = "0.86.0-pre.15"
+version = "0.86.0-pre.16"
 edition = "2024"
 rust-version = "1.94"
 license = "MIT OR Apache-2.0"
@@ -15,6 +15,7 @@ include = ["/Cargo.toml", "/LICENSE", "/src/**/*.rs", "!**/tests/**"]
 blake3 = "1.8.5"
 bytes = "1"
 cookie = "0.18.3"
+cssparser = { version = "0.38.0", default-features = false }
 form_urlencoded = "1"
 futures-util = { version = "0.3", default-features = false, features = [
 	"alloc",
@@ -22,7 +23,7 @@ futures-util = { version = "0.3", default-features = false, features = [
 http = "1"
 http-body = "1"
 http-body-util = "0.1"
-primitives-rs = { version = "0.0.1-pre.16", default-features = false, features = [
+primitives-rs = { version = "0.0.1-pre.17", default-features = false, features = [
 	"cookie-headers",
 	"cross-origin-protection",
 	"csp",
@@ -39,8 +40,11 @@ primitives-rs = { version = "0.0.1-pre.16", default-features = false, features =
 	"tsgen",
 ] }
 serde = { version = "1.0.228", features = ["derive", "rc"] }
-serde_json = { version = "1.0.157", features = ["raw_value"] }
-tokio = { version = "1", default-features = false, features = [
+serde_json = { version = "1.0.157", features = [
+	"raw_value",
+	"float_roundtrip",
+] }
+tokio = { version = "1.54.2", default-features = false, features = [
 	"fs",
 	"rt",
 	"sync",
@@ -48,8 +52,8 @@ tokio = { version = "1", default-features = false, features = [
 tower-layer = "0.3"
 tower-service = "0.3"
 tracing = "0.1"
-vorma-contract = { path = "../vorma-contract", version = "0.86.0-pre.15" }
-vorma-macros = { path = "../vorma-macros", version = "0.86.0-pre.15" }
+vorma-contract = { path = "../vorma-contract", version = "0.86.0-pre.16" }
+vorma-macros = { path = "../vorma-macros", version = "0.86.0-pre.16" }
 
 [package.metadata.release]
 family = "vorma"

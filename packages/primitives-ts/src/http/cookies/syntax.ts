@@ -16,11 +16,17 @@ const RESERVED_COOKIE_PREFIXES = [
 
 /** Checks a caller-supplied name before a cookie policy adds its own prefix. */
 export function testUnprefixedCookieName(name: string): boolean {
-	if (!COOKIE_NAME_PATTERN.test(name)) {
+	if (typeof name !== "string" || !COOKIE_NAME_PATTERN.test(name)) {
 		return false;
 	}
 	const lowered = name.toLowerCase();
 	return !RESERVED_COOKIE_PREFIXES.some((prefix) =>
 		lowered.startsWith(prefix),
 	);
+}
+
+export function testCookieSecurity(
+	value: unknown,
+): value is "https" | "loopback-http" {
+	return value === "https" || value === "loopback-http";
 }

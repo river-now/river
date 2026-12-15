@@ -1,4 +1,4 @@
-//! Task middleware, view loader, and API endpoint declarations. Creating a
+//! Task middleware, server view loader, and API endpoint declarations. Creating a
 //! declaration starts nothing and registers nothing.
 
 use std::any::TypeId;
@@ -17,12 +17,13 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::ctx::{
-	ApiEndpointCtx, HandlerFacts, NotFoundLoaderCtx, RequestFacts, TaskMiddlewareCtx, ViewLoaderCtx,
+	ApiEndpointCtx, HandlerFacts, RequestFacts, ServerNotFoundLoaderCtx, ServerViewLoaderCtx,
+	TaskMiddlewareCtx,
 };
 use crate::form::{FormBody, FormInput};
 use crate::outcome::{
 	ApiEndpointTypes, HandlerLabel, Outcome, RedirectingApiEndpoint, from_api_endpoint_result,
-	from_task_middleware_result, from_view_loader_result, invalid_input_outcome,
+	from_server_view_loader_result, from_task_middleware_result, invalid_input_outcome,
 	invalid_server_result_outcome,
 };
 use crate::pattern::{
@@ -82,10 +83,7 @@ fn collect_types<Input: TsGen, Output: TsGen, DeclaredError: TsGen>(
 ) -> tsgen::Result<HandlerTypeRefs> {
 	Input::collect_type_defs_for(TypePhase::Deserialize, registry)?;
 	// Input inspection must succeed before an app can serve requests.
-	primitives_rs::tsgen::TypeGraph::new(
-		Input::type_ref_for(TypePhase::Deserialize),
-		registry.clone(),
-	)?;
+	primitives_rs::tsgen::TypeGraph::new(Input::type_ref_for(TypePhase::Deserialize), registry)?;
 	Output::collect_type_defs_for(TypePhase::Serialize, registry)?;
 	DeclaredError::collect_type_defs_for(TypePhase::Serialize, registry)?;
 	Ok(HandlerTypeRefs {
@@ -99,7 +97,7 @@ fn is_unit<Value: 'static>() -> bool {
 	TypeId::of::<Value>() == TypeId::of::<()>()
 }
 
-/// A view loader's search shape. A loader with the input `()` has none.
+/// A server view loader's search shape. A loader with the input `()` has none.
 fn derive_view_search_shape<Input: TsGen + 'static>()
 -> Result<Option<SearchShape>, SearchShapeError> {
 	if is_unit::<Input>() {
@@ -113,7 +111,7 @@ fn collect_client_only_search_type<Search: TsGen>(
 ) -> tsgen::Result<TypeRef> {
 	Search::collect_type_defs_for(TypePhase::Deserialize, registry)?;
 	let type_ref = Search::type_ref_for(TypePhase::Deserialize);
-	primitives_rs::tsgen::TypeGraph::new(type_ref.clone(), registry.clone())?;
+	primitives_rs::tsgen::TypeGraph::new(type_ref.clone(), registry)?;
 	Ok(type_ref)
 }
 
@@ -140,19 +138,19 @@ pub(crate) struct ClientOnlySearchSpec {
 	pub(crate) collect_type_fn: fn(&mut TypeRegistry) -> tsgen::Result<TypeRef>,
 }
 
-impl<State> ViewLoader<State> {
+impl<State> View<State> {
 	pub(crate) fn client_view_file(&self) -> Option<&std::path::Path> {
 		match &self.kind {
-			ViewLoaderKind::ServerLoader {
+			ViewDeclarationKind::ServerLoader {
 				client_view_file, ..
 			} => client_view_file.as_deref(),
-			ViewLoaderKind::ClientOnly(file) => Some(file),
+			ViewDeclarationKind::ClientOnly(file) => Some(file),
 		}
 	}
 
-	/// How messages identify the loader: its location, list, and pattern.
+	/// How diagnostics identify the view declaration.
 	pub(crate) fn describe(&self) -> String {
-		format!("{} view_loaders {:?}", self.location, self.pattern)
+		format!("{} views {:?}", self.location, self.pattern)
 	}
 }
 
@@ -195,7 +193,7 @@ impl<State> Clone for ServerViewLoader<State> {
 }
 
 /// Whether a view declaration runs a server loader or declares only a client view.
-pub(crate) enum ViewLoaderKind<State> {
+pub(crate) enum ViewDeclarationKind<State> {
 	/// A view position with a Rust server loader (and an optional client view file).
 	ServerLoader {
 		server: ServerViewLoader<State>,
@@ -205,7 +203,7 @@ pub(crate) enum ViewLoaderKind<State> {
 	ClientOnly(PathBuf),
 }
 
-impl<State> Clone for ViewLoaderKind<State> {
+impl<State> Clone for ViewDeclarationKind<State> {
 	fn clone(&self) -> Self {
 		match self {
 			Self::ServerLoader {
@@ -219,6 +217,10 @@ impl<State> Clone for ViewLoaderKind<State> {
 		}
 	}
 }
+
+/// Name of an immediate pack module. Vorma checks uniqueness and syntax at startup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImmediatePackId<'a>(pub &'a str);
 
 /// Explicit declaration of a layout-scoped immediate transition pack.
 ///
@@ -245,12 +247,12 @@ impl ImmediatePackDeclaration {
 	/// resolution. Declare any competing outside routes or explicitly delegate
 	/// the member to the server.
 	pub fn new(
-		id: impl Into<String>,
+		id: ImmediatePackId<'_>,
 		shell_pattern: impl Into<String>,
 		route_patterns: impl IntoIterator<Item = impl Into<String>>,
 	) -> Self {
 		Self {
-			id: id.into(),
+			id: id.0.to_owned(),
 			shell_pattern: shell_pattern.into(),
 			route_patterns: route_patterns.into_iter().map(Into::into).collect(),
 			server_resolved_members: Vec::new(),
@@ -296,10 +298,10 @@ impl ImmediatePackDeclaration {
 	}
 }
 
-/// A view declaration: a server loader, a client-only view, or both together.
+/// A route can declare a server loader, a client view, or both.
 ///
 /// A view that defines no explicit component is a pass-through view: the
-/// client renders its child in its place. A view with a loader and no client
+/// client renders its child in its place. A view with a server loader and no client
 /// definition is one, and so is a view with a `createView` definition that has no
 /// `component`. Its client loader still runs.
 ///
@@ -307,7 +309,7 @@ impl ImmediatePackDeclaration {
 /// the host sets is not visible to it. Per-request values that the host
 /// computes travel in the request's extensions, which the context's `request_parts`
 /// holds.
-pub struct ViewLoader<State> {
+pub struct View<State> {
 	/// Where the application declared the view.
 	pub(crate) location: &'static Location<'static>,
 	pub(crate) pattern: &'static str,
@@ -315,10 +317,10 @@ pub struct ViewLoader<State> {
 	pub(crate) reject_unknown_search_params: bool,
 	pub(crate) transition_mode: TransitionMode,
 	pub(crate) error_view_file: Option<PathBuf>,
-	pub(crate) kind: ViewLoaderKind<State>,
+	pub(crate) kind: ViewDeclarationKind<State>,
 }
 
-impl<State> Clone for ViewLoader<State> {
+impl<State> Clone for View<State> {
 	fn clone(&self) -> Self {
 		Self {
 			location: self.location,
@@ -332,19 +334,16 @@ impl<State> Clone for ViewLoader<State> {
 	}
 }
 
-impl<State> fmt::Debug for ViewLoader<State> {
+impl<State> fmt::Debug for View<State> {
 	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-		formatter
-			.debug_tuple("ViewLoader")
-			.field(&self.pattern)
-			.finish()
+		formatter.debug_tuple("View").field(&self.pattern).finish()
 	}
 }
 
-impl<State: Send + Sync + 'static> ViewLoader<State> {
+impl<State: Send + Sync + 'static> View<State> {
 	/// Declares the loader of the view pattern that the handler's params type
 	/// belongs to: a handler that takes
-	/// `ViewLoaderCtx<State, UserParams, Input>` loads the pattern
+	/// `ServerViewLoaderCtx<State, UserParams, Input>` loads the pattern
 	/// `UserParams::PATTERN`.
 	///
 	/// The handler's input is the pattern's search input: `()` reads none, and
@@ -408,7 +407,7 @@ impl<State: Send + Sync + 'static> ViewLoader<State> {
 		Input: DeserializeOwned + TsGen,
 		Output: Serialize + TsGen,
 		DeclaredError: Serialize + TsGen,
-		HandlerFn: Fn(ViewLoaderCtx<State, Params, Input>) -> Fut + Send + Sync + 'static,
+		HandlerFn: Fn(ServerViewLoaderCtx<State, Params, Input>) -> Fut + Send + Sync + 'static,
 		Fut: Future<Output = Result<Render<Output>, TerminalOutcome<DeclaredError>>>
 			+ Send
 			+ 'static,
@@ -457,14 +456,14 @@ impl<State: Send + Sync + 'static> ViewLoader<State> {
 						},
 					};
 					let facts = invocation.facts;
-					let ctx = facts.to_view_loader_ctx(HandlerFacts {
+					let ctx = facts.to_server_view_loader_ctx(HandlerFacts {
 						state: invocation.state,
 						params,
 						input,
 						pattern,
 						task_ctx: invocation.task_ctx,
 					});
-					from_view_loader_result(
+					from_server_view_loader_result(
 						&label,
 						handler(ctx).await,
 						&*facts.target_resolver,
@@ -480,7 +479,7 @@ impl<State: Send + Sync + 'static> ViewLoader<State> {
 			reject_unknown_search_params: false,
 			transition_mode: TransitionMode::Blocking,
 			error_view_file: None,
-			kind: ViewLoaderKind::ServerLoader {
+			kind: ViewDeclarationKind::ServerLoader {
 				client_view_file: None,
 				server: ServerViewLoader {
 					derive_search_shape_fn: derive_view_search_shape::<Input>,
@@ -492,7 +491,7 @@ impl<State: Send + Sync + 'static> ViewLoader<State> {
 		}
 	}
 
-	/// Declares a view loader with a search input type fixed at compile time to
+	/// Declares a server view loader with a search input type fixed at compile time to
 	/// [`ViewPatternSearch::Search`], matching [`crate::PageTarget::with_search`].
 	#[track_caller]
 	pub fn new_typed<Params, Output, DeclaredError, HandlerFn, Fut>(handler: HandlerFn) -> Self
@@ -501,7 +500,8 @@ impl<State: Send + Sync + 'static> ViewLoader<State> {
 		Params::Search: DeserializeOwned + TsGen,
 		Output: Serialize + TsGen,
 		DeclaredError: Serialize + TsGen,
-		HandlerFn: Fn(ViewLoaderCtx<State, Params, Params::Search>) -> Fut + Send + Sync + 'static,
+		HandlerFn:
+			Fn(ServerViewLoaderCtx<State, Params, Params::Search>) -> Fut + Send + Sync + 'static,
 		Fut: Future<Output = Result<Render<Output>, TerminalOutcome<DeclaredError>>>
 			+ Send
 			+ 'static,
@@ -523,17 +523,18 @@ impl<State: Send + Sync + 'static> ViewLoader<State> {
 	/// and bundles the file for this route.
 	pub fn set_client_view(mut self, file: impl Into<PathBuf>) -> Self {
 		match &mut self.kind {
-			ViewLoaderKind::ServerLoader {
+			ViewDeclarationKind::ServerLoader {
 				client_view_file, ..
 			} => *client_view_file = Some(file.into()),
-			ViewLoaderKind::ClientOnly(client_view_file) => *client_view_file = file.into(),
+			ViewDeclarationKind::ClientOnly(client_view_file) => *client_view_file = file.into(),
 		}
 		self
 	}
 
 	/// Declares a typed client-only search parameter struct that the browser
 	/// client may update locally without a server round trip while staying on
-	/// the same path.
+	/// the same path. The browser checks nested JSON against the generated
+	/// input type and omits each malformed top-level field independently.
 	///
 	/// `Search` must be a non-empty struct with every top-level field optional
 	/// (`#[serde(default)]`) and non-empty field names. Declared fields apply to
@@ -557,7 +558,7 @@ impl<State: Send + Sync + 'static> ViewLoader<State> {
 
 	/// Rejects requests matching this view (including descendant views under it)
 	/// with HTTP 400 when the URL query contains any parameter key not owned by
-	/// a view loader or client-only search declaration on the matched route
+	/// a server view loader or client-only search declaration on the matched route
 	/// chain (excluding Vorma's transport parameters `vorma-json` and `vorma-assets`).
 	///
 	/// By default, unrecognized query keys (such as UTM or OAuth parameters)
@@ -619,7 +620,7 @@ impl<State: Send + Sync + 'static> ViewLoader<State> {
 			reject_unknown_search_params: false,
 			transition_mode: TransitionMode::Blocking,
 			error_view_file: None,
-			kind: ViewLoaderKind::ClientOnly(file.into()),
+			kind: ViewDeclarationKind::ClientOnly(file.into()),
 		}
 	}
 }
@@ -666,7 +667,7 @@ impl<State> Clone for NotFoundViewKind<State> {
 /// A dedicated in-layout not-found view declaration: a server loader, a
 /// client-only view, or both together.
 ///
-/// Unlike [`ViewLoader`], a `NotFoundView` never enters Vorma's route matcher,
+/// Unlike [`View`], a `NotFoundView` never enters Vorma's route matcher,
 /// `ViewPattern`, or [`crate::PageTarget`]. The application explicitly mounts
 /// [`crate::AppService::not_found_service`] or
 /// [`crate::LoadedApp::not_found_service`] at the point in its fallback chain
@@ -718,7 +719,7 @@ impl<State: Send + Sync + 'static> NotFoundView<State> {
 	where
 		Output: Serialize + TsGen,
 		DeclaredError: Serialize + TsGen,
-		HandlerFn: Fn(NotFoundLoaderCtx<State>) -> Fut + Send + Sync + 'static,
+		HandlerFn: Fn(ServerNotFoundLoaderCtx<State>) -> Fut + Send + Sync + 'static,
 		Fut: Future<Output = Result<Render<Output>, TerminalOutcome<DeclaredError>>>
 			+ Send
 			+ 'static,
@@ -729,8 +730,9 @@ impl<State: Send + Sync + 'static> NotFoundView<State> {
 				let handler = Arc::clone(&handler);
 				async move {
 					let facts = invocation.facts;
-					let ctx = facts.to_not_found_loader_ctx(invocation.state, invocation.task_ctx);
-					from_view_loader_result(
+					let ctx =
+						facts.to_server_not_found_loader_ctx(invocation.state, invocation.task_ctx);
+					from_server_view_loader_result(
 						&invocation.label,
 						handler(ctx).await,
 						&*facts.target_resolver,
@@ -923,9 +925,8 @@ pub(crate) fn input_failure_outcome(label: &HandlerLabel, error: InputError) -> 
 		}
 		InputError::Storage(error) => {
 			tracing::error!(
-				handler = label.kind.span_name(),
-				pattern = &*label.pattern,
-				path = &*label.request_path,
+				handler = label.span_name(),
+				pattern = label.pattern(),
 				error = &error as &(dyn std::error::Error + 'static),
 				"Vorma could not store an uploaded file",
 			);
@@ -978,7 +979,7 @@ fn is_length_limit_error(error: &(dyn std::error::Error + 'static)) -> bool {
 /// absent. Requests that omit both headers (such as non-browser clients) are
 /// allowed. Cross-origin browser requests receive HTTP 403 unless the origin is
 /// listed in [`App::trusted_origins`](crate::App::trusted_origins) or the
-/// endpoint opts out with [`ApiEndpoint::allow_cross_origin`]. A mutation
+/// endpoint opts out with [`ApiEndpoint::dangerous_allow_cross_origin`]. A mutation
 /// endpoint cannot use `GET`.
 ///
 /// Vorma reserves `vorma-json` and `vorma-assets` in `GET` endpoint search fields.
@@ -1083,9 +1084,9 @@ pub struct ApiEndpoint<State> {
 	pub(crate) max_request_body_size: Option<usize>,
 	/// `None` until [`Self::set_form_input_limits`] sets them.
 	pub(crate) form_input_limits: Option<FormInputLimits>,
-	/// `false` until [`Self::allow_cross_origin`] opts a mutation out of default
+	/// `false` until [`Self::dangerous_allow_cross_origin`] opts a mutation out of default
 	/// same-origin protection.
-	pub(crate) allow_cross_origin: bool,
+	pub(crate) dangerous_allow_cross_origin: bool,
 	/// `false` until [`Self::reject_unknown_search_params`] enables strict
 	/// unknown-query-key rejection on a `GET` endpoint.
 	pub(crate) reject_unknown_search_params: bool,
@@ -1106,7 +1107,7 @@ impl<State> Clone for ApiEndpoint<State> {
 			is_search_input_valid_fn: self.is_search_input_valid_fn,
 			max_request_body_size: self.max_request_body_size,
 			form_input_limits: self.form_input_limits.clone(),
-			allow_cross_origin: self.allow_cross_origin,
+			dangerous_allow_cross_origin: self.dangerous_allow_cross_origin,
 			reject_unknown_search_params: self.reject_unknown_search_params,
 			types: self.types,
 			collect_types_fn: self.collect_types_fn,
@@ -1144,7 +1145,7 @@ impl<State: Send + Sync + 'static> ApiEndpoint<State> {
 	///
 	/// When a `GET` request's path matches both a `GET` endpoint's pattern and
 	/// a view pattern, the more specific pattern handles the request, by the
-	/// rule that [`ViewLoader::new`] describes. Loading the app fails for a
+	/// rule that [`View::new`] describes. Loading the app fails for a
 	/// `GET` endpoint pattern and a view pattern that can match one path and
 	/// are equally specific.
 	#[track_caller]
@@ -1248,7 +1249,7 @@ impl<State: Send + Sync + 'static> ApiEndpoint<State> {
 			is_search_input_valid_fn: Input::__is_search_input_valid,
 			max_request_body_size: None,
 			form_input_limits: None,
-			allow_cross_origin: false,
+			dangerous_allow_cross_origin: false,
 			reject_unknown_search_params: false,
 			types,
 			collect_types_fn: collect_types::<Input, Output, DeclaredError>,
@@ -1260,7 +1261,7 @@ impl<State: Send + Sync + 'static> ApiEndpoint<State> {
 	/// time because `GET` endpoints read query parameters rather than request bodies.
 	///
 	/// `Input` follows the same three value-disjoint URL query forms as
-	/// [`ViewLoader::new`] (plain scalars and `Option<Scalar>`, repeated plain
+	/// [`View::new`] (plain scalars and `Option<Scalar>`, repeated plain
 	/// keys for `Vec<Scalar>`, and compact canonical JSON for nested structs,
 	/// maps, tagged enums, and non-scalar arrays). Unrecognized query keys are
 	/// ignored by default unless [`Self::reject_unknown_search_params`] is set.
@@ -1392,8 +1393,8 @@ impl<State: Send + Sync + 'static> ApiEndpoint<State> {
 	/// browser requests, such as public webhooks or cross-origin form targets.
 	/// Calling this on a safe-method (`GET`, `HEAD`, or `OPTIONS`)
 	/// [`ApiEndpointKind::Query`] endpoint fails when loading the app.
-	pub fn allow_cross_origin(mut self) -> Self {
-		self.allow_cross_origin = true;
+	pub fn dangerous_allow_cross_origin(mut self) -> Self {
+		self.dangerous_allow_cross_origin = true;
 		self
 	}
 
@@ -1438,7 +1439,7 @@ impl MiddlewarePatternFilter {
 	}
 }
 
-/// Task middleware: request work that runs before the request's view loaders
+/// Task middleware: request work that runs before the request's server view loaders
 /// or API endpoint.
 ///
 /// The middleware that matches a request starts concurrently: no middleware
@@ -1596,8 +1597,8 @@ impl<State: Send + Sync + 'static> TaskMiddleware<State> {
 
 	/// Runs the middleware only for requests with one of these methods, where
 	/// a `HEAD` request counts as `GET`. The list replaces any earlier list.
-	/// Middleware without this call runs for every method. Listing `HEAD`, a
-	/// method that Vorma does not handle is a startup error. An empty list selects no request.
+	/// Middleware without this call runs for every method. Vorma rejects
+	/// `HEAD` and unsupported methods in this list at startup. An empty list selects no request.
 	pub fn set_methods(mut self, methods: impl IntoIterator<Item = Method>) -> Self {
 		self.methods = Some(methods.into_iter().collect());
 		self

@@ -30,9 +30,10 @@ use primitives_rs::tsgen::{
 	self as tsgen, FieldDef, FieldPresence, TsGen, TypeDef, TypePhase, TypeRef, TypeRegistry,
 };
 use serde_json::{Map, Number, Value};
-use vorma_contract::contract::TRANSPORT_QUERY_KEYS;
+use vorma_contract::contract::{MAX_JSON_FIELD_DEPTH, TRANSPORT_QUERY_KEYS};
 pub use vorma_contract::search::{
-	PermittedStrings, SearchField, SearchFieldShape, SearchJsonKind, SearchScalar, SearchShape,
+	PermittedStrings, SearchField, SearchFieldShape, SearchJsonField, SearchJsonKind,
+	SearchJsonNode, SearchScalar, SearchShape,
 };
 
 /// A search input type without a URL spelling.
@@ -93,7 +94,7 @@ pub fn derive_search_shape<T: TsGen>() -> Result<SearchShape, SearchShapeError> 
 	T::collect_type_defs_for(TypePhase::Deserialize, &mut registry)
 		.map_err(SearchShapeError::Defs)?;
 	let graph =
-		primitives_rs::tsgen::TypeGraph::new(T::type_ref_for(TypePhase::Deserialize), registry)
+		primitives_rs::tsgen::TypeGraph::new(T::type_ref_for(TypePhase::Deserialize), &registry)
 			.map_err(SearchShapeError::Defs)?;
 	ShapeDerivation {
 		defs: &graph.type_defs,
@@ -278,14 +279,16 @@ impl<'a> ShapeDerivation<'a> {
 				"a root map cannot hold nullable values because URL queries omit null entries and cannot distinguish an absent key from a null value; wrap the map in a named struct field",
 			));
 		}
-		match self.classify_top_level_members(&members, false, path)? {
+		match self.classify_top_level_members(type_ref, &members, false, path)? {
 			shape @ (SearchFieldShape::Scalar(_)
 			| SearchFieldShape::Json {
 				value: SearchJsonKind::Object,
+				..
 			}) => Ok(shape),
 			SearchFieldShape::ScalarArray { .. }
 			| SearchFieldShape::Json {
 				value: SearchJsonKind::Array,
+				..
 			} => Err(unsupported_error(
 				path,
 				"a root map cannot hold Vec<T> values because URL queries omit empty arrays and cannot distinguish an absent key from an empty array entry; wrap the map in a named struct field",
@@ -308,7 +311,7 @@ impl<'a> ShapeDerivation<'a> {
 				"a required nullable field cannot be a top-level search field because URL queries omit null values; use Option<T> or wrap this field inside a nested struct",
 			));
 		}
-		let shape = self.classify_top_level_members(&members, is_nullable, path)?;
+		let shape = self.classify_top_level_members(type_ref, &members, is_nullable, path)?;
 		Ok(SearchField {
 			shape,
 			optional: presence == FieldPresence::Optional,
@@ -396,6 +399,7 @@ impl<'a> ShapeDerivation<'a> {
 
 	fn classify_top_level_members(
 		&mut self,
+		original: &'a TypeRef,
 		members: &[&'a TypeRef],
 		is_nullable: bool,
 		path: &str,
@@ -414,13 +418,7 @@ impl<'a> ShapeDerivation<'a> {
 				.iter()
 				.all(|member| self.is_always_object(member, &mut HashSet::new()))
 			{
-				let mut validated = HashSet::new();
-				for member in members {
-					self.validate_json_type(member, path, &mut validated)?;
-				}
-				return Ok(SearchFieldShape::Json {
-					value: SearchJsonKind::Object,
-				});
+				return self.json_shape(original, SearchJsonKind::Object, path);
 			}
 			return Err(unsupported_error(
 				path,
@@ -436,10 +434,7 @@ impl<'a> ShapeDerivation<'a> {
 						"a flattened field must be a struct that is not optional",
 					));
 				}
-				self.validate_json_type(only, path, &mut HashSet::new())?;
-				Ok(SearchFieldShape::Json {
-					value: SearchJsonKind::Object,
-				})
+				self.json_shape(original, SearchJsonKind::Object, path)
 			}
 			TypeRef::Array(item) => {
 				if is_nullable {
@@ -448,7 +443,7 @@ impl<'a> ShapeDerivation<'a> {
 						"Option<Vec<T>> cannot be a top-level search field because URL queries omit empty arrays and cannot distinguish None from Some([]); use Vec<T> or wrap this field inside a nested struct",
 					));
 				}
-				self.derive_top_level_array_item(item, path)
+				self.derive_top_level_array_item(original, item, path)
 			}
 			TypeRef::Tuple(_) => Err(unsupported_error(
 				path,
@@ -483,6 +478,7 @@ impl<'a> ShapeDerivation<'a> {
 
 	fn derive_top_level_array_item(
 		&mut self,
+		original: &'a TypeRef,
 		item: &'a TypeRef,
 		path: &str,
 	) -> Result<SearchFieldShape, SearchShapeError> {
@@ -515,7 +511,6 @@ impl<'a> ShapeDerivation<'a> {
 		}
 
 		// Every non-null element is guaranteed non-scalar (object, array, or tuple).
-		self.validate_json_type(item, path, &mut HashSet::new())?;
 		for member in &members {
 			if !self.is_always_non_scalar(member, &mut HashSet::new()) {
 				return Err(unsupported_error(
@@ -524,9 +519,7 @@ impl<'a> ShapeDerivation<'a> {
 				));
 			}
 		}
-		Ok(SearchFieldShape::Json {
-			value: SearchJsonKind::Array,
-		})
+		self.json_shape(original, SearchJsonKind::Array, path)
 	}
 
 	fn derive_permitted_strings(
@@ -620,86 +613,124 @@ impl<'a> ShapeDerivation<'a> {
 		}
 	}
 
-	/// Validates that a Form 3 JSON type and all types nested inside it can be
-	/// faithfully represented in JSON and TypeScript.
-	fn validate_json_type(
+	fn json_shape(
+		&mut self,
+		original: &'a TypeRef,
+		value: SearchJsonKind,
+		path: &str,
+	) -> Result<SearchFieldShape, SearchShapeError> {
+		let mut schema = Vec::new();
+		self.json_node(original, path, &mut schema, &mut HashMap::new())?;
+		Ok(SearchFieldShape::Json { value, schema })
+	}
+
+	fn json_node(
 		&mut self,
 		type_ref: &'a TypeRef,
 		path: &str,
-		validated: &mut HashSet<&'a str>,
-	) -> Result<(), SearchShapeError> {
-		match type_ref {
-			TypeRef::Bool
-			| TypeRef::String
-			| TypeRef::Number
-			| TypeRef::Integer
-			| TypeRef::StringLiteral(_)
-			| TypeRef::Null => Ok(()),
-			TypeRef::Nullable(inner) | TypeRef::Array(inner) => {
-				self.validate_json_type(inner, path, validated)
-			}
-			TypeRef::Tuple(items) => {
-				for item in items {
-					self.validate_json_type(item, path, validated)?;
+		nodes: &mut Vec<SearchJsonNode>,
+		named: &mut HashMap<&'a str, usize>,
+	) -> Result<usize, SearchShapeError> {
+		use SearchJsonNode as Node;
+		let index = nodes.len();
+		if let TypeRef::Named { key, name, .. } = type_ref {
+			if let Some(existing) = named.get(key.as_str()) {
+				// A chain of aliases must reach a concrete node before cycling.
+				if *existing == index {
+					return Err(unsupported_error(
+						path,
+						"a recursive alias has no JSON representation",
+					));
 				}
-				Ok(())
+				return Ok(*existing);
 			}
-			TypeRef::Union(members) => {
-				if members.is_empty() {
+			named.insert(key, index);
+			let resolved =
+				self.json_node(self.lookup_named(key, name, path)?, path, nodes, named)?;
+			// An alias can resolve to a previous node without allocating a new one.
+			named.insert(key, resolved);
+			return Ok(resolved);
+		}
+		// Reserve the index before descending so children can refer to their parent.
+		nodes.push(Node::Null);
+		nodes[index] = match type_ref {
+			TypeRef::Named { .. } => unreachable!(),
+			TypeRef::Bool => Node::Boolean,
+			TypeRef::String => Node::String,
+			TypeRef::Number | TypeRef::Integer => Node::Number,
+			TypeRef::StringLiteral(value) => Node::Literal(value.clone()),
+			TypeRef::Null => Node::Null,
+			TypeRef::Nullable(inner) => Node::Nullable(self.json_node(inner, path, nodes, named)?),
+			TypeRef::Array(inner) => Node::Array(self.json_node(inner, path, nodes, named)?),
+			TypeRef::Tuple(items) | TypeRef::Union(items) | TypeRef::Intersection(items) => {
+				if matches!(type_ref, TypeRef::Union(_)) && items.is_empty() {
 					return Err(unsupported_error(
 						path,
 						"a union with no variants has no URL spelling",
 					));
 				}
-				for member in members {
-					self.validate_json_type(member, path, validated)?;
-				}
-				Ok(())
-			}
-			TypeRef::Object(fields) => {
-				for field in fields {
-					let field_path = join_diagnostic_path(path, field.name());
-					self.validate_json_type(field.type_ref(), &field_path, validated)?;
-				}
-				Ok(())
-			}
-			TypeRef::Intersection(members) => {
-				for member in members {
-					if !self.is_always_object(member, &mut HashSet::new()) {
+				let mut children = Vec::with_capacity(items.len());
+				for item in items {
+					if matches!(type_ref, TypeRef::Intersection(_))
+						&& !self.is_always_object(item, &mut HashSet::new())
+					{
 						return Err(unsupported_error(
 							path,
 							"a flattened field must be a struct that is not optional",
 						));
 					}
-					self.validate_json_type(member, path, validated)?;
+					children.push(self.json_node(item, path, nodes, named)?);
 				}
-				Ok(())
-			}
-			TypeRef::Record(record) => {
-				let _ = self.derive_permitted_strings(&record.key, path)?;
-				let value_path = join_diagnostic_path(path, "*");
-				self.validate_json_type(&record.value, &value_path, validated)
-			}
-			TypeRef::Named { key, name, .. } => {
-				if !validated.insert(key.as_str()) {
-					return Ok(());
+				match type_ref {
+					TypeRef::Tuple(_) => Node::Tuple(children),
+					TypeRef::Union(_) => Node::Union(children),
+					_ => Node::Intersection(children),
 				}
-				let inner = self.lookup_named(key, name, path)?;
-				self.validate_json_type(inner, path, validated)
 			}
-			TypeRef::WideInteger { rust_type } => Err(wide_integer_error(path, rust_type)),
-			TypeRef::Undefined => Err(unsupported_error(path, "undefined has no URL spelling")),
-			TypeRef::Unknown => Err(unsupported_error(path, "unknown has no URL spelling")),
-			TypeRef::FormData => Err(unsupported_error(path, "FormData has no URL spelling")),
-			TypeRef::Blob => Err(unsupported_error(path, "Blob has no URL spelling")),
-			TypeRef::Raw(_) => Err(unsupported_error(
-				path,
-				"a raw TypeScript type has no URL spelling",
-			)),
+			TypeRef::Object(fields) => {
+				let mut members = BTreeMap::new();
+				for field in fields {
+					let field_path = join_diagnostic_path(path, field.name());
+					let node = self.json_node(field.type_ref(), &field_path, nodes, named)?;
+					members.insert(
+						field.name().to_owned(),
+						SearchJsonField {
+							node,
+							optional: field.presence() == FieldPresence::Optional,
+						},
+					);
+				}
+				Node::Object(members)
+			}
+			TypeRef::Record(record) => Node::Record {
+				key: self.derive_permitted_strings(&record.key, path)?,
+				item: self.json_node(
+					&record.value,
+					&join_diagnostic_path(path, "*"),
+					nodes,
+					named,
+				)?,
+			},
+			TypeRef::WideInteger { rust_type } => return Err(wide_integer_error(path, rust_type)),
+			TypeRef::Undefined => {
+				return Err(unsupported_error(path, "undefined has no URL spelling"));
+			}
+			TypeRef::Unknown => return Err(unsupported_error(path, "unknown has no URL spelling")),
+			TypeRef::FormData => {
+				return Err(unsupported_error(path, "FormData has no URL spelling"));
+			}
+			TypeRef::Blob => return Err(unsupported_error(path, "Blob has no URL spelling")),
+			TypeRef::Raw(_) => {
+				return Err(unsupported_error(
+					path,
+					"a raw TypeScript type has no URL spelling",
+				));
+			}
 			TypeRef::Parameter(_) | TypeRef::Documented { .. } => {
 				unreachable!("TypeGraph contains concrete undocumented expressions")
 			}
-		}
+		};
+		Ok(index)
 	}
 }
 
@@ -853,6 +884,7 @@ impl<'a> QueryIndex<'a> {
 							SearchFieldShape::ScalarArray { .. }
 							| SearchFieldShape::Json {
 								value: SearchJsonKind::Array,
+								..
 							} => {
 								let empty = Value::Array(Vec::new());
 								if let Some(buf) = &mut raw {
@@ -864,6 +896,7 @@ impl<'a> QueryIndex<'a> {
 							SearchFieldShape::Scalar(_)
 							| SearchFieldShape::Json {
 								value: SearchJsonKind::Object,
+								..
 							} => {
 								return Err(SearchParamsError::Missing { path: name.clone() });
 							}
@@ -958,7 +991,9 @@ fn parse_field_value<'a>(
 			}
 			Ok((Value::Array(parsed), None))
 		}
-		SearchFieldShape::Json { value: expected } => {
+		SearchFieldShape::Json {
+			value: expected, ..
+		} => {
 			let [raw] = entered else {
 				return Err(SearchParamsError::Invalid {
 					path: path.to_owned(),
@@ -992,10 +1027,6 @@ fn parse_field_value<'a>(
 		}
 	}
 }
-
-// serde_json accepts 127 nested containers. The loader decodes all fields
-// together inside one search object, leaving 126 for each JSON field.
-const MAX_JSON_FIELD_DEPTH: usize = 126;
 
 enum JsonValueError {
 	TooDeep,
@@ -1061,9 +1092,11 @@ fn parse_number(raw: &str, path: &str) -> Result<Value, SearchParamsError> {
 			path: path.to_owned(),
 			expected: "a finite decimal number",
 		})?;
-	let integer_range = i64::MIN as f64..-(i64::MIN as f64);
+	// Serde needs integer tokens for integer fields. Outside JavaScript's safe
+	// range an integer token can change the canonical spelling of an f64.
+	const SAFE_INTEGER_LIMIT: f64 = (1_u64 << 53) as f64;
 	Ok(
-		if number.fract() == 0.0 && integer_range.contains(&number) {
+		if number.fract() == 0.0 && number.abs() < SAFE_INTEGER_LIMIT {
 			Value::from(number as i64)
 		} else {
 			Value::from(number)
@@ -1104,16 +1137,18 @@ pub(crate) fn value_matches_field_shape(
 		SearchFieldShape::Scalar(scalar) => value_matches_scalar(scalar, value),
 		SearchFieldShape::ScalarArray { item } => matches!(
 			value,
-			Value::Array(items) if items.iter().all(|elem| value_matches_scalar(item, elem))
+			Value::Array(items) if items.iter().all(|element| value_matches_scalar(item, element))
 		),
 		SearchFieldShape::Json {
 			value: SearchJsonKind::Object,
+			..
 		} => value.is_object(),
 		SearchFieldShape::Json {
 			value: SearchJsonKind::Array,
+			..
 		} => matches!(
 			value,
-			Value::Array(items) if items.iter().all(|elem| !is_non_null_scalar(elem))
+			Value::Array(items) if items.iter().all(|element| !is_non_null_scalar(element))
 		),
 	}
 }

@@ -8,15 +8,6 @@ import {
 } from "./path.ts";
 import { serializeSearch } from "./search.ts";
 
-/*
-An href from a pattern literal and its params. The literal is split at
-runtime, a `:name` segment takes the param of that name, `*` takes the
-splat values, and, for a view pattern, a trailing `_index` names its parent path
-and is omitted. The build validated every pattern that an application names,
-so nothing here checks syntax; static segments are percent-encoded into their
-canonical spelling and params are encoded as path segments.
-*/
-
 export type HrefError = {
 	readonly kind: "href-error";
 	readonly msg: string;
@@ -32,13 +23,7 @@ export type HrefSearch =
 	| { readonly kind: "input"; readonly input: unknown }
 	| { readonly kind: "query-text"; readonly text: string };
 
-/**
- * Builds an href. The query spells the whole search input: every field that
- * is not `undefined`, whether or not a loader or an endpoint declares it. A
- * search input is `undefined` or an object of fields; any other value, such
- * as a string, is an error.
- */
-export function buildHref(input: {
+type HrefInput = {
 	/** A view pattern collapses its index segment; an endpoint pattern keeps a trailing slash. */
 	readonly kind: "view" | "endpoint";
 	readonly pattern: string;
@@ -46,7 +31,25 @@ export function buildHref(input: {
 	readonly splatValues?: ReadonlyArray<string> | undefined;
 	readonly search: HrefSearch;
 	readonly hash?: string | undefined;
-}): Result.Result<string, HrefError> {
+};
+
+/** The build validates declared patterns. Calls made before type generation
+ * can still supply arbitrary strings. A pattern must always produce an
+ * origin-relative path, even when no declarations are available. */
+export function buildHref(input: HrefInput): Result.Result<string, HrefError> {
+	const built = Result.try(() => buildPatternHref(input));
+	return Result.isSuccess(built)
+		? built.success
+		: failHref("the route inputs could not be read");
+}
+
+function buildPatternHref(input: HrefInput): Result.Result<string, HrefError> {
+	if (input.hash !== undefined && typeof input.hash !== "string") {
+		return failHref("a fragment must be a string");
+	}
+	if (input.splatValues !== undefined && !Array.isArray(input.splatValues)) {
+		return failHref("splat values must be an array of strings");
+	}
 	const encodedPattern = encodeRoutePattern(input.pattern);
 	if (Result.isFailure(encodedPattern)) {
 		return failPathWire(encodedPattern.failure);
@@ -89,6 +92,9 @@ export function buildHref(input: {
 				}
 			}
 			for (const splatValue of splatValues) {
+				if (typeof splatValue !== "string") {
+					return failHref("a splat value must be a string");
+				}
 				const encoded = encodePathSegment(splatValue);
 				if (Result.isFailure(encoded)) {
 					return failPathWire(encoded.failure);
@@ -111,6 +117,9 @@ export function buildHref(input: {
 					`missing param ${paramName} for ${input.pattern}`,
 				);
 			}
+			if (typeof value !== "string") {
+				return failHref(`param ${paramName} must be a string`);
+			}
 			const encoded = encodePathSegment(value);
 			if (Result.isFailure(encoded)) {
 				return failPathWire(encoded.failure);
@@ -129,6 +138,9 @@ export function buildHref(input: {
 		segments.length === 0
 			? "/"
 			: `/${segments.join("/")}${trailingSlash ? "/" : ""}`;
+	if (path.startsWith("//")) {
+		return failHref("a route pattern must produce an origin-relative path");
+	}
 	const query = toQueryString(input.search);
 	if (Result.isFailure(query)) {
 		return Result.fail(query.failure);
@@ -207,15 +219,6 @@ function serializeSearchInput(
 		return failHref(
 			`the search parameter ${JSON.stringify(reserved.success)} is reserved for Vorma's wire protocol`,
 		);
-	}
-	const isEmpty = Result.try(() =>
-		Object.values(input).every((field) => field === undefined),
-	);
-	if (Result.isFailure(isEmpty)) {
-		return failHref("the fields of the search input could not be read");
-	}
-	if (isEmpty.success) {
-		return Result.succeed("");
 	}
 	const serialized = serializeSearch(input);
 	if (Result.isFailure(serialized)) {

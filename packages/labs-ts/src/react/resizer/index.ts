@@ -7,21 +7,17 @@ import {
 	useLayoutEffect,
 	useRef,
 	useSyncExternalStore,
-	type CSSProperties,
-	type HTMLAttributes,
-	type KeyboardEvent as ReactKeyboardEvent,
-	type ReactElement,
+} from "react";
+import type {
+	CSSProperties,
+	DependencyList,
+	EffectCallback,
+	HTMLAttributes,
+	KeyboardEvent as ReactKeyboardEvent,
+	ReactElement,
 } from "react";
 import { RESIZER_DOM } from "./contract.ts";
 import {
-	type ResizeEdge,
-	type ResizeCorner,
-	type ResizeSizeError,
-	type ResizeCursor,
-	type ResizableRegionDef,
-	type ResizeGroup,
-	type InteractionTarget,
-	type ResizableRegionState,
 	getResizeGroupState,
 	getResizableRegionState,
 	testEdgeIsHorizontal,
@@ -34,6 +30,16 @@ import {
 	toggleRegionCollapse,
 	toggleIntersectionCollapse,
 	deriveAriaValueNow,
+} from "./group.ts";
+import type {
+	ResizeEdge,
+	ResizeCorner,
+	ResizeSizeError,
+	ResizeCursor,
+	ResizableRegionDef,
+	ResizeGroup,
+	InteractionTarget,
+	ResizableRegionState,
 } from "./group.ts";
 import { useGrabAreaInteraction } from "./interaction.ts";
 
@@ -91,8 +97,14 @@ function stepRegionForArrow(
 	event: ReactKeyboardEvent<HTMLDivElement>,
 	regions: ReadonlyArray<ResizableRegionState>,
 ): boolean {
-	const horizontal = event.key === "ArrowLeft" || event.key === "ArrowRight";
-	if (!horizontal && event.key !== "ArrowUp" && event.key !== "ArrowDown") {
+	const horizontal =
+		event.key === RESIZER_DOM.keys.arrowLeft ||
+		event.key === RESIZER_DOM.keys.arrowRight;
+	if (
+		!horizontal &&
+		event.key !== RESIZER_DOM.keys.arrowUp &&
+		event.key !== RESIZER_DOM.keys.arrowDown
+	) {
 		return false;
 	}
 	const state = regions.find(
@@ -103,7 +115,10 @@ function stepRegionForArrow(
 	}
 	event.preventDefault();
 	const direction =
-		event.key === "ArrowDown" || event.key === "ArrowRight" ? 1 : -1;
+		event.key === RESIZER_DOM.keys.arrowDown ||
+		event.key === RESIZER_DOM.keys.arrowRight
+			? 1
+			: -1;
 	const step = deriveKeyboardStep({ state, isCoarse: event.shiftKey });
 	stepRegionByKeyboard({
 		state,
@@ -112,8 +127,16 @@ function stepRegionForArrow(
 	return true;
 }
 
-const useIsomorphicLayoutEffect =
-	typeof window !== "undefined" ? useLayoutEffect : useEffect;
+function useBrowserLayoutEffect(
+	effect: EffectCallback,
+	deps: DependencyList,
+): void {
+	if (typeof window !== "undefined") {
+		useLayoutEffect(effect, deps);
+	} else {
+		useEffect(effect, deps);
+	}
+}
 
 function deriveRegionDimensionStyle(
 	edge: ResizeEdge,
@@ -395,12 +418,16 @@ export function ResizableRegion({
 	);
 	latestStylePositionRef.current = style?.position;
 
-	useIsomorphicLayoutEffect(() => {
+	useBrowserLayoutEffect(() => {
 		const element = elementRef.current;
 		if (element === null) {
 			return;
 		}
-		const computedPosition = window.getComputedStyle(element).position;
+		const view = element.ownerDocument.defaultView;
+		if (view === null) {
+			return;
+		}
+		const computedPosition = view.getComputedStyle(element).position;
 		if (computedPosition !== "" && computedPosition !== "static") {
 			return;
 		}
@@ -480,7 +507,7 @@ export function ResizeHandle({
 	const groupState = getResizeGroupState(state.group);
 	const activeTarget = useResizeValue(groupState.activeTargetValue);
 	const hoveredTarget = useResizeValue(groupState.hoveredTargetValue);
-	const identity = useRef<object>({}).current;
+	const identity = useRef(null);
 	const target = useStableTarget({
 		identity,
 		regions: [region],
@@ -507,17 +534,20 @@ export function ResizeHandle({
 		if (stepRegionForArrow(event, [state])) {
 			return;
 		}
-		if (event.key === "Home") {
+		if (event.key === RESIZER_DOM.keys.home) {
 			event.preventDefault();
 			jumpRegionToMinimum(state);
 			return;
 		}
-		if (event.key === "End") {
+		if (event.key === RESIZER_DOM.keys.end) {
 			event.preventDefault();
 			jumpRegionToMaximum(state);
 			return;
 		}
-		if (event.key === "Enter" && toggleRegionCollapse(state)) {
+		if (
+			event.key === RESIZER_DOM.keys.enter &&
+			toggleRegionCollapse(state)
+		) {
 			event.preventDefault();
 		}
 	}
@@ -548,7 +578,9 @@ export function ResizeHandle({
 			role: RESIZER_DOM.separatorRole,
 			tabIndex: isDisabled ? undefined : 0,
 			"aria-disabled": isDisabled ? true : undefined,
-			"aria-orientation": isHorizontalEdge ? "vertical" : "horizontal",
+			"aria-orientation": isHorizontalEdge
+				? RESIZER_DOM.orientations.vertical
+				: RESIZER_DOM.orientations.horizontal,
 			"aria-valuemin": 0,
 			"aria-valuemax": 100,
 			"aria-valuenow": deriveAriaValueNow({ state, size }),
@@ -615,8 +647,8 @@ export function ResizeIntersectionHandle({
 	const groupState = getResizeGroupState(first.group);
 	const activeTarget = useResizeValue(groupState.activeTargetValue);
 	const hoveredTarget = useResizeValue(groupState.hoveredTargetValue);
-	const identity = useRef<object>({}).current;
-	const cursor = "move";
+	const identity = useRef(null);
+	const cursor = RESIZER_DOM.cursors.intersection;
 	const shouldSetCursorStyle =
 		!isDisabled &&
 		first.shouldSetCursorStyle &&
@@ -647,7 +679,7 @@ export function ResizeIntersectionHandle({
 			return;
 		}
 		if (
-			event.key === "Enter" &&
+			event.key === RESIZER_DOM.keys.enter &&
 			toggleIntersectionCollapse([horizontal, vertical])
 		) {
 			event.preventDefault();

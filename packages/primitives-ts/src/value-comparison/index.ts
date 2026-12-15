@@ -69,10 +69,13 @@ export function compareValuesForStructuralEquality(input: {
 	readonly left: unknown;
 	readonly right: unknown;
 }): boolean {
-	if (Object.is(input.left, input.right)) {
+	const { left: first, right: second } = input;
+	if (Object.is(first, second)) {
 		return true;
 	}
-	const pending: Array<ValuePair> = [{ ...input, requireIdentity: false }];
+	const pending: Array<ValuePair> = [
+		{ left: first, right: second, requireIdentity: false },
+	];
 	const leftToRight = new WeakMap<object, object>();
 	const rightToLeft = new WeakMap<object, object>();
 	while (pending.length !== 0) {
@@ -107,8 +110,18 @@ export function compareValuesForStructuralEquality(input: {
 		if (prototype !== Object.getPrototypeOf(right)) {
 			return false;
 		}
-		if (Array.isArray(left) && prototype === Array.prototype) {
-			if (!Array.isArray(right) || left.length !== right.length) {
+		if (Array.isArray(left) || Array.isArray(right)) {
+			if (prototype !== Array.prototype) {
+				if (!sameIdentity) {
+					return false;
+				}
+				continue;
+			}
+			if (
+				!Array.isArray(left) ||
+				!Array.isArray(right) ||
+				left.length !== right.length
+			) {
 				return false;
 			}
 		} else if (prototype !== Object.prototype && prototype !== null) {

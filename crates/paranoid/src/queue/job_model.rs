@@ -1,13 +1,24 @@
-use super::{
-	DedupeKey, Duration, MAX_RUN_AT_OR_AFTER_UNIX_MICROS, PersistedRowError,
-	RunAtOrAfterMicrosError, RunAtOrAfterSystemTimeError, SystemTime, TaskName, UNIX_EPOCH,
-	WorkerClaimToken, WorkerOwnerId, fmt,
-};
+//! Persisted Queue job, dead-letter, schedule, and claim authority models.
+
+use std::fmt;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::contract::constants as c;
+use crate::invalid_input::InvalidInputError;
+
+use super::claim_token::WorkerClaimToken;
+use super::constants::MAX_RUN_AT_OR_AFTER_UNIX_MICROS;
+use super::names::{DedupeKey, TaskName, WorkerOwnerId};
+use super::task_def::JobTimeout;
 
 /// Queue job identifier.
 pub type JobId = primitives_rs::id::time_sortable::SortableId;
 
-/// Persisted queue job lifecycle state.
+/// Queue dead-letter row identifier.
+pub type DeadLetterId = primitives_rs::id::time_sortable::SortableId;
+
+/// Persisted queue job lifecycle status.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum JobStatus {
 	/// Job is waiting to be claimed.
@@ -16,28 +27,48 @@ pub enum JobStatus {
 	Running,
 	/// Job finished successfully.
 	Completed,
-	/// Job failed terminally or is awaiting operator retry.
+	/// Job failed terminally or awaits operator retry.
 	Failed,
 }
 
-/// The execution timeout that a queue job stores.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum StoredJobTimeout {
-	/// The job stores no timeout of its own. A worker runs the job with the timeout of the
-	/// [`TaskDef`](crate::queue::TaskDef) that is registered for the job's task.
-	RegisteredDef,
-	/// Run without a queue-enforced timeout.
-	NoTimeout,
-	/// Use this job-specific execution timeout.
-	ExpiresAfter(Duration),
+impl JobStatus {
+	pub(crate) const ALL: [Self; 4] = [Self::Pending, Self::Running, Self::Completed, Self::Failed];
+	/// Returns the persisted text name of this status.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Pending => c::QUEUE_JOB_STATUS_PENDING,
+			Self::Running => c::QUEUE_JOB_STATUS_RUNNING,
+			Self::Completed => c::QUEUE_JOB_STATUS_COMPLETED,
+			Self::Failed => c::QUEUE_JOB_STATUS_FAILED,
+		}
+	}
+
+	/// Encodes this status as its PostgreSQL `int2` wire code.
+	pub(crate) const fn to_code(self) -> i16 {
+		match self {
+			Self::Pending => c::QUEUE_JOB_STATUS_CODE_PENDING,
+			Self::Running => c::QUEUE_JOB_STATUS_CODE_RUNNING,
+			Self::Completed => c::QUEUE_JOB_STATUS_CODE_COMPLETED,
+			Self::Failed => c::QUEUE_JOB_STATUS_CODE_FAILED,
+		}
+	}
+
+	/// Decodes a PostgreSQL `int2` wire code into a status.
+	pub(crate) const fn from_code(code: i16) -> Option<Self> {
+		match code {
+			c::QUEUE_JOB_STATUS_CODE_PENDING => Some(Self::Pending),
+			c::QUEUE_JOB_STATUS_CODE_RUNNING => Some(Self::Running),
+			c::QUEUE_JOB_STATUS_CODE_COMPLETED => Some(Self::Completed),
+			c::QUEUE_JOB_STATUS_CODE_FAILED => Some(Self::Failed),
+			_ => None,
+		}
+	}
 }
 
-/// Earliest time at which a queued job may be claimed.
+/// Earliest time at which a queued job may be claimed, expressed as Unix microseconds.
 ///
-/// Callers supply this as an absolute Unix-microsecond instant, directly or through
-/// [`Self::from_system_time`]. Paranoid's storage keeps it as Unix microseconds, and the v10
-/// Queue tables keep it as `TIMESTAMPTZ`. A claim compares it with the database clock; the client
-/// process clock is never consulted when deciding whether a job is due.
+/// Claims compare stored timestamps against PostgreSQL's database clock rather than any client
+/// process clock.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct JobRunAtOrAfter {
 	unix_micros: i64,
@@ -45,39 +76,42 @@ pub struct JobRunAtOrAfter {
 
 impl JobRunAtOrAfter {
 	/// Creates a schedule time from Unix microseconds.
-	///
-	/// The microseconds are an absolute schedule input. A claim compares the stored value with
-	/// the database clock, not with the caller's process clock.
-	pub fn from_unix_micros(unix_micros: i64) -> Result<Self, RunAtOrAfterMicrosError> {
+	pub fn from_unix_micros(unix_micros: i64) -> Result<Self, InvalidInputError> {
 		if unix_micros < 0 {
-			return Err(RunAtOrAfterMicrosError::Negative {
-				actual: unix_micros,
-			});
+			return Err(InvalidInputError::new(
+				"run_at_or_after",
+				format!(
+					"queue scheduled run time is {unix_micros} Unix microseconds, minimum is 0"
+				),
+			));
 		}
 		if unix_micros > MAX_RUN_AT_OR_AFTER_UNIX_MICROS {
-			return Err(RunAtOrAfterMicrosError::TooLarge {
-				actual: unix_micros,
-				max: MAX_RUN_AT_OR_AFTER_UNIX_MICROS,
-			});
+			return Err(InvalidInputError::new(
+				"run_at_or_after",
+				format!(
+					"queue scheduled run time is {unix_micros} Unix microseconds, maximum is {MAX_RUN_AT_OR_AFTER_UNIX_MICROS}"
+				),
+			));
 		}
 		Ok(Self { unix_micros })
 	}
 
-	/// Creates a schedule time from a [`SystemTime`].
-	///
-	/// This converts a client-supplied wall-clock instant into the absolute Unix-microsecond
-	/// schedule domain that enqueue and operator retry accept. A claim still compares the stored
-	/// value with the database clock.
-	pub fn from_system_time(system_time: SystemTime) -> Result<Self, RunAtOrAfterSystemTimeError> {
-		let duration = system_time
-			.duration_since(UNIX_EPOCH)
-			.map_err(|_| RunAtOrAfterSystemTimeError::BeforeUnixEpoch)?;
-		let unix_micros = duration.as_micros();
+	/// Creates a schedule time from a [`SystemTime`], rounding up to a whole microsecond.
+	pub fn from_system_time(system_time: SystemTime) -> Result<Self, InvalidInputError> {
+		let duration = system_time.duration_since(UNIX_EPOCH).map_err(|_| {
+			InvalidInputError::new(
+				"run_at_or_after",
+				"queue scheduled run time cannot be before the Unix epoch",
+			)
+		})?;
+		let unix_micros = duration.as_nanos().div_ceil(1_000);
 		if unix_micros > MAX_RUN_AT_OR_AFTER_UNIX_MICROS as u128 {
-			return Err(RunAtOrAfterSystemTimeError::TooLarge {
-				actual: unix_micros,
-				max: MAX_RUN_AT_OR_AFTER_UNIX_MICROS,
-			});
+			return Err(InvalidInputError::new(
+				"run_at_or_after",
+				format!(
+					"queue scheduled run time is {unix_micros} Unix microseconds, maximum is {MAX_RUN_AT_OR_AFTER_UNIX_MICROS}"
+				),
+			));
 		}
 		Ok(Self {
 			unix_micros: unix_micros as i64,
@@ -85,7 +119,7 @@ impl JobRunAtOrAfter {
 	}
 
 	/// Returns this schedule time as Unix microseconds.
-	pub fn as_unix_micros(self) -> i64 {
+	pub const fn as_unix_micros(self) -> i64 {
 		self.unix_micros
 	}
 }
@@ -93,10 +127,9 @@ impl JobRunAtOrAfter {
 /// Options for enqueuing a job.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EnqueueOptions {
-	/// Earliest claim time. `None` makes the job claimable immediately.
+	/// Earliest claim time. `None` makes the job claimable immediately at the database clock.
 	pub run_at_or_after: Option<JobRunAtOrAfter>,
-	/// Active dedupe key. `None` enqueues the job without deduplication. See [`DedupeKey`] for
-	/// what a key prevents and what it does not.
+	/// Optional active deduplication key.
 	pub dedupe_key: Option<DedupeKey>,
 }
 
@@ -106,53 +139,53 @@ pub struct EnqueueOptions {
 pub struct EnqueueResult {
 	/// Inserted or reused job identifier.
 	pub job_id: JobId,
-	/// Whether an existing active job was reused.
+	/// Whether an existing active job with the same dedupe key was reused.
 	pub deduplicated: bool,
 }
 
-/// The state of a queue job, with the data that the state has.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum JobLifecycle {
-	/// The job waits for a worker to claim it once it is due.
-	Pending,
-	/// A worker's claim holds the job.
-	Running {
-		/// The observable label of the claim. It is not a claim capability and grants nothing.
-		worker_owner_id: WorkerOwnerId,
-		/// Claim timestamp as Unix microseconds.
-		claimed_at_unix_micros: i64,
-		/// Whether the handler started running the job.
-		execution: JobExecution,
-		/// Newest execution heartbeat timestamp as Unix microseconds.
-		execution_heartbeat_at_unix_micros: i64,
-	},
-	/// The job finished successfully.
-	Completed {
-		/// Finish timestamp as Unix microseconds.
-		finished_at_unix_micros: i64,
-	},
-	/// The job failed terminally or awaits an operator's retry.
-	Failed {
-		/// Failure timestamp as Unix microseconds.
-		finished_at_unix_micros: i64,
-	},
-}
-
-/// Whether the handler of a running job started running it.
+/// Whether the handler of a running job has started executing.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum JobExecution {
-	/// The handler has not started.
+	/// Claimed by a worker, but execution has not started yet.
 	Unstarted,
-	/// The handler started.
+	/// Handler execution started at `started_at_unix_micros`.
 	Started {
 		/// Handler start timestamp as Unix microseconds.
 		started_at_unix_micros: i64,
 	},
 }
 
+/// Explicit lifecycle state of a persisted queue job, carrying only fields valid in that state.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum JobLifecycle {
+	/// Waiting to be claimed once due.
+	Pending,
+	/// Currently held by a worker claim.
+	Running {
+		/// Observable label of the worker claim (grants no authority).
+		worker_owner_id: WorkerOwnerId,
+		/// Claim timestamp as Unix microseconds.
+		claimed_at_unix_micros: i64,
+		/// Whether handler execution has started.
+		execution: JobExecution,
+		/// Most recent execution heartbeat timestamp as Unix microseconds.
+		execution_heartbeat_at_unix_micros: i64,
+	},
+	/// Finished successfully.
+	Completed {
+		/// Completion timestamp as Unix microseconds.
+		finished_at_unix_micros: i64,
+	},
+	/// Failed terminally or awaiting operator retry.
+	Failed {
+		/// Failure timestamp as Unix microseconds.
+		finished_at_unix_micros: i64,
+	},
+}
+
 impl JobLifecycle {
-	/// The status of this state.
-	pub fn status(&self) -> JobStatus {
+	/// Returns the [`JobStatus`] corresponding to this lifecycle state.
+	pub const fn status(&self) -> JobStatus {
 		match self {
 			Self::Pending => JobStatus::Pending,
 			Self::Running { .. } => JobStatus::Running,
@@ -161,11 +194,8 @@ impl JobLifecycle {
 		}
 	}
 
-	/// Builds the state from the stored status and the stored fields of a running or finished
-	/// job. `None` means that the fields do not form a state of `status`: a pending job has none
-	/// of them, a running job has an owner label, a claim time, and a heartbeat time, a started
-	/// running job also has a start time, and a completed or failed job has only a finish time.
-	pub(in crate::queue) fn from_stored_fields(fields: StoredJobLifecycleFields) -> Option<Self> {
+	/// Validates and constructs a [`JobLifecycle`] from stored table columns.
+	pub(crate) fn from_stored_fields(fields: StoredJobLifecycleFields) -> Option<Self> {
 		let StoredJobLifecycleFields {
 			status,
 			worker_owner_id,
@@ -216,39 +246,38 @@ impl JobLifecycle {
 	}
 }
 
-/// The stored status and lifecycle fields of a job, which
-/// [`JobLifecycle::from_stored_fields`] parses together.
-pub(in crate::queue) struct StoredJobLifecycleFields {
-	pub(in crate::queue) status: JobStatus,
-	pub(in crate::queue) worker_owner_id: Option<WorkerOwnerId>,
-	pub(in crate::queue) claimed_at: Option<i64>,
-	pub(in crate::queue) started_at: Option<i64>,
-	pub(in crate::queue) heartbeat_at: Option<i64>,
-	pub(in crate::queue) finished_at: Option<i64>,
+/// Stored columns parsed together by [`JobLifecycle::from_stored_fields`].
+pub(crate) struct StoredJobLifecycleFields {
+	pub(crate) status: JobStatus,
+	pub(crate) worker_owner_id: Option<WorkerOwnerId>,
+	pub(crate) claimed_at: Option<i64>,
+	pub(crate) started_at: Option<i64>,
+	pub(crate) heartbeat_at: Option<i64>,
+	pub(crate) finished_at: Option<i64>,
 }
 
-/// Queue job loaded from the database.
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// Queue job loaded from PostgreSQL.
+#[derive(Clone, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct Job {
 	/// Job identifier.
 	pub id: JobId,
 	/// Task name.
 	pub task_name: TaskName,
-	/// Raw JSON payload text.
+	/// Serialized JSON payload text.
 	pub payload_json: String,
-	/// Lifecycle state, with the data of that state.
+	/// Lifecycle state and state-specific timestamps.
 	pub lifecycle: JobLifecycle,
-	/// Earliest run time as Unix microseconds.
+	/// Earliest claim time as Unix microseconds.
 	pub run_at_or_after_unix_micros: i64,
-	/// Last error text, when present.
+	/// Last error diagnostic. Workers render messages containing NUL as labeled JSON strings.
 	pub last_error_msg: Option<String>,
-	/// Number of retry attempts already consumed.
+	/// Retry attempts consumed.
 	pub retry_count: u32,
-	/// Maximum retry attempts.
+	/// Maximum retry attempts configured on the job.
 	pub max_retries: u32,
-	/// Job timeout behavior.
-	pub timeout: StoredJobTimeout,
+	/// Execution timeout configured on the job.
+	pub timeout: JobTimeout,
 	/// Active dedupe key, when present.
 	pub dedupe_key: Option<DedupeKey>,
 	/// Creation timestamp as Unix microseconds.
@@ -257,15 +286,31 @@ pub struct Job {
 	pub updated_at_unix_micros: i64,
 }
 
-/// One claimed running job plus the unforgeable authority for that exact claim.
-///
-/// Worker owner IDs are observable labels and may be reused. Queue worker
-/// transitions accept this typed handle so a delayed heartbeat or completion
-/// from an older claim cannot act on a later claim of the same job.
+impl fmt::Debug for Job {
+	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+		formatter
+			.debug_struct("Job")
+			.field("id", &self.id)
+			.field("task_name", &self.task_name)
+			.field("lifecycle", &self.lifecycle)
+			.field("retry_count", &self.retry_count)
+			.field("max_retries", &self.max_retries)
+			.finish_non_exhaustive()
+	}
+}
+
+/// Internal owned claim pairing a claimed [`Job`] with its unforgeable 32-byte claim capability.
 #[derive(Clone, Eq, PartialEq)]
-#[must_use = "a claimed queue job carries live worker authority; complete, retry, fail, dead-letter, or return it explicitly"]
+#[must_use = "a claimed queue job carries live worker authority; complete, retry, fail, or return it explicitly"]
 pub(in crate::queue) struct ClaimedJob {
-	job: Job,
+	job: Arc<Job>,
+	receipt: ClaimReceipt,
+}
+
+/// Heartbeat batches need authority and identity but no payload.
+#[derive(Clone, Eq, PartialEq)]
+pub(in crate::queue) struct ClaimReceipt {
+	job_id: JobId,
 	worker_owner_id: WorkerOwnerId,
 	claim_token: WorkerClaimToken,
 }
@@ -277,28 +322,53 @@ impl ClaimedJob {
 		claim_token: WorkerClaimToken,
 	) -> Self {
 		Self {
-			job,
-			worker_owner_id,
-			claim_token,
+			receipt: ClaimReceipt {
+				job_id: job.id,
+				worker_owner_id,
+				claim_token,
+			},
+			job: Arc::new(job),
 		}
 	}
 
-	/// Returns the claimed job observation.
+	/// Returns the claimed job snapshot.
 	pub fn job(&self) -> &Job {
 		&self.job
 	}
 
 	/// Returns the claimed job ID.
 	pub fn job_id(&self) -> JobId {
-		self.job.id
+		self.receipt.job_id()
 	}
 
-	/// Returns the public worker owner label attached to this claim.
+	pub(in crate::queue) fn into_receipt(self) -> ClaimReceipt {
+		self.receipt
+	}
+
+	pub(in crate::queue) fn receipt(&self) -> &ClaimReceipt {
+		&self.receipt
+	}
+
+	pub(in crate::queue) fn worker_owner_id(&self) -> &WorkerOwnerId {
+		self.receipt.worker_owner_id()
+	}
+
+	pub(in crate::queue) fn claim_token(&self) -> &WorkerClaimToken {
+		self.receipt.claim_token()
+	}
+}
+
+impl ClaimReceipt {
+	pub(in crate::queue) fn job_id(&self) -> JobId {
+		self.job_id
+	}
+
+	/// Returns the observable worker owner label attached to this claim.
 	pub fn worker_owner_id(&self) -> &WorkerOwnerId {
 		&self.worker_owner_id
 	}
 
-	/// Returns the token proving this worker's claim on the job.
+	/// Returns the private 32-byte capability token proving this claim.
 	pub(in crate::queue) fn claim_token(&self) -> &WorkerClaimToken {
 		&self.claim_token
 	}
@@ -309,92 +379,45 @@ impl fmt::Debug for ClaimedJob {
 		formatter
 			.debug_struct("ClaimedJob")
 			.field("job", &self.job)
-			.field("worker_owner_id", &self.worker_owner_id)
-			.field("claim_token", &self.claim_token)
+			.field("worker_owner_id", self.worker_owner_id())
+			.field("claim_token", self.claim_token())
 			.finish()
 	}
 }
 
-/// Reason a job was moved into dead-letter storage.
+/// Outcome of a worker-owned mutation authorized by a claim capability.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OwnedJobUpdate<T> {
+	/// The job transitioned under this claim's authority.
+	Applied(T),
+	/// The job no longer exists, is not running, or is no longer held by this claim.
+	NotRunning,
+}
+
+/// Result of checking one worker claim during a nonblocking heartbeat.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum HeartbeatOutcome {
+	Renewed,
+	NotHeld,
+	Contended,
+}
+
+/// Reason a job moved into dead-letter storage.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DeadLetterReason {
 	/// The job exhausted its retry budget.
 	MaxRetriesExceeded,
-	/// The handler declared the error permanent.
+	/// The task handler returned a permanent error.
 	PermanentError,
-	/// A v10 worker claimed the job without a handler for its task, or a v10 operator moved the
-	/// failed job to dead-letter storage with this reason. Paranoid reads this reason from the
-	/// dead letters that v10 wrote and does not write it.
+	/// An operator action moved the job to dead-letter storage.
 	OperatorAction,
-	/// Execution exceeded reclaim safety bounds.
+	/// Running execution exceeded the installation's stale threshold with no retries left.
 	ExecutionExpired,
 }
 
-/// Queue job loaded from dead-letter storage.
-#[derive(Clone, Debug, Eq, PartialEq)]
-#[non_exhaustive]
-pub struct DeadLetterJob {
-	/// Dead-letter row identifier.
-	pub id: JobId,
-	/// Source job identifier from the main jobs table.
-	pub original_job_id: JobId,
-	/// Task name.
-	pub task_name: TaskName,
-	/// Raw JSON payload text.
-	pub payload_json: String,
-	/// Error text captured at dead-letter time.
-	pub last_error_msg: String,
-	/// Number of retry attempts consumed before dead-lettering.
-	pub retry_count: u32,
-	/// Maximum retry attempts configured on the original job.
-	pub max_retries: u32,
-	/// Job timeout behavior carried by the original job.
-	pub timeout: StoredJobTimeout,
-	/// Active dedupe key carried by the original job, when present.
-	pub dedupe_key: Option<DedupeKey>,
-	/// Why the job was dead-lettered.
-	pub reason: DeadLetterReason,
-	/// Dead-letter timestamp as Unix microseconds.
-	pub dead_lettered_at_unix_micros: i64,
-	/// Creation timestamp of the dead letter, which is the dead-letter time, as Unix
-	/// microseconds.
-	pub created_at_unix_micros: i64,
-	/// Last update timestamp of the dead letter, which is the dead-letter time, as Unix
-	/// microseconds.
-	pub updated_at_unix_micros: i64,
-}
-
-impl JobStatus {
-	/// Returns the persisted status text.
-	pub fn as_str(self) -> &'static str {
-		use crate::contract::constants as c;
-		match self {
-			Self::Pending => c::QUEUE_JOB_STATUS_PENDING,
-			Self::Running => c::QUEUE_JOB_STATUS_RUNNING,
-			Self::Completed => c::QUEUE_JOB_STATUS_COMPLETED,
-			Self::Failed => c::QUEUE_JOB_STATUS_FAILED,
-		}
-	}
-
-	/// Parses this value from its stored text form.
-	pub(in crate::queue) fn parse(input: &str) -> Result<Self, PersistedRowError> {
-		use crate::contract::constants as c;
-		match input {
-			c::QUEUE_JOB_STATUS_PENDING => Ok(Self::Pending),
-			c::QUEUE_JOB_STATUS_RUNNING => Ok(Self::Running),
-			c::QUEUE_JOB_STATUS_COMPLETED => Ok(Self::Completed),
-			c::QUEUE_JOB_STATUS_FAILED => Ok(Self::Failed),
-			other => Err(PersistedRowError::InvalidStatus {
-				status: other.into(),
-			}),
-		}
-	}
-}
-
 impl DeadLetterReason {
-	/// Returns the persisted reason text.
+	/// Returns the persisted text name of this reason.
 	pub fn as_str(self) -> &'static str {
-		use crate::contract::constants as c;
 		match self {
 			Self::MaxRetriesExceeded => c::QUEUE_DEAD_LETTER_REASON_MAX_RETRIES_EXCEEDED,
 			Self::PermanentError => c::QUEUE_DEAD_LETTER_REASON_PERMANENT_ERROR,
@@ -403,17 +426,69 @@ impl DeadLetterReason {
 		}
 	}
 
-	/// Parses this value from its stored text form.
-	pub(in crate::queue) fn parse(input: &str) -> Result<Self, PersistedRowError> {
-		use crate::contract::constants as c;
-		match input {
-			c::QUEUE_DEAD_LETTER_REASON_MAX_RETRIES_EXCEEDED => Ok(Self::MaxRetriesExceeded),
-			c::QUEUE_DEAD_LETTER_REASON_PERMANENT_ERROR => Ok(Self::PermanentError),
-			c::QUEUE_DEAD_LETTER_REASON_OPERATOR_ACTION => Ok(Self::OperatorAction),
-			c::QUEUE_DEAD_LETTER_REASON_EXECUTION_EXPIRED => Ok(Self::ExecutionExpired),
-			other => Err(PersistedRowError::InvalidDeadLetterReason {
-				reason: other.into(),
-			}),
+	/// Encodes this reason as its PostgreSQL `int2` wire code.
+	pub(crate) const fn to_code(self) -> i16 {
+		match self {
+			Self::MaxRetriesExceeded => c::QUEUE_DEAD_LETTER_REASON_CODE_MAX_RETRIES_EXCEEDED,
+			Self::PermanentError => c::QUEUE_DEAD_LETTER_REASON_CODE_PERMANENT_ERROR,
+			Self::OperatorAction => c::QUEUE_DEAD_LETTER_REASON_CODE_OPERATOR_ACTION,
+			Self::ExecutionExpired => c::QUEUE_DEAD_LETTER_REASON_CODE_EXECUTION_EXPIRED,
 		}
+	}
+
+	/// Decodes a PostgreSQL `int2` wire code into a dead-letter reason.
+	pub(crate) const fn from_code(code: i16) -> Option<Self> {
+		match code {
+			c::QUEUE_DEAD_LETTER_REASON_CODE_MAX_RETRIES_EXCEEDED => Some(Self::MaxRetriesExceeded),
+			c::QUEUE_DEAD_LETTER_REASON_CODE_PERMANENT_ERROR => Some(Self::PermanentError),
+			c::QUEUE_DEAD_LETTER_REASON_CODE_OPERATOR_ACTION => Some(Self::OperatorAction),
+			c::QUEUE_DEAD_LETTER_REASON_CODE_EXECUTION_EXPIRED => Some(Self::ExecutionExpired),
+			_ => None,
+		}
+	}
+}
+
+/// Queue job loaded from dead-letter storage.
+#[derive(Clone, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct DeadLetterJob {
+	/// Dead-letter row identifier.
+	pub id: DeadLetterId,
+	/// Original job identifier.
+	pub original_job_id: JobId,
+	/// Task name.
+	pub task_name: TaskName,
+	/// Serialized JSON payload text.
+	pub payload_json: String,
+	/// Error diagnostic captured at dead-letter time. Workers render messages containing NUL
+	/// as labeled JSON strings.
+	pub last_error_msg: String,
+	/// Retry attempts consumed before dead-lettering.
+	pub retry_count: u32,
+	/// Maximum retry attempts configured on the original job.
+	pub max_retries: u32,
+	/// Execution timeout carried by the original job.
+	pub timeout: JobTimeout,
+	/// Dedupe key carried by the original job, when present.
+	pub dedupe_key: Option<DedupeKey>,
+	/// Why the job was dead-lettered.
+	pub reason: DeadLetterReason,
+	/// Dead-letter timestamp as Unix microseconds.
+	pub dead_lettered_at_unix_micros: i64,
+	/// Original job creation timestamp as Unix microseconds.
+	pub created_at_unix_micros: i64,
+}
+
+impl fmt::Debug for DeadLetterJob {
+	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+		formatter
+			.debug_struct("DeadLetterJob")
+			.field("id", &self.id)
+			.field("original_job_id", &self.original_job_id)
+			.field("task_name", &self.task_name)
+			.field("reason", &self.reason)
+			.field("retry_count", &self.retry_count)
+			.field("max_retries", &self.max_retries)
+			.finish_non_exhaustive()
 	}
 }

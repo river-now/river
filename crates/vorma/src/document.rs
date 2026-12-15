@@ -1,4 +1,4 @@
-//! Document contributions: what view loaders and task middleware contribute to
+//! Document contributions: what server view loaders and task middleware contribute to
 //! the head and to the `html`, `head`, and `body` attributes, through the
 //! document methods of [`crate::Render`] and [`crate::Continue`].
 //!
@@ -17,23 +17,26 @@
 //! document, and the navigation payload all read prepared content, so the two
 //! renderings agree.
 
-pub use primitives_rs::html::{AttrValue, Child as HeadChild, El as HeadEl};
-pub(crate) use primitives_rs::html::{Attrs as AttrSettings, PreparedEl};
+pub use primitives_rs::html::{AttrValue, Child as HeadChild, Element as HeadElement};
+pub(crate) use primitives_rs::html::{Attrs as AttrSettings, PreparedElement};
 use std::collections::HashMap;
 use std::fmt;
-use vorma_contract::contract::{RAW_HTML_MARKER_END, RAW_HTML_MARKER_START};
+use vorma_contract::contract::{
+	HTML_CLASS_ATTR, RAW_HTML_MARKER_END, RAW_HTML_MARKER_START, THEME_PREFERENCE_DARK,
+	THEME_PREFERENCE_LIGHT, THEME_PREFERENCE_SYSTEM,
+};
 
 /// One contribution to the head, as a result's `head_items` method returns
-/// it: what one call of `add_head_el`, `remove_head_el`, or
-/// `add_head_dangerous_raw_html` contributed.
+/// it: what one call of `add_head_element`, `remove_head_element`, or
+/// `dangerous_add_head_raw_html` contributed.
 #[derive(Clone, Debug, PartialEq)]
 pub enum HeadItem {
-	/// An element that `add_head_el` added.
-	El(HeadEl),
-	/// An identity that `remove_head_el` removes from the elements that were
+	/// An element that `add_head_element` added.
+	Element(HeadElement),
+	/// An identity that `remove_head_element` removes from the elements that were
 	/// placed before it.
-	Remove(HeadEl),
-	/// Markup that `add_head_dangerous_raw_html` added, which passes through
+	Remove(HeadElement),
+	/// Markup that `dangerous_add_head_raw_html` added, which passes through
 	/// without escaping or deduplication.
 	///
 	/// The markup has a key: the lowercase hexadecimal text of the first 16
@@ -84,7 +87,7 @@ impl From<String> for AttrMatch {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HeadReplacement {
 	/// A later element with the identity replaces the earlier one.
-	LatestEl,
+	LatestElement,
 	/// The elements with the identity from the latest handler that contributes
 	/// any replace all earlier ones, and all of that handler's own elements
 	/// stay. The replacing set takes the place of the first element with the
@@ -98,7 +101,7 @@ pub enum HeadReplacement {
 /// replaces there. Application rules run first so that an application can
 /// override any built-in identity.
 ///
-/// A handler removes an identity's elements with `remove_head_el`, which
+/// A handler removes an identity's elements with `remove_head_element`, which
 /// accepts only an element that matches an application rule or a built-in
 /// identity.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -157,7 +160,7 @@ impl std::error::Error for DocumentError {}
 /// A prepared head item. Raw HTML passes through without deduplication.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PreparedHeadItem {
-	El(PreparedEl),
+	Element(PreparedElement),
 	RawHtml(String),
 }
 
@@ -167,7 +170,7 @@ pub(crate) enum PreparedHeadItem {
 pub(crate) enum HeadChange {
 	Place(PreparedHeadItem),
 	/// The element carries an identity's tag and attributes.
-	Remove(PreparedEl),
+	Remove(PreparedElement),
 }
 
 /// A head change with the position of the contribution that made it, in
@@ -218,8 +221,11 @@ impl PreparedDocument {
 impl DocumentParts {
 	/// Checks every value against its output context and serializes the
 	/// content that does not depend on other contributions. A removal must
-	/// name one of `head_rules`' identities.
-	pub(crate) fn prepare(self, head_rules: &HeadRules) -> Result<PreparedDocument, DocumentError> {
+	/// name one of `document_rules`' identities.
+	pub(crate) fn prepare(
+		self,
+		document_rules: &DocumentRules,
+	) -> Result<PreparedDocument, DocumentError> {
 		let mut head_changes = Vec::with_capacity(self.head_items.len());
 		for (index, item) in self.head_items.into_iter().enumerate() {
 			let path = format!("head[{index}]");
@@ -227,16 +233,38 @@ impl DocumentParts {
 				HeadItem::DangerousRawHtml(html) => {
 					HeadChange::Place(PreparedHeadItem::RawHtml(html))
 				}
-				HeadItem::El(el) => HeadChange::Place(PreparedHeadItem::El(prepare_el(el, &path)?)),
-				HeadItem::Remove(el) => HeadChange::Remove(prepare_removal(el, head_rules, &path)?),
+				HeadItem::Element(element) => {
+					HeadChange::Place(PreparedHeadItem::Element(prepare_element(element, &path)?))
+				}
+				HeadItem::Remove(element) => {
+					HeadChange::Remove(prepare_removal(element, document_rules, &path)?)
+				}
 			};
 			head_changes.push(ContributedHeadChange {
 				contribution: 0,
 				change,
 			});
 		}
+		let html_attrs = prepare_document_attrs("html", self.html_attrs)?;
+		if document_rules.theme_enabled
+			&& html_attrs.resolve().any(|(name, value)| {
+				name == HTML_CLASS_ATTR
+					&& value.split_ascii_whitespace().any(|class| {
+						matches!(
+							class,
+							THEME_PREFERENCE_LIGHT
+								| THEME_PREFERENCE_DARK
+								| THEME_PREFERENCE_SYSTEM
+						)
+					})
+			}) {
+			return Err(document_error(
+				format!("html_attrs.{HTML_CLASS_ATTR}"),
+				"Vorma manages the light, dark, and system root classes when themes are enabled",
+			));
+		}
 		Ok(PreparedDocument {
-			html_attrs: prepare_document_attrs("html", self.html_attrs)?,
+			html_attrs,
 			head_attrs: prepare_document_attrs("head", self.head_attrs)?,
 			body_attrs: prepare_document_attrs("body", self.body_attrs)?,
 			head_changes,
@@ -253,19 +281,19 @@ fn document_error(path: String, msg: impl Into<String>) -> DocumentError {
 }
 
 fn prepare_document_attrs(
-	el: &str,
+	element: &str,
 	attrs: Vec<(String, AttrValue)>,
 ) -> Result<AttrSettings, DocumentError> {
 	AttrSettings::parse(attrs)
-		.map_err(|error| document_error(format!("{el}_{}", error.path), error.msg))
+		.map_err(|error| document_error(format!("{element}_{}", error.path), error.msg))
 }
 
-fn prepare_el(el: HeadEl, path: &str) -> Result<PreparedEl, DocumentError> {
-	el.prepare().map_err(|error| {
+fn prepare_element(element: HeadElement, path: &str) -> Result<PreparedElement, DocumentError> {
+	element.prepare().map_err(|error| {
 		document_error(
 			format!(
 				"{path}{}",
-				error.path.strip_prefix("el").unwrap_or(&error.path)
+				error.path.strip_prefix("element").unwrap_or(&error.path)
 			),
 			error.msg,
 		)
@@ -275,18 +303,18 @@ fn prepare_el(el: HeadEl, path: &str) -> Result<PreparedEl, DocumentError> {
 /// A removal's element: only the tag and the attributes that the matched
 /// identity names, without children.
 fn prepare_removal(
-	el: HeadEl,
-	head_rules: &HeadRules,
+	element: HeadElement,
+	document_rules: &DocumentRules,
 	path: &str,
-) -> Result<PreparedEl, DocumentError> {
-	if !el.children().is_empty() {
+) -> Result<PreparedElement, DocumentError> {
+	if !element.children().is_empty() {
 		return Err(document_error(
 			format!("{path}.children"),
 			"an element to remove carries no children",
 		));
 	}
-	let prepared = prepare_el(el, path)?;
-	let Some(rule) = head_rules.find_rule(&prepared) else {
+	let prepared = prepare_element(element, path)?;
+	let Some(rule) = document_rules.find_rule(&prepared) else {
 		return Err(document_error(
 			path.to_owned(),
 			format!(
@@ -315,7 +343,7 @@ fn prepare_removal(
 /// A raw head HTML item is written between two comments that carry its key.
 pub(crate) fn render_head_item(item: &PreparedHeadItem) -> String {
 	match item {
-		PreparedHeadItem::El(el) => el.render(),
+		PreparedHeadItem::Element(element) => element.render(),
 		PreparedHeadItem::RawHtml(html) => {
 			let key = create_raw_head_html_key(html);
 			format!("<!--{RAW_HTML_MARKER_START}{key}-->{html}<!--{RAW_HTML_MARKER_END}{key}-->")
@@ -341,12 +369,14 @@ struct CompiledHeadRule {
 	attrs: Vec<(String, AttrMatch)>,
 }
 
-/// The application's head identities followed by the built-in identities, by tag.
-pub(crate) struct HeadRules(HashMap<String, Vec<CompiledHeadRule>>);
+pub(crate) struct DocumentRules {
+	by_tag: HashMap<String, Vec<CompiledHeadRule>>,
+	theme_enabled: bool,
+}
 
 fn built_in_head_rules() -> Vec<HeadDedupeRule> {
-	use HeadReplacement::{LatestContribution, LatestEl};
-	let mut rules = vec![HeadDedupeRule::new("title", LatestEl)];
+	use HeadReplacement::{LatestContribution, LatestElement};
+	let mut rules = vec![HeadDedupeRule::new("title", LatestElement)];
 	for name in [
 		"description",
 		"viewport",
@@ -355,7 +385,7 @@ fn built_in_head_rules() -> Vec<HeadDedupeRule> {
 		"referrer",
 	] {
 		rules.push(
-			HeadDedupeRule::new("meta", LatestEl)
+			HeadDedupeRule::new("meta", LatestElement)
 				.set_attr("name", AttrMatch::Exact(name.to_owned())),
 		);
 	}
@@ -363,13 +393,13 @@ fn built_in_head_rules() -> Vec<HeadDedupeRule> {
 		HeadDedupeRule::new("meta", LatestContribution)
 			.set_attr("name", AttrMatch::Exact("theme-color".to_owned())),
 	);
-	rules.push(HeadDedupeRule::new("meta", LatestEl).set_attr("charset", AttrMatch::Wildcard));
+	rules.push(HeadDedupeRule::new("meta", LatestElement).set_attr("charset", AttrMatch::Wildcard));
 	rules.push(
 		HeadDedupeRule::new("link", LatestContribution)
 			.set_attr("rel", AttrMatch::Exact("icon".to_owned())),
 	);
 	rules.push(
-		HeadDedupeRule::new("link", LatestEl)
+		HeadDedupeRule::new("link", LatestElement)
 			.set_attr("rel", AttrMatch::Exact("canonical".to_owned())),
 	);
 	for property in [
@@ -382,7 +412,7 @@ fn built_in_head_rules() -> Vec<HeadDedupeRule> {
 		"og:determiner",
 	] {
 		rules.push(
-			HeadDedupeRule::new("meta", LatestEl)
+			HeadDedupeRule::new("meta", LatestElement)
 				.set_attr("property", AttrMatch::Exact(property.to_owned())),
 		);
 	}
@@ -394,7 +424,7 @@ fn built_in_head_rules() -> Vec<HeadDedupeRule> {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum HeadIdentity {
 	Rule(usize),
-	Shape(ElShape),
+	Shape(ElementShape),
 }
 
 /// A head identity retains its position after removal and owns elements only while occupied.
@@ -402,7 +432,7 @@ enum IdentitySlot {
 	Vacant,
 	Occupied {
 		contribution: usize,
-		els: Vec<PreparedEl>,
+		elements: Vec<PreparedElement>,
 	},
 }
 
@@ -411,17 +441,24 @@ enum HeadSlot {
 	Identity(IdentitySlot),
 }
 
-impl HeadRules {
+impl DocumentRules {
 	/// Compiles the application's rules and then the built-in rules, preserving
 	/// priority within each tag so that application rules can override built-in
 	/// rules.
-	pub(crate) fn new(application_rules: &[HeadDedupeRule]) -> Self {
+	pub(crate) fn new(
+		application_rules: Vec<HeadDedupeRule>,
+		theme_enabled: bool,
+	) -> Result<Self, String> {
 		let mut by_tag: HashMap<String, Vec<CompiledHeadRule>> = HashMap::new();
-		let rules = application_rules
-			.iter()
-			.cloned()
-			.chain(built_in_head_rules());
+		let rules = application_rules.into_iter().chain(built_in_head_rules());
 		for (priority, rule) in rules.enumerate() {
+			for name in std::iter::once(&rule.tag).chain(rule.attrs.iter().map(|(name, _)| name)) {
+				if !primitives_rs::html::names::is_valid_html_name(name) {
+					return Err(format!(
+						"head deduplication rule {priority} contains an invalid HTML name {name:?}"
+					));
+				}
+			}
 			by_tag
 				.entry(rule.tag.to_ascii_lowercase())
 				.or_default()
@@ -435,13 +472,17 @@ impl HeadRules {
 						.collect(),
 				});
 		}
-		Self(by_tag)
+		Ok(Self {
+			by_tag,
+			theme_enabled,
+		})
 	}
 
-	fn find_rule(&self, el: &PreparedEl) -> Option<&CompiledHeadRule> {
-		self.0.get(el.tag())?.iter().find(|rule| {
+	fn find_rule(&self, element: &PreparedElement) -> Option<&CompiledHeadRule> {
+		self.by_tag.get(element.tag())?.iter().find(|rule| {
 			rule.attrs.iter().all(|(name, expected)| {
-				el.attrs()
+				element
+					.attrs()
 					.iter()
 					.find(|(actual_name, _)| actual_name == name)
 					.is_some_and(|(_, actual)| match expected {
@@ -455,7 +496,7 @@ impl HeadRules {
 	/// Applies the head changes in order and preserves authored order.
 	///
 	/// A structured element takes the position of its identity. A
-	/// `LatestEl` identity holds one element, which a later element
+	/// `LatestElement` identity holds one element, which a later element
 	/// replaces. A `LatestContribution` identity holds the elements of one
 	/// contribution, which a later contribution's element replaces; the later
 	/// contribution's other elements with the identity join it. A removal
@@ -474,12 +515,12 @@ impl HeadRules {
 				HeadChange::Place(PreparedHeadItem::RawHtml(html)) => {
 					slots.push(HeadSlot::Raw(html.clone()));
 				}
-				HeadChange::Place(PreparedHeadItem::El(el)) => {
-					let (identity, replacement) = match self.find_rule(el) {
+				HeadChange::Place(PreparedHeadItem::Element(element)) => {
+					let (identity, replacement) = match self.find_rule(element) {
 						Some(rule) => (HeadIdentity::Rule(rule.priority), rule.replacement),
 						None => (
-							HeadIdentity::Shape(ElShape::of(el)),
-							HeadReplacement::LatestEl,
+							HeadIdentity::Shape(ElementShape::of(element)),
+							HeadReplacement::LatestElement,
 						),
 					};
 					match slot_by_identity.get(&identity) {
@@ -487,7 +528,7 @@ impl HeadRules {
 							slot_by_identity.insert(identity, slots.len());
 							slots.push(HeadSlot::Identity(IdentitySlot::Occupied {
 								contribution: *contribution,
-								els: vec![el.clone()],
+								elements: vec![element.clone()],
 							}));
 						}
 						Some(&index) => {
@@ -497,24 +538,24 @@ impl HeadRules {
 							match slot {
 								IdentitySlot::Occupied {
 									contribution: own,
-									els,
+									elements,
 								} if replacement == HeadReplacement::LatestContribution
 									&& *own == *contribution =>
 								{
-									els.push(el.clone())
+									elements.push(element.clone())
 								}
 								_ => {
 									*slot = IdentitySlot::Occupied {
 										contribution: *contribution,
-										els: vec![el.clone()],
+										elements: vec![element.clone()],
 									}
 								}
 							}
 						}
 					}
 				}
-				HeadChange::Remove(el) => {
-					let Some(rule) = self.find_rule(el) else {
+				HeadChange::Remove(element) => {
+					let Some(rule) = self.find_rule(element) else {
 						continue;
 					};
 					if let Some(&index) = slot_by_identity.get(&HeadIdentity::Rule(rule.priority)) {
@@ -530,9 +571,10 @@ impl HeadRules {
 			.into_iter()
 			.flat_map(|slot| match slot {
 				HeadSlot::Raw(html) => vec![PreparedHeadItem::RawHtml(html)],
-				HeadSlot::Identity(IdentitySlot::Occupied { els, .. }) => {
-					els.into_iter().map(PreparedHeadItem::El).collect()
-				}
+				HeadSlot::Identity(IdentitySlot::Occupied { elements, .. }) => elements
+					.into_iter()
+					.map(PreparedHeadItem::Element)
+					.collect(),
 				HeadSlot::Identity(IdentitySlot::Vacant) => Vec::new(),
 			})
 			.collect();
@@ -542,20 +584,20 @@ impl HeadRules {
 
 /// A structural identity for an element, independent of attribute order.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct ElShape {
+struct ElementShape {
 	tag: String,
 	attrs: Vec<(String, String)>,
 	inner_html: String,
 }
 
-impl ElShape {
-	fn of(el: &PreparedEl) -> Self {
-		let mut attrs = el.attrs().to_vec();
+impl ElementShape {
+	fn of(element: &PreparedElement) -> Self {
+		let mut attrs = element.attrs().to_vec();
 		attrs.sort_by(|left, right| left.0.cmp(&right.0));
 		Self {
-			tag: el.tag().to_owned(),
+			tag: element.tag().to_owned(),
 			attrs,
-			inner_html: el.inner_html().to_owned(),
+			inner_html: element.inner_html().to_owned(),
 		}
 	}
 }

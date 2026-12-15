@@ -10,30 +10,34 @@ import * as Component from "effect/ui/Component";
 import * as Html from "effect/ui/html/Html";
 import * as Mount from "effect/ui/Mount";
 import * as UiAtom from "effect/ui/UiAtom";
-import { linkSnapshotAtomFamily, makeLinkAtomKey } from "../adapter/index.ts";
-import type { LinkAtomSnapshot } from "../adapter/index.ts";
-import {
-	computeLinkStateAttrsFromSnapshot,
-	createLinkInteraction,
-	pickDefinedNavOptions,
-} from "../engine/adapter-shared/link.ts";
-import type {
-	LinkBehavior,
-	LinkBehaviorProps,
-	LinkClickFacts,
-	LinkPointerDownFacts,
-} from "../engine/adapter-shared/link.ts";
+import type { RuntimeApp } from "../engine/generated-types.ts";
+import type { RawTarget } from "../engine/generated-types.ts";
 import { toHref } from "../engine/public-client.ts";
 import type {
 	LinkState,
 	LinkStateRules,
 	NavTarget,
 } from "../engine/public-client.ts";
-import type { RawTarget } from "../protocol/generated-types.ts";
+import {
+	computeLinkStateAttrsFromSnapshot,
+	createLinkInteraction,
+	pickDefinedNavOptions,
+} from "../engine/ui-adapter-shared/link.ts";
+import type {
+	LinkBehavior,
+	LinkBehaviorProps,
+	LinkClickFacts,
+	LinkPointerDownFacts,
+} from "../engine/ui-adapter-shared/link.ts";
+import {
+	linkSnapshotAtomFamily,
+	makeLinkAtomKey,
+} from "../ui-adapter/index.ts";
+import type { LinkAtomSnapshot } from "../ui-adapter/index.ts";
 import { EFFECT_UI_CONTRACT } from "./contract.ts";
 import { opaqueSchema } from "./schemas.ts";
 import type { LinkDefaultHtmlProps, LinkProps } from "./schemas.ts";
-import { effectUiAdapterCtxAtom, VormaAdapterCtxShared } from "./services.ts";
+import { effectUiAdapterCtxAtom, VormaUiAdapterCtxShared } from "./services.ts";
 import type { EffectUiAdapterCtx } from "./services.ts";
 
 type RuntimeLinkProps = LinkBehaviorProps &
@@ -58,7 +62,7 @@ type ResolvedEffectUiLink = {
 };
 
 function makeEffectUiLinkKey(props: RuntimeLinkProps): EffectUiLinkAtomKey {
-	const resolved = toHref(props as NavTarget);
+	const resolved = toHref(props as NavTarget<RuntimeApp>);
 	const href = Result.isSuccess(resolved) ? resolved.success : undefined;
 	const invalidMsg = Result.isFailure(resolved)
 		? resolved.failure.msg
@@ -82,7 +86,6 @@ function equalsResolvedEffectUiLink(
 	return (
 		left.href === right.href &&
 		left.invalidMsg === right.invalidMsg &&
-		left.snapshot.bootFailed === right.snapshot.bootFailed &&
 		left.snapshot.isCurrentPage === right.snapshot.isCurrentPage &&
 		left.snapshot.state.active.exact ===
 			right.snapshot.state.active.exact &&
@@ -220,16 +223,16 @@ const VormaLinkMount = Mount.make(
 	(node: HTMLAnchorElement, initial, changes) => {
 		return Effect.gen(function* () {
 			const registry = yield* AtomRegistry.AtomRegistry;
-			const adapterCtx = Option.getOrUndefined(
+			const uiAdapterCtx = Option.getOrUndefined(
 				registry.get(effectUiAdapterCtxAtom),
 			);
-			if (adapterCtx === undefined) {
+			if (uiAdapterCtx === undefined) {
 				return Component.noop;
 			}
-			const host = adapterCtx.host;
+			const host = uiAdapterCtx.host;
 			const appliedDefaultStyleProps = applyDefaultStylesViaCssom(
 				node,
-				adapterCtx.defaultLinkProps?.style,
+				uiAdapterCtx.defaultLinkProps?.style,
 			);
 			let latest: LinkBehavior = toLinkBehavior(initial);
 			let lastReportedInvalidMsg: string | undefined;
@@ -454,11 +457,11 @@ function applyAnchorAttrs<
  */
 export const Link = Html.component({
 	name: EFFECT_UI_CONTRACT.componentNames.link,
-	props: opaqueSchema<LinkProps>(),
+	props: opaqueSchema<LinkProps<RuntimeApp>>(),
 	model: Schema.Struct({}),
 	message: Schema.Never,
 	reads: {
-		adapterCtx: VormaAdapterCtxShared,
+		uiAdapterCtx: VormaUiAdapterCtxShared,
 		resolved: {
 			provider: VormaLinkResolved,
 			select: (_model, props) =>
@@ -471,9 +474,9 @@ export const Link = Html.component({
 	},
 	update: ($) => $.model,
 	parts: (p) => {
-		const adapterCtx: EffectUiAdapterCtx | undefined =
-			Option.getOrUndefined(p.reads.adapterCtx);
-		const defaults = adapterCtx?.defaultLinkProps;
+		const uiAdapterCtx: EffectUiAdapterCtx | undefined =
+			Option.getOrUndefined(p.reads.uiAdapterCtx);
+		const defaults = uiAdapterCtx?.defaultLinkProps;
 		const ownProps = p.props as RuntimeLinkProps;
 		const merged = {
 			...defaults,
@@ -492,7 +495,7 @@ export const Link = Html.component({
 			if (href !== undefined) {
 				baseAttrs[EFFECT_UI_CONTRACT.attrs.href] = href;
 			}
-			if (adapterCtx === undefined || snapshot.bootFailed) {
+			if (uiAdapterCtx === undefined) {
 				if (ownProps["aria-current"] !== undefined) {
 					baseAttrs[EFFECT_UI_CONTRACT.attrs.ariaCurrent] =
 						ownProps["aria-current"];

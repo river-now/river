@@ -27,13 +27,9 @@ pub struct TypeGraph {
 
 impl TypeGraph {
 	/// Resolve a concrete root using the collected definitions.
-	pub fn new(root: TypeRef, registry: TypeRegistry) -> Result<Self> {
+	pub fn new(root: TypeRef, registry: &TypeRegistry) -> Result<Self> {
 		let mut resolver = GraphResolver {
-			originals: registry
-				.into_defs()
-				.into_iter()
-				.map(|def| (def.key().to_owned(), def))
-				.collect(),
+			registry,
 			applications: BTreeMap::new(),
 			active_constructors: BTreeSet::new(),
 		};
@@ -60,8 +56,8 @@ impl TypeGraph {
 	}
 }
 
-struct GraphResolver {
-	originals: BTreeMap<String, TypeDef>,
+struct GraphResolver<'a> {
+	registry: &'a TypeRegistry,
 	applications: BTreeMap<String, ApplicationResolution>,
 	// The constructor keys of the Resolving applications, one per constructor.
 	active_constructors: BTreeSet<String>,
@@ -72,7 +68,7 @@ enum ApplicationResolution {
 	Resolved(TypeDef),
 }
 
-impl GraphResolver {
+impl GraphResolver<'_> {
 	fn resolve(&mut self, reference: &TypeRef) -> Result<TypeRef> {
 		match reference {
 			TypeRef::Named {
@@ -80,11 +76,12 @@ impl GraphResolver {
 				name,
 				type_args,
 			} => {
-				let def = self
-					.originals
+				let registry = self.registry;
+				let def = registry
+					.positions
 					.get(key)
-					.ok_or_else(|| Error::new(format!("missing definition {key}")))?
-					.clone();
+					.map(|&index| &registry.defs[index])
+					.ok_or_else(|| Error::new(format!("missing definition {key}")))?;
 				if name != def.name() {
 					return Err(Error::new(format!(
 						"reference {name} does not match definition {}",

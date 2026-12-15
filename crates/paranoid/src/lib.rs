@@ -1,175 +1,68 @@
-//! Postgres-backed distributed systems primitives.
+//! PostgreSQL-backed distributed systems primitives.
 //!
-//! An application opens its installation with [`installation::PgInstallation::open`] and starts
-//! one [`runtime::PgRuntime`] in each process with [`runtime::PgRuntime::start`]. Every handle
-//! comes from the runtime: Raw bytes and typed documents, Counters, leases, Mutexes, Crons, Once,
-//! coalescing caches, Semaphores, Throttlers, Rate limiters ([`fleet::PgRateLimiter`]), the Queue,
-//! and Topics. An application can upgrade
-//! an installation from Paranoid 0.0.0-pre.10 to this version in place: a deployment on this
-//! version opens the installation alongside the running 0.0.0-pre.10 deployment
-//! ([`installation::PgOpenInstallationFields::v10`]), and [`runtime::PgRuntime::retire_v10`]
-//! retires 0.0.0-pre.10 access after the last 0.0.0-pre.10 instance has stopped.
+//! An application starts one [`Paranoid`] runtime per process with [`Paranoid::start`], or
+//! inspects an existing installation without spawning background tasks through
+//! [`Paranoid::inspect`] or [`DetachedObserver`]. Every primitive handle comes from [`Paranoid`]:
+//! raw bytes and typed documents ([`kv`]), counters, leases, mutexes, crons, once tasks,
+//! coalescing caches, semaphores, throttlers, rate limiters, topics ([`fleet`]), and the durable
+//! queue ([`queue`]).
 //!
 //! The `uuid` feature adds a pooler-safe literal encoding for `uuid::Uuid` values.
 //!
-//! Cryptographic sealing and identifier generation come from the
-//! `primitives-rs` package (`primitives_rs::crypto`, `primitives_rs::id`);
-//! this crate composes them into database-backed machinery.
+//! Cryptographic sealing and identifier generation come from `primitives-rs`
+//! (`primitives_rs::crypto`, `primitives_rs::id`); this crate composes them into PostgreSQL-backed
+//! primitives.
 //!
 //! # Tested PostgreSQL and PgBouncer versions
 //!
 //! Paranoid is verified against PostgreSQL 14, 15, 16, 17, and 18, connected directly and through
 //! PgBouncer in transaction pooling, and its statement-pooling behavior is verified through
 //! PgBouncer in statement pooling. The verified releases are PostgreSQL 14.24, 15.19, 16.16,
-//! 17.11, and 18.6. No other PostgreSQL version was tested.
+//! 17.11, and 18.6.
 //!
-//! Paranoid sends its own statements in the simple query protocol and turns the `sqlx` statement
-//! cache off in its pools, so Paranoid does not depend on the `max_prepared_statements` setting of
-//! a PgBouncer in front of the pools. The verified PgBouncer releases are 1.21.0, 1.23.1,
-//! 1.26.0, and 1.26.1 with PostgreSQL 16, with `max_prepared_statements` at 0 and at 200.
-//! No other PgBouncer version was tested. The documentation of the [`db`] module describes
-//! how an application's own `sqlx` queries behave through a pooler.
+//! Paranoid sends its statements in the simple query protocol and disables the `sqlx` statement
+//! cache on its pools, so Paranoid does not depend on PgBouncer's `max_prepared_statements`
+//! setting. The verified PgBouncer releases are 1.21.0, 1.23.1, 1.26.0, and 1.26.1 with
+//! PostgreSQL 16, with `max_prepared_statements` at 0 and at 200.
 //!
-//! # Obligations of an application
+//! # Application obligations
 //!
-//! Paranoid enforces what it can through types and operations. The obligations below remain with
-//! the application. Each line names one obligation and links to the item that states it and
-//! gives its reason.
-//!
-//! ## Connections and SQL
-//!
-//! - Connect Paranoid's operations to PostgreSQL directly or through a pooler in transaction
+//! - Connect Paranoid operations to PostgreSQL directly or through a pooler in transaction
 //!   pooling mode: [`db`](db#pooler-independence).
-//! - Leave the `PGOPTIONS`, `PGSSLCERT`, `PGSSLKEY`, and `PGSSLROOTCERT` environment variables
-//!   unset, leave `PGPASSWORD` unset when the database URL has no password, and leave `PGHOSTADDR`
-//!   unset when the database URL has no `hostaddr` parameter:
-//!   [`PoolConfig`](db::PoolConfig).
-//! - Run extended-protocol SQL inside an owned transaction. A pool accepts simple-protocol
-//!   queries and rejects extended-protocol queries before acquiring a connection:
-//!   [`db`](db#pooler-independence).
-//! - Keep a connection free for independent work while the application's transactions hold
-//!   theirs: [`PoolConfig::max_connections`](db::PoolConfig::max_connections).
-//! - Give the runtime separate application and control client pools, and leave backend
-//!   capacity for control work through any pooler or database connection limit:
-//!   [`PgRuntimeFields`](runtime::PgRuntimeFields).
-//! - Pass one transaction to Paranoid's operations and to the application's SQL when they must
-//!   commit together: [`db`](db#pools-and-transactions).
-//! - Do not read a pool or transaction type as a statement about database privileges:
-//!   [`WritePool`](db::WritePool).
-//! - Keep untrusted input out of SQL text that passes through `sqlx::AssertSqlSafe`:
-//!   [`db`](db#app-owned-sql).
-//! - Run SQL that depends on session state inside a transaction, and use only the forms that end
-//!   with the transaction: [`db`](db#app-owned-sql).
-//! - Read `real` and `double precision` results exactly when `extra_float_digits` can be zero or
-//!   negative: [`db`](db#app-owned-sql).
-//! - Build dynamic SQL only from audited fragments, quoted identifiers, and typed literals:
-//!   [`SimpleQuery`](db::SimpleQuery).
-//! - Do not treat several pages of one listing as one snapshot:
-//!   [`PgRaw::read_page`](kv::PgRaw::read_page) and
-//!   [`PgQueueReader::list_jobs`](queue::PgQueueReader::list_jobs).
-//! - Keep Queue payloads to at most 100 nested arrays or objects:
-//!   [`PgQueue::enqueue`](queue::PgQueue::enqueue).
-//!
-//! ## The installation and its upgrades
-//!
-//! - Treat every table, column, namespace, and index inside Paranoid's installation schema as
-//!   owned exclusively by Paranoid, and interact with Paranoid storage only through Paranoid's
-//!   Rust APIs so that Paranoid can evolve internal representations online without downtime:
-//!   [`installation`].
-//! - Open the same schema in every process, and name the Paranoid 0.0.0-pre.10 installation in
-//!   the release that moves from it:
-//!   [`PgOpenInstallationFields`](installation::PgOpenInstallationFields).
-//! - Give the Queue's stale threshold the value that 0.0.0-pre.10 workers use, and keep every
-//!   worker's heartbeat interval below it in both releases:
-//!   [`PgInitialInstallationOptions`](installation::PgInitialInstallationOptions).
-//! - Start the retirement of 0.0.0-pre.10 only after the last 0.0.0-pre.10 instance has stopped
-//!   because 0.0.0-pre.10 instances cannot register their presence, and run `control_pool` as a role
-//!   that owns the 0.0.0-pre.10 tables so that retirement can drop them:
-//!   [`PgRuntime::retire_v10`](runtime::PgRuntime::retire_v10).
-//! - Keep the Tokio runtime that started a runtime alive until its shutdown finishes:
-//!   [`PgRuntime`](runtime::PgRuntime).
-//! - Declare every scope that the code uses, with the roles that it uses in each:
-//!   [`AppDeclarations`](scope::AppDeclarations).
-//!
-//! ## Shared names and configuration
-//!
+//! - Leave `PGOPTIONS`, `PGSSLCERT`, `PGSSLKEY`, and `PGSSLROOTCERT` unset, leave `PGPASSWORD`
+//!   unset when the database URL has no password, and leave `PGHOSTADDR` unset when the database
+//!   URL has no `hostaddr` parameter: [`PoolConfig`](db::PoolConfig).
+//! - Run extended-protocol SQL inside an owned transaction: [`db`](db#pooler-independence).
+//! - Pass one transaction to Paranoid operations and application SQL when they must commit
+//!   together: [`db`](db#pools-and-transactions).
+//! - Treat every table, column, constraint, and index inside Paranoid's installation schema as
+//!   exclusively owned by Paranoid, and interact with Paranoid storage exclusively through
+//!   Paranoid's Rust APIs: [`installation`].
+//! - Keep every Queue worker's heartbeat interval below the installation's stale threshold:
+//!   [`QueueRecoveryPolicy`](installation::QueueRecoveryPolicy).
+//! - Keep the Tokio runtime that started a [`Paranoid`] instance alive until its shutdown
+//!   finishes.
 //! - Use the same key texts in every process that shares state: [`fleet`] and [`kv::Key`].
-//! - Give every handle of one Semaphore or Throttler the same settings, which every operation
-//!   checks against the stored record: [`PgSemaphoreFields`](fleet::PgSemaphoreFields) and
-//!   [`PgThrottlerFields`](fleet::PgThrottlerFields).
-//!
-//! ## Commits, claims, and expiry
-//!
-//! - Make a task safe to overlap with the next holder of its claim because a run does not stop
-//!   its task when the claim ends: [`PgMutex`](fleet::PgMutex),
-//!   [`PgSemaphore`](fleet::PgSemaphore), and [`PgThrottler`](fleet::PgThrottler).
-//! - Send the fencing token to an external resource that must reject an expired holder:
-//!   [`FencingToken`](fleet::FencingToken).
-//! - Renew a lease claim before it stops being usable: [`PgLease`](fleet::PgLease).
-//! - Do not treat a status or a holder read as permission to proceed:
-//!   [`PgMutex::fetch_live_holder`](fleet::PgMutex::fetch_live_holder).
-//! - Do not expect a run to return a rate-limit token: [`PgThrottler`](fleet::PgThrottler).
-//! - Do not use a holder identifier or a worker owner ID as authority:
-//!   [`HolderId`](fleet::HolderId) and [`WorkerOwnerId`](queue::WorkerOwnerId).
-//!
-//! ## Repeated work
-//!
-//! - Make the effects of a queue handler safe to repeat: [`TaskRegistry`](queue::TaskRegistry).
-//! - Do not rely on a dedupe key to prevent a repeated effect: [`DedupeKey`](queue::DedupeKey).
-//! - Make the effects of a Once task safe to repeat: [`PgOnce`](fleet::PgOnce).
-//! - Make the effects of a cache computation safe to repeat:
-//!   [`PgCoalescingCache`](fleet::PgCoalescingCache).
-//! - Read Topic events in the transaction that processes them:
-//!   [`PgTopicSubscription`](fleet::PgTopicSubscription).
-//! - Call `stop_and_wait` or `wait` on a worker handle to observe its failure:
-//!   [`WorkerHandle`](queue::WorkerHandle).
-//!   Inspect [`WorkerRunLoopSummary::shutdown`](queue::WorkerRunLoopSummary::shutdown)
-//!   to distinguish drained job tasks from an expired shutdown grace period.
-//!
-//! ## Cryptography and identifiers
-//!
-//! - Pass the same associated data to decryption as to encryption:
-//!   [`EncryptInput`](primitives_rs::crypto::encryption::EncryptInput).
-//! - List keys newest first, and keep an older key for as long as data under it is retained:
-//!   [`Keyset`](primitives_rs::crypto::keysets::Keyset).
-//! - Decrypt with a keyset that has the purpose string of the keyset that encrypted:
-//!   [`Keyset`](primitives_rs::crypto::keysets::Keyset).
-//! - Do not move an encrypted Raw value to another Raw scope or key without decrypting it under
-//!   the source scope and key and re-encrypting it under the destination scope and key:
-//!   [`PgEncryptedRaw`](kv::PgEncryptedRaw).
-//! - Protect exported key bytes and key text as secrets:
-//!   [`Key32`](primitives_rs::crypto::Key32).
-//! - Clear copies taken from exposed secret bytes:
-//!   [`SecretBytes`](primitives_rs::secret_bytes::SecretBytes).
-//! - Sort sortable IDs by their bytes, and do not treat their text form as encryption:
-//!   [`SortableId`](primitives_rs::id::time_sortable::SortableId).
-//! - Expect generation at an explicit time to clamp a time outside the range of the ID:
-//!   [`generate_at_unix_micros`](primitives_rs::id::time_sortable::SortableId::generate_at_unix_micros).
-//!
-//! ## Testing with the harness
-//!
-//! The `paranoid-testing` crate documents these obligations.
-//!
-//! - Run the harness on a container runtime that supports host networking.
-//! - Configure explicit startup and cleanup budgets for harness-owned lifecycle work.
-//! - Await explicit harness shutdown to observe cleanup completion and failure.
-//! - Remove the containers that a killed test process leaves behind.
-//! - Set every harness setting, and grant each scenario role the privileges that its test needs.
+//! - Make task effects safe to repeat for Queue handlers, Once tasks, and coalescing cache
+//!   computations, and make tasks safe to overlap when a claim expires.
+//! - Send [`FencingToken`](fleet::FencingToken) to external resources that must reject an expired
+//!   holder, and never use [`HolderId`](fleet::HolderId) or [`WorkerOwnerId`](queue::WorkerOwnerId)
+//!   as authority.
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 #![deny(rustdoc::broken_intra_doc_links)]
 #![deny(clippy::mod_module_files)]
 
-/// The `sqlx` crate that Paranoid's handles use. Paranoid's [`db::Pool`], [`db::WritePool`],
-/// [`db::Tx`], and [`db::WriteTx`] implement [`sqlx::Executor`], and an application that
-/// uses this re-export builds its queries against the same `sqlx` version.
+/// The `sqlx` crate that Paranoid's transactions use. Paranoid's [`db::Tx`] implements
+/// [`sqlx::Executor`], and an application that uses this re-export builds its queries against the
+/// same `sqlx` version.
 pub use sqlx;
 
 /// Builds [`db::AuditedSql`] from a string literal template with named placeholders.
 ///
 /// ```text
 /// audited_sql!(
-///     "CREATE TABLE IF NOT EXISTS {items} ({kind} text NOT NULL)",
+///     "CREATE TABLE IF NOT EXISTS {items} ({kind} pg_catalog.text NOT NULL)",
 ///     items = &items_table,
 ///     kind = &kind_column,
 /// )
@@ -181,50 +74,59 @@ pub use sqlx;
 /// [`db::AuditedSqlArgument`]: a quoted identifier ([`db::PgIdentifier`], [`db::PgSchemaName`],
 /// or [`db::PgQualifiedTableName`]) or a typed literal that Paranoid's encoders render (`bool`,
 /// `i16`, `i32`, `i64`, `f64`, or bytes). A placeholder may appear more than once.
-///
-/// A placeholder must stand in SQL code, outside every string constant, quoted identifier,
-/// dollar-quoted string, and comment of the template, and the template must end in SQL code.
-/// On each side a placeholder must touch the start or the end of the template, an ASCII white
-/// space character of SQL (space, tab, line feed, carriage return, vertical tab, or form feed),
-/// or one of these characters:
-///
-/// - before a placeholder: `(` `,` `[` `=` `<` `>` `+` `-` `*` `/` `%` `|`
-/// - after a placeholder: `(` `)` `,` `;` `[` `]` `:` `=` `<` `>` `+` `-` `*` `/` `%` `|`
-///
-/// Every other neighbor, such as a letter, a digit, `_`, `$`, `.`, a quote, a non-ASCII
-/// character, or another placeholder, fails to compile with a message that names it. A
-/// template also fails to compile when it ends inside a string constant, a quoted identifier,
-/// a dollar-quoted string, or a comment; when a string constant without the `E` prefix
-/// contains a backslash because PostgreSQL finds the end of such a constant differently under
-/// each setting of `standard_conforming_strings`; and when a `$` directly follows a number that
-/// a letter or `_` follows, such as `1e5$`, because PostgreSQL versions read that `$`
-/// differently.
-///
-/// Each rendering starts with `(`, `"`, or `E'` and ends with `)`, `"`, or a letter. The part
-/// of a rendering that varies with the value stays inside one closed group: a `bool` inside
-/// parentheses (`(TRUE)` or `(FALSE)`), an integer's sign and digits inside parentheses before
-/// a fixed cast, a float inside one parenthesized expression, a byte string's hexadecimal
-/// digits inside one string constant before a fixed cast, and an identifier's characters inside
-/// one quoted identifier. The text after that group is the same for every value, so with these
-/// rules the tokens of the statement outside the group are the same for every value, and the
-/// value of an argument never changes the statement's structure. A literal argument renders as
-/// an expression: where PostgreSQL's grammar takes a column label or a keyword instead, such as
-/// after `.` or `AS`, it is a syntax error for every value.
-///
-/// The expansion is a complete fragment. Code that joins it with other SQL text at run time
-/// must separate the two pieces (for example, [`db::SimpleQuery`] separates pieces with one
-/// space) because the macro checks only the neighbors inside the template.
-///
-/// The macro also fails to compile when the first argument is not a string literal, when the
-/// template is empty, when the template has a malformed or positional placeholder, when a
-/// placeholder has no argument, when an argument is not used by the template, or when two
-/// arguments have the same name. An argument of another type fails at its expression. The
-/// expansion has type [`db::AuditedSql`] and reaches this crate through `$crate`, so it also
-/// works in a crate that renames the dependency.
 #[macro_export]
 macro_rules! audited_sql {
-	($($input:tt)*) => {
-		$crate::__internal::audited_sql!($crate, $($input)*)
+	($template:literal $(,)?) => {{
+		const _TEMPLATE: &'static str = $template;
+		const _PIECE_COUNT: usize =
+			$crate::__internal::count_audited_sql_pieces(_TEMPLATE, &[]);
+		const _PLAN: $crate::__internal::AuditedSqlPlan<_PIECE_COUNT> =
+			$crate::__internal::build_audited_sql_plan(_TEMPLATE, &[]);
+		const _HAS_BRACES: bool = $crate::__internal::audited_sql_has_braces(_TEMPLATE);
+		const _SEG_COUNT: usize = $crate::__internal::count_static_portable_segments(
+			&_PLAN.pieces,
+			_HAS_BRACES,
+			_PLAN.portable_param_count,
+		);
+		const _STATIC_SEGMENTS: [$crate::__internal::TemplateSegment; _SEG_COUNT] =
+			$crate::__internal::build_static_portable_segments(
+				&_PLAN.pieces,
+				_HAS_BRACES,
+				_PLAN.portable_param_count,
+			);
+		const _STATIC_SEGMENTS_SLICE: &'static [$crate::__internal::TemplateSegment] =
+			&_STATIC_SEGMENTS;
+		$crate::__internal::audited_sql_from_static_plan(
+			_TEMPLATE,
+			&_PLAN.pieces,
+			_HAS_BRACES,
+			_PLAN.portable_param_count,
+			_STATIC_SEGMENTS_SLICE,
+		)
+	}};
+	($template:literal, $($name:ident = $value:expr),+ $(,)?) => {{
+		const _TEMPLATE: &'static str = $template;
+		const _ARG_NAMES: &[&'static str] = &[$(::core::stringify!($name)),+];
+		const _PIECE_COUNT: usize =
+			$crate::__internal::count_audited_sql_pieces(_TEMPLATE, _ARG_NAMES);
+		const _PLAN: $crate::__internal::AuditedSqlPlan<_PIECE_COUNT> =
+			$crate::__internal::build_audited_sql_plan(_TEMPLATE, _ARG_NAMES);
+		$crate::__internal::render_audited_sql_plan(
+			_TEMPLATE,
+			&_PLAN.pieces,
+			_PLAN.portable_param_count,
+			&[$($crate::__internal::audited_sql_argument(&($value))),+],
+		)
+	}};
+	($template:literal, $($bad:tt)+) => {
+		::core::compile_error!(
+			"audited_sql! arguments must be `name = value` pairs separated by commas"
+		)
+	};
+	($($other:tt)*) => {
+		::core::compile_error!(
+			"audited_sql! requires a string literal as its first argument so that the SQL structure is fixed at compile time"
+		)
 	};
 }
 
@@ -232,31 +134,87 @@ macro_rules! audited_sql {
 /// workspace crates. Not part of the public API.
 #[doc(hidden)]
 pub mod __internal {
-	pub use crate::db::audited_sql::AuditedSqlBuilder;
-	pub use paranoid_macros::audited_sql;
+	pub use crate::db::audited_sql::{
+		AuditedSqlPlan, AuditedTemplatePiece, audited_sql_from_static_plan, audited_sql_has_braces,
+		build_audited_sql_plan, build_static_portable_segments, count_audited_sql_pieces,
+		count_static_portable_segments, render_audited_sql_plan, strip_raw_ident,
+		validate_audited_sql_template,
+	};
+	pub use crate::db::portable_query_template::TemplateSegment;
 
-	pub const fn audited_sql_static(sql: &'static str) -> crate::db::AuditedSql {
-		crate::db::AuditedSql::from_static(sql)
-	}
-
-	pub fn audited_sql_argument<A: crate::db::AuditedSqlArgument + ?Sized>(argument: &A) -> &A {
+	pub fn audited_sql_argument<A: crate::db::AuditedSqlArgument>(
+		argument: &A,
+	) -> &dyn crate::db::AuditedSqlArgument {
 		argument
 	}
+
+	pub use crate::db::operation_observer::DatabaseOperationFault;
+
+	pub fn with_operation_fault_hook(
+		observer: crate::db::DatabaseOperationObserver,
+		hook: impl Fn(&crate::db::DatabaseOperationRecord) -> Option<DatabaseOperationFault>
+		+ Send
+		+ Sync
+		+ 'static,
+	) -> crate::db::DatabaseOperationObserver {
+		observer.with_operation_fault_hook(hook)
+	}
+
+	pub fn faulted_operation_label(error: &crate::db::DatabaseError) -> Option<&'static str> {
+		error.faulted_operation_label()
+	}
+
+	pub fn abort_statement_error(
+		error: &crate::db::DatabaseError,
+	) -> Option<&crate::db::DatabaseError> {
+		error.abort_statement_error()
+	}
+
+	/// PostgreSQL lexical scanner re-exported for repository source-guard tests.
+	pub mod sql_lexer {
+		pub use crate::db::sql_lexer::{
+			PgLexError, PgLexeme, PgLexer, PgLiteralMode, is_identifier_byte,
+			is_identifier_start_byte, is_pg_ascii_whitespace,
+		};
+	}
+
+	pub fn retained_runtime_guards(tx: &crate::db::Tx<'_, impl crate::db::AccessMode>) -> usize {
+		tx.retained::<crate::installation::lifecycle::RuntimeWorkGuard>()
+			.count()
+	}
+
+	pub async fn __test_cutover_v1_to_migrating_only(
+		runtime: &crate::runtime::Paranoid,
+	) -> Result<(), crate::ParanoidError> {
+		crate::upgrade::from_v1::cutover::perform_atomic_cutover(runtime.context()).await
+	}
+
+	pub use crate::upgrade::format_upgrade::{MigrationStep, NativeMigration, run_native_step};
+	pub use crate::upgrade::from_v1::codec::{
+		cache_entry_key as v1_cache_entry_key, encode_active_dedupe_body, encode_active_dedupe_key,
+		v1_cache_entry_schema_version,
+	};
 
 	/// Shared PostgreSQL environment variables, SQLSTATE codes, operation labels, and SQL fragments.
 	pub mod contract {
 		pub use crate::contract::constants::*;
+		pub use crate::queue::constants::MAX_RECLAIM_BATCH;
 	}
 }
 
+pub use error::{ParanoidError, ParanoidErrorKind, TaskError};
+pub use invalid_input::InvalidInputError;
+pub use runtime::{BackgroundPool, DetachedObserver, InstallationPolicy, Paranoid, ParanoidConfig};
+
+mod capability;
 pub(crate) mod contract;
 pub mod db;
+mod error;
 pub mod fleet;
 pub mod installation;
+mod invalid_input;
 pub mod kv;
-pub(crate) mod participant;
 pub mod queue;
 pub(crate) mod records;
 pub mod runtime;
-pub mod scope;
 pub mod upgrade;

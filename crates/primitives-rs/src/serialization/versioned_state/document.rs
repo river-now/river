@@ -1,9 +1,101 @@
-//! Owned JSON state documents with parsed schema and version metadata.
+//! Borrowed and owned JSON state documents with parsed schema and version metadata.
 
-use super::{DEFAULT_ENVELOPE_MAX_DEPTH, StateDocument};
+use crate::contract::StateDocumentWire;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
-use std::fmt;
+use std::{borrow::Cow, fmt};
+
+// The outer object adds one level to the 127 that serde_json accepts by default.
+const DEFAULT_ENVELOPE_MAX_DEPTH: usize = 128;
+
+fn check_depth(bytes: &[u8]) -> Result<(), StateDocumentError> {
+	if crate::serialization::limits::exceeds_max_nesting_depth(bytes, DEFAULT_ENVELOPE_MAX_DEPTH) {
+		return Err(StateDocumentError::TooDeep {
+			max: DEFAULT_ENVELOPE_MAX_DEPTH,
+		});
+	}
+	Ok(())
+}
+
+fn check_metadata(schema: &str, version: u32) -> Result<(), StateDocumentError> {
+	if schema.is_empty() {
+		return Err(StateDocumentError::EmptySchema);
+	}
+	if version == 0 {
+		return Err(StateDocumentError::VersionIsZero);
+	}
+	Ok(())
+}
+
+/// A structurally valid state envelope with a borrowed JSON payload.
+///
+/// The caller selects which schema identifiers and versions it accepts.
+/// [`super::StateSchema::parse_document`] additionally checks the schema identity.
+pub struct ParsedStateDocument<'a>(StateDocumentWire<'a, &'a RawValue>);
+
+impl<'a> ParsedStateDocument<'a> {
+	/// Parses one JSON object without decoding its payload. The schema is
+	/// borrowed unless it contains JSON escapes.
+	pub fn from_slice(bytes: &'a [u8]) -> Result<Self, StateDocumentError> {
+		let text = std::str::from_utf8(bytes).map_err(|_| StateDocumentError::NonUtf8)?;
+		check_depth(bytes)?;
+		Self::parse(text)
+	}
+
+	fn parse(text: &'a str) -> Result<Self, StateDocumentError> {
+		// Serde's struct derive also accepts positional arrays, which omit
+		// the field names that identify this envelope.
+		if !text.trim_ascii_start().starts_with('{') {
+			return Err(json_error(serde::de::Error::custom(
+				"expected a state document object",
+			)));
+		}
+		let document: StateDocumentWire<'_, &RawValue> =
+			serde_json::from_str(text).map_err(json_error)?;
+		check_metadata(&document.schema, document.version)?;
+		Ok(Self(document))
+	}
+
+	/// Returns the nonempty schema identifier.
+	pub fn schema_identifier(&self) -> &str {
+		&self.0.schema
+	}
+
+	/// Returns the positive version without asserting that a reader supports it.
+	pub fn version(&self) -> u32 {
+		self.0.version
+	}
+
+	/// Returns the exact JSON payload bytes without decoding them.
+	pub fn state(&self) -> &'a [u8] {
+		self.raw_state().get().as_bytes()
+	}
+
+	/// Borrows the JSON payload for embedding in another document.
+	pub fn raw_state(&self) -> &'a RawValue {
+		self.0.state
+	}
+}
+
+/// Serializes a state envelope without selecting a registered codec. Pass a
+/// [`RawValue`] to preserve a previously encoded payload's JSON spelling.
+/// The depth check applies to the complete output. Callers bound the input
+/// and the serializer's resource use.
+pub fn encode_state_document<T: Serialize + ?Sized>(
+	schema: &str,
+	version: u32,
+	state: &T,
+) -> Result<Vec<u8>, StateDocumentError> {
+	check_metadata(schema, version)?;
+	let bytes = serde_json::to_vec(&StateDocumentWire {
+		schema: Cow::Borrowed(schema),
+		version,
+		state,
+	})
+	.map_err(json_error)?;
+	check_depth(&bytes)?;
+	Ok(bytes)
+}
 
 /// An exact encoded JSON state document with parsed schema and version metadata.
 ///
@@ -21,29 +113,12 @@ impl EncodedStateDocument {
 	/// Inputs nested deeper than the default envelope depth limit are rejected with
 	/// [`StateDocumentError::TooDeep`].
 	pub fn from_raw(encoded: Box<RawValue>) -> Result<Self, StateDocumentError> {
-		if crate::serialization::limits::exceeds_max_nesting_depth(
-			encoded.get().as_bytes(),
-			DEFAULT_ENVELOPE_MAX_DEPTH,
-		) {
-			return Err(StateDocumentError::TooDeep {
-				max: DEFAULT_ENVELOPE_MAX_DEPTH,
-			});
-		}
+		check_depth(encoded.get().as_bytes())?;
 		Self::parse_raw(encoded)
 	}
 
 	fn parse_raw(encoded: Box<RawValue>) -> Result<Self, StateDocumentError> {
-		let mut deserializer = serde_json::Deserializer::from_str(encoded.get());
-		deserializer.disable_recursion_limit();
-		let document: StateDocument<'_> =
-			StateDocument::deserialize(&mut deserializer).map_err(json_error)?;
-		deserializer.end().map_err(json_error)?;
-		if document.schema.is_empty() {
-			return Err(StateDocumentError::EmptySchema);
-		}
-		if document.version == 0 {
-			return Err(StateDocumentError::VersionIsZero);
-		}
+		let ParsedStateDocument(document) = ParsedStateDocument::parse(encoded.get())?;
 		let schema = document.schema.into_owned();
 		let version = document.version;
 		Ok(Self {
@@ -53,21 +128,12 @@ impl EncodedStateDocument {
 		})
 	}
 
-	/// Parses UTF-8 JSON bytes into owned storage without interpreting the state.
+	/// Parses UTF-8 JSON bytes without interpreting the state. Whitespace
+	/// outside the root object is discarded.
 	pub fn from_encoded(encoded: Vec<u8>) -> Result<Self, StateDocumentError> {
 		let encoded = String::from_utf8(encoded).map_err(|_| StateDocumentError::NonUtf8)?;
-		if crate::serialization::limits::exceeds_max_nesting_depth(
-			encoded.as_bytes(),
-			DEFAULT_ENVELOPE_MAX_DEPTH,
-		) {
-			return Err(StateDocumentError::TooDeep {
-				max: DEFAULT_ENVELOPE_MAX_DEPTH,
-			});
-		}
-		let mut deserializer = serde_json::Deserializer::from_str(&encoded);
-		deserializer.disable_recursion_limit();
-		let raw = Box::<RawValue>::deserialize(&mut deserializer).map_err(json_error)?;
-		deserializer.end().map_err(json_error)?;
+		check_depth(encoded.as_bytes())?;
+		let raw = RawValue::from_string(encoded).map_err(json_error)?;
 		Self::parse_raw(raw)
 	}
 
@@ -141,7 +207,7 @@ pub enum StateDocumentError {
 	},
 }
 
-fn json_error(error: serde_json::Error) -> StateDocumentError {
+pub(super) fn json_error(error: serde_json::Error) -> StateDocumentError {
 	StateDocumentError::Json {
 		category: error.classify(),
 		line: error.line(),

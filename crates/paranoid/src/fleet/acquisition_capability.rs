@@ -1,17 +1,18 @@
 use primitives_rs::secret_bytes::SecretToken32;
 use subtle::ConstantTimeEq;
 
-use super::{RandomnessError, fmt};
+use crate::error::ParanoidError;
+
+use super::fmt;
 
 const FLEET_ACQUISITION_CAPABILITY_LEN: usize = 32;
 
-/// Unforgeable identity for one Fleet acquisition generation.
+/// Unforgeable private secret authorizing one Fleet slot or permit acquisition.
 ///
-/// Holder IDs are public labels and may be reused. This capability is the
-/// authority-bearing material that prevents a stale handle from acting on a
-/// later acquisition with the same holder and slot.
+/// Holder IDs are diagnostic labels and grant no authority. This 32-byte secret token
+/// prevents a stale handle from acting on a later acquisition.
 #[derive(Clone)]
-pub struct AcquisitionCapability(SecretToken32);
+pub(crate) struct AcquisitionCapability(SecretToken32);
 
 impl PartialEq for AcquisitionCapability {
 	fn eq(&self, other: &Self) -> bool {
@@ -22,18 +23,18 @@ impl PartialEq for AcquisitionCapability {
 impl Eq for AcquisitionCapability {}
 
 impl AcquisitionCapability {
-	pub fn generate() -> Result<Self, RandomnessError> {
-		let token = SecretToken32::generate().map_err(RandomnessError::AcquisitionCapability)?;
+	pub(crate) fn generate() -> Result<Self, ParanoidError> {
+		let token = SecretToken32::generate().map_err(|error| {
+			ParanoidError::internal_with_source(
+				"failed to generate a Fleet acquisition capability",
+				error,
+			)
+		})?;
 		Ok(Self(token))
 	}
 
-	pub(super) fn as_bytes(&self) -> &[u8; FLEET_ACQUISITION_CAPABILITY_LEN] {
+	pub(crate) fn as_bytes(&self) -> &[u8; FLEET_ACQUISITION_CAPABILITY_LEN] {
 		self.0.expose_secret()
-	}
-
-	/// Reconstructs private persisted state without generating or delivering claim authority.
-	pub(super) fn from_persisted_bytes(bytes: [u8; 32]) -> Self {
-		Self(SecretToken32::from_array(bytes))
 	}
 }
 

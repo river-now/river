@@ -3,6 +3,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Scope from "effect/Scope";
 import type { RouteEntry } from "./core-state.ts";
+import type { RuntimeApp } from "./generated-types.ts";
 import { createResourceRetainer } from "./resources.ts";
 import type { ClientGeneration, RetainResourceFn } from "./resources.ts";
 import { addSyncFinalizer, createRetainedResource } from "./runtime.ts";
@@ -14,7 +15,7 @@ export type LayerResources = {
 	/** True when any finalizer was registered on `scope` or `retainResource` was invoked. */
 	readonly used: boolean;
 	/** Ref-counted keyed resource helper shared between `clientLoader` and mounted views. */
-	readonly retainResource: RetainResourceFn;
+	readonly retainResource: RetainResourceFn<RuntimeApp>;
 	/** Adds a hold on this layer; returns a release callback or `undefined` if already closed. */
 	readonly retain: () => (() => void) | undefined;
 };

@@ -86,7 +86,7 @@ impl<I> NormalizedEmail<I> {
 	/// Parses one mailbox and associates an application-selected identity digest.
 	/// Surrounding whitespace is removed. Controls other than horizontal tabs are rejected.
 	pub fn parse(input: &str, identity: I) -> Result<Self, InvalidEmail> {
-		let input = parse_mailbox_input(input)?;
+		let (input, _) = parse_mailbox_input(input)?;
 		Ok(Self {
 			mailbox: input.to_owned(),
 			identity,
@@ -286,10 +286,22 @@ pub fn normalize_email(input: &str) -> Result<NormalizedEmail, InvalidEmail> {
 /// Parses a mailbox and passes its temporary canonical address to the supplied identity function.
 pub fn normalize_email_with_identity<I>(
 	input: &str,
-	derive_identity: impl FnOnce(&str) -> I,
+	derive_identity_fn: impl FnOnce(&str) -> I,
 ) -> Result<NormalizedEmail<I>, InvalidEmail> {
-	let input = parse_mailbox_input(input)?;
-	let (original_local, original_domain) = mailbox_parts(input)?;
+	let (input, delivery) = parse_mailbox_input(input)?;
+	// Match the exact address spelling. Transport parsing alone may discard
+	// whitespace inside angle brackets or between parts of the address.
+	let address: &str = delivery.as_ref();
+	if input != address
+		&& !input
+			.strip_suffix('>')
+			.and_then(|input| input.strip_suffix(address))
+			.is_some_and(|prefix| prefix.ends_with('<'))
+	{
+		return Err(InvalidEmail);
+	}
+	let original_local = delivery.user();
+	let original_domain = delivery.domain();
 	if original_local.is_empty()
 		|| original_local.len() > 64
 		|| !original_local
@@ -335,14 +347,15 @@ pub fn normalize_email_with_identity<I>(
 	canonical[local_len] = b'@';
 	let end = local_len + 1 + domain.len();
 	canonical[local_len + 1..end].copy_from_slice(domain.as_bytes());
-	let identity = derive_identity(std::str::from_utf8(&canonical[..end]).expect("ASCII mailbox"));
+	let identity =
+		derive_identity_fn(std::str::from_utf8(&canonical[..end]).expect("ASCII mailbox"));
 	Ok(NormalizedEmail {
 		mailbox: input.to_owned(),
 		identity,
 	})
 }
 
-fn parse_mailbox_input(input: &str) -> Result<&str, InvalidEmail> {
+fn parse_mailbox_input(input: &str) -> Result<(&str, lettre::Address), InvalidEmail> {
 	if input.len() > MAX_MAILBOX_INPUT_SIZE {
 		return Err(InvalidEmail);
 	}
@@ -354,74 +367,8 @@ fn parse_mailbox_input(input: &str) -> Result<&str, InvalidEmail> {
 	}) {
 		return Err(InvalidEmail);
 	}
-	input
+	let mailbox = input
 		.parse::<lettre::message::Mailbox>()
 		.map_err(|_| InvalidEmail)?;
-	Ok(input)
-}
-
-enum QuotePosition {
-	Unquoted,
-	Quoted,
-	Escaped,
-}
-
-enum AddressPosition {
-	Bare,
-	Opened { start: usize },
-	Closed { start: usize, end: usize },
-}
-
-fn mailbox_parts(input: &str) -> Result<(&str, &str), InvalidEmail> {
-	let mut address_position = AddressPosition::Bare;
-	let mut quote_position = QuotePosition::Unquoted;
-	for (index, ch) in input.char_indices() {
-		match (&quote_position, ch) {
-			(QuotePosition::Escaped, _) => quote_position = QuotePosition::Quoted,
-			(QuotePosition::Quoted, '\\') => quote_position = QuotePosition::Escaped,
-			(QuotePosition::Quoted, '"') => quote_position = QuotePosition::Unquoted,
-			(QuotePosition::Quoted, _) => {}
-			(QuotePosition::Unquoted, '"') => quote_position = QuotePosition::Quoted,
-			(QuotePosition::Unquoted, '<') => {
-				address_position = match address_position {
-					AddressPosition::Bare => AddressPosition::Opened { start: index + 1 },
-					AddressPosition::Opened { .. } | AddressPosition::Closed { .. } => {
-						return Err(InvalidEmail);
-					}
-				};
-			}
-			(QuotePosition::Unquoted, '>') => {
-				address_position = match address_position {
-					AddressPosition::Opened { start } => {
-						AddressPosition::Closed { start, end: index }
-					}
-					AddressPosition::Bare | AddressPosition::Closed { .. } => {
-						return Err(InvalidEmail);
-					}
-				};
-			}
-			(QuotePosition::Unquoted, _) => {}
-		}
-	}
-	if !matches!(quote_position, QuotePosition::Unquoted) {
-		return Err(InvalidEmail);
-	}
-	let address = match address_position {
-		AddressPosition::Closed { start, end } => {
-			if end + 1 != input.len() {
-				return Err(InvalidEmail);
-			}
-			input.get(start..end).ok_or(InvalidEmail)?
-		}
-		AddressPosition::Bare => input,
-		AddressPosition::Opened { .. } => return Err(InvalidEmail),
-	};
-	if address.chars().any(char::is_whitespace) {
-		return Err(InvalidEmail);
-	}
-	let (local, domain) = address.split_once('@').ok_or(InvalidEmail)?;
-	if domain.is_empty() || domain.contains('@') {
-		return Err(InvalidEmail);
-	}
-	Ok((local, domain))
+	Ok((input, mailbox.email))
 }

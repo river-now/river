@@ -3,17 +3,12 @@ import * as Option from "effect/Option";
 import * as Atom from "effect/reactivity/Atom";
 import * as Result from "effect/Result";
 import * as UiAtom from "effect/ui/UiAtom";
-import { committedFrameAtom, makeLinkAtomKey } from "../adapter/index.ts";
-import type {
-	Frame,
-	LinkAtomKey,
-	RouteEntry,
-	VormaAdapterHost,
-} from "../adapter/index.ts";
 import {
 	linkStateAtomFamily,
 	patternMatchAtomFamily,
 } from "../engine/atoms.ts";
+import type { AppContract, RuntimeApp } from "../engine/generated-types.ts";
+import type { RawTarget } from "../engine/generated-types.ts";
 import {
 	buildSkewAtom,
 	clientStateAtom,
@@ -37,7 +32,13 @@ import {
 	ThemeUnavailableError,
 } from "../engine/theme.ts";
 import type { ThemePreference } from "../engine/theme.ts";
-import type { RawTarget } from "../protocol/generated-types.ts";
+import { committedFrameAtom, makeLinkAtomKey } from "../ui-adapter/index.ts";
+import type {
+	UiAdapterFrame,
+	LinkAtomKey,
+	RouteEntry,
+	VormaUiAdapterHost,
+} from "../ui-adapter/index.ts";
 import {
 	EFFECT_UI_CONTRACT,
 	THEME_STATE_NAME,
@@ -45,9 +46,9 @@ import {
 } from "./contract.ts";
 import type { DefaultLinkProps, EffectUiRuntimeComponent } from "./schemas.ts";
 
-/** Internal adapter configuration shared by the Effect UI mount tree via its scoped `AtomRegistry`. */
+/** Internal UI adapter configuration shared by the Effect UI mount tree via its scoped `AtomRegistry`. */
 export type EffectUiAdapterCtx = {
-	readonly host: VormaAdapterHost;
+	readonly host: VormaUiAdapterHost;
 	readonly defaultErrorComponent: EffectUiRuntimeComponent;
 	readonly defaultLinkProps: DefaultLinkProps | undefined;
 };
@@ -60,8 +61,8 @@ export const effectUiAdapterCtxAtom: Atom.Writable<
 );
 
 /** Internal `UiAtom.share` exposing `effectUiAdapterCtxAtom` to `Link`. */
-export const VormaAdapterCtxShared = UiAtom.share(effectUiAdapterCtxAtom, {
-	name: EFFECT_UI_CONTRACT.sharedKeyNames.adapterCtx,
+export const VormaUiAdapterCtxShared = UiAtom.share(effectUiAdapterCtxAtom, {
+	name: EFFECT_UI_CONTRACT.sharedKeyNames.uiAdapterCtx,
 });
 
 /** Internal `UiAtom.share` exposing the committed frame revision to `VormaFrameOutlet`. */
@@ -89,7 +90,7 @@ export type PositionSlotSnapshot = {
 	*/
 	readonly revision: number;
 	readonly entry: RouteEntry | undefined;
-	readonly failedFrame: Frame | undefined;
+	readonly failedFrame: UiAdapterFrame | undefined;
 };
 
 const EMPTY_POSITION_SLOT: PositionSlotSnapshot = {
@@ -167,7 +168,7 @@ export const VormaWorkState = UiAtom.share(workStateAtom, {
 	name: EFFECT_UI_CONTRACT.sharedKeyNames.workState,
 });
 
-/** Reactive boolean indicating whether the debounced work indicator is visible. */
+/** Reactive boolean indicating whether the work indicator is active. */
 export const VormaWorkIndicatorActive = UiAtom.share(workIndicatorActiveAtom, {
 	name: EFFECT_UI_CONTRACT.sharedKeyNames.workIndicatorActive,
 });
@@ -181,13 +182,13 @@ export const VormaBuildSkew = UiAtom.share(buildSkewAtom, {
 export const VormaPatternMatch: UiAtom.Family<
 	typeof EFFECT_UI_CONTRACT.sharedKeyNames.patternMatch,
 	string,
-	Option.Option<AnyPatternMatch>
+	Option.Option<AnyPatternMatch<RuntimeApp>>
 > = UiAtom.family(patternMatchAtomFamily, {
 	name: EFFECT_UI_CONTRACT.sharedKeyNames.patternMatch,
 });
 
 /** Target and optional matching rules selected by a component reading `VormaLinkState`. */
-export type LinkStateSelection = NavTarget & {
+export type LinkStateSelection<App extends AppContract> = NavTarget<App> & {
 	/** Matching rules controlling exact, search, and hash matching for this link. */
 	readonly linkStateRules?: LinkStateRules;
 };
@@ -231,14 +232,14 @@ const validLinkStateResultAtomFamily = Atom.family((key: LinkAtomKey) => {
  */
 export const VormaLinkState: UiAtom.Family<
 	typeof EFFECT_UI_CONTRACT.sharedKeyNames.linkState,
-	LinkStateSelection,
+	LinkStateSelection<RuntimeApp>,
 	Result.Result<LinkState, InvalidTargetError>
 > = UiAtom.family(
-	(selection: LinkStateSelection) => {
+	(selection: LinkStateSelection<RuntimeApp>) => {
 		const raw = selection as RawTarget & {
 			readonly linkStateRules?: LinkStateRules;
 		};
-		const resolved = toHref(selection as NavTarget);
+		const resolved = toHref(selection as NavTarget<RuntimeApp>);
 		if (Result.isFailure(resolved)) {
 			return invalidLinkStateAtomFamily(resolved.failure.msg);
 		}

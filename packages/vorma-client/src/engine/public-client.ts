@@ -1,3 +1,5 @@
+export type { ClientBindings } from "../bindings.ts";
+export type { BrandedErrorView, BrandedView } from "./views.ts";
 export {
 	themeAtom,
 	setThemePreference,
@@ -49,12 +51,12 @@ export type {
 	ViewInputOf,
 	ViewPattern,
 	ViewSearchOf,
-	ViewServerLoaderPattern,
+	ViewServerOutputPattern,
 	ViewServerOutputOf,
 	ViewServerOutputPropOf,
 	ViewTransitionModeOf,
-	VormaGeneratedTypes,
-} from "../protocol/generated-types.ts";
+	AppContract,
+} from "./generated-types.ts";
 export {
 	buildSkewAtom,
 	clientStateAtom,
@@ -68,11 +70,11 @@ export {
 	workStateAtom,
 } from "./atoms.ts";
 export {
-	back,
+	goBackInHistory,
 	callApiEndpoint,
 	clientRuntime,
-	forward,
-	go,
+	goForwardInHistory,
+	traverseHistory,
 	invalidateClientData,
 	navigate,
 	observeClientEvents,
@@ -132,6 +134,7 @@ export { createQueryAtom } from "./queries.ts";
 export type {
 	ActiveApiEndpointCall,
 	ApiEndpointCallId,
+	ApiEndpointSettlement,
 	ApiEndpointSuccess,
 	BuildSkew,
 	ClientEvent,
@@ -139,7 +142,7 @@ export type {
 	CommitPageCtx,
 	CommitPageFn,
 	CommitReason,
-	CoreOptions,
+	SharedClientOptions,
 	FailureSource,
 	InvalidateClientDataOptions,
 	MutationEndpointSuccess,
@@ -180,8 +183,11 @@ export {
 	type BeforePageCommitCtx,
 	type BeforePageCommitFn,
 	type ChildErrorProps,
+	type DefaultErrorProps,
 	type ErrorViewProps,
 	type ClientLoaderCtx,
+	type NoClientLoader,
+	type RendererNeutralViewProps,
 	type ClientLoaderFn,
 	type NotFoundClientLoaderCtx,
 	type NotFoundClientLoaderFn,

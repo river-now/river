@@ -1,11 +1,55 @@
 //! Paranoid's bindings to shared versioned serialization.
 
 pub use primitives_rs::serialization::versioned_state::{
-	EncodedStateDocument as NativeStateDocument, ParsedStateDocument,
-	StateDocumentError as NativeDocumentError, StateRepresentationCapability,
-	StateSchemaCapabilities,
-};
-pub use primitives_rs::serialization::versioned_state::{
 	StateDecoder, StateEncoder, StateRepresentationFormat, StateSchema, StateSchemaError,
 	StateSchemaFields, StateVersion,
 };
+
+use crate::InvalidInputError;
+
+pub(crate) fn validate_schema<T, C>(schema: &StateSchema<T, C>) -> Result<(), InvalidInputError> {
+	let mut overflow = None;
+	schema.capabilities().for_each_representation(|version, _| {
+		if i32::try_from(version).is_err() {
+			overflow.get_or_insert(version);
+		}
+	});
+	if let Some(version) = overflow {
+		return Err(InvalidInputError::new(
+			"schema",
+			format!("representation version {version} exceeds PostgreSQL int4 range"),
+		));
+	}
+	Ok(())
+}
+
+/// A registered encoder with a version representable by PostgreSQL.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WriterVersion(i32);
+
+impl WriterVersion {
+	pub(crate) fn new<T, C>(
+		schema: &StateSchema<T, C>,
+		version: u32,
+	) -> Result<Self, InvalidInputError> {
+		validate_schema(schema)?;
+		if !schema
+			.capabilities()
+			.representation(version)
+			.is_some_and(|cap| cap.writable)
+		{
+			return Err(InvalidInputError::new(
+				"writer_version",
+				format!("writer version {version} has no registered encoder"),
+			));
+		}
+		Ok(Self(i32::try_from(version).expect("validated schema")))
+	}
+
+	pub(crate) fn version(self) -> u32 {
+		self.0.cast_unsigned()
+	}
+	pub(crate) fn stored(self) -> i32 {
+		self.0
+	}
+}

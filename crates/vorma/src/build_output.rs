@@ -113,13 +113,9 @@ impl DeclarationsHash {
 	}
 }
 
-/// Everything one build determines about its own output.
+/// Browser build assets loaded from a build directory or [`TestBuild`].
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct BuildMetadata {
-	pub(crate) client_build_id: ClientBuildId,
-	/// The hash of the declarations that the build read from the server
-	/// binary.
-	pub(crate) declarations_hash: DeclarationsHash,
+pub(crate) struct BrowserBuildAssets {
 	pub(crate) runtime_mode: RuntimeMode,
 	/// The URL path under which the server serves the files of the build
 	/// directory's `public` directory, such as `/` or `/static/`.
@@ -129,8 +125,6 @@ pub(crate) struct BuildMetadata {
 	/// `static_public_assets_serve_url_path_prefix`, each with the immutable
 	/// cache policy.
 	pub(crate) static_public_asset_file_names: HashSet<String>,
-	/// Each static public asset's source key and its published URL path.
-	pub(crate) static_public_asset_urls: Arc<StaticPublicAssets>,
 	/// The critical CSS. [`BuildSnapshot::new`] escapes it for a `<style>`
 	/// element.
 	pub(crate) critical_css: String,
@@ -149,6 +143,49 @@ pub(crate) struct BuildMetadata {
 	pub(crate) not_found_view: Option<ClientModule>,
 	/// Bundled immediate transition packs keyed by pack identifier.
 	pub(crate) immediate_packs: BTreeMap<String, ImmediatePackMetadata>,
+}
+
+/// Whether this application serves browser documents and assets or only API
+/// endpoints.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum BuildAssets {
+	Browser(Box<BrowserBuildAssets>),
+	ApiOnly,
+}
+
+/// Everything one build determines about its own output.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BuildMetadata {
+	pub(crate) client_build_id: ClientBuildId,
+	/// The hash of the declarations that the build read from the server
+	/// binary.
+	pub(crate) declarations_hash: DeclarationsHash,
+	/// Each static public asset's source key and its published URL path.
+	/// Always empty for [`BuildAssets::ApiOnly`].
+	pub(crate) static_public_asset_urls: Arc<StaticPublicAssets>,
+	pub(crate) assets: BuildAssets,
+}
+
+impl BuildMetadata {
+	pub(crate) fn api_only(hash: String) -> Result<Self, String> {
+		Ok(Self {
+			client_build_id: ClientBuildId::parse(hash.clone())?,
+			declarations_hash: DeclarationsHash::parse(hash)?,
+			static_public_asset_urls: Arc::default(),
+			assets: BuildAssets::ApiOnly,
+		})
+	}
+
+	pub(crate) fn browser(&self) -> Option<&BrowserBuildAssets> {
+		match &self.assets {
+			BuildAssets::Browser(browser) => Some(browser),
+			BuildAssets::ApiOnly => None,
+		}
+	}
+
+	pub(crate) fn runtime_mode(&self) -> Option<RuntimeMode> {
+		self.browser().map(|browser| browser.runtime_mode)
+	}
 }
 
 /// Each static public asset's published URL by its source file name.
@@ -264,32 +301,34 @@ impl TestBuild {
 		BuildMetadata {
 			client_build_id,
 			declarations_hash,
-			runtime_mode: RuntimeMode::Prod,
-			static_public_assets_serve_url_path_prefix: DEFAULT_ASSET_URL_PREFIX.to_owned(),
-			static_public_asset_file_names: HashSet::new(),
 			static_public_asset_urls: Arc::new(self.static_public_assets),
-			critical_css: String::new(),
-			dev_head_html: None,
-			dev_body_html: None,
-			dev_csp: None,
-			client_entry: test_module(format!(
-				"{DEFAULT_ASSET_URL_PREFIX}vorma-test-build-client-entry.js"
-			)),
-			client_views: Self::client_views(client_view_patterns),
-			error_views: error_patterns
-				.into_iter()
-				.enumerate()
-				.map(|(index, pattern)| {
-					(
-						pattern,
-						test_module(format!(
-							"{DEFAULT_ASSET_URL_PREFIX}vorma-test-error-{index}.js"
-						)),
-					)
-				})
-				.collect(),
-			not_found_view: Self::not_found_view(has_not_found_client_view),
-			immediate_packs,
+			assets: BuildAssets::Browser(Box::new(BrowserBuildAssets {
+				runtime_mode: RuntimeMode::Prod,
+				static_public_assets_serve_url_path_prefix: DEFAULT_ASSET_URL_PREFIX.to_owned(),
+				static_public_asset_file_names: HashSet::new(),
+				critical_css: String::new(),
+				dev_head_html: None,
+				dev_body_html: None,
+				dev_csp: None,
+				client_entry: test_module(format!(
+					"{DEFAULT_ASSET_URL_PREFIX}vorma-test-build-client-entry.js"
+				)),
+				client_views: Self::client_views(client_view_patterns),
+				error_views: error_patterns
+					.into_iter()
+					.enumerate()
+					.map(|(index, pattern)| {
+						(
+							pattern,
+							test_module(format!(
+								"{DEFAULT_ASSET_URL_PREFIX}vorma-test-error-{index}.js"
+							)),
+						)
+					})
+					.collect(),
+				not_found_view: Self::not_found_view(has_not_found_client_view),
+				immediate_packs,
+			})),
 		}
 	}
 }
@@ -321,7 +360,7 @@ fn test_module(import_url: String) -> ClientModule {
 ///   origins of built stylesheet URLs. When Vorma assembles the default
 ///   `Content-Security-Policy` header for an HTML document response, it also
 ///   appends the SHA-512 hash of every surviving framework-managed structured
-///   `<style>` head element (`HeadEl`) for that response.
+///   `<style>` head element (`HeadElement`) for that response.
 /// - `connect_src` contains `'self'`, for the navigation and endpoint requests
 ///   that the browser client makes, plus the loopback HTTP event stream origin
 ///   under `vorma dev`.
@@ -399,49 +438,53 @@ fn read_csp_sources(metadata: &BuildMetadata) -> CspSources {
 	let own_origin = || vec![CSP_SOURCE_SELF.to_owned()];
 	let mut sources = CspSources {
 		script_src: own_origin(),
-		style_src: own_origin(),
+		// The browser inserts structured navigation rules through the CSSOM
+		// of an empty style element. No future CSS text needs inline permission.
+		style_src: vec![CSP_SOURCE_SELF.to_owned(), to_csp_hash("")],
 		connect_src: own_origin(),
 		img_src: own_origin(),
 		font_src: own_origin(),
 		worker_src: Vec::new(),
 	};
-	if !metadata.critical_css.is_empty() {
-		sources
-			.style_src
-			.push(to_csp_hash(&escape_style_text_content(
-				&metadata.critical_css,
-			)));
-	}
-	if let Some(dev_csp) = &metadata.dev_csp
-		&& !dev_csp.events_origin.is_empty()
-	{
-		sources.connect_src.push(dev_csp.events_origin.clone());
-	}
-	for module in std::iter::once(&metadata.client_entry)
-		.chain(metadata.client_views.values())
-		.chain(metadata.error_views.values())
-		.chain(metadata.not_found_view.iter())
-	{
-		for script_url in std::iter::once(&module.import_url).chain(module.dep_urls.iter()) {
-			if let Some(origin) = extract_external_csp_source(script_url) {
-				push_unique_csp_source(&mut sources.script_src, origin);
+	if let Some(browser) = metadata.browser() {
+		if !browser.critical_css.is_empty() {
+			sources
+				.style_src
+				.push(to_csp_hash(&escape_style_text_content(
+					&browser.critical_css,
+				)));
+		}
+		if let Some(dev_csp) = &browser.dev_csp
+			&& !dev_csp.events_origin.is_empty()
+		{
+			sources.connect_src.push(dev_csp.events_origin.clone());
+		}
+		for module in std::iter::once(&browser.client_entry)
+			.chain(browser.client_views.values())
+			.chain(browser.error_views.values())
+			.chain(browser.not_found_view.iter())
+		{
+			for script_url in std::iter::once(&module.import_url).chain(module.dep_urls.iter()) {
+				if let Some(origin) = extract_external_csp_source(script_url) {
+					push_unique_csp_source(&mut sources.script_src, origin);
+				}
+			}
+			for style_url in &module.css_bundle_urls {
+				if let Some(origin) = extract_external_csp_source(style_url) {
+					push_unique_csp_source(&mut sources.style_src, origin);
+				}
 			}
 		}
-		for style_url in &module.css_bundle_urls {
-			if let Some(origin) = extract_external_csp_source(style_url) {
-				push_unique_csp_source(&mut sources.style_src, origin);
+		for pack in browser.immediate_packs.values() {
+			for script_url in std::iter::once(&pack.import_url).chain(pack.dep_urls.iter()) {
+				if let Some(origin) = extract_external_csp_source(script_url) {
+					push_unique_csp_source(&mut sources.script_src, origin);
+				}
 			}
-		}
-	}
-	for pack in metadata.immediate_packs.values() {
-		for script_url in std::iter::once(&pack.import_url).chain(pack.dep_urls.iter()) {
-			if let Some(origin) = extract_external_csp_source(script_url) {
-				push_unique_csp_source(&mut sources.script_src, origin);
-			}
-		}
-		for style_url in &pack.css_bundle_urls {
-			if let Some(origin) = extract_external_csp_source(style_url) {
-				push_unique_csp_source(&mut sources.style_src, origin);
+			for style_url in &pack.css_bundle_urls {
+				if let Some(origin) = extract_external_csp_source(style_url) {
+					push_unique_csp_source(&mut sources.style_src, origin);
+				}
 			}
 		}
 	}
@@ -458,16 +501,16 @@ pub(crate) fn push_unique_csp_source(sources: &mut Vec<String>, candidate: Strin
 }
 
 fn extract_external_csp_source(url: &str) -> Option<String> {
+	if let Some(rest) = url.strip_prefix("//") {
+		let authority = extract_host_authority(rest)?;
+		return Some(authority.to_owned());
+	}
 	if let Some((scheme, rest)) = url.split_once("://") {
 		if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
 			return None;
 		}
 		let authority = extract_host_authority(rest)?;
 		return Some(format!("{}://{authority}", scheme.to_ascii_lowercase()));
-	}
-	if let Some(rest) = url.strip_prefix("//") {
-		let authority = extract_host_authority(rest)?;
-		return Some(authority.to_owned());
 	}
 	None
 }
@@ -613,7 +656,11 @@ impl BuildOutput {
 			theme.map(crate::theme::ThemeScript::new).map(Arc::new),
 		));
 		let public_dir = build_dir.join(BUILD_PUBLIC_DIR_NAME);
-		let source = match snapshot.metadata.runtime_mode {
+		let source = match snapshot
+			.metadata
+			.runtime_mode()
+			.expect("disk build metadata always represents a browser build")
+		{
 			RuntimeMode::Prod => BuildSource::Prod {
 				public_dir,
 				snapshot: Arc::clone(&snapshot),
@@ -734,7 +781,7 @@ async fn read_dev_snapshot(
 		return Err(Arc::clone(error));
 	}
 	let metadata = parse_metadata(metadata_path, &bytes).and_then(|metadata| {
-		if metadata.runtime_mode != RuntimeMode::Dev {
+		if metadata.runtime_mode() != Some(RuntimeMode::Dev) {
 			return Err(BuildOutputError {
 				message: format!(
 					"{} holds a production build in a development process",
@@ -882,18 +929,24 @@ fn parse_metadata(path: &Path, bytes: &[u8]) -> Result<BuildMetadata, BuildOutpu
 	Ok(BuildMetadata {
 		client_build_id,
 		declarations_hash,
-		runtime_mode: doc.runtime_mode,
-		static_public_assets_serve_url_path_prefix: doc.static_public_assets_serve_url_path_prefix,
-		static_public_asset_file_names: doc.static_public_asset_file_names.into_iter().collect(),
 		static_public_asset_urls: Arc::new(StaticPublicAssets(doc.static_public_asset_urls)),
-		critical_css: doc.critical_css,
-		dev_head_html: doc.dev_head_html,
-		dev_body_html: doc.dev_body_html,
-		dev_csp: doc.dev_csp,
-		client_entry: doc.client_entry,
-		client_views: doc.client_views,
-		error_views: doc.error_views,
-		not_found_view: doc.not_found_view,
-		immediate_packs: doc.immediate_packs,
+		assets: BuildAssets::Browser(Box::new(BrowserBuildAssets {
+			runtime_mode: doc.runtime_mode,
+			static_public_assets_serve_url_path_prefix: doc
+				.static_public_assets_serve_url_path_prefix,
+			static_public_asset_file_names: doc
+				.static_public_asset_file_names
+				.into_iter()
+				.collect(),
+			critical_css: doc.critical_css,
+			dev_head_html: doc.dev_head_html,
+			dev_body_html: doc.dev_body_html,
+			dev_csp: doc.dev_csp,
+			client_entry: doc.client_entry,
+			client_views: doc.client_views,
+			error_views: doc.error_views,
+			not_found_view: doc.not_found_view,
+			immediate_packs: doc.immediate_packs,
+		})),
 	})
 }

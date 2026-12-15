@@ -2,6 +2,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as Command from "effect/ui/Command";
+import type { RuntimeApp } from "../engine/generated-types.ts";
 import { VormaClient } from "../engine/public-client.ts";
 import type {
 	AnyApiEndpointCall,
@@ -15,7 +16,6 @@ import type {
 	NavTarget,
 	PrefetchError,
 	PrefetchResult,
-	RejectUndeclaredOptions,
 	RevalidationError,
 	RevalidationResult,
 } from "../engine/public-client.ts";
@@ -27,7 +27,7 @@ export class VormaNavigate extends Command.Service<VormaNavigate>()(
 	EFFECT_UI_CONTRACT.serviceIds.commands.navigate,
 	{
 		args: {
-			target: opaqueSchema<NavTarget & NavOptions>(),
+			target: opaqueSchema<NavTarget<RuntimeApp> & NavOptions>(),
 		},
 		success: opaqueSchema<NavResult>(),
 		error: opaqueSchema<NavError>(),
@@ -42,9 +42,9 @@ export class VormaNavigate extends Command.Service<VormaNavigate>()(
 	);
 }
 
-/** Effect UI Command service that runs `client.go`. */
-export class VormaGo extends Command.Service<VormaGo>()(
-	EFFECT_UI_CONTRACT.serviceIds.commands.go,
+/** Effect UI Command service that runs `client.traverseHistory`. */
+export class VormaTraverseHistory extends Command.Service<VormaTraverseHistory>()(
+	EFFECT_UI_CONTRACT.serviceIds.commands.traverseHistory,
 	{
 		args: {
 			delta: Schema.Number,
@@ -53,11 +53,11 @@ export class VormaGo extends Command.Service<VormaGo>()(
 		error: opaqueSchema<NavError>(),
 	},
 ) {
-	/** Layer providing `VormaGo` from `VormaClient`. */
+	/** Layer providing `VormaTraverseHistory` from `VormaClient`. */
 	static readonly layer = this.toLayer(
 		Effect.gen(function* () {
 			const client = yield* VormaClient;
-			return ({ delta }) => client.go(delta);
+			return ({ delta }) => client.traverseHistory(delta);
 		}),
 	);
 }
@@ -67,7 +67,7 @@ export class VormaPrefetch extends Command.Service<VormaPrefetch>()(
 	EFFECT_UI_CONTRACT.serviceIds.commands.prefetch,
 	{
 		args: {
-			target: opaqueSchema<NavTarget>(),
+			target: opaqueSchema<NavTarget<RuntimeApp>>(),
 		},
 		success: opaqueSchema<PrefetchResult>(),
 		error: opaqueSchema<PrefetchError>(),
@@ -87,7 +87,7 @@ export class VormaPreloadAssets extends Command.Service<VormaPreloadAssets>()(
 	EFFECT_UI_CONTRACT.serviceIds.commands.preloadAssets,
 	{
 		args: {
-			target: opaqueSchema<NavTarget>(),
+			target: opaqueSchema<NavTarget<RuntimeApp>>(),
 		},
 		success: Schema.Void,
 		error: opaqueSchema<AssetPreloadError>(),
@@ -154,10 +154,10 @@ export class VormaCallApiEndpoint extends Command.Service<VormaCallApiEndpoint>(
 	EFFECT_UI_CONTRACT.serviceIds.commands.callApiEndpoint,
 	{
 		args: {
-			call: opaqueSchema<AnyApiEndpointCall>(),
+			call: opaqueSchema<AnyApiEndpointCall<RuntimeApp>>(),
 		},
-		success: opaqueSchema<ApiEndpointSuccess>(),
-		error: opaqueSchema<ApiEndpointError>(),
+		success: opaqueSchema<ApiEndpointSuccess<RuntimeApp>>(),
+		error: opaqueSchema<ApiEndpointError<RuntimeApp>>(),
 	},
 ) {
 	/** Layer providing `VormaCallApiEndpoint` from `VormaClient`. */
@@ -172,7 +172,7 @@ export class VormaCallApiEndpoint extends Command.Service<VormaCallApiEndpoint>(
 /** Combined Layer providing all Vorma Effect UI Command services from `VormaClient`. */
 export const VormaCommandsLayer = Layer.mergeAll(
 	VormaNavigate.layer,
-	VormaGo.layer,
+	VormaTraverseHistory.layer,
 	VormaPrefetch.layer,
 	VormaPreloadAssets.layer,
 	VormaRevalidate.layer,
@@ -183,7 +183,7 @@ export const VormaCommandsLayer = Layer.mergeAll(
 /** Union of all Vorma Command services provided automatically inside a mounted Vorma Effect UI tree. */
 export type VormaCommandServices =
 	| VormaNavigate
-	| VormaGo
+	| VormaTraverseHistory
 	| VormaPrefetch
 	| VormaPreloadAssets
 	| VormaRevalidate
@@ -191,32 +191,32 @@ export type VormaCommandServices =
 	| VormaCallApiEndpoint;
 
 /** Creates a typed navigation Command. Match with `Command.match({ onSuccess, onFailure })` in `update`. */
-export function navigateCommand(target: NavTarget & NavOptions) {
+export function navigateCommand(target: NavTarget<RuntimeApp> & NavOptions) {
 	return VormaNavigate.make({ target });
 }
 
 /** Creates a history-traversal Command moving by `delta` entries (`0` is a no-op; does not await `popstate`). */
-export function goCommand(delta: number) {
-	return VormaGo.make({ delta });
+export function traverseHistoryCommand(delta: number) {
+	return VormaTraverseHistory.make({ delta });
 }
 
 /** Creates a history-traversal Command moving one entry back without awaiting `popstate`. */
-export function backCommand() {
-	return VormaGo.make({ delta: -1 });
+export function goBackInHistoryCommand() {
+	return VormaTraverseHistory.make({ delta: -1 });
 }
 
 /** Creates a history-traversal Command moving one entry forward without awaiting `popstate`. */
-export function forwardCommand() {
-	return VormaGo.make({ delta: 1 });
+export function goForwardInHistoryCommand() {
+	return VormaTraverseHistory.make({ delta: 1 });
 }
 
 /** Creates a typed prefetch Command. Match with `Command.match({ onSuccess, onFailure })` in `update`. */
-export function prefetchCommand(target: NavTarget) {
+export function prefetchCommand(target: NavTarget<RuntimeApp>) {
 	return VormaPrefetch.make({ target });
 }
 
 /** Creates an asset preload Command. Match with `Command.match({ onSuccess, onFailure })` in `update`. */
-export function preloadAssetsCommand(target: NavTarget) {
+export function preloadAssetsCommand(target: NavTarget<RuntimeApp>) {
 	return VormaPreloadAssets.make({ target });
 }
 
@@ -241,19 +241,21 @@ export function invalidateClientDataCommand(
 }
 
 /** Creates a typed API endpoint Command preserving `vorma.gen.ts` input, output, and declared-error types. */
-export function callApiEndpointCommand<const Call extends AnyApiEndpointCall>(
-	call: Call & RejectUndeclaredOptions<Call>,
+export function callApiEndpointCommand<
+	const Call extends AnyApiEndpointCall<RuntimeApp>,
+>(
+	call: Call,
 ): Command.Unmatched<
-	ApiEndpointSuccess<Call>,
-	ApiEndpointError<Call>,
+	ApiEndpointSuccess<RuntimeApp, Call>,
+	ApiEndpointError<RuntimeApp, Call>,
 	VormaCallApiEndpoint,
 	"Effect"
 > {
 	return VormaCallApiEndpoint.make({
-		call: call as AnyApiEndpointCall,
+		call: call as AnyApiEndpointCall<RuntimeApp>,
 	}) as unknown as Command.Unmatched<
-		ApiEndpointSuccess<Call>,
-		ApiEndpointError<Call>,
+		ApiEndpointSuccess<RuntimeApp, Call>,
+		ApiEndpointError<RuntimeApp, Call>,
 		VormaCallApiEndpoint,
 		"Effect"
 	>;

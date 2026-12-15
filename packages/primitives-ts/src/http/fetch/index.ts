@@ -1,6 +1,7 @@
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import type * as Scope from "effect/Scope";
+import { withRequestFields } from "../request-init.ts";
 
 /** Failed `Request` construction or underlying `fetch` network error. */
 export class FetchError extends Data.TaggedError("FetchError")<{
@@ -11,6 +12,39 @@ export class FetchError extends Data.TaggedError("FetchError")<{
 /** Function signature matching `globalThis.fetch` when called with a `Request`. */
 export type FetchFn = (request: Request) => Promise<Response>;
 
+/** Options for a fetch that preserves an input Request's cancellation signal. */
+export type FetchInput = {
+	/** A URL or a Request. Aborting the original Request also aborts this fetch. */
+	readonly request: RequestInfo | URL;
+	/** A native options signal cancels the fetch in addition to the input Request's signal. */
+	readonly options?: RequestInit;
+	/** Transport that receives the prepared Request. Defaults to globalThis.fetch. */
+	readonly fetchFn?: FetchFn;
+};
+
+function send(input: FetchInput, owner: AbortSignal): Promise<Response> {
+	const { request: source, options, fetchFn } = input;
+	const extra = options?.signal;
+	const signals = [owner];
+	const fields: RequestInit = {};
+	if (typeof source === "object" && "signal" in source) {
+		signals.push(source.signal);
+		// Providing any RequestInit field (including our cancellation signal)
+		// otherwise resets both referrer settings.
+		fields.referrer = options?.referrer ?? source.referrer;
+		fields.referrerPolicy =
+			options?.referrerPolicy ?? source.referrerPolicy;
+	}
+	if (extra !== undefined && extra !== null) {
+		signals.push(extra);
+	}
+	const signal = signals.length === 1 ? owner : AbortSignal.any(signals);
+	signal.throwIfAborted();
+	fields.signal = signal;
+	const request = new Request(source, withRequestFields({ options, fields }));
+	return fetchFn !== undefined ? fetchFn(request) : globalThis.fetch(request);
+}
+
 /**
  * Constructs and sends a native `Request` with ordinary Fetch options, tying
  * request cancellation to Effect fiber interruption. Interrupting the fiber
@@ -18,21 +52,11 @@ export type FetchFn = (request: Request) => Promise<Response>;
  * underlying `fetch` promise never settles. HTTP error statuses succeed with
  * their `Response` value.
  */
-export function fetchEffect(input: {
-	readonly request: RequestInfo | URL;
-	readonly options?: Omit<RequestInit, "signal">;
-	readonly fetchFn?: FetchFn;
-}): Effect.Effect<Response, FetchError> {
+export function fetchEffect(
+	input: FetchInput,
+): Effect.Effect<Response, FetchError> {
 	return Effect.tryPromise({
-		try: (signal) => {
-			const request = new Request(input.request, {
-				...input.options,
-				signal,
-			});
-			return input.fetchFn !== undefined
-				? input.fetchFn(request)
-				: globalThis.fetch(request);
-		},
+		try: (signal) => send(input, signal),
 		catch: (cause) => new FetchError({ cause }),
 	});
 }
@@ -43,11 +67,9 @@ export function fetchEffect(input: {
  * while reading the response body) aborts both in-flight request headers and
  * subsequent response-body reads such as `response.text()` or `response.body`.
  */
-export function fetchScoped(input: {
-	readonly request: RequestInfo | URL;
-	readonly options?: Omit<RequestInit, "signal">;
-	readonly fetchFn?: FetchFn;
-}): Effect.Effect<Response, FetchError, Scope.Scope> {
+export function fetchScoped(
+	input: FetchInput,
+): Effect.Effect<Response, FetchError, Scope.Scope> {
 	return Effect.gen(function* () {
 		const controller = yield* Effect.acquireRelease(
 			Effect.sync(() => new AbortController()),
@@ -58,15 +80,7 @@ export function fetchScoped(input: {
 			},
 		);
 		return yield* Effect.tryPromise({
-			try: () => {
-				const request = new Request(input.request, {
-					...input.options,
-					signal: controller.signal,
-				});
-				return input.fetchFn !== undefined
-					? input.fetchFn(request)
-					: globalThis.fetch(request);
-			},
+			try: () => send(input, controller.signal),
 			catch: (cause) => new FetchError({ cause }),
 		}).pipe(
 			Effect.onInterrupt(() => {

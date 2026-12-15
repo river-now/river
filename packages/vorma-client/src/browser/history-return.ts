@@ -1,6 +1,6 @@
 import * as Result from "effect/Result";
 import {
-	moveHistory,
+	traverseHistory,
 	readBrowserHistoryEntry,
 	writeBrowserHistoryEntry,
 } from "../dom/history.ts";
@@ -178,7 +178,7 @@ export function cancelBrowserTraversal(input: {
 			departed: traversal.departed,
 		});
 		setStateFn(returning);
-		const moved = moveHistory(distance);
+		const moved = traverseHistory(distance);
 		if (getStateFn() !== returning) {
 			return { kind: "settled" };
 		}

@@ -42,9 +42,10 @@ use crate::result::{HeaderChange, RedirectStatus};
 use vorma_contract::contract::{
 	ACCEPTS_CLIENT_REDIRECT_HEADER_NAME, BUILD_SKEW_BODY, BUILD_SKEW_HEADER_NAME,
 	CLIENT_BUILD_ID_HEADER_NAME, CLIENT_REDIRECT_HEADER_NAME, CLIENT_REDIRECT_STATUS_HEADER_NAME,
-	CONTRACT_VERSION_HEADER_NAME, CSS_CONTENT_TYPE, DEV_READINESS_BODY, HEADER_FLAG_VALUE,
-	HTML_CONTENT_TYPE, JAVASCRIPT_CONTENT_TYPE, JSON_CONTENT_TYPE, NO_OUTPUT_HEADER_NAME,
-	NO_STORE_CACHE_CONTROL, TEXT_CONTENT_TYPE, VIEW_CACHE_CONTROL, X_CONTENT_TYPE_OPTIONS_NOSNIFF,
+	CONTRACT_VERSION_HEADER_NAME, CSS_CONTENT_TYPE, DEV_EVENTS_ORIGIN_HEADER, DEV_READINESS_BODY,
+	HEADER_FLAG_VALUE, HTML_CONTENT_TYPE, JAVASCRIPT_CONTENT_TYPE, JSON_CONTENT_TYPE,
+	NO_OUTPUT_HEADER_NAME, NO_STORE_CACHE_CONTROL, TEXT_CONTENT_TYPE, VIEW_CACHE_CONTROL,
+	X_CONTENT_TYPE_OPTIONS_NOSNIFF,
 };
 use vorma_contract::dev_assets::{dev_client_script, dev_overlay_css};
 use vorma_contract::wire::{EndpointErrorEnvelope, FailureWire, PublicError};
@@ -155,6 +156,8 @@ fn is_framework_owned(name: &HeaderName) -> bool {
 		&CLIENT_REDIRECT_HEADER,
 		&CLIENT_REDIRECT_STATUS_HEADER,
 		&NO_OUTPUT_HEADER,
+		&http::header::CONTENT_LENGTH,
+		&http::header::TRANSFER_ENCODING,
 	]
 	.contains(&name)
 }
@@ -165,6 +168,7 @@ pub(crate) enum FinalizeError {
 	FrameworkOwnedHeader(HeaderName),
 	BodyForbiddenByStatus(StatusCode),
 	NonJsonContentType(HeaderValue),
+	DuplicateContentType,
 	InvalidCspPolicy(CspPolicyError),
 	Serialization(serde_json::Error),
 }
@@ -181,6 +185,9 @@ impl fmt::Display for FinalizeError {
 				"the response has a body, which HTTP forbids with status {}",
 				status.as_u16()
 			),
+			Self::DuplicateContentType => {
+				formatter.write_str("the response has multiple Content-Type header values")
+			}
 			Self::NonJsonContentType(value) => write!(
 				formatter,
 				"a handler set the content-type header to {:?} on a JSON response, and a JSON response needs application/json or a media type that ends in +json",
@@ -334,6 +341,9 @@ fn finalize_with(input: Finalization<'_>) -> Result<Response<VormaBody>, Finaliz
 			bytes
 		}
 	};
+	if headers.get_all(CONTENT_TYPE).iter().nth(1).is_some() {
+		return Err(FinalizeError::DuplicateContentType);
+	}
 	if !headers.contains_key(X_CONTENT_TYPE_OPTIONS) {
 		headers.insert(
 			X_CONTENT_TYPE_OPTIONS,
@@ -539,6 +549,10 @@ pub(crate) fn finalize_status(
 		X_CONTENT_TYPE_OPTIONS,
 		HeaderValue::from_static(X_CONTENT_TYPE_OPTIONS_NOSNIFF),
 	);
+	headers.insert(
+		CACHE_CONTROL,
+		HeaderValue::from_static(NO_STORE_CACHE_CONTROL),
+	);
 	if let Some(client_build_id) = client_build_id {
 		headers.insert(
 			CLIENT_BUILD_ID_HEADER,
@@ -586,11 +600,19 @@ pub(crate) fn finalize_api_endpoint_or_report(
 }
 
 /// The readiness answer in development.
-pub(crate) fn finalize_readiness(client_build_id: &ClientBuildId) -> Response<VormaBody> {
+pub(crate) fn finalize_readiness(
+	client_build_id: &ClientBuildId,
+	browser: &crate::build_output::BrowserBuildAssets,
+) -> Response<VormaBody> {
 	let mut response = Response::new(VormaBody::from_bytes(Bytes::from_static(
 		DEV_READINESS_BODY.as_bytes(),
 	)));
 	let headers = response.headers_mut();
+	if let Some(csp) = &browser.dev_csp
+		&& let Ok(origin) = HeaderValue::from_str(&csp.events_origin)
+	{
+		headers.insert(DEV_EVENTS_ORIGIN_HEADER, origin);
+	}
 	headers.insert(CONTENT_TYPE, HeaderValue::from_static(TEXT_CONTENT_TYPE));
 	headers.insert(
 		X_CONTENT_TYPE_OPTIONS,

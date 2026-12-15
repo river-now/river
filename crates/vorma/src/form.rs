@@ -78,7 +78,7 @@ fn collect_form_type_defs<Fields: TsGen>(
 ) -> tsgen::Result<()> {
 	let mut collected = TypeRegistry::default();
 	Fields::collect_type_defs_for(phase, &mut collected)?;
-	let graph = TypeGraph::new(Fields::type_ref_for(phase), collected.clone())?;
+	let graph = TypeGraph::new(Fields::type_ref_for(phase), &collected)?;
 	check_form_fields(&graph.root, &graph.type_defs).map_err(tsgen::Error::new)?;
 	let defs = collected.into_defs();
 	for def in defs {

@@ -1,4 +1,4 @@
-//! Rolldown browser bundling, `@public/*` ESM asset resolution, and per-route chunk projection.
+//! Rolldown browser bundling, static public asset resolution, and per-route chunk projection.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -24,13 +24,18 @@ use rolldown_plugin::{
 	SharedTransformPluginContext,
 };
 
-use crate::config::{ClientConfig, JsxMode, ProdSourcemapMode};
+use crate::config::{ClientConfig, JsxMode, ProdSourcemapMode, UiAdapter};
 use crate::contract::{
-	CLIENT_ENTRY_CHUNK_NAME, ClientModuleMetadata, ImmediatePackMetadata,
-	NOT_FOUND_VIEW_CHUNK_NAME, PACK_CHUNK_NAME_PREFIX, PACK_GET_ENDPOINTS_EXPORT_NAME,
+	ASSET_MODULE_FILE_NAME, CLIENT_ENTRY_CHUNK_NAME, CLIENT_INTERNAL_MODULE_SPECIFIER,
+	CORE_OPERATIONS, CUSTOM_CLIENT_FACTORY_EXPORT_NAME, ClientModuleMetadata,
+	EFFECT_UI_ADAPTER_MODULE_SPECIFIER, EFFECT_UI_INTERNAL_MODULE_SPECIFIER, EFFECT_UI_OPERATIONS,
+	GENERATED_ASSET_PREFIX, GENERATED_CLIENT_MODULE_PLUGIN_NAME, GENERATED_TYPES_MODULE_SPECIFIER,
+	ImmediatePackMetadata, PACK_CHUNK_NAME_PREFIX, PACK_GET_ENDPOINTS_EXPORT_NAME,
 	PACK_ROUTES_EXPORT_NAME, PACK_VIEWS_EXPORT_NAME, PUBLIC_ASSET_SPECIFIER_PREFIX,
-	PUBLIC_ASSETS_PLUGIN_NAME, RESOLVE_CONDITION_DEVELOPMENT, RESOLVE_CONDITION_PRODUCTION,
-	RuntimeMode, SOURCEMAP_HASH_PLUGIN_NAME, VIEW_PATTERN_PROP_NAME, VIRTUAL_PUBLIC_PREFIX,
+	PUBLIC_ASSETS_PLUGIN_NAME, REACT_INTERNAL_MODULE_SPECIFIER, REACT_OPERATIONS,
+	REACT_UI_ADAPTER_MODULE_SPECIFIER, RESOLVE_CONDITION_DEVELOPMENT, RESOLVE_CONDITION_PRODUCTION,
+	RuntimeMode, SOURCEMAP_HASH_PLUGIN_NAME, UI_ADAPTER_MODULE_SPECIFIER, VIEW_CHUNK_NAME_PREFIX,
+	VIEW_PATTERN_PROP_NAME, VIRTUAL_PUBLIC_PREFIX,
 };
 use crate::css::{CssBuildTracker, VormaCssPlugin, css_module_path, static_chunk_imports};
 use crate::declaration_contract::DeclarationContractFile;
@@ -38,16 +43,23 @@ use crate::error::BuildError;
 use crate::metadata::PublishedOutputFile;
 use crate::public_assets::{StaticPublicAssetProjection, to_published_file_url};
 use crate::publication::write_file_atomically;
+use crate::tsgen::asset_module_path;
 
-/// Rolldown plugin resolving `@public/<key>` ESM imports to side-effect-free
-/// modules.
-///
-/// Multi-pass `inline_const` inlines `@public/<key>` string literals directly
-/// into importing chunks with zero extra shared URL chunks, which also prevents
-/// denied `@public/*` URLs from leaking through barrel-re-exported shared chunks.
+fn path_matches_target(candidate: &Path, lexical_target: &Path, canonical_target: &Path) -> bool {
+	if candidate == lexical_target || candidate == canonical_target {
+		return true;
+	}
+	std::fs::canonicalize(candidate).is_ok_and(|resolved| resolved == canonical_target)
+}
+
+/// Rolldown plugin resolving `vorma:asset/<key>` imports from the generated asset
+/// module into side-effect-free URL modules, while rejecting raw `@public/` and
+/// direct `vorma:asset/` imports from application modules.
 #[derive(Debug)]
 struct VormaPublicAssetPlugin {
 	public_assets: Arc<StaticPublicAssetProjection>,
+	asset_module_out_file: PathBuf,
+	canonical_asset_module_out_file: PathBuf,
 }
 
 impl Plugin for VormaPublicAssetPlugin {
@@ -64,7 +76,26 @@ impl Plugin for VormaPublicAssetPlugin {
 		_ctx: &PluginContext,
 		args: &HookResolveIdArgs<'_>,
 	) -> HookResolveIdReturn {
-		if let Some(key) = args.specifier.strip_prefix(PUBLIC_ASSET_SPECIFIER_PREFIX) {
+		if args.specifier.starts_with(PUBLIC_ASSET_SPECIFIER_PREFIX) {
+			return Err(anyhow!(
+				"{:?} imports are supported only in CSS; import static public assets by name from {ASSET_MODULE_FILE_NAME} instead",
+				args.specifier
+			));
+		}
+		if let Some(key) = args.specifier.strip_prefix(GENERATED_ASSET_PREFIX) {
+			let imported_from_generated_asset_module = args.importer.is_some_and(|importer| {
+				path_matches_target(
+					Path::new(importer),
+					&self.asset_module_out_file,
+					&self.canonical_asset_module_out_file,
+				)
+			});
+			if !imported_from_generated_asset_module {
+				return Err(anyhow!(
+					"direct {:?} imports are reserved for {ASSET_MODULE_FILE_NAME}; import static public assets by name from {ASSET_MODULE_FILE_NAME} instead",
+					args.specifier
+				));
+			}
 			if !self.public_assets.urls_by_key.contains_key(key) {
 				return Err(anyhow!(
 					"unknown static public asset imported as {:?}; check files under static_public_assets.src_dir",
@@ -98,6 +129,71 @@ impl Plugin for VormaPublicAssetPlugin {
 	}
 }
 
+/// Replaces the generated `vorma.gen.ts` module during bundling with a pure
+/// static ESM re-export facade so that:
+/// - `ServerTypes` route and API declarations never enter client-visible sourcemaps,
+/// - Rolldown can elide the facade and tree-shake unused operations directly, and
+/// - edits to unrelated routes do not change the shared runtime chunk hash.
+#[derive(Debug)]
+struct VormaGeneratedClientModulePlugin {
+	client_module_out_file: PathBuf,
+	canonical_client_module_out_file: PathBuf,
+	facade_code: Arc<str>,
+}
+
+fn render_generated_client_runtime_facade(ui_adapter: UiAdapter) -> String {
+	let core_ops = CORE_OPERATIONS.join(", ");
+	let mut code = format!(
+		"export * from \"{GENERATED_TYPES_MODULE_SPECIFIER}\";\nexport {{ {core_ops} }} from \"{CLIENT_INTERNAL_MODULE_SPECIFIER}\";\n"
+	);
+	match ui_adapter {
+		UiAdapter::React => {
+			let react_ops = REACT_OPERATIONS.join(", ");
+			code.push_str(&format!(
+				"export * from \"{REACT_UI_ADAPTER_MODULE_SPECIFIER}\";\nexport {{ {react_ops} }} from \"{REACT_INTERNAL_MODULE_SPECIFIER}\";\n"
+			));
+		}
+		UiAdapter::EffectUi => {
+			let effect_ui_ops = EFFECT_UI_OPERATIONS.join(", ");
+			code.push_str(&format!(
+				"export * from \"{EFFECT_UI_ADAPTER_MODULE_SPECIFIER}\";\nexport {{ {effect_ui_ops} }} from \"{EFFECT_UI_INTERNAL_MODULE_SPECIFIER}\";\n"
+			));
+		}
+		UiAdapter::Custom => {
+			code.push_str(&format!(
+				"export {{ {CUSTOM_CLIENT_FACTORY_EXPORT_NAME} }} from \"{UI_ADAPTER_MODULE_SPECIFIER}\";\n"
+			));
+		}
+	}
+	code
+}
+
+impl Plugin for VormaGeneratedClientModulePlugin {
+	fn name(&self) -> Cow<'static, str> {
+		Cow::Borrowed(GENERATED_CLIENT_MODULE_PLUGIN_NAME)
+	}
+
+	fn register_hook_usage(&self) -> HookUsage {
+		HookUsage::Load
+	}
+
+	async fn load(&self, _ctx: SharedLoadPluginContext, args: &HookLoadArgs<'_>) -> HookLoadReturn {
+		if path_matches_target(
+			Path::new(args.id),
+			&self.client_module_out_file,
+			&self.canonical_client_module_out_file,
+		) {
+			return Ok(Some(HookLoadOutput {
+				code: self.facade_code.as_ref().into(),
+				side_effects: Some(HookSideEffects::False),
+				module_type: Some(ModuleType::Js),
+				..Default::default()
+			}));
+		}
+		Ok(None)
+	}
+}
+
 /// Folds each module's pre-transform source digest into its emitted chunk hash
 /// when client-visible sourcemaps (`File` or `Inline`) are enabled.
 ///
@@ -107,6 +203,7 @@ impl Plugin for VormaPublicAssetPlugin {
 /// inline map) without changing the immutable chunk filename.
 #[derive(Debug, Default)]
 struct VormaSourcemapHashPlugin {
+	inline: bool,
 	source_hashes: Arc<Mutex<BTreeMap<String, [u8; 32]>>>,
 }
 
@@ -150,6 +247,7 @@ impl Plugin for VormaSourcemapHashPlugin {
 		let mut module_ids: Vec<&str> = chunk.modules.keys.iter().map(|id| id.as_str()).collect();
 		module_ids.sort_unstable();
 		let mut hasher = blake3::Hasher::new();
+		hasher.update(&[u8::from(self.inline)]);
 		for id in module_ids {
 			if let Some(digest) = hashes.get(id) {
 				hasher.update(&(id.len() as u64).to_le_bytes());
@@ -185,6 +283,19 @@ pub(crate) async fn bundle_client(
 	let mut unique_view_files: BTreeMap<PathBuf, String> = BTreeMap::new();
 	let mut pattern_to_entry_name: BTreeMap<String, String> = BTreeMap::new();
 
+	let entry_canonical = std::fs::canonicalize(input.entry_file)
+		.map_err(|err| BuildError::io(input.entry_file, err))?;
+	// A shared file keeps its identity when a different route starts using it.
+	let mut view_entry = |canonical: PathBuf| {
+		unique_view_files
+			.entry(canonical)
+			.or_insert_with_key(|path| {
+				let specifier = crate::tsgen::relative_module_specifier(&entry_canonical, path);
+				let digest = blake3::hash(specifier.as_bytes()).to_hex();
+				format!("{VIEW_CHUNK_NAME_PREFIX}{}", &digest[..24])
+			})
+			.clone()
+	};
 	let mut error_entries = BTreeMap::new();
 	for (files, entries) in [
 		(input.view_files_by_pattern, &mut pattern_to_entry_name),
@@ -197,11 +308,7 @@ pub(crate) async fn bundle_client(
 					file_path.display()
 				))
 			})?;
-			let next_index = unique_view_files.len();
-			let entry_name = unique_view_files
-				.entry(canonical)
-				.or_insert_with(|| format!("view-{next_index}"))
-				.clone();
+			let entry_name = view_entry(canonical);
 			entries.insert(pattern.clone(), entry_name);
 		}
 	}
@@ -214,17 +321,12 @@ pub(crate) async fn bundle_client(
 					file_path.display()
 				))
 			})?;
-			let entry_name = unique_view_files
-				.entry(canonical)
-				.or_insert_with(|| NOT_FOUND_VIEW_CHUNK_NAME.to_owned())
-				.clone();
+			let entry_name = view_entry(canonical);
 			Some(entry_name)
 		}
 		None => None,
 	};
 
-	let entry_canonical = std::fs::canonicalize(input.entry_file)
-		.map_err(|err| BuildError::io(input.entry_file, err))?;
 	let entry_module_id = entry_canonical.to_string_lossy().into_owned();
 
 	let mut inputs = Vec::with_capacity(1 + unique_view_files.len());
@@ -253,7 +355,7 @@ pub(crate) async fn bundle_client(
 		("import.meta.env.DEV".to_owned(), dev_flag.to_owned()),
 		("import.meta.env.PROD".to_owned(), prod_flag.to_owned()),
 	]);
-	for (key, value) in &input.client.define {
+	for (key, value) in &input.client.compile_time_defines {
 		merged_define.insert(key.clone(), value.clone());
 	}
 	if merged_define
@@ -269,11 +371,11 @@ pub(crate) async fn bundle_client(
 		)));
 	}
 	let define = Some(merged_define.into_iter().collect());
-	let external = (!input.client.external.is_empty())
-		.then(|| IsExternal::from(input.client.external.clone()));
+	let external = (!input.client.external_modules.is_empty())
+		.then(|| IsExternal::from(input.client.external_modules.clone()));
 	let sourcemap = match input.mode {
 		RuntimeMode::Dev => Some(SourceMapType::File),
-		RuntimeMode::Prod => match input.client.prod_sourcemap {
+		RuntimeMode::Prod => match input.client.prod_sourcemap_mode {
 			ProdSourcemapMode::None => None,
 			ProdSourcemapMode::File => Some(SourceMapType::File),
 			ProdSourcemapMode::Inline => Some(SourceMapType::Inline),
@@ -332,8 +434,7 @@ pub(crate) async fn bundle_client(
 		external,
 		minify: Some(minify_options),
 		optimization: Some(OptimizationOption {
-			// Inlining `@public/*` constants across re-exports prevents denied
-			// public asset URLs from leaking through barrel-re-exported shared chunks.
+			// Inline asset URLs across re-exports to avoid extra shared chunks.
 			inline_const: Some(InlineConstOption::Config(InlineConstConfig {
 				mode: Some(InlineConstMode::All),
 				pass: 3,
@@ -344,9 +445,26 @@ pub(crate) async fn bundle_client(
 		..Default::default()
 	};
 
-	let mut plugins = Vec::with_capacity(4 + input.client.extra_rolldown_plugins.len());
+	let canonical_client_module_out_file = std::fs::canonicalize(input.client_module_out_file)
+		.unwrap_or_else(|_| input.client_module_out_file.to_path_buf());
+	let asset_module_out_file = asset_module_path(input.client_module_out_file);
+	let canonical_asset_module_out_file = std::fs::canonicalize(&asset_module_out_file)
+		.unwrap_or_else(|_| asset_module_out_file.clone());
+
+	let mut plugins = Vec::with_capacity(5 + input.client.extra_rolldown_plugins.len());
+	plugins.push(VormaGeneratedClientModulePlugin::new_shared(
+		VormaGeneratedClientModulePlugin {
+			client_module_out_file: input.client_module_out_file.to_path_buf(),
+			canonical_client_module_out_file: canonical_client_module_out_file.clone(),
+			facade_code: Arc::from(render_generated_client_runtime_facade(
+				input.client.ui_adapter,
+			)),
+		},
+	));
 	plugins.push(VormaPublicAssetPlugin::new_shared(VormaPublicAssetPlugin {
 		public_assets: Arc::clone(input.public_assets),
+		asset_module_out_file: asset_module_out_file.clone(),
+		canonical_asset_module_out_file: canonical_asset_module_out_file.clone(),
 	}));
 	plugins.push(VormaCssPlugin::new_shared(VormaCssPlugin {
 		public_assets: Arc::clone(input.public_assets),
@@ -356,7 +474,10 @@ pub(crate) async fn bundle_client(
 	}));
 	if matches!(sourcemap, Some(SourceMapType::File | SourceMapType::Inline)) {
 		plugins.push(VormaSourcemapHashPlugin::new_shared(
-			VormaSourcemapHashPlugin::default(),
+			VormaSourcemapHashPlugin {
+				inline: matches!(sourcemap, Some(SourceMapType::Inline)),
+				..Default::default()
+			},
 		));
 	}
 	plugins.extend(input.client.extra_rolldown_plugins.iter().cloned());
@@ -378,7 +499,7 @@ pub(crate) async fn bundle_client(
 		{
 			if is_hidden_sourcemap {
 				hidden_sourcemaps.insert(map_filename.clone());
-			} else {
+			} else if matches!(sourcemap, Some(SourceMapType::File)) {
 				expected_public_sourcemaps.insert(map_filename.clone());
 			}
 		}
@@ -431,7 +552,11 @@ pub(crate) async fn bundle_client(
 	let tracker = css_tracker
 		.lock()
 		.expect("CSS tracker lock is not poisoned");
-	let watched_files = tracker.watched_files.clone();
+	let mut watched_files = tracker.watched_files.clone();
+	watched_files.remove(input.client_module_out_file);
+	watched_files.remove(&canonical_client_module_out_file);
+	watched_files.remove(&asset_module_out_file);
+	watched_files.remove(&canonical_asset_module_out_file);
 
 	let chunks_by_filename: BTreeMap<String, Arc<OutputChunk>> = chunks
 		.iter()
@@ -536,6 +661,7 @@ pub(crate) struct BundleClientInput<'a> {
 	pub(crate) out_sourcemaps_dir: &'a Path,
 	pub(crate) serve_url_path_prefix: &'a str,
 	pub(crate) entry_file: &'a Path,
+	pub(crate) client_module_out_file: &'a Path,
 	pub(crate) contract: &'a DeclarationContractFile,
 	pub(crate) view_files_by_pattern: &'a BTreeMap<String, PathBuf>,
 	pub(crate) error_files_by_pattern: &'a BTreeMap<String, PathBuf>,
@@ -565,7 +691,7 @@ fn move_hidden_sourcemap(
 
 fn build_transform_options(client: &ClientConfig, mode: RuntimeMode) -> BundlerTransformOptions {
 	let is_dev = mode == RuntimeMode::Dev;
-	let jsx = match &client.jsx {
+	let jsx_mode = match client.resolved_jsx_mode() {
 		JsxMode::React => Some(Either::Right(JsxOptions {
 			runtime: Some("automatic".to_owned()),
 			import_source: Some("react".to_owned()),
@@ -591,8 +717,8 @@ fn build_transform_options(client: &ClientConfig, mode: RuntimeMode) -> BundlerT
 		JsxMode::None => None,
 	};
 	BundlerTransformOptions {
-		jsx,
-		target: client.target.clone().map(Either::Left),
+		jsx: jsx_mode,
+		target: client.js_target.clone().map(Either::Left),
 		..Default::default()
 	}
 }
@@ -660,7 +786,7 @@ fn emit_immediate_packs(
 		return Ok(result);
 	}
 	let declarations: BTreeMap<_, _> = body
-		.view_loaders
+		.server_view_loaders
 		.iter()
 		.map(|view| {
 			(

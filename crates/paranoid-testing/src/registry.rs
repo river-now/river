@@ -1,7 +1,9 @@
 use crate::contract::{
 	DOCKER_AUTH_CONFIG_ENV_VAR, DOCKER_CONFIG_DIR_NAME, DOCKER_CONFIG_ENV_VAR,
-	DOCKER_CONFIG_FILE_NAME, DOCKER_CREDENTIAL_HELPER_PREFIX, DOCKER_HUB_SERVER_ADDRESS,
-	DOCKER_IDENTITY_TOKEN_USERNAME, HELPER_CREDENTIALS_NOT_FOUND,
+	DOCKER_CONFIG_FILE_NAME, DOCKER_CREDENTIAL_HELPER_GET_CMD, DOCKER_CREDENTIAL_HELPER_PREFIX,
+	DOCKER_HUB_CANONICAL_HOST, DOCKER_HUB_REGISTRY_HOSTS, DOCKER_HUB_SERVER_ADDRESS,
+	DOCKER_IDENTITY_TOKEN_USERNAME, HELPER_CREDENTIALS_NOT_FOUND, HTTP_SCHEME_PREFIX,
+	HTTPS_SCHEME_PREFIX, LOCALHOST_REGISTRY_HOST,
 };
 use bollard::auth::DockerCredentials;
 use primitives_rs::encoding::binary_to_text::{ByteEncoding, DecodeOptions};
@@ -49,7 +51,7 @@ struct RegistryConfig {
 	auths: Option<HashMap<String, StaticCredentials>>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq)]
 struct StaticCredentials {
 	auth: Option<String>,
 	username: Option<String>,
@@ -116,17 +118,11 @@ pub(crate) async fn credentials_for_image(
 			)),
 		})?;
 	let server = registry_server_address(image_reference);
-	let helper = config
-		.cred_helpers
-		.as_ref()
-		.and_then(|helpers| helpers.get(server))
-		.filter(|helper| !helper.is_empty())
-		.or(config
-			.creds_store
-			.as_ref()
-			.filter(|helper| !helper.is_empty()));
-	let credential = match helper {
-		Some(helper) => credential_from_helper(server, helper).await?,
+	let credential_helper_name = select_credential_helper(&config, server)?;
+	let credential = match credential_helper_name {
+		Some(credential_helper_name) => {
+			credential_from_helper(server, credential_helper_name).await?
+		}
 		None => credential_from_auths(&config, &configuration.source, server)?,
 	};
 	let Some(credential) = credential else {
@@ -155,7 +151,7 @@ struct AuthConfiguration {
 /// The Docker configuration, or `None` when no configuration exists.
 async fn read_auth_config() -> Result<Option<AuthConfiguration>, RegistryCredentialError> {
 	match std::env::var(DOCKER_AUTH_CONFIG_ENV_VAR) {
-		Ok(text) => {
+		Ok(text) if !text.is_empty() => {
 			return Ok(Some(AuthConfiguration {
 				source: DOCKER_AUTH_CONFIG_ENV_VAR.to_owned(),
 				bytes: text.into_bytes(),
@@ -166,9 +162,10 @@ async fn read_auth_config() -> Result<Option<AuthConfiguration>, RegistryCredent
 				"{DOCKER_AUTH_CONFIG_ENV_VAR} is not valid Unicode"
 			)));
 		}
-		Err(std::env::VarError::NotPresent) => {}
+		Ok(_) | Err(std::env::VarError::NotPresent) => {}
 	}
 	let Some(dir) = std::env::var_os(DOCKER_CONFIG_ENV_VAR)
+		.filter(|value| !value.is_empty())
 		.map(PathBuf::from)
 		.or_else(|| std::env::home_dir().map(|home| home.join(DOCKER_CONFIG_DIR_NAME)))
 	else {
@@ -212,22 +209,68 @@ async fn read_auth_config_from_dir(
 	}))
 }
 
-/// Normalizes a Docker `auths` key or registry server address into its canonical host identity
+fn is_docker_hub_host(host: &str) -> bool {
+	DOCKER_HUB_REGISTRY_HOSTS
+		.iter()
+		.any(|alias| host.eq_ignore_ascii_case(alias))
+}
+
+/// Normalizes a Docker `auths` or `credHelpers` key into its canonical host identity
 /// (matching Docker CLI `convertToHostname` behavior for scheme stripping and Docker Hub aliases).
 fn normalize_auth_registry_key(raw: &str) -> String {
 	let without_scheme = raw
-		.strip_prefix("https://")
-		.or_else(|| raw.strip_prefix("http://"))
+		.strip_prefix(HTTPS_SCHEME_PREFIX)
+		.or_else(|| raw.strip_prefix(HTTP_SCHEME_PREFIX))
 		.unwrap_or(raw);
 	let host = without_scheme
 		.split('/')
 		.next()
 		.unwrap_or(without_scheme)
 		.to_ascii_lowercase();
-	match host.as_str() {
-		"docker.io" | "index.docker.io" | "registry-1.docker.io" => "index.docker.io".to_owned(),
-		_ => host,
+	if is_docker_hub_host(&host) {
+		DOCKER_HUB_CANONICAL_HOST.to_owned()
+	} else {
+		host
 	}
+}
+
+/// An exact key takes precedence. Ambiguous aliases must never select a
+/// credential or a helper according to the spelling of the registry URL.
+fn registry_entry<'a, T: PartialEq>(
+	entries: Option<&'a HashMap<String, T>>,
+	server: &str,
+) -> Result<Option<&'a T>, RegistryCredentialError> {
+	let Some(entries) = entries else {
+		return Ok(None);
+	};
+	if let Some(entry) = entries.get(server) {
+		return Ok(Some(entry));
+	}
+	let host = normalize_auth_registry_key(server);
+	let mut matches = entries
+		.iter()
+		.filter(|(key, _)| normalize_auth_registry_key(key) == host)
+		.map(|(_, value)| value);
+	let Some(first) = matches.next() else {
+		return Ok(None);
+	};
+	if matches.any(|entry| entry != first) {
+		return Err(credential_error(format!(
+			"conflicting Docker registry aliases for {server}"
+		)));
+	}
+	Ok(Some(first))
+}
+
+/// An explicit empty helper disables the default store for this registry.
+fn select_credential_helper<'a>(
+	config: &'a RegistryConfig,
+	server: &str,
+) -> Result<Option<&'a str>, RegistryCredentialError> {
+	Ok(registry_entry(config.cred_helpers.as_ref(), server)?
+		.map(String::as_str)
+		.or(config.creds_store.as_deref())
+		.filter(|credential_helper_name| !credential_helper_name.is_empty()))
 }
 
 /// Decodes a Docker `auths` base64 `"username:password"` string using `primitives-rs`.
@@ -263,21 +306,7 @@ fn credential_from_auths(
 			"the auths entry for {server} in the Docker configuration in {source} cannot be decoded"
 		))
 	};
-	let Some(auths) = config.auths.as_ref() else {
-		return Ok(None);
-	};
-	let entry = if let Some(exact) = auths.get(server) {
-		Some(exact)
-	} else {
-		let target_host = normalize_auth_registry_key(server);
-		let mut matches: Vec<(&String, &StaticCredentials)> = auths
-			.iter()
-			.filter(|(key, _)| normalize_auth_registry_key(key) == target_host)
-			.collect();
-		matches.sort_by_key(|(left, _)| *left);
-		matches.into_iter().next().map(|(_, creds)| creds)
-	};
-	let Some(entry) = entry else {
+	let Some(entry) = registry_entry(config.auths.as_ref(), server)? else {
 		return Ok(None);
 	};
 	if let Some(token) = entry.identitytoken.as_deref().filter(|t| !t.is_empty()) {
@@ -301,10 +330,16 @@ fn credential_from_auths(
 	}
 }
 
-fn validate_credential_helper_name(helper: &str) -> Result<(), RegistryCredentialError> {
-	if helper.is_empty() || helper == "." || helper == ".." || helper.contains(['/', '\\', '\0']) {
+fn validate_credential_helper_name(
+	credential_helper_name: &str,
+) -> Result<(), RegistryCredentialError> {
+	if credential_helper_name.is_empty()
+		|| credential_helper_name == "."
+		|| credential_helper_name == ".."
+		|| credential_helper_name.contains(['/', '\\', '\0'])
+	{
 		return Err(credential_error(format!(
-			"the Docker credential helper name {helper:?} contains an invalid path character"
+			"the Docker credential helper name {credential_helper_name:?} contains an invalid path character"
 		)));
 	}
 	Ok(())
@@ -314,19 +349,19 @@ fn validate_credential_helper_name(helper: &str) -> Result<(), RegistryCredentia
 /// credentials gives `None`.
 async fn credential_from_helper(
 	server: &str,
-	helper: &str,
+	credential_helper_name: &str,
 ) -> Result<Option<ResolvedCredential>, RegistryCredentialError> {
-	validate_credential_helper_name(helper)?;
+	validate_credential_helper_name(credential_helper_name)?;
 	let failure = |what: &str| {
 		credential_error(format!(
-			"the credential helper {DOCKER_CREDENTIAL_HELPER_PREFIX}{helper} {what} for the registry {server}"
+			"the credential helper {DOCKER_CREDENTIAL_HELPER_PREFIX}{credential_helper_name} {what} for the registry {server}"
 		))
 	};
 	// Credential responses are small JSON objects. The limit bounds a defective
 	// helper without recording either its output or its discarded diagnostics.
 	let command = ProcessCmd {
-		program: format!("{DOCKER_CREDENTIAL_HELPER_PREFIX}{helper}").into(),
-		args: vec!["get".into()],
+		program: format!("{DOCKER_CREDENTIAL_HELPER_PREFIX}{credential_helper_name}").into(),
+		args: vec![DOCKER_CREDENTIAL_HELPER_GET_CMD.into()],
 		current_dir: None,
 		environment: ProcessEnvironment::Inherit {
 			remove: Vec::new(),
@@ -381,15 +416,16 @@ fn registry_server_address(image_reference: &str) -> &str {
 	let registry = match image_reference.split_once('/') {
 		Some((first, _))
 			if first.contains(['.', ':'])
-				|| first == "localhost"
+				|| first == LOCALHOST_REGISTRY_HOST
 				|| first.bytes().any(|byte| byte.is_ascii_uppercase()) =>
 		{
 			first
 		}
 		_ => return DOCKER_HUB_SERVER_ADDRESS,
 	};
-	match registry {
-		"docker.io" | "index.docker.io" => DOCKER_HUB_SERVER_ADDRESS,
-		_ => registry,
+	if is_docker_hub_host(registry) {
+		DOCKER_HUB_SERVER_ADDRESS
+	} else {
+		registry
 	}
 }

@@ -3,10 +3,9 @@
 //! The payload is padded, encrypted with XChaCha20-Poly1305, and encrypted with
 //! AES-256-GCM-SIV. Both AEADs authenticate the base header and caller-associated
 //! data. A complete 128-byte outer hedged MAC (`64B HMAC-SHA512 || 64B KMAC256`)
-//! authenticates the base header, caller-associated data, and outer ciphertext,
-//! providing both full key commitment (CMT-4) and non-polynomial ciphertext
-//! integrity before either AEAD decrypts. Every operation key comes from the
-//! shared hedged derivation protocol.
+//! authenticates the base header, caller-associated data, and outer ciphertext
+//! before either AEAD decrypts. See [`crate::crypto`] for key-commitment
+//! assumptions and the shared hedged derivation protocol.
 
 use crate::contract::{
 	CRYPTO_ENVELOPE_MAGIC, CRYPTO_ENVELOPE_V3_AES_GCM_SIV_PURPOSE,
@@ -248,7 +247,7 @@ fn decrypt_parsed_with_key(
 	.map_err(decrypt_error)?;
 	drop(inner_ciphertext);
 	drop(keys);
-	plaintext_from_padded_payload(&padded_payload)
+	plaintext_from_padded_payload(padded_payload)
 }
 
 fn encrypt_error(error: crate::crypto::AeadError) -> EncryptError {
@@ -434,7 +433,7 @@ pub(crate) fn is_valid_padded_payload_len(len: usize) -> bool {
 }
 
 fn plaintext_from_padded_payload(
-	padded_payload: &SecretBytes,
+	mut padded_payload: SecretBytes,
 ) -> Result<SecretBytes, DecryptError> {
 	if !is_valid_padded_payload_len(padded_payload.len()) {
 		return Err(DecryptError::DecryptionFailed);
@@ -456,9 +455,8 @@ fn plaintext_from_padded_payload(
 
 	let plaintext_start = TRUE_LENGTH_FIELD_LEN;
 	let plaintext_end = plaintext_start + plaintext_len;
-	Ok(SecretBytes::from_slice(
-		&padded_payload.expose_secret()[plaintext_start..plaintext_end],
-	)?)
+	padded_payload.retain_range(plaintext_start..plaintext_end);
+	Ok(padded_payload)
 }
 
 fn validate_decrypt_associated_data_len(len: usize) -> Result<(), DecryptError> {

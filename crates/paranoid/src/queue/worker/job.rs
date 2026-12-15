@@ -1,49 +1,46 @@
-use super::model::{
-	JobExecutionCtx, NewestJobHeartbeat, ProcessedJobOutcome, RetryPolicy,
-	RuntimeCancellationSignal, TaskError, TaskFuture, TaskHandler, WorkerOwnerId, WorkerQueue,
-	WorkerRunLoopSummary, WorkerRuntime,
-};
-use crate::db::WritePool;
-use crate::queue::{
-	ClaimedJob, DeadLetterReason, HeartbeatError, OwnedJobUpdate,
-	OwnedRunningJobDeadLetterPersistence, OwnedRunningJobRetryPersistence, QueueDeadLetterPolicy,
-	WorkerClaimToken, WorkerJobError, WorkerPersistenceError, WorkerRequeueError, WorkerRunError,
-	WorkerStepError, compute_queue_retry_backoff,
-	mark_owned_running_job_completed_with_database_operation_timeout,
-	mark_owned_running_job_failed_with_database_operation_timeout,
-	mark_owned_running_job_started_with_database_operation_timeout,
-	move_owned_running_job_to_dead_letter_with_database_operation_timeout,
-	resolve_queue_job_timeout,
-	return_available_owned_started_running_jobs_to_pending_with_database_operation_timeout,
-	return_available_owned_unstarted_running_jobs_to_pending_with_database_operation_timeout,
-	return_jobs_claimed_with_token_with_database_operation_timeout,
-	return_owned_started_running_job_to_pending_with_database_operation_timeout,
-	run_owned_job_worker_database_operation,
-	schedule_owned_running_job_retry_with_database_operation_timeout,
-};
+//! Single-job execution lifecycle, heartbeat supervision, panic isolation, and shutdown cleanup.
+
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
+
+use primitives_rs::time::sleep_for;
 use tokio::runtime::Handle as RuntimeHandle;
+use tokio::sync::oneshot;
+
+use crate::TaskError;
+use crate::contract::constants as c;
+use crate::db::{Tx, Write, run_bounded_write_transaction, run_bounded_write_transaction_or_stop};
+use crate::error::ParanoidError;
+use crate::installation::context::RuntimeContext;
+use crate::installation::lifecycle::return_after_claim_transaction;
+
+use super::model::{
+	JobCompletion, JobExecutionCtx, JobFailure, NewestJobHeartbeat, ProcessedJobOutcome,
+	RetryPolicy, RuntimeCancellationSignal, WorkerRunLoopSummary, WorkerRuntime,
+};
+use crate::queue::constants::MAX_RETRIES;
+use crate::queue::job_model::{
+	ClaimReceipt, ClaimedJob, DeadLetterReason, HeartbeatOutcome, OwnedJobUpdate,
+};
+use crate::queue::runtime_helpers::{
+	OwnedRunningJobFailPersistence, OwnedRunningJobRetryPersistence, compute_queue_retry_backoff,
+	fail_or_dead_letter_owned_running_job, mark_owned_running_job_started,
+	return_available_owned_jobs_to_pending_batch, return_owned_started_running_job_to_pending,
+	schedule_owned_running_job_retry,
+};
+use crate::queue::storage::ReturnPendingFilter;
 
 /// The joined result of one job task.
 pub(super) type JoinedJob =
-	Result<Result<ProcessedJobOutcome, WorkerJobError>, tokio::task::JoinError>;
+	Result<Result<ProcessedJobOutcome, ParanoidError>, tokio::task::JoinError>;
 
-/// The jobs that a worker claimed and has not settled.
-///
-/// The value of each claim moves between two states:
-///
-/// - Running: the job's task runs the job. `running` holds the claim under the task's ID, and
-///   `tasks` holds the task.
-/// - Unsettled: the worker stopped before dispatch, or the task failed or was cancelled.
-///   The worker retains the claim and returns the job to pending if the claim still owns it.
-///
-/// A task that ends with an outcome settled its job, and the worker drops the claim when it joins
-/// the task.
+/// Tracks in-flight job tasks and unsettled claims that must be returned to pending on shutdown or
+/// error.
 pub(super) struct WorkerJobs {
-	tasks: tokio::task::JoinSet<Result<ProcessedJobOutcome, WorkerJobError>>,
-	running: HashMap<tokio::task::Id, ClaimedJob>,
-	unsettled: Vec<ClaimedJob>,
+	tasks: tokio::task::JoinSet<Result<ProcessedJobOutcome, ParanoidError>>,
+	running: HashMap<tokio::task::Id, ClaimReceipt>,
+	unsettled: Vec<ClaimReceipt>,
 }
 
 impl WorkerJobs {
@@ -55,21 +52,20 @@ impl WorkerJobs {
 		}
 	}
 
-	/// The number of running jobs.
 	pub(super) fn running_count(&self) -> usize {
 		self.tasks.len()
 	}
 
-	/// Retains a returned batch for cleanup if shutdown arrived during the claim or counting failed.
 	pub(super) fn accept(
 		&mut self,
 		runtime: &WorkerRuntime,
 		summary: &mut WorkerRunLoopSummary,
 		claims: Vec<ClaimedJob>,
-	) -> Result<(), WorkerRunError> {
+	) -> Result<(), ParanoidError> {
 		let counted = summary.record_claimed_count(claims.len());
 		if counted.is_err() || runtime.worker_shutdown_signal.is_cancellation_requested() {
-			self.unsettled.extend(claims);
+			self.unsettled
+				.extend(claims.into_iter().map(|job| job.into_receipt()));
 		} else {
 			for claim in claims {
 				self.spawn(runtime, claim);
@@ -78,18 +74,14 @@ impl WorkerJobs {
 		counted
 	}
 
-	/// Starts the task that runs `claimed_job`.
 	pub(super) fn spawn(&mut self, runtime: &WorkerRuntime, claimed_job: ClaimedJob) {
-		let task = self.tasks.spawn(process_claimed_queue_job(
-			runtime.clone(),
-			claimed_job.clone(),
-		));
-		self.running.insert(task.id(), claimed_job);
+		let receipt = claimed_job.receipt().clone();
+		let task = self
+			.tasks
+			.spawn(process_claimed_queue_job(runtime.clone(), claimed_job));
+		self.running.insert(task.id(), receipt);
 	}
 
-	/// Waits for the next job task to end, and moves the task's claim out of the running state:
-	/// a task that ended with an outcome settled its job, and any other task leaves its claim
-	/// unsettled. `None` means that no job runs.
 	pub(super) async fn join_next(&mut self) -> Option<JoinedJob> {
 		let (task, joined) = match self.tasks.join_next_with_id().await? {
 			Ok((task, result)) => (task, Ok(result)),
@@ -98,21 +90,18 @@ impl WorkerJobs {
 		let claimed_job = self
 			.running
 			.remove(&task)
-			.expect("each running job task has its claim");
+			.expect("each running job task has a tracked claim");
 		if !matches!(joined, Ok(Ok(_))) {
 			self.unsettled.push(claimed_job);
 		}
 		Some(joined)
 	}
 
-	/// Requests the cancellation of every running job task.
 	pub(super) fn abort_all(&mut self) {
 		self.tasks.abort_all();
 	}
 
-	/// The claims of the jobs that the worker has not settled. The worker calls this after it
-	/// joined every job task, when no job runs.
-	pub(super) fn unsettled(&self) -> &[ClaimedJob] {
+	pub(super) fn unsettled(&self) -> &[ClaimReceipt] {
 		&self.unsettled
 	}
 }
@@ -120,81 +109,77 @@ impl WorkerJobs {
 pub(super) async fn process_claimed_queue_job(
 	runtime: WorkerRuntime,
 	claimed_job: ClaimedJob,
-) -> Result<ProcessedJobOutcome, WorkerJobError> {
+) -> Result<ProcessedJobOutcome, ParanoidError> {
 	let job = claimed_job.job();
 	let registered_task = runtime
 		.task_registry
 		.registered_task(&job.task_name)
-		.cloned()
-		.expect("a worker claims only the jobs of the tasks that its registry holds");
+		.expect("worker claims only tasks present in its TaskRegistry");
 
 	if job.retry_count > job.max_retries {
-		return move_running_job_to_dead_letter_or_fail(
+		return fail_or_dead_letter_running_job(
 			&runtime,
 			&claimed_job,
-			"max retries exceeded",
+			c::QUEUE_MAX_RETRIES_EXCEEDED_ERROR_MESSAGE,
 			false,
 			DeadLetterReason::MaxRetriesExceeded,
 		)
 		.await;
 	}
 
-	// The start writes the job's first heartbeat, and each attempt of the start is sent after
-	// the instant that it records here.
 	let newest_heartbeat = NewestJobHeartbeat::new(tokio::time::Instant::now());
-	match run_owned_job_worker_database_operation(
+	match mark_owned_running_job_started(
+		&runtime.ctx,
+		&claimed_job,
 		runtime.config.database_operation_timeout,
-		|operation_timeout| {
-			newest_heartbeat.record(tokio::time::Instant::now());
-			mark_owned_running_job_started_with_database_operation_timeout(
-				&runtime.queue,
-				&runtime.pool,
-				&claimed_job,
-				operation_timeout,
-			)
-		},
 	)
-	.await
+	.await?
 	{
-		Ok(Some(())) => {}
-		Ok(None) => return Ok(ProcessedJobOutcome::LostOwnership),
-		Err(error) => return Err(WorkerJobError::Started(error)),
+		OwnedJobUpdate::Applied(()) => {}
+		OwnedJobUpdate::NotRunning => return Ok(ProcessedJobOutcome::LostOwnership),
 	}
 
 	let job_cancellation_signal = RuntimeCancellationSignal::new();
 	let ctx = JobExecutionCtx {
-		queue: runtime.queue.clone(),
-		pool: runtime.pool.clone(),
+		ctx: Arc::clone(&runtime.ctx),
+
 		claimed_job: claimed_job.clone(),
 		worker_shutdown_signal: runtime.worker_shutdown_signal.clone(),
 		job_cancellation_signal: job_cancellation_signal.clone(),
 		database_operation_timeout: runtime.config.database_operation_timeout,
-		newest_heartbeat,
+		newest_heartbeat: newest_heartbeat.clone(),
 	};
-	let heartbeat_handle = start_worker_heartbeat_loop(
-		ctx.clone(),
-		job_cancellation_signal.clone(),
-		runtime.config.execution_heartbeat_interval,
-	);
-	let handler_result = run_queue_task_handler(
-		registered_task.handler.clone(),
-		ctx,
-		job.payload_json.clone(),
-		HandlerDeadlines {
-			timeout: resolve_queue_job_timeout(job.timeout, registered_task.job_timeout),
-			stale_threshold: runtime.config.stale_threshold,
-		},
-	)
-	.await;
-	let heartbeat_result = stop_worker_heartbeat_loop(heartbeat_handle).await;
+	let handler_result = {
+		let _heartbeat_registration = runtime.active_heartbeats.register(
+			&claimed_job,
+			newest_heartbeat.clone(),
+			job_cancellation_signal.clone(),
+		);
+		run_queue_task_handler(
+			(registered_task.handler)(ctx),
+			&job_cancellation_signal,
+			&newest_heartbeat,
+			HandlerDeadlines {
+				timeout: job.timeout.as_duration(),
+				stale_threshold: runtime.config.stale_threshold,
+			},
+		)
+		.await
+	};
 
-	// A job with requested cancellation lost its ownership (or met an incompatible
-	// protocol), so no outcome can be persisted under this claim.
-	let finalization_result = if job_cancellation_signal.is_cancellation_requested() {
+	if job_cancellation_signal.is_cancellation_requested() {
 		Ok(ProcessedJobOutcome::LostOwnership)
 	} else {
 		match handler_result {
-			Ok(()) => complete_processed_queue_job(&runtime, &claimed_job).await,
+			Ok(completion) => {
+				complete_processed_queue_job(
+					&runtime,
+					&claimed_job,
+					&registered_task.retry_policy,
+					completion,
+				)
+				.await
+			}
 			Err(error) => {
 				handle_processed_queue_job_error(
 					&runtime,
@@ -205,56 +190,29 @@ pub(super) async fn process_claimed_queue_job(
 				.await
 			}
 		}
-	};
-	combine_worker_heartbeat_and_job_finalization_results(heartbeat_result, finalization_result)
+	}
 }
 
-/// The two times at which a worker stops a handler that has not ended.
-pub(super) struct HandlerDeadlines {
-	/// The job's timeout, counted from the start of the handler.
-	pub(super) timeout: Option<Duration>,
-	/// The worker's stale threshold, counted from the time at which the worker sent the newest
-	/// heartbeat of the job that the database stored.
-	pub(super) stale_threshold: Duration,
+struct HandlerDeadlines {
+	timeout: Option<Duration>,
+	stale_threshold: Duration,
 }
 
-/// The message of the failure that a worker stores for a job when no heartbeat of the job
-/// succeeded for the stale threshold.
-pub(super) const HEARTBEATS_FAILED_FOR_STALE_THRESHOLD_MESSAGE: &str =
-	"queue job heartbeats failed for the stale threshold";
-
-/// Runs the handler until it ends, the job's timeout passes, the job's cancellation is
-/// requested, or no heartbeat of the job has succeeded for the stale threshold.
-///
-/// A job's claim is a lease that the heartbeat renews. A reclaim returns a job to the queue
-/// when the job's heartbeat in the database is older than the stale threshold, and another
-/// worker can then run the job. The database stores a heartbeat after the worker sends it, so
-/// the heartbeat in the database is not older than the time since the worker sent the newest
-/// stored heartbeat, as long as the worker's clock and the database's clock advance at the
-/// same rate. When that time reaches the stale threshold, the handler's future is dropped and
-/// the handler fails with a retryable error, which the worker stores under its claim if it
-/// still holds the claim. The check runs in the job's own task, before each poll of the
-/// handler, so it does not wait for the task that writes the heartbeats. A handler that blocks
-/// its thread and a paused process are not stopped.
-pub(super) async fn run_queue_task_handler(
-	handler: TaskHandler,
-	ctx: JobExecutionCtx,
-	payload_json: String,
+async fn run_queue_task_handler(
+	handler: impl Future<Output = Result<JobCompletion, JobFailure>>,
+	job_cancellation_signal: &RuntimeCancellationSignal,
+	newest_heartbeat: &NewestJobHeartbeat,
 	deadlines: HandlerDeadlines,
-) -> Result<(), TaskError> {
-	let job_cancellation_signal = ctx.job_cancellation_signal.clone();
-	let newest_heartbeat = ctx.newest_heartbeat.clone();
+) -> Result<JobCompletion, JobFailure> {
 	let heartbeats_fail_for_stale_threshold = async {
 		loop {
 			let Some(stale_at) = newest_heartbeat
 				.sent_at()
 				.checked_add(deadlines.stale_threshold)
 			else {
-				// The threshold is beyond what the clock can represent.
 				return std::future::pending::<()>().await;
 			};
 			tokio::time::sleep_until(stale_at).await;
-			// A heartbeat that succeeded during the wait moved the instant.
 			if newest_heartbeat.sent_at().elapsed() >= deadlines.stale_threshold {
 				return;
 			}
@@ -262,107 +220,143 @@ pub(super) async fn run_queue_task_handler(
 	};
 	let timeout_passes = async {
 		match deadlines.timeout {
-			Some(timeout) => tokio::time::sleep(timeout).await,
+			Some(timeout) => sleep_for(timeout).await,
 			None => std::future::pending().await,
 		}
 	};
-	let stale_failure = || TaskError::retryable(HEARTBEATS_FAILED_FOR_STALE_THRESHOLD_MESSAGE);
-	// The start of the job can take as long as the stale threshold, so the handler is not
-	// called then.
+	let stale_failure = || JobFailure::retryable(c::QUEUE_HEARTBEAT_STALE_ERROR_MESSAGE);
 	if newest_heartbeat.sent_at().elapsed() >= deadlines.stale_threshold {
 		return Err(stale_failure());
 	}
-	// The handler runs inside the job's own task so that dropping the job's future drops the
-	// handler's future and the job's outcome is stored only after the handler is closed.
-	let handler_future = queue_task_result_from_panic(handler(ctx, payload_json));
-	tokio::pin!(handler_future);
+	// Arm the timeout before the handler's first poll. Once a stop condition
+	// is ready, do not poll user code again, even if both woke together.
 	tokio::select! {
 		biased;
-		() = heartbeats_fail_for_stale_threshold => Err(stale_failure()),
-		result = &mut handler_future => result,
-		() = timeout_passes => Err(TaskError::retryable("queue job timed out")),
-		_ = job_cancellation_signal.wait_until_cancellation_requested() => {
-			Err(TaskError::retryable("queue job ownership lost"))
+		() = job_cancellation_signal.wait_until_cancellation_requested() => {
+			Err(JobFailure::retryable(c::QUEUE_JOB_OWNERSHIP_LOST_ERROR_MESSAGE))
 		}
+		() = heartbeats_fail_for_stale_threshold => Err(stale_failure()),
+		() = timeout_passes => Err(JobFailure::retryable(c::QUEUE_JOB_TIMED_OUT_ERROR_MESSAGE)),
+		result = queue_task_result_from_panic(handler) => result,
 	}
 }
 
-/// Runs a handler's future and turns a panic into a permanent task error, without a message
-/// that could carry the panic payload.
-pub async fn queue_task_result_from_panic(handler_future: TaskFuture) -> Result<(), TaskError> {
+/// Runs a handler future and turns panics into a sanitized permanent [`JobFailure`].
+pub(in crate::queue) async fn queue_task_result_from_panic<R>(
+	handler_future: impl Future<Output = Result<R, JobFailure>>,
+) -> Result<R, JobFailure> {
+	tokio::pin!(handler_future);
 	match primitives_rs::future::CatchUnwind::new(handler_future).await {
 		Ok(result) => result,
-		Err(_payload) => Err(TaskError::permanent("queue task handler panicked")),
+		Err(_payload) => Err(JobFailure::permanent(
+			c::QUEUE_TASK_HANDLER_PANICKED_ERROR_MESSAGE,
+		)),
 	}
 }
 
-/// Starts the task that writes the job's heartbeat every `execution_heartbeat_interval`, which
-/// the worker configuration keeps positive.
-fn start_worker_heartbeat_loop(
-	ctx: JobExecutionCtx,
-	job_cancellation_signal: RuntimeCancellationSignal,
-	execution_heartbeat_interval: Duration,
-) -> WorkerHeartbeatLoopHandle {
-	let (stop_sender, mut stop_receiver) = tokio::sync::oneshot::channel();
-	WorkerHeartbeatLoopHandle::new(
-		tokio::spawn(async move {
-			let mut interval = tokio::time::interval(execution_heartbeat_interval);
-			interval.tick().await;
-			loop {
-				tokio::select! {
-					_ = &mut stop_receiver => return Ok(()),
-					_ = interval.tick() => {
-						// A stop request abandons a heartbeat that waits, for example, for a lock,
-						// so that a finished job's outcome does not wait behind it.
-						let heartbeat = tokio::select! {
-							_ = &mut stop_receiver => return Ok(()),
-							heartbeat = ctx.touch_execution_heartbeat() => heartbeat,
-						};
-						match heartbeat {
-							Ok(()) => {}
-							Err(HeartbeatError::JobNotRunning) => {
-								job_cancellation_signal.request_cancellation();
-								return Ok(());
-							}
-							Err(error) if !error.permits_worker_retry() => {
-								job_cancellation_signal.request_cancellation();
-								return Err(error);
-							}
-							// The next heartbeat tries again. The job's own task stops the
-							// handler when no heartbeat has succeeded for the stale threshold.
-							Err(_) => {}
-						}
-					}
-				}
-			}
-		}),
+enum BatchHeartbeatOutcome {
+	Renewed(Vec<HeartbeatOutcome>),
+	Stopped,
+}
+
+/// Spawns the single worker-level heartbeat task renewing all active in-flight claims in one
+/// `UNNEST` batch `UPDATE` statement per tick.
+pub(super) fn start_worker_heartbeat_task(runtime: WorkerRuntime) -> WorkerHeartbeatTask {
+	let (stop_sender, stop_receiver) = tokio::sync::oneshot::channel();
+	WorkerHeartbeatTask::new(
+		tokio::spawn(run_worker_heartbeat_loop(runtime, stop_receiver)),
 		stop_sender,
 	)
 }
 
-pub(in crate::queue) async fn stop_worker_heartbeat_loop(
-	mut handle: WorkerHeartbeatLoopHandle,
-) -> Result<(), WorkerJobError> {
-	handle.request_stop();
-	handle.await_stop().await
+async fn run_worker_heartbeat_loop(
+	runtime: WorkerRuntime,
+	mut stop_receiver: oneshot::Receiver<()>,
+) -> Result<(), ParanoidError> {
+	loop {
+		tokio::select! {
+			biased;
+			_ = &mut stop_receiver => return Ok(()),
+			() = runtime.active_heartbeats.wait_until_non_empty() => {}
+		}
+		let period = runtime.config.execution_heartbeat_interval;
+		let tick = sleep_for(period);
+		tokio::pin!(tick);
+		loop {
+			tokio::select! {
+				biased;
+				_ = &mut stop_receiver => return Ok(()),
+				() = runtime.active_heartbeats.wait_until_empty() => break,
+				() = &mut tick => {
+					// Count the database call toward the interval. After a delay,
+					// send one heartbeat without a burst of missed ticks.
+					tick.set(sleep_for(period));
+					let snapshot = runtime.active_heartbeats.snapshot();
+					if snapshot.is_empty() {
+						break;
+					}
+					let claims: Vec<_> = snapshot
+						.iter()
+						.map(|entry| &entry.receipt)
+						.collect();
+					let sent_at = tokio::time::Instant::now();
+					let batch_result = run_bounded_write_transaction_or_stop(
+						&runtime.ctx.background_pool,
+						c::QUEUE_HEARTBEAT_LABEL,
+						runtime.config.database_operation_timeout,
+						async {
+							let _ = (&mut stop_receiver).await;
+							BatchHeartbeatOutcome::Stopped
+						},
+						async |tx| {
+							runtime.ctx.admit(tx).await?;
+							super::super::storage::write::heartbeat_batch(
+								tx,
+								&runtime.ctx,
+								&claims,
+							)
+							.await
+							.map(BatchHeartbeatOutcome::Renewed)
+						},
+					)
+					.await;
+					match batch_result {
+						Ok(BatchHeartbeatOutcome::Stopped) => return Ok(()),
+						Ok(BatchHeartbeatOutcome::Renewed(renewed)) => {
+							runtime
+								.active_heartbeats
+								.apply_batch_result(&snapshot, &renewed, sent_at);
+						}
+						Err(error) if !error.permits_worker_retry() => {
+							// Returning Err triggers immediate worker abort in run_queue_worker_loop,
+							// leaving still-owned in-flight claims unsettled for cleanup rather than
+							// falsely marking them as LostOwnership.
+							return Err(error);
+						}
+						Err(_) => {}
+					}
+				}
+			}
+		}
+	}
 }
 
-pub(in crate::queue) struct WorkerHeartbeatLoopHandle {
+pub(in crate::queue) struct WorkerHeartbeatTask {
 	state: WorkerHeartbeatState,
 }
 
 enum WorkerHeartbeatState {
 	Running {
-		join: tokio::task::JoinHandle<Result<(), HeartbeatError>>,
+		join: tokio::task::JoinHandle<Result<(), ParanoidError>>,
 		stop: tokio::sync::oneshot::Sender<()>,
 	},
-	StopRequested(tokio::task::JoinHandle<Result<(), HeartbeatError>>),
+	StopRequested(tokio::task::JoinHandle<Result<(), ParanoidError>>),
 	Stopped,
 }
 
-impl WorkerHeartbeatLoopHandle {
+impl WorkerHeartbeatTask {
 	pub(in crate::queue) fn new(
-		join_handle: tokio::task::JoinHandle<Result<(), HeartbeatError>>,
+		join_handle: tokio::task::JoinHandle<Result<(), ParanoidError>>,
 		stop_sender: tokio::sync::oneshot::Sender<()>,
 	) -> Self {
 		Self {
@@ -370,6 +364,25 @@ impl WorkerHeartbeatLoopHandle {
 				join: join_handle,
 				stop: stop_sender,
 			},
+		}
+	}
+
+	/// Waits for the heartbeat task to exit unexpectedly before stop has been requested.
+	pub(super) async fn wait_unexpected_exit(&mut self) -> ParanoidError {
+		let WorkerHeartbeatState::Running { join, .. } = &mut self.state else {
+			return std::future::pending().await;
+		};
+		let result = join.await;
+		self.state = WorkerHeartbeatState::Stopped;
+		match result {
+			Ok(Err(error)) => error,
+			Ok(Ok(())) => {
+				ParanoidError::internal("queue worker heartbeat task exited unexpectedly")
+			}
+			Err(error) => ParanoidError::internal_with_source(
+				"queue worker heartbeat task failed to join",
+				error,
+			),
 		}
 	}
 
@@ -383,20 +396,20 @@ impl WorkerHeartbeatLoopHandle {
 		};
 	}
 
-	async fn await_stop(&mut self) -> Result<(), WorkerJobError> {
+	pub(in crate::queue) async fn stop_and_await(&mut self) -> Result<(), ParanoidError> {
 		self.request_stop();
 		let WorkerHeartbeatState::StopRequested(join) = &mut self.state else {
 			return Ok(());
 		};
 		let result = join.await;
 		self.state = WorkerHeartbeatState::Stopped;
-		result
-			.map_err(WorkerJobError::HeartbeatTaskJoinFailed)?
-			.map_err(WorkerJobError::Heartbeat)
+		result.map_err(|error| {
+			ParanoidError::internal_with_source("queue worker heartbeat task failed to join", error)
+		})?
 	}
 }
 
-impl Drop for WorkerHeartbeatLoopHandle {
+impl Drop for WorkerHeartbeatTask {
 	fn drop(&mut self) {
 		self.request_stop();
 		if let WorkerHeartbeatState::StopRequested(join) = &self.state {
@@ -405,28 +418,50 @@ impl Drop for WorkerHeartbeatLoopHandle {
 	}
 }
 
-pub(super) async fn complete_processed_queue_job(
+async fn complete_processed_queue_job(
 	runtime: &WorkerRuntime,
 	claimed_job: &ClaimedJob,
-) -> Result<ProcessedJobOutcome, WorkerJobError> {
-	let persisted = run_owned_job_worker_database_operation(
+	retry_policy: &RetryPolicy,
+	completion: JobCompletion,
+) -> Result<ProcessedJobOutcome, ParanoidError> {
+	let result = run_bounded_write_transaction(
+		&runtime.ctx.app_pool,
+		c::QUEUE_COMPLETE_LABEL,
 		runtime.config.database_operation_timeout,
-		|operation_timeout| {
-			mark_owned_running_job_completed_with_database_operation_timeout(
-				&runtime.queue,
-				&runtime.pool,
-				claimed_job,
-				operation_timeout,
-			)
+		async |tx| {
+			runtime.ctx.admit(tx).await?;
+			crate::queue::storage::write::complete_with(tx, &runtime.ctx, claimed_job, async |tx| {
+				match completion {
+					JobCompletion::Complete => Ok(()),
+					JobCompletion::Finalize(finalize) => {
+						queue_task_result_from_panic(async move { finalize(tx).await }).await
+					}
+				}
+			})
+			.await
 		},
 	)
 	.await;
-	settle_processed_queue_job(
-		runtime,
-		claimed_job,
-		persisted,
-		ProcessedJobOutcome::Succeeded,
-	)
+	let persisted = match result {
+		Ok(()) => Ok(OwnedJobUpdate::Applied(())),
+		Err(TaskError::ClaimLost) => Ok(OwnedJobUpdate::NotRunning),
+		Err(TaskError::Task {
+			error,
+			rollback_error: None,
+			..
+		}) => {
+			return handle_processed_queue_job_error(runtime, claimed_job, retry_policy, error)
+				.await;
+		}
+		Err(TaskError::Task {
+			rollback_error: Some(error),
+			..
+		}) => Err(error.into()),
+		Err(TaskError::Paranoid(error)) => Err(error),
+	};
+	settle_processed_queue_job(runtime, claimed_job, persisted, |()| {
+		ProcessedJobOutcome::Succeeded
+	})
 	.await
 }
 
@@ -434,139 +469,96 @@ pub(super) async fn handle_processed_queue_job_error(
 	runtime: &WorkerRuntime,
 	claimed_job: &ClaimedJob,
 	retry_policy: &RetryPolicy,
-	error: TaskError,
-) -> Result<ProcessedJobOutcome, WorkerJobError> {
+	error: JobFailure,
+) -> Result<ProcessedJobOutcome, ParanoidError> {
 	let job = claimed_job.job();
-	let Some(next_retry_count) = job.retry_count.checked_add(1) else {
-		use crate::queue::error::FromNativeQueueError;
-		let overflow_error = WorkerPersistenceError::from_native_queue_error(
-			crate::queue::engine::NativeQueueGroupError::Rejected(
-				crate::queue::engine::NativeQueueGroupRejectionError::Preparation(
-					crate::queue::QueueGroupError::JobTransition(
-						crate::queue::state::BoundJobTransitionError::Transition(
-							crate::queue::record_transitions::JobTransitionError::RetryCountOverflow,
-						),
-					),
-				),
-			),
-		);
-		return settle_processed_queue_job::<()>(
-			runtime,
-			claimed_job,
-			Err(overflow_error),
-			ProcessedJobOutcome::Failed,
-		)
-		.await;
-	};
-	let retries_exhausted = next_retry_count > job.max_retries;
-	if error.is_permanent() || retries_exhausted {
+	if error.is_permanent() || job.retry_count >= job.max_retries {
 		let reason = if error.is_permanent() {
 			DeadLetterReason::PermanentError
 		} else {
 			DeadLetterReason::MaxRetriesExceeded
 		};
-		return move_running_job_to_dead_letter_or_fail(
+		return fail_or_dead_letter_running_job(
 			runtime,
 			claimed_job,
-			error.msg(),
+			&error.diagnostic(),
 			!error.is_permanent(),
 			reason,
 		)
 		.await;
 	}
+	let Some(next_retry_count) = job
+		.retry_count
+		.checked_add(1)
+		.filter(|&count| count <= MAX_RETRIES)
+	else {
+		return settle_processed_queue_job::<()>(
+			runtime,
+			claimed_job,
+			Err(ParanoidError::overflow("queue retry count overflowed int4")),
+			|()| ProcessedJobOutcome::Failed,
+		)
+		.await;
+	};
 
-	let retry_after = compute_queue_retry_backoff(retry_policy, next_retry_count, &error)
-		.map_err(WorkerJobError::RetryJitterRandom)?;
-	let persisted = run_owned_job_worker_database_operation(
-		runtime.config.database_operation_timeout,
-		|operation_timeout| {
-			schedule_owned_running_job_retry_with_database_operation_timeout(
-				&runtime.queue,
-				&runtime.pool,
-				OwnedRunningJobRetryPersistence {
-					claimed_job,
-					new_retry_count: next_retry_count,
-					retry_after,
-					error_msg: error.msg(),
-				},
-				operation_timeout,
-			)
+	let retry_after = compute_queue_retry_backoff(retry_policy, next_retry_count, &error)?;
+	let persisted = schedule_owned_running_job_retry(
+		&runtime.ctx,
+		OwnedRunningJobRetryPersistence {
+			claimed_job,
+			new_retry_count: next_retry_count,
+			retry_after,
+			error_msg: &error.diagnostic(),
 		},
+		runtime.config.database_operation_timeout,
 	)
 	.await;
-	settle_processed_queue_job(
-		runtime,
-		claimed_job,
-		persisted,
-		ProcessedJobOutcome::Retried,
-	)
+	settle_processed_queue_job(runtime, claimed_job, persisted, |()| {
+		ProcessedJobOutcome::Retried
+	})
 	.await
 }
 
-pub(super) async fn move_running_job_to_dead_letter_or_fail(
+pub(super) async fn fail_or_dead_letter_running_job(
 	runtime: &WorkerRuntime,
 	claimed_job: &ClaimedJob,
 	error_msg: &str,
 	increment_retry_count: bool,
 	reason: DeadLetterReason,
-) -> Result<ProcessedJobOutcome, WorkerJobError> {
-	if runtime.config.dead_letters == QueueDeadLetterPolicy::MoveToDeadLetters {
-		let persisted = run_owned_job_worker_database_operation(
-			runtime.config.database_operation_timeout,
-			|operation_timeout| {
-				move_owned_running_job_to_dead_letter_with_database_operation_timeout(
-					&runtime.queue,
-					&runtime.pool,
-					OwnedRunningJobDeadLetterPersistence {
-						claimed_job,
-						error_msg,
-						increment_retry_count,
-						reason,
-					},
-					operation_timeout,
-				)
-			},
-		)
-		.await;
-		return settle_processed_queue_job(
-			runtime,
+) -> Result<ProcessedJobOutcome, ParanoidError> {
+	let persisted = fail_or_dead_letter_owned_running_job(
+		&runtime.ctx,
+		OwnedRunningJobFailPersistence {
 			claimed_job,
-			persisted,
-			ProcessedJobOutcome::DeadLettered,
-		)
-		.await;
-	}
-
-	let persisted = run_owned_job_worker_database_operation(
-		runtime.config.database_operation_timeout,
-		|operation_timeout| {
-			mark_owned_running_job_failed_with_database_operation_timeout(
-				&runtime.queue,
-				&runtime.pool,
-				claimed_job,
-				error_msg,
-				increment_retry_count,
-				operation_timeout,
-			)
+			error_msg,
+			increment_retry_count,
+			reason,
 		},
+		runtime.config.database_operation_timeout,
 	)
 	.await;
-	settle_processed_queue_job(runtime, claimed_job, persisted, ProcessedJobOutcome::Failed).await
+	settle_processed_queue_job(runtime, claimed_job, persisted, |dead_letter_id| {
+		if dead_letter_id.is_some() {
+			ProcessedJobOutcome::DeadLettered
+		} else {
+			ProcessedJobOutcome::Failed
+		}
+	})
+	.await
 }
 
 async fn settle_processed_queue_job<T>(
 	runtime: &WorkerRuntime,
 	claimed_job: &ClaimedJob,
-	persisted: Result<Option<T>, WorkerPersistenceError>,
-	outcome: ProcessedJobOutcome,
-) -> Result<ProcessedJobOutcome, WorkerJobError> {
+	persisted: Result<OwnedJobUpdate<T>, ParanoidError>,
+	outcome_fn: impl FnOnce(T) -> ProcessedJobOutcome,
+) -> Result<ProcessedJobOutcome, ParanoidError> {
 	match persisted {
-		Ok(Some(_)) => Ok(outcome),
-		Ok(None) => Ok(ProcessedJobOutcome::LostOwnership),
+		Ok(OwnedJobUpdate::Applied(value)) => Ok(outcome_fn(value)),
+		Ok(OwnedJobUpdate::NotRunning) => Ok(ProcessedJobOutcome::LostOwnership),
 		Err(error) => {
 			let requeue_result = requeue_started_job_after_worker_persistence_failure(
-				&runtime.queue,
-				&runtime.pool,
+				&runtime.ctx,
 				claimed_job,
 				runtime.config.database_operation_timeout,
 			)
@@ -579,73 +571,67 @@ async fn settle_processed_queue_job<T>(
 	}
 }
 
-pub(super) async fn requeue_started_job_after_worker_persistence_failure(
-	queue: &WorkerQueue,
-	pool: &WritePool,
-	claimed_job: &ClaimedJob,
-	database_operation_timeout: Duration,
-) -> Result<(), WorkerRequeueError> {
-	match return_owned_started_running_job_to_pending_with_database_operation_timeout(
-		queue,
-		pool,
-		claimed_job,
-		database_operation_timeout,
-	)
-	.await
-	{
-		Ok(OwnedJobUpdate::Applied(())) | Ok(OwnedJobUpdate::NotRunning) => Ok(()),
+async fn requeue_started_job_after_worker_persistence_failure(
+	ctx: &RuntimeContext,
 
+	claimed_job: &ClaimedJob,
+	database_operation_timeout: Option<Duration>,
+) -> Result<(), ParanoidError> {
+	match return_owned_started_running_job_to_pending(ctx, claimed_job, database_operation_timeout)
+		.await
+	{
+		Ok(OwnedJobUpdate::Applied(()) | OwnedJobUpdate::NotRunning) => Ok(()),
 		Err(error) => Err(error),
 	}
 }
 
 pub(in crate::queue) fn worker_job_persistence_error_after_requeue(
-	persistence_error: WorkerPersistenceError,
-	requeue_result: Result<(), WorkerRequeueError>,
-) -> WorkerJobError {
+	persistence_error: ParanoidError,
+	requeue_result: Result<(), ParanoidError>,
+) -> ParanoidError {
 	match requeue_result {
-		Ok(()) => WorkerJobError::Persistence(persistence_error),
-		Err(requeue_error) => WorkerJobError::PersistenceAndRequeue {
-			persistence_error,
-			requeue_error,
-		},
+		Ok(()) => persistence_error,
+		Err(requeue_error) => ParanoidError::multiple(
+			"queue job persistence failed and returning the job to pending also failed",
+			vec![persistence_error, requeue_error],
+		),
 	}
 }
 
-pub(in crate::queue) fn combine_worker_heartbeat_and_job_finalization_results(
-	heartbeat_result: Result<(), WorkerJobError>,
-	finalization_result: Result<ProcessedJobOutcome, WorkerJobError>,
-) -> Result<ProcessedJobOutcome, WorkerJobError> {
-	match (heartbeat_result, finalization_result) {
-		(Ok(()), result) => result,
-		(Err(heartbeat_error), Ok(_)) => Err(heartbeat_error),
-		(Err(heartbeat_error), Err(finalization_error)) => {
-			Err(WorkerJobError::HeartbeatAndFinalization {
-				heartbeat_error: Box::new(heartbeat_error),
-				finalization_error: Box::new(finalization_error),
-			})
-		}
+pub(in crate::queue) fn combine_worker_heartbeat_and_cleanup_results(
+	summary: WorkerRunLoopSummary,
+	heartbeat_result: Result<(), ParanoidError>,
+	cleanup_result: Result<(), ParanoidError>,
+) -> Result<WorkerRunLoopSummary, ParanoidError> {
+	match (heartbeat_result, cleanup_result) {
+		(Ok(()), Ok(())) => Ok(summary),
+		(Err(heartbeat_error), Ok(())) => Err(heartbeat_error),
+		(Ok(()), Err(cleanup_error)) => Err(cleanup_error),
+		(Err(heartbeat_error), Err(cleanup_error)) => Err(ParanoidError::multiple(
+			"queue worker heartbeat and claim cleanup both failed",
+			vec![heartbeat_error, cleanup_error],
+		)),
 	}
 }
 
 pub(in crate::queue) fn worker_runtime_error_after_claimed_job_cleanup(
-	worker_error: WorkerRunError,
-	cleanup_result: Result<(), WorkerStepError>,
-) -> WorkerRunError {
+	worker_error: ParanoidError,
+	cleanup_result: Result<(), ParanoidError>,
+) -> ParanoidError {
 	match cleanup_result {
 		Ok(()) => worker_error,
-		Err(cleanup_error) => WorkerRunError::RuntimeFailureAndClaimedJobCleanupFailed {
-			worker_error: Box::new(worker_error),
-			cleanup_error,
-		},
+		Err(cleanup_error) => ParanoidError::multiple(
+			"queue worker failed and claimed job cleanup also failed",
+			vec![worker_error, cleanup_error],
+		),
 	}
 }
 
 pub(in crate::queue) fn worker_runtime_error_after_in_flight_abort_and_claimed_job_cleanup(
-	worker_error: WorkerRunError,
-	mut in_flight_errors: Vec<WorkerRunError>,
-	cleanup_result: Result<(), WorkerStepError>,
-) -> WorkerRunError {
+	worker_error: ParanoidError,
+	mut in_flight_errors: Vec<ParanoidError>,
+	cleanup_result: Result<(), ParanoidError>,
+) -> ParanoidError {
 	let primary_error =
 		worker_runtime_error_after_claimed_job_cleanup(worker_error, cleanup_result);
 	if in_flight_errors.is_empty() {
@@ -655,33 +641,37 @@ pub(in crate::queue) fn worker_runtime_error_after_in_flight_abort_and_claimed_j
 	let mut failures = Vec::with_capacity(in_flight_errors.len() + 1);
 	failures.push(primary_error);
 	failures.append(&mut in_flight_errors);
-	WorkerRunError::MultipleFailures { failures }
+	ParanoidError::multiple("multiple queue worker failures occurred", failures)
 }
 
 pub(in crate::queue) fn worker_runtime_shutdown_timeout_result_after_in_flight_abort_and_claimed_job_cleanup(
 	summary: WorkerRunLoopSummary,
-	mut in_flight_errors: Vec<WorkerRunError>,
-	cleanup_result: Result<(), WorkerStepError>,
-) -> Result<WorkerRunLoopSummary, WorkerRunError> {
+	mut in_flight_errors: Vec<ParanoidError>,
+	cleanup_result: Result<(), ParanoidError>,
+) -> Result<WorkerRunLoopSummary, ParanoidError> {
 	match (cleanup_result, in_flight_errors.len()) {
 		(Ok(()), 0) => Ok(summary),
-		(Err(cleanup_error), 0) => Err(WorkerRunError::ClaimedJobCleanup(cleanup_error)),
+		(Err(cleanup_error), 0) => Err(cleanup_error),
 		(Ok(()), 1) => Err(in_flight_errors.remove(0)),
 		(Err(cleanup_error), _) => {
 			let mut failures = Vec::with_capacity(in_flight_errors.len() + 1);
-			failures.push(WorkerRunError::ClaimedJobCleanup(cleanup_error));
+			failures.push(cleanup_error);
 			failures.append(&mut in_flight_errors);
-			Err(WorkerRunError::MultipleFailures { failures })
+			Err(ParanoidError::multiple(
+				"multiple queue worker shutdown failures occurred",
+				failures,
+			))
 		}
-		(Ok(()), _) => Err(WorkerRunError::MultipleFailures {
-			failures: in_flight_errors,
-		}),
+		(Ok(()), _) => Err(ParanoidError::multiple(
+			"multiple queue worker shutdown failures occurred",
+			in_flight_errors,
+		)),
 	}
 }
 
 pub(super) struct WorkerJobAbortOutcome {
 	pub(super) cancelled_job_count: u32,
-	pub(super) errors: Vec<WorkerRunError>,
+	pub(super) errors: Vec<ParanoidError>,
 }
 
 pub(super) async fn abort_and_collect_in_flight_jobs(
@@ -701,7 +691,6 @@ pub(super) async fn abort_and_collect_in_flight_jobs(
 				}
 			}
 			Err(error) if error.is_cancelled() => {
-				// The validated worker concurrency bounds this count to at most 1,000.
 				cancelled_job_count += 1;
 			}
 			joined => {
@@ -721,97 +710,73 @@ pub(super) async fn abort_and_collect_in_flight_jobs(
 
 pub(in crate::queue) fn worker_runtime_error_from_joined_in_flight_job_after_abort(
 	joined: JoinedJob,
-) -> Option<WorkerRunError> {
+) -> Option<ParanoidError> {
 	match joined {
 		Ok(Ok(_)) => None,
-		Ok(Err(error)) => Some(WorkerRunError::Job(error)),
+		Ok(Err(error)) => Some(error),
 		Err(error) if error.is_cancelled() => None,
-		Err(error) => Some(WorkerRunError::JobTaskJoinFailed(error)),
+		Err(error) => Some(ParanoidError::internal_with_source(
+			"queue job task failed to join",
+			error,
+		)),
 	}
 }
 
-/// Returns the jobs of `claimed_jobs` to pending after the worker's job tasks ended: first the
-/// jobs with an execution that has not started, then the started ones. Each step is its own
-/// transaction under the worker's database operation timeout. A step waits for a job that
-/// another transaction holds, so no job of `claimed_jobs` stays running under its claim after
-/// both steps.
+/// All handlers have joined. No unsettled claim can still start execution,
+/// so one token-checked batch can return both started and unstarted jobs.
 pub(super) async fn return_claimed_jobs_after_worker_task_failure(
-	queue: &WorkerQueue,
-	pool: &WritePool,
-	claimed_jobs: &[ClaimedJob],
-	database_operation_timeout: Duration,
-) -> Result<(), WorkerStepError> {
+	ctx: &RuntimeContext,
+
+	claimed_jobs: &[ClaimReceipt],
+	database_operation_timeout: Option<Duration>,
+) -> Result<(), ParanoidError> {
 	if claimed_jobs.is_empty() {
 		return Ok(());
 	}
-	return_available_owned_unstarted_running_jobs_to_pending_with_database_operation_timeout(
-		queue,
-		pool,
+	return_available_owned_jobs_to_pending_batch(
+		ctx,
 		claimed_jobs,
-		database_operation_timeout,
-	)
-	.await?;
-	return_available_owned_started_running_jobs_to_pending_with_database_operation_timeout(
-		queue,
-		pool,
-		claimed_jobs,
+		ReturnPendingFilter::Any,
 		database_operation_timeout,
 	)
 	.await?;
 	Ok(())
 }
 
-/// Returns the jobs of one claim to pending, for a claim with a `COMMIT` that may have succeeded
-/// without the claimant learning of it. The claimant never received the claim's jobs, so none of
-/// them has started, and the step waits for a job that another transaction holds.
-pub(super) async fn return_jobs_of_undelivered_claim(
-	queue: &WorkerQueue,
-	pool: &WritePool,
-	worker_owner_id: &WorkerOwnerId,
-	worker_claim_token: &WorkerClaimToken,
-	database_operation_timeout: Duration,
-) -> Result<(), WorkerStepError> {
-	return_jobs_claimed_with_token_with_database_operation_timeout(
-		queue,
-		pool,
-		worker_owner_id,
-		worker_claim_token,
-		database_operation_timeout,
-	)
-	.await
-}
-
-/// Releases a claim by its token in the background when it is dropped armed. A worker arms it
-/// before it claims and disarms it once the claim's result is delivered or the claim cannot
-/// have committed.
+/// Releases the exact batch of undelivered claims in the background if dropped while armed (for
+/// example, when `claim_due` is dropped or fails with an unknown `COMMIT` outcome).
 pub(in crate::queue) struct UndeliveredClaimRelease {
 	release: Option<UndeliveredClaim>,
 }
 
 struct UndeliveredClaim {
-	queue: WorkerQueue,
-	pool: WritePool,
+	transaction_ended: oneshot::Receiver<()>,
+	ctx: Arc<RuntimeContext>,
+	_cleanup: crate::installation::lifecycle::RuntimeWorkGuard,
 	runtime_handle: RuntimeHandle,
-	worker_owner_id: WorkerOwnerId,
-	worker_claim_token: WorkerClaimToken,
-	database_operation_timeout: Duration,
+	receipts: Vec<ClaimReceipt>,
+	database_operation_timeout: Option<Duration>,
 }
 
 impl UndeliveredClaimRelease {
 	pub(in crate::queue) fn arm(
-		queue: &WorkerQueue,
-		pool: &WritePool,
-		worker_owner_id: &WorkerOwnerId,
-		worker_claim_token: &WorkerClaimToken,
-		database_operation_timeout: Duration,
+		tx: &mut Tx<'_, Write>,
+		ctx: &Arc<RuntimeContext>,
+		jobs: &[ClaimedJob],
+		database_operation_timeout: Option<Duration>,
 	) -> Self {
+		let (until_transaction_ends, transaction_ended) = oneshot::channel();
+		tx.retain_resource(until_transaction_ends);
 		Self {
 			release: Some(UndeliveredClaim {
-				queue: queue.clone(),
-				pool: pool.clone(),
+				transaction_ended,
+				ctx: Arc::clone(ctx),
+				_cleanup: ctx
+					.lifecycle
+					.enter_cleanup()
+					.expect("the claim transaction holds a runtime guard"),
 				runtime_handle: RuntimeHandle::current(),
-				worker_owner_id: worker_owner_id.clone(),
-				worker_claim_token: worker_claim_token.clone(),
+				receipts: jobs.iter().map(|job| job.receipt().clone()).collect(),
 				database_operation_timeout,
 			}),
 		}
@@ -827,35 +792,31 @@ impl Drop for UndeliveredClaimRelease {
 		let Some(claim) = self.release.take() else {
 			return;
 		};
-		// The claim's `COMMIT` may still be running in the background, and a release that runs
-		// before it ends finds no claim to release.
-		let running_transaction_control = claim.pool.running_transaction_control();
 		claim.runtime_handle.clone().spawn(async move {
-			let claim = &claim;
-			running_transaction_control
-				.run_now_and_after_they_end(|| async move {
-					// Drop cannot await. Stale-job reclamation remains the durable recovery path
-					// if this best-effort release cannot complete.
-					let _release_result = return_jobs_of_undelivered_claim(
-						&claim.queue,
-						&claim.pool,
-						&claim.worker_owner_id,
-						&claim.worker_claim_token,
-						claim.database_operation_timeout,
-					)
-					.await;
-				})
+			let _cleanup = claim._cleanup;
+			return_after_claim_transaction(claim.transaction_ended, || async {
+				let _ = return_available_owned_jobs_to_pending_batch(
+					&claim.ctx,
+					&claim.receipts,
+					ReturnPendingFilter::Unstarted,
+					claim.database_operation_timeout,
+				)
 				.await;
+			})
+			.await;
 		});
 	}
 }
 
-/// The worker's result from the join result of its task.
-pub fn queue_worker_run_loop_result_from_join_result(
-	join_result: Result<Result<WorkerRunLoopSummary, WorkerRunError>, tokio::task::JoinError>,
-) -> Result<WorkerRunLoopSummary, WorkerRunError> {
+/// Maps a Tokio task join result into a worker run result.
+pub(in crate::queue) fn queue_worker_run_loop_result_from_join_result(
+	join_result: Result<Result<WorkerRunLoopSummary, ParanoidError>, tokio::task::JoinError>,
+) -> Result<WorkerRunLoopSummary, ParanoidError> {
 	match join_result {
 		Ok(result) => result,
-		Err(error) => Err(WorkerRunError::WorkerTaskJoinFailed(error)),
+		Err(error) => Err(ParanoidError::internal_with_source(
+			"queue worker task failed to join",
+			error,
+		)),
 	}
 }

@@ -1,181 +1,172 @@
-//! The handles that an operation runs against.
+//! The database handles that Paranoid operations run against.
 
 use super::{
-	Pool, TransactionFailure, Tx, WritePool, WriteTx,
+	AccessMode, Pool, Read, TransactionFailure, Tx, Write,
 	finish_pool_owned_rollback_only_transaction_and_preserve_rollback_error,
 	finish_pool_owned_write_transaction_and_preserve_rollback_error,
 };
 
-/// A handle that a read operation runs against: [`&Pool`](Pool), [`&WritePool`](WritePool), [`&mut
-/// Tx`](Tx), or [`&mut WriteTx`](WriteTx).
+/// A handle that a Paranoid operation runs against, parameterized by its required access mode
+/// ([`Read`] or [`Write`]).
 ///
-/// With a pool, the operation runs in its own `READ ONLY` transaction, which it ends with a
-/// rollback because it writes nothing; PostgreSQL rejects a write there. With a transaction, the
-/// operation joins it, and the caller ends the transaction.
+/// - `Database<Read>` is implemented for [`&Pool<Read>`](Pool), [`&Pool<Write>`](Pool),
+///   [`&mut Tx<'_, Read>`](Tx), and [`&mut Tx<'_, Write>`](Tx). With a pool, the operation runs
+///   in its own `READ ONLY` transaction, which ends with a rollback because it writes nothing;
+///   PostgreSQL rejects a write there.
+/// - `Database<Write>` is implemented for [`&Pool<Write>`](Pool) and [`&mut Tx<'_, Write>`](Tx).
+///   With a pool, the operation runs in its own `READ COMMITTED` transaction (inheriting the
+///   role's `default_transaction_read_only`), committing on success and rolling back on failure.
 ///
-/// Applications pass these handles to Paranoid's operations and cannot implement this trait.
-pub trait Database: sealed::Database {}
+/// With a transaction handle, the operation joins that transaction and the caller commits or
+/// rolls it back. Storage operations require the same installation and `READ COMMITTED`
+/// isolation. Paranoid reuses admission for consecutive operations on one runtime.
+/// A rollback to a savepoint can release the installation lock, so Paranoid
+/// checks admission again after any batch that can perform such a rollback.
+/// During V1 coexistence and backfill, Paranoid uses a savepoint around each
+/// runtime write that joins a transaction. If a later record fails validation,
+/// the caller can commit unrelated work without committing a partial operation.
+/// Applications cannot implement this trait.
+pub trait Database<M: AccessMode = Read>: sealed::Database<M> {}
 
-/// A handle that a write operation runs against: [`&WritePool`](WritePool) or
-/// [`&mut WriteTx`](WriteTx).
-///
-/// With a pool, the operation runs in its own transaction, which it commits when the operation
-/// succeeds and rolls back when it fails. With a transaction, the operation joins it, and the
-/// caller commits or rolls back the transaction.
-///
-/// Applications pass these handles to Paranoid's operations and cannot implement this trait.
-pub trait WriteDatabase: sealed::WriteDatabase {}
-
-impl Database for &Pool {}
-impl Database for &WritePool {}
-impl Database for &mut Tx<'_> {}
-impl Database for &mut WriteTx<'_> {}
-impl WriteDatabase for &WritePool {}
-impl WriteDatabase for &mut WriteTx<'_> {}
+impl<M: AccessMode> Database<Read> for &Pool<M> {}
+impl<M: AccessMode> Database<Read> for &mut Tx<'_, M> {}
+impl Database<Write> for &Pool<Write> {}
+impl Database<Write> for &mut Tx<'_, Write> {}
 
 pub mod sealed {
-	use super::{TransactionFailure, Tx, WriteTx};
+	use super::{AccessMode, TransactionFailure, Tx};
 
-	/// Runs `work_fn` against a handle. When the handle is a pool, `work_fn` runs in a transaction
-	/// that this method begins and ends, converting transaction control errors through
-	/// [`TransactionFailure`]. When the handle is a transaction, `work_fn` joins it.
-	pub trait Database: Sized + Send {
-		fn run_read<R, E, W>(
+	/// Runs `work_fn` against a handle. When the handle is a pool, `work_fn` runs in a
+	/// transaction that this method begins and ends, converting transaction control errors
+	/// through [`TransactionFailure`]. When the handle is a transaction, `work_fn` joins it.
+	pub trait Database<M: AccessMode>: Sized + Send {
+		const BORROWS_TRANSACTION: bool;
+
+		fn run<R, E, W>(
 			self,
 			operation_label: &'static str,
 			work_fn: W,
 		) -> impl Future<Output = Result<R, E>>
 		where
 			E: TransactionFailure,
-			W: AsyncFnOnce(&mut Tx<'_>) -> Result<R, E>;
-	}
-
-	/// The write counterpart of [`Database`].
-	pub trait WriteDatabase: Sized + Send {
-		fn run_write<R, E, W>(
-			self,
-			operation_label: &'static str,
-			work_fn: W,
-		) -> impl Future<Output = Result<R, E>>
-		where
-			E: TransactionFailure,
-			W: AsyncFnOnce(&mut WriteTx<'_>) -> Result<R, E>;
+			W: AsyncFnOnce(&mut Tx<'_, M>) -> Result<R, E>;
 	}
 }
 
-trait BorrowedTx<'tx> {
-	fn as_tx_mut(&mut self) -> &mut Tx<'tx>;
-}
-
-impl<'tx> BorrowedTx<'tx> for Tx<'tx> {
-	fn as_tx_mut(&mut self) -> &mut Tx<'tx> {
-		self
-	}
-}
-
-impl<'tx> BorrowedTx<'tx> for WriteTx<'tx> {
-	fn as_tx_mut(&mut self) -> &mut Tx<'tx> {
-		&mut self.tx
-	}
-}
-
-async fn run_in_borrowed_tx<'tx, T, R, E, W>(tx: &mut T, work_fn: W) -> Result<R, E>
+async fn run_in_borrowed_tx<M: AccessMode, R, E, W>(
+	tx: &mut Tx<'_, M>,
+	operation_label: &'static str,
+	work_fn: W,
+) -> Result<R, E>
 where
-	T: BorrowedTx<'tx>,
 	E: TransactionFailure,
-	W: AsyncFnOnce(&mut T) -> Result<R, E>,
+	W: AsyncFnOnce(&mut Tx<'_, M>) -> Result<R, E>,
 {
-	let mut interruption = tx.as_tx_mut().track_statement_interruption();
+	tx.check_ready_for_operation(operation_label)
+		.map_err(E::from_database_error)?;
+	let mut interruption = tx.track_statement_interruption();
 	let result = work_fn(tx).await;
 	interruption.complete();
 	if let Err(error) = &result
 		&& error.involves_database_failure()
 	{
-		tx.as_tx_mut().note_statement_failure();
+		tx.note_statement_failure();
 	}
 	result
 }
 
-impl sealed::Database for &Pool {
-	async fn run_read<R, E, W>(self, operation_label: &'static str, work_fn: W) -> Result<R, E>
-	where
-		E: TransactionFailure,
-		W: AsyncFnOnce(&mut Tx<'_>) -> Result<R, E>,
-	{
-		let mut tx = self
-			.begin_labeled_transaction(operation_label)
-			.await
-			.map_err(|error| E::from_database_error(error.with_operation_label(operation_label)))?;
-		let result = work_fn(&mut tx).await;
-		finish_pool_owned_rollback_only_transaction_and_preserve_rollback_error(
-			operation_label,
-			tx,
-			result,
-			E::from_database_error,
-			E::from_rollback_failure,
-		)
+async fn run_read<M: AccessMode, R, E, W>(
+	pool: &Pool<M>,
+	operation_label: &'static str,
+	work_fn: W,
+) -> Result<R, E>
+where
+	E: TransactionFailure,
+	W: AsyncFnOnce(&mut Tx<'_, Read>) -> Result<R, E>,
+{
+	let mut tx = pool
+		.begin_labeled_read_transaction(operation_label)
 		.await
-	}
+		.map_err(|error| E::from_database_error(error.with_operation_label(operation_label)))?;
+	let result = work_fn(&mut tx).await;
+	finish_pool_owned_rollback_only_transaction_and_preserve_rollback_error(
+		operation_label,
+		tx,
+		result,
+		E::from_database_error,
+		E::from_rollback_failure,
+	)
+	.await
 }
 
-impl sealed::Database for &WritePool {
-	async fn run_read<R, E, W>(self, operation_label: &'static str, work_fn: W) -> Result<R, E>
-	where
-		E: TransactionFailure,
-		W: AsyncFnOnce(&mut Tx<'_>) -> Result<R, E>,
-	{
-		sealed::Database::run_read(&self.pool, operation_label, work_fn).await
-	}
-}
-
-impl sealed::Database for &mut Tx<'_> {
-	async fn run_read<R, E, W>(self, _operation: &'static str, work_fn: W) -> Result<R, E>
-	where
-		E: TransactionFailure,
-		W: AsyncFnOnce(&mut Tx<'_>) -> Result<R, E>,
-	{
-		run_in_borrowed_tx(self, work_fn).await
-	}
-}
-
-impl sealed::Database for &mut WriteTx<'_> {
-	async fn run_read<R, E, W>(self, operation_label: &'static str, work_fn: W) -> Result<R, E>
-	where
-		E: TransactionFailure,
-		W: AsyncFnOnce(&mut Tx<'_>) -> Result<R, E>,
-	{
-		sealed::Database::run_read(&mut self.tx, operation_label, work_fn).await
-	}
-}
-
-impl sealed::WriteDatabase for &WritePool {
-	async fn run_write<R, E, W>(self, operation_label: &'static str, work_fn: W) -> Result<R, E>
-	where
-		E: TransactionFailure,
-		W: AsyncFnOnce(&mut WriteTx<'_>) -> Result<R, E>,
-	{
-		let mut tx = self
-			.begin_labeled_transaction(operation_label)
-			.await
-			.map_err(|error| E::from_database_error(error.with_operation_label(operation_label)))?;
-		let result = work_fn(&mut tx).await;
-		finish_pool_owned_write_transaction_and_preserve_rollback_error(
-			operation_label,
-			tx,
-			result,
-			E::from_database_error,
-			E::from_rollback_failure,
-		)
+async fn run_write<R, E, W>(
+	pool: &Pool<Write>,
+	operation_label: &'static str,
+	work_fn: W,
+) -> Result<R, E>
+where
+	E: TransactionFailure,
+	W: AsyncFnOnce(&mut Tx<'_, Write>) -> Result<R, E>,
+{
+	let mut tx = pool
+		.begin_labeled_transaction(operation_label)
 		.await
+		.map_err(|error| E::from_database_error(error.with_operation_label(operation_label)))?;
+	let result = work_fn(&mut tx).await;
+	finish_pool_owned_write_transaction_and_preserve_rollback_error(
+		operation_label,
+		tx,
+		result,
+		E::from_database_error,
+		E::from_rollback_failure,
+	)
+	.await
+}
+
+impl<M: AccessMode> sealed::Database<Read> for &Pool<M> {
+	const BORROWS_TRANSACTION: bool = false;
+
+	async fn run<R, E, W>(self, operation_label: &'static str, work_fn: W) -> Result<R, E>
+	where
+		E: TransactionFailure,
+		W: AsyncFnOnce(&mut Tx<'_, Read>) -> Result<R, E>,
+	{
+		run_read(self, operation_label, work_fn).await
 	}
 }
 
-impl sealed::WriteDatabase for &mut WriteTx<'_> {
-	async fn run_write<R, E, W>(self, _operation: &'static str, work_fn: W) -> Result<R, E>
+impl<M: AccessMode> sealed::Database<Read> for &mut Tx<'_, M> {
+	const BORROWS_TRANSACTION: bool = true;
+
+	async fn run<R, E, W>(self, operation_label: &'static str, work_fn: W) -> Result<R, E>
 	where
 		E: TransactionFailure,
-		W: AsyncFnOnce(&mut WriteTx<'_>) -> Result<R, E>,
+		W: AsyncFnOnce(&mut Tx<'_, Read>) -> Result<R, E>,
 	{
-		run_in_borrowed_tx(self, work_fn).await
+		run_in_borrowed_tx(self.as_read_tx_mut(), operation_label, work_fn).await
+	}
+}
+
+impl sealed::Database<Write> for &Pool<Write> {
+	const BORROWS_TRANSACTION: bool = false;
+
+	async fn run<R, E, W>(self, operation_label: &'static str, work_fn: W) -> Result<R, E>
+	where
+		E: TransactionFailure,
+		W: AsyncFnOnce(&mut Tx<'_, Write>) -> Result<R, E>,
+	{
+		run_write(self, operation_label, work_fn).await
+	}
+}
+
+impl sealed::Database<Write> for &mut Tx<'_, Write> {
+	const BORROWS_TRANSACTION: bool = true;
+
+	async fn run<R, E, W>(self, operation_label: &'static str, work_fn: W) -> Result<R, E>
+	where
+		E: TransactionFailure,
+		W: AsyncFnOnce(&mut Tx<'_, Write>) -> Result<R, E>,
+	{
+		run_in_borrowed_tx(self, operation_label, work_fn).await
 	}
 }

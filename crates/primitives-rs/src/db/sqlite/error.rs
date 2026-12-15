@@ -3,6 +3,9 @@ use std::sync::Arc;
 /// Opening or configuring a SQLite connection failed.
 #[derive(Debug, thiserror::Error)]
 pub enum OpenError {
+	/// The filesystem granted read-only access to a requested writable database.
+	#[error("SQLite could only open the database for reading")]
+	ReadOnlyFallback,
 	/// An empty path or `:memory:` would select a nonpersistent database.
 	#[error("SQLite database path must name a persistent file")]
 	NonPersistentPath,
@@ -38,6 +41,9 @@ pub enum OpenError {
 /// without executing more SQL, and the transaction cannot commit.
 #[derive(Clone, Debug, thiserror::Error)]
 pub enum OperationError {
+	/// SQLite would truncate this statement at the first NUL byte.
+	#[error("SQLite statements cannot contain NUL bytes")]
+	SqlContainsNul,
 	/// SQLite rejected a statement or row decoding failed.
 	#[error("SQLite operation failed: {0}")]
 	Sqlite(#[source] Arc<rusqlite::Error>),

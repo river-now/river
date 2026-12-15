@@ -36,7 +36,7 @@ export function routeComponent<Props>(
 }
 
 // A route boundary that uses the application's fallback must retain the same
-// component identity so that the adapter can recognize that boundary.
+// component identity so that the UI adapter can recognize that boundary.
 const errorComponents = new WeakMap<object, EffectUiViewComponent<never>>();
 
 export function errorComponent<Props>(input: EffectUiErrorComponent<Props>) {

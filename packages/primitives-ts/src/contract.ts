@@ -6,6 +6,9 @@
 /** Maximum safe 32-bit signed timer delay accepted by standard JS timers. */
 export const MAX_TIMER_MILLIS = 2_147_483_647;
 
+/** Default capacity for bounded event streams. */
+export const DEFAULT_EVENT_BUFFER_SIZE = 64;
+
 export const DOM_EVENT_FOCUS = "focus";
 
 export const DOM_EVENT_VISIBILITY_CHANGE = "visibilitychange";
@@ -53,6 +56,7 @@ export const COOKIE_SAME_SITE_STRICT = "Strict";
 
 export const HTTP_METHOD_GET = "GET";
 
+export const FETCH_MODE_NO_CORS = "no-cors";
 export const FETCH_CACHE_NO_STORE = "no-store";
 
 export const HTTP_HEADER_ACCEPT = "accept";
@@ -78,3 +82,28 @@ export const MAX_RANDOM_TEXT_LENGTH = 0x0fff_ffff;
 
 /** Maximum word count accepted by `generateRandomWordId`. */
 export const MAX_RANDOM_WORD_COUNT = Math.floor(MAX_RANDOM_TEXT_LENGTH / 9);
+
+export const HEX_LOWER_ALPHABET = "0123456789abcdef";
+
+export const HEX_UPPER_ALPHABET = "0123456789ABCDEF";
+
+export const BASE64_ALPHABET =
+	"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+export const BASE64URL_ALPHABET =
+	"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+export const BASE32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+
+export const BASE32_LOWER_ALPHABET = "abcdefghijklmnopqrstuvwxyz234567";
+
+export const CROCKFORD_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
+export const BASE58_ALPHABET =
+	"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+
+export const RANDOM_LOWERCASE_ALPHANUMERIC =
+	"0123456789abcdefghijklmnopqrstuvwxyz";
+
+export const RANDOM_MIXED_CASE_ALPHANUMERIC =
+	"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";

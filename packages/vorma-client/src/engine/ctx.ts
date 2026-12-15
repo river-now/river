@@ -1,7 +1,6 @@
 import type * as Deferred from "effect/Deferred";
 import type * as Effect from "effect/Effect";
 import type * as Exit from "effect/Exit";
-import type * as PubSub from "effect/PubSub";
 import type * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import type * as Scope from "effect/Scope";
 import type { ActivityTracker } from "primitives-ts/async-work/activity-indicator";
@@ -13,6 +12,8 @@ import type {
 	QueryEndpointError,
 	RevalidationError,
 } from "./errors.ts";
+import type { createClientEvents } from "./events.ts";
+import type { RuntimeApp } from "./generated-types.ts";
 import type {
 	HostHistoryEntry,
 	HostScrollPosition,
@@ -25,30 +26,31 @@ import type { ClientGeneration } from "./resources.ts";
 import type { RouteCacheStore } from "./route-cache.ts";
 import type { ClientRuntime, ClientTimerHandle } from "./runtime.ts";
 import type {
-	ClientEvent,
-	CoreOptions,
+	SharedClientOptions,
 	NavResult,
-	NavSource,
 	QueryEndpointSuccess,
 	RevalidationResult,
 } from "./types.ts";
 
-/** Teardown function returned by `RendererAdapter.mountRoot`; may complete synchronously or asynchronously. */
+/** Teardown function returned by `UiAdapter.mountRoot`; may complete synchronously or asynchronously. */
 export type MountRootTeardown = () =>
 	| void
 	| Promise<void>
 	| Effect.Effect<void, unknown>;
 
-/** Commit confirmation returned by `RendererAdapter.awaitCommit`. */
+/** Commit confirmation returned by `UiAdapter.awaitCommit`. */
 export type FrameCommitAck = void | Promise<void> | Effect.Effect<void>;
 
-/** What the core needs from a renderer adapter. */
+/** What the core needs from a UI adapter. */
 export type RendererBinding<MountTarget = any> = {
-	/** Mounts the application's root with the renderer and returns the teardown function. */
-	readonly mountRoot: (target: MountTarget) => MountRootTeardown;
+	/** Registers renderer resources in the mount scope and may return a teardown function. */
+	readonly mountRoot: (
+		target: MountTarget,
+		scope: Scope.Scope,
+	) => MountRootTeardown | undefined;
 	/**
-	 * Optional commit confirmation hook called right after `coreStateAtom`
-	 * updates. Returning `undefined` confirms synchronously; returning a
+	 * Called after the root mounts and after subsequent frame publications.
+	 * Returning `undefined` confirms synchronously; returning a
 	 * `Promise<void>` or `Effect.Effect<void>` holds departing output scopes
 	 * open until the renderer confirms presentation and unmount.
 	 */
@@ -58,10 +60,10 @@ export type RendererBinding<MountTarget = any> = {
 export type RendererOwnership =
 	| { readonly kind: "unmounted" }
 	| { readonly kind: "mounting" }
-	| { readonly kind: "mounted"; readonly unmountFn: MountRootTeardown }
+	| { readonly kind: "acquired"; readonly scope: Scope.Closeable }
 	| {
 			readonly kind: "closing";
-			readonly root: Deferred.Deferred<MountRootTeardown | undefined>;
+			readonly root: Deferred.Deferred<Scope.Closeable>;
 	  }
 	| { readonly kind: "closed" };
 
@@ -72,7 +74,7 @@ export type BootMetadata = {
 export type RevalidationExit = Exit.Exit<RevalidationResult, RevalidationError>;
 export type NavExit = Exit.Exit<NavResult, NavError>;
 
-export type Waiter = (exit: RevalidationExit) => void;
+export type RevalidationWaiter = (exit: RevalidationExit) => void;
 
 export type FreshnessDemand = {
 	readonly afterSequence: number;
@@ -81,7 +83,7 @@ export type FreshnessDemand = {
 	readonly page:
 		| { readonly kind: "awaiting" }
 		| { readonly kind: "read"; readonly sequence: number };
-	readonly waiters: ReadonlyArray<Waiter>;
+	readonly waiters: ReadonlyArray<RevalidationWaiter>;
 };
 
 /**
@@ -98,11 +100,11 @@ export type FreshnessAttempt =
 			readonly executor: AttemptExecutor;
 			readonly coveredSequence: number;
 			readonly renewal: "original" | "renewed";
-			readonly waiters: ReadonlyArray<Waiter>;
+			readonly waiters: ReadonlyArray<RevalidationWaiter>;
 	  }
 	| {
 			readonly phase: "awaiting-queries";
-			readonly waiters: ReadonlyArray<Waiter>;
+			readonly waiters: ReadonlyArray<RevalidationWaiter>;
 	  }
 	| { readonly phase: "failed"; readonly coveredSequence: number };
 
@@ -117,6 +119,7 @@ export type FreshnessFacts = {
 };
 
 export type NavIntent = {
+	readonly syncOwner?: symbol | undefined;
 	/** The absolute destination, including its hash. */
 	readonly href: string;
 	readonly historyState: unknown;
@@ -164,7 +167,7 @@ export type Candidate = {
 	intent: NavIntent;
 	readonly generation: ClientGeneration;
 	/** Preserves an uncommitted host traversal when a push or replace navigation supersedes it before commit. */
-	readonly unsettledTraversal: HostUnsettledTraversal | undefined;
+	unsettledTraversal: HostUnsettledTraversal | undefined;
 	preparation: PreparationOwnership;
 	completion: CandidateCompletion;
 };
@@ -186,7 +189,10 @@ export type NavMachine =
 
 export type CachedQueryAnswer = {
 	readonly pattern: string;
-	readonly exit: Exit.Exit<QueryEndpointSuccess, QueryEndpointError>;
+	readonly exit: Exit.Exit<
+		QueryEndpointSuccess<RuntimeApp>,
+		QueryEndpointError<RuntimeApp>
+	>;
 	readonly settledAt: number;
 };
 
@@ -196,7 +202,10 @@ export type SharedQueryFetch = {
 	readonly listeners: Set<{
 		readonly cache: boolean;
 		readonly receive: (
-			exit: Exit.Exit<QueryEndpointSuccess, QueryEndpointError>,
+			exit: Exit.Exit<
+				QueryEndpointSuccess<RuntimeApp>,
+				QueryEndpointError<RuntimeApp>
+			>,
 		) => void;
 	}>;
 	readonly includeWork: () => void;
@@ -223,7 +232,7 @@ export type ClientCtx = {
 		readonly read: "shared" | "own";
 	}) => Effect.Effect<NavResult, NavError>;
 	readonly host: NavigationHost<any>;
-	readonly options: CoreOptions<any, any, any>;
+	readonly options: SharedClientOptions<RuntimeApp, any, any, any>;
 	readonly renderer: RendererBinding;
 	/** Effect v4 structured concurrency runtime owned by this client. */
 	readonly runtime: ClientRuntime;
@@ -232,24 +241,26 @@ export type ClientCtx = {
 	/** Full invalidation replaces this identity before interrupting old work. */
 	generation: ClientGeneration;
 	releaseFrameOutputs: () => void;
-	/** Highest frame revision confirmed as rendered by the active adapter. */
+	/** Highest frame revision confirmed as rendered by the active UI adapter. */
 	acknowledgedRevision: number;
 	/** Synchronous commit confirmation callbacks indexed by target frame revision. */
-	readonly frameCommitWaiters: Map<number, Set<() => void>>;
+	readonly frameCommitWaiters: Map<
+		number,
+		Set<(outcome: "confirmed" | "disposed") => void>
+	>;
 	/** Departing output release closures still waiting for commit confirmation, drained on disposal after unmount. */
-	readonly unreleasedDepartingOutputs: Set<() => void>;
+	readonly unreleasedDepartingOutputs: Map<number, () => void>;
 	/** Per-application `AtomRegistry` holding `coreStateAtom`, projections, and app atoms. */
 	readonly registry: AtomRegistry.AtomRegistry;
 	/** Authoritative mirror of `coreStateAtom` readable even after `registry.dispose()`. */
 	coreState: CoreState;
-	/** Unbounded PubSub backing `observeClientEvents()` streams. */
-	readonly eventsPubSub: PubSub.PubSub<ClientEvent>;
+	readonly clientEvents: ReturnType<typeof createClientEvents>;
 	/** Called whenever a navigation of any source starts so that URL synchronization can cancel a pending target. */
-	readonly navStartListeners: Set<(source: NavSource) => void>;
-	readonly loaders: ClientLoaderRegistry;
+	readonly navStartListeners: Set<(syncOwner?: symbol) => void>;
+	readonly clientLoaderRegistry: ClientLoaderRegistry;
 	/** Unified route cache storing in-flight prefetches, retained destinations, and per-layer freshness/SWR entries. */
 	readonly routeCache: RouteCacheStore;
-	/** Authorized immediate packs and bundled host registries for 0 ms immediate transitions. */
+	/** Immediate packs supplied by the server and host. */
 	readonly immediatePacks: ImmediatePackRegistry;
 	readonly queryCache: ClientCache<CachedQueryAnswer>;
 	/** In-flight query fetches shared across concurrent `createQueryAtom` mounts. */

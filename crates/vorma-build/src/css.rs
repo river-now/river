@@ -294,8 +294,11 @@ fn check_no_unreplaced_public_references(css: &str) -> Result<(), String> {
 
 	if let Some(pos) = unquoted.find(PUBLIC_ASSET_SPECIFIER_PREFIX) {
 		let token_start = unquoted[..pos]
-			.rfind(|ch: char| ch.is_whitespace() || matches!(ch, ';' | '{' | '}' | ',' | '(' | ')'))
-			.map_or(0, |idx| idx + 1);
+			.rmatch_indices(|ch: char| {
+				ch.is_whitespace() || matches!(ch, ';' | '{' | '}' | ',' | '(' | ')')
+			})
+			.next()
+			.map_or(0, |(index, delimiter)| index + delimiter.len());
 		let token_end = unquoted[pos..]
 			.find(|ch: char| ch.is_whitespace() || matches!(ch, ';' | '{' | '}' | ',' | '(' | ')'))
 			.map_or(unquoted.len(), |offset| pos + offset);
@@ -1017,9 +1020,11 @@ pub(crate) fn analyze_module_specifier_usage(
 								(specifier.to_owned(), ObjectBindingKind::Default),
 							);
 						}
-						ImportDeclarationSpecifier::ImportNamespaceSpecifier(ns_spec) => {
+						ImportDeclarationSpecifier::ImportNamespaceSpecifier(
+							namespace_specifier,
+						) => {
 							object_bindings.insert(
-								ns_spec.local.name.as_str().to_owned(),
+								namespace_specifier.local.name.as_str().to_owned(),
 								(specifier.to_owned(), ObjectBindingKind::Namespace),
 							);
 						}
@@ -1280,8 +1285,8 @@ impl<'a> VisitJs<'a> for SpecifierUsageVisitor<'_> {
 		oxc_ast_visit::walk::walk_expression(self, expr);
 	}
 
-	fn visit_chain_element(&mut self, elem: &ChainElement<'a>) {
-		match elem {
+	fn visit_chain_element(&mut self, element: &ChainElement<'a>) {
+		match element {
 			ChainElement::StaticMemberExpression(member) => {
 				if let Some((specifier, kind)) = self.tracked_binding(&member.object) {
 					let specifier = specifier.to_owned();
@@ -1306,7 +1311,7 @@ impl<'a> VisitJs<'a> for SpecifierUsageVisitor<'_> {
 			}
 			_ => {}
 		}
-		oxc_ast_visit::walk::walk_chain_element(self, elem);
+		oxc_ast_visit::walk::walk_chain_element(self, element);
 	}
 
 	fn visit_identifier_reference(&mut self, ident: &oxc_ast::ast::IdentifierReference<'a>) {
@@ -1366,8 +1371,9 @@ impl CssBuildTracker {
 					break;
 				}
 				let mut matched_any_specifier = false;
-				for ((imp, raw_spec), resolved_path) in &self.resolved_css_module_imports {
-					if imp != importer || resolved_path != &canonical_path {
+				for ((importer_path, raw_spec), resolved_path) in &self.resolved_css_module_imports
+				{
+					if importer_path != importer || resolved_path != &canonical_path {
 						continue;
 					}
 					matched_any_specifier = true;
@@ -1561,10 +1567,12 @@ fn selector_list_is_unused(
 	parent_is_unused: bool,
 ) -> bool {
 	!selectors.0.is_empty()
-		&& selectors
-			.0
-			.iter()
-			.all(|selector| selector_is_unused(selector, unused_hashed_symbols, parent_is_unused))
+		&& selectors.0.iter().all(|selector| {
+			// Only the outer selector gets an implicit parent. A branch
+			// such as .active in :is(&, .active) can match on its own.
+			(parent_is_unused && !selector_contains_nesting(selector))
+				|| selector_is_unused(selector, unused_hashed_symbols, parent_is_unused)
+		})
 }
 
 fn selector_contains_nesting(selector: &CssSelector<'_>) -> bool {
@@ -1591,9 +1599,6 @@ fn selector_is_unused(
 	unused_hashed_symbols: &BTreeSet<String>,
 	parent_is_unused: bool,
 ) -> bool {
-	if parent_is_unused && !selector_contains_nesting(selector) {
-		return true;
-	}
 	for component in selector.iter_raw_match_order() {
 		match component {
 			CssSelectorComponent::Class(name) | CssSelectorComponent::ID(name) => {

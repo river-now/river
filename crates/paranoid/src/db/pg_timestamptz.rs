@@ -7,8 +7,8 @@ use time::{Date, Month, OffsetDateTime, PrimitiveDateTime, Time, UtcOffset};
 
 /// A `timestamptz` value that a query read, as an instant in UTC.
 ///
-/// Read a `timestamptz` column as this type in [`portable_query_as`](super::portable_query_as),
-/// [`portable_query_scalar`](super::portable_query_scalar), and any other statement that uses
+/// Read a `timestamptz` column as this type in [`PortableQuery`](super::PortableQuery)
+/// and any other statement that uses
 /// the simple query protocol. PostgreSQL answers such a statement in text, and it prints a
 /// `timestamptz` in the session's time zone, without a fraction when the value has a whole
 /// number of seconds. The text decoder of SQLx 0.9 for `time::OffsetDateTime` fails on a value
@@ -24,14 +24,13 @@ use time::{Date, Month, OffsetDateTime, PrimitiveDateTime, Time, UtcOffset};
 ///
 /// ```rust,no_run
 /// # async fn example(pool: &paranoid::db::Pool) -> Result<(), Box<dyn std::error::Error>> {
-/// use paranoid::db::{PgTimestamptz, portable_query_scalar};
+/// use paranoid::db::{PgTimestamptz, portable_query};
 ///
-/// let created_at: time::OffsetDateTime =
-///     portable_query_scalar::<PgTimestamptz>("SELECT created_at FROM accounts WHERE id = $1")
-///         .bind(7_i64)
-///         .fetch_one(pool)
-///         .await?
-///         .0;
+/// let created_at: time::OffsetDateTime = portable_query("SELECT created_at FROM accounts WHERE id = $1")
+///     .bind(7_i64)
+///     .fetch_one_scalar::<PgTimestamptz, _>(pool)
+///     .await?
+///     .0;
 /// # Ok(())
 /// # }
 /// ```
@@ -91,6 +90,9 @@ fn parse_timestamptz_text(text: &str) -> Result<OffsetDateTime, &'static str> {
 		return Err(MALFORMED);
 	}
 	let year = parse_digits(year).ok_or(MALFORMED)?;
+	if year == 0 {
+		return Err(MALFORMED);
+	}
 	let month = parse_two_digits(month).ok_or(MALFORMED)?;
 	let day = parse_two_digits(day).ok_or(MALFORMED)?;
 

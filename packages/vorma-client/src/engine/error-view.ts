@@ -5,6 +5,7 @@ import type { ErrorViewAssets } from "../protocol/wire.ts";
 import type { FrameError } from "./core-state.ts";
 import type { ClientCtx } from "./ctx.ts";
 import { reportFailure } from "./events.ts";
+import { selectView } from "./modules.ts";
 import { checkErrorView } from "./views.ts";
 
 /** Preserve the original failure if its error module cannot load. */
@@ -29,24 +30,16 @@ export function prepareErrorView(
 			reportFailure(ctx, "error-view", imported.failure);
 			return failure;
 		}
-		const module = imported.success;
-		const exported: unknown =
-			typeof module === "object" && module !== null && "default" in module
-				? module.default
-				: undefined;
-		const definitions: ReadonlyArray<unknown> = Array.isArray(exported)
-			? exported
-			: [exported];
-		const view = definitions
-			.filter(checkErrorView)
-			.find((candidate) => candidate.pattern === assets.pattern);
-		if (view === undefined) {
+		const view = selectView({
+			imported: imported.success,
+			pattern: assets.pattern,
+			checkViewFn: checkErrorView,
+		});
+		if (Result.isFailure(view)) {
 			reportFailure(
 				ctx,
 				"error-view",
-				new Error(
-					`Missing error view for ${assets.pattern} in ${assets.importUrl}.`,
-				),
+				new Error(`${assets.importUrl}: ${view.failure}.`),
 			);
 			return failure;
 		}
@@ -54,7 +47,7 @@ export function prepareErrorView(
 		return {
 			...failure,
 			presentation: {
-				component: view.component,
+				component: view.success.component,
 				stylesheets: css.stylesheets,
 			},
 		};

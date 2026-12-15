@@ -1,530 +1,341 @@
-//! The worker's database steps on native Queue storage, with the published steps' outcomes.
-//!
-//! Each step runs inside the transaction that the worker step owns. A step waits for a job that
-//! another transaction holds instead of skipping the job.
+//! Worker startup orchestration combining the claim loop, runtime shutdown forwarding, optional
+//! periodic stale-claim recovery, and optional lease-coordinated cleanup.
 
-use super::model::{
-	RuntimeCancellationSignal, TaskRegistry, WorkerClaimOwner, WorkerConfig, WorkerHandle,
-	WorkerOwnerId, WorkerRunLoopSummary, WorkerRuntime, WorkerTaskState,
-};
-use crate::db::{WritePool, WriteTx};
-use crate::queue::engine::{
-	NativeClaimCheckRequest, NativeClaimRequest, NativeQueueDeadLetterMove, NativeQueueGroupError,
-	NativeQueueGroupOutcome, NativeQueueOwnedReconciliation, NativeQueueStaleClaimRecovery,
-	OwnedJobMutation, PgNativeQueueGroup, RequiredExecutionState, RetryConsumption,
-};
-use crate::queue::{
-	ClaimedJob, DeadLetterReason, DeleteFinishedJobsError, FromNativeQueueError, JobId, JobStatus,
-	OwnedJobUpdate, RecoverStaleClaimsError, WorkerClaimError, WorkerClaimToken, WorkerName,
-	WorkerPersistenceError, WorkerRunError, WorkerStepError, WorkerStepFailure, run_worker_step,
-};
+use std::num::NonZeroU32;
+use std::sync::Arc;
 use std::time::Duration;
 
-async fn run_candidate_selection<T, Failure: WorkerStepFailure>(
-	pool: &WritePool,
-	operation: &'static str,
-	timeout: Option<Duration>,
-	work: impl AsyncFnOnce(&mut WriteTx<'_>) -> Result<T, Failure>,
-) -> Result<T, Failure> {
-	match timeout {
-		Some(timeout) => run_worker_step(pool, operation, timeout, work).await,
-		None => crate::db::run_transaction_write(pool, operation, work).await,
-	}
-}
+use primitives_rs::time::sleep_for;
+use tokio::runtime::Handle as TokioHandle;
+use tokio::sync::watch;
 
-impl PgNativeQueueGroup {
-	/// Claims pre-selected candidate jobs under one claim token inside the caller's transaction.
-	pub(in crate::queue) async fn worker_claim_candidates(
-		&self,
-		tx: &mut WriteTx<'_>,
-		candidates: &[JobId],
-		worker_owner_id: &WorkerOwnerId,
-		worker_claim_token: WorkerClaimToken,
-	) -> Result<Vec<ClaimedJob>, WorkerClaimError> {
-		let mut claims = Vec::new();
-		for &job_id in candidates {
-			let request = NativeClaimRequest {
-				job_id,
-				owner: worker_owner_id.clone(),
-				token: worker_claim_token.clone(),
-			};
-			match self
-				.claim(&mut *tx, &request)
-				.await
-				.map_err(WorkerClaimError::from_native_queue_error)?
-			{
-				NativeQueueGroupOutcome::Claimed { job } => claims.push(ClaimedJob::new(
-					*job,
-					worker_owner_id.clone(),
-					worker_claim_token.clone(),
-				)),
-				NativeQueueGroupOutcome::ClaimSkipped => {}
-				outcome => {
-					return Err(WorkerClaimError::from_native_queue_error(
-						NativeQueueGroupError::UnexpectedOutcome(format!("{outcome:?}")),
-					));
-				}
-			}
-		}
-		Ok(claims)
-	}
+use crate::contract::constants as c;
+use crate::db::run_bounded_write_transaction_or_stop;
+use crate::error::{ParanoidError, ParanoidErrorKind};
+use crate::fleet::LeaseKey;
+use crate::fleet::lease::LeaseClaimBackend;
+use crate::fleet::supervisor::{
+	AcquireWaitPolicy, ClaimRenewalPolicy, TaskSupervisor, WaitingAcquireOutcome,
+};
+use crate::installation::context::RuntimeContext;
+use crate::installation::lifecycle::RuntimeWorkGuard;
 
-	/// Applies one mutation of a running job that `claimed_job` holds.
-	pub(in crate::queue) async fn worker_owned<F: FromNativeQueueError>(
-		&self,
-		tx: &mut WriteTx<'_>,
-		claimed_job: &ClaimedJob,
-		mutation: OwnedJobMutation,
-	) -> Result<OwnedJobUpdate<()>, F> {
-		match self
-			.reconcile_owned(
-				&mut *tx,
-				NativeQueueOwnedReconciliation {
-					authority: claimed_job,
-					mutation,
-				},
-			)
-			.await
-			.map_err(F::from_native_queue_error)?
-		{
-			NativeQueueGroupOutcome::Reconciled => Ok(OwnedJobUpdate::Applied(())),
-			NativeQueueGroupOutcome::Unchanged => Ok(OwnedJobUpdate::NotRunning),
-			outcome => Err(F::from_native_queue_error(
-				NativeQueueGroupError::UnexpectedOutcome(format!("{outcome:?}")),
-			)),
-		}
-	}
+use super::job::queue_worker_run_loop_result_from_join_result;
+use super::model::{
+	ActiveHeartbeats, RuntimeCancellationSignal, TaskRegistry, ValidatedWorkerCleanup,
+	ValidatedWorkerConfig, ValidatedWorkerReclaim, WorkerHandle, WorkerRunLoopSummary,
+	WorkerRuntime, WorkerTaskState,
+};
+use crate::queue::handle::PgQueueCleanupResult;
+use crate::queue::names::WorkerName;
 
-	/// Fails the running job and moves it to dead-letter storage in the same transaction.
-	pub(in crate::queue) async fn worker_move_to_dead_letter(
-		&self,
-		tx: &mut WriteTx<'_>,
-		claimed_job: &ClaimedJob,
-		error_msg: &str,
-		increment_retry_count: bool,
-		reason: DeadLetterReason,
-	) -> Result<OwnedJobUpdate<JobId>, WorkerPersistenceError> {
-		let failed = self
-			.worker_owned::<WorkerPersistenceError>(
-				tx,
-				claimed_job,
-				OwnedJobMutation::Fail {
-					error_msg: error_msg.to_owned(),
-					retry_consumption: retry_consumption(increment_retry_count),
-				},
-			)
-			.await?;
-		if !matches!(failed, OwnedJobUpdate::Applied(())) {
-			return Ok(OwnedJobUpdate::NotRunning);
-		}
-		let dead_letter_id = JobId::generate()?;
-		match self
-			.move_to_dead_letter(
-				&mut *tx,
-				NativeQueueDeadLetterMove {
-					job_id: claimed_job.job_id(),
-					dead_letter_id,
-					reason,
-				},
-			)
-			.await
-			.map_err(WorkerPersistenceError::from_native_queue_error)?
-		{
-			NativeQueueGroupOutcome::DeadLetterMoved { dead_letter_id } => {
-				Ok(OwnedJobUpdate::Applied(dead_letter_id))
-			}
-			outcome => Err(WorkerPersistenceError::from_native_queue_error(
-				NativeQueueGroupError::UnexpectedOutcome(format!("{outcome:?}")),
-			)),
-		}
-	}
-
-	/// Applies the same return-to-pending to every supplied claim and counts the jobs it moved.
-	pub(in crate::queue) async fn worker_return_claims(
-		&self,
-		tx: &mut WriteTx<'_>,
-		claimed_jobs: &[ClaimedJob],
-		required: RequiredExecutionState,
-	) -> Result<u64, WorkerStepError> {
-		let mut returned = 0;
-		for claimed_job in claimed_jobs {
-			if let OwnedJobUpdate::Applied(()) = self
-				.worker_owned::<WorkerStepError>(
-					tx,
-					claimed_job,
-					OwnedJobMutation::ReturnPending(required),
-				)
-				.await?
-			{
-				returned += 1;
-			}
-		}
-		Ok(returned)
-	}
-
-	/// Returns the unstarted running jobs that one claim token holds to pending.
-	pub(in crate::queue) async fn worker_return_jobs_of_token(
-		&self,
-		tx: &mut WriteTx<'_>,
-		worker_owner_id: &WorkerOwnerId,
-		worker_claim_token: &WorkerClaimToken,
-	) -> Result<(), WorkerStepError> {
-		let candidates = self
-			.select_running_by_owner(tx, worker_owner_id.as_str())
-			.await
-			.map_err(WorkerStepError::from_native_queue_error)?;
-		for job_id in candidates {
-			let request = NativeClaimCheckRequest {
-				job_id,
-				owner: worker_owner_id.clone(),
-				token: worker_claim_token.clone(),
-			};
-			match self
-				.check_claim(&mut *tx, &request)
-				.await
-				.map_err(WorkerStepError::from_native_queue_error)?
-			{
-				NativeQueueGroupOutcome::ClaimReturned
-				| NativeQueueGroupOutcome::ClaimNotReturned => {}
-				outcome => {
-					return Err(WorkerStepError::from_native_queue_error(
-						NativeQueueGroupError::UnexpectedOutcome(format!("{outcome:?}")),
-					));
-				}
-			}
-		}
-		Ok(())
-	}
-
-	/// Recovers running jobs after their claim heartbeats have stopped for longer than the installation's
-	/// stale threshold, oldest heartbeat first, at most `limit` per call. Each recovery is its own
-	/// transaction. Returns how many jobs were recovered.
-	pub(in crate::queue) async fn recover_stale_claims(
-		&self,
-		pool: &WritePool,
-		limit: u32,
-		candidate_selection_timeout: Option<Duration>,
-	) -> Result<u32, RecoverStaleClaimsError> {
-		let candidates = run_candidate_selection::<_, RecoverStaleClaimsError>(
-			pool,
-			crate::contract::constants::QUEUE_WORKER_SELECT_RUNNING_JOBS_BY_OLDEST_HEARTBEAT_LABEL,
-			candidate_selection_timeout,
-			async |tx| {
-				self.select_stale_running(tx, limit)
-					.await
-					.map_err(RecoverStaleClaimsError::from_native_queue_error)
-			},
-		)
-		.await?;
-		let mut recovered = 0;
-		'groups: for group in candidates {
-			for job_id in group {
-				if recovered == limit {
-					break 'groups;
-				}
-				let dead_letter_id = JobId::generate()?;
-				match self
-					.recover_stale_claim(
-						pool,
-						NativeQueueStaleClaimRecovery {
-							job_id,
-							dead_letter_id,
-						},
-					)
-					.await
-					.map_err(RecoverStaleClaimsError::from_native_queue_error)?
-				{
-					NativeQueueGroupOutcome::Reconciled
-					| NativeQueueGroupOutcome::DeadLetterMoved { .. } => {
-						recovered += 1;
-					}
-					// A candidate can complete or renew its heartbeat after selection.
-					// Its current state establishes nothing about later candidates.
-					NativeQueueGroupOutcome::Unchanged => {}
-					outcome => {
-						return Err(RecoverStaleClaimsError::from_native_queue_error(
-							NativeQueueGroupError::UnexpectedOutcome(format!("{outcome:?}")),
-						));
-					}
-				}
-			}
-		}
-		Ok(recovered)
-	}
-
-	/// Deletes at most `request.limit` records from each of completed jobs, failed jobs, and dead
-	/// letters, oldest first, when their database age exceeds their retention. Native deletions
-	/// run in canonical-order batches that check each record's age again under its lock.
-	pub(in crate::queue) async fn delete_finished(
-		&self,
-		pool: &WritePool,
-		request: NativeFinishedDeletion,
-		candidate_selection_timeout: Option<Duration>,
-	) -> Result<NativeFinishedDeletionCounts, DeleteFinishedJobsError> {
-		let mut counts = NativeFinishedDeletionCounts {
-			completed: 0,
-			failed: 0,
-			dead_letters: 0,
-		};
-		for (status, retention_micros) in [
-			(JobStatus::Completed, request.completed_retention_micros),
-			(JobStatus::Failed, request.failed_retention_micros),
-		] {
-			let candidates = run_candidate_selection::<_, DeleteFinishedJobsError>(
-				pool,
-				crate::contract::constants::QUEUE_WORKER_SELECT_FINISHED_JOBS_LABEL,
-				candidate_selection_timeout,
-				async |tx| {
-					self.select_finished(tx, status, retention_micros, request.limit)
-						.await
-						.map_err(DeleteFinishedJobsError::from_native_queue_error)
-				},
-			)
-			.await?;
-			let deleted = self
-				.delete_finished_jobs_batch(pool, &candidates, retention_micros)
-				.await
-				.map_err(DeleteFinishedJobsError::from_native_queue_error)?;
-			match status {
-				JobStatus::Completed => counts.completed += deleted,
-				_ => counts.failed += deleted,
-			}
-		}
-		let dead_letters = run_candidate_selection::<_, DeleteFinishedJobsError>(
-			pool,
-			crate::contract::constants::QUEUE_WORKER_SELECT_EXPIRED_DEAD_LETTERS_LABEL,
-			candidate_selection_timeout,
-			async |tx| {
-				self.select_expired_dead_letters(
-					tx,
-					request.dead_letter_retention_micros,
-					request.limit,
-				)
-				.await
-				.map_err(DeleteFinishedJobsError::from_native_queue_error)
-			},
-		)
-		.await?;
-		counts.dead_letters += self
-			.delete_expired_dead_letters_batch(
-				pool,
-				&dead_letters,
-				request.dead_letter_retention_micros,
-			)
-			.await
-			.map_err(DeleteFinishedJobsError::from_native_queue_error)?;
-		Ok(counts)
-	}
-}
-
-/// Retention ages in microseconds and the per-category limit of one cleanup pass.
-#[derive(Clone, Copy)]
-pub(crate) struct NativeFinishedDeletion {
-	pub(in crate::queue) completed_retention_micros: i64,
-	pub(in crate::queue) failed_retention_micros: i64,
-	pub(in crate::queue) dead_letter_retention_micros: i64,
-	pub(in crate::queue) limit: u32,
-}
-
-/// How many records one cleanup pass deleted.
-pub(in crate::queue) struct NativeFinishedDeletionCounts {
-	pub(in crate::queue) completed: u32,
-	pub(in crate::queue) failed: u32,
-	pub(in crate::queue) dead_letters: u32,
-}
-
-pub(in crate::queue) fn retry_consumption(increment_retry_count: bool) -> RetryConsumption {
-	if increment_retry_count {
-		RetryConsumption::ConsumeAttempt
-	} else {
-		RetryConsumption::KeepCount
-	}
-}
-
-/// Explicit stale-claim recovery that a native worker runs beside its worker loop.
-pub(crate) struct NativeWorkerRecovery {
-	pub(in crate::queue) interval: Duration,
-	pub(in crate::queue) batch_size: u32,
-}
-
-/// Cleanup passes that a native worker runs beside its worker loop while it holds the
-/// installation's Queue cleanup leadership.
-pub(crate) struct NativeWorkerCleanup {
-	pub(in crate::queue) cron: crate::fleet::PgCron,
-	pub(in crate::queue) deletion: NativeFinishedDeletion,
-	pub(in crate::queue) delay_between_passes: Duration,
-}
-
-/// Starts the worker loop on native Queue storage, a task that recovers stale claims every
-/// `recovery.interval`, and, when `cleanup` is present, a cron that deletes finished jobs and
-/// dead letters. A recovery or cleanup pass that times out or meets a transient database
-/// failure runs again at its next interval; any other recovery or cleanup failure stops the
-/// worker and is its result.
-pub(crate) fn start_native_worker(
-	queue: PgNativeQueueGroup,
-	pool: WritePool,
+/// Spawns the worker task on `tokio_handle`, holding `work_guard` until the worker and all
+/// maintenance tasks drain cleanly.
+pub(in crate::queue) fn spawn_worker(
+	ctx: Arc<RuntimeContext>,
+	tokio_handle: &TokioHandle,
+	work_guard: RuntimeWorkGuard,
+	worker_name: WorkerName,
 	task_registry: TaskRegistry,
-	worker_name: &WorkerName,
-	config: WorkerConfig,
-	recovery: NativeWorkerRecovery,
-	cleanup: Option<NativeWorkerCleanup>,
+	config: ValidatedWorkerConfig,
 ) -> WorkerHandle {
 	let worker_shutdown_signal = RuntimeCancellationSignal::new();
+	let runtime_shutdown_rx = ctx.lifecycle.subscribe_shutdown();
 	let runtime = WorkerRuntime {
-		queue: queue.clone(),
-		pool: pool.clone(),
+		ctx: Arc::clone(&ctx),
 		task_registry,
-		claim_owner: WorkerClaimOwner::PerBatch(worker_name.clone()),
-		config,
+		worker_name,
+		config: config.clone(),
 		worker_shutdown_signal: worker_shutdown_signal.clone(),
+		active_heartbeats: ActiveHeartbeats::new(),
 	};
-	let join_handle = tokio::spawn(run_native_worker(NativeWorkerRun {
+	let join_handle = tokio_handle.spawn(run_worker(
+		work_guard,
+		runtime_shutdown_rx,
 		runtime,
-		queue,
-		pool,
-		recovery,
-		cleanup,
-	}));
+		config.reclaim,
+		config.cleanup,
+	));
 	WorkerHandle {
 		worker_shutdown_signal,
 		task: WorkerTaskState::Running(join_handle),
 	}
 }
 
-struct NativeWorkerRun {
+async fn run_worker(
+	work_guard: RuntimeWorkGuard,
+	mut runtime_shutdown_rx: watch::Receiver<bool>,
 	runtime: WorkerRuntime,
-	queue: PgNativeQueueGroup,
-	pool: WritePool,
-	recovery: NativeWorkerRecovery,
-	cleanup: Option<NativeWorkerCleanup>,
-}
+	reclaim: Option<ValidatedWorkerReclaim>,
+	cleanup: Option<ValidatedWorkerCleanup>,
+) -> Result<WorkerRunLoopSummary, ParanoidError> {
+	let shutdown = runtime.worker_shutdown_signal.clone();
+	let ctx = Arc::clone(&runtime.ctx);
+	let database_operation_timeout = runtime.config.database_operation_timeout;
 
-async fn run_native_worker(run: NativeWorkerRun) -> Result<WorkerRunLoopSummary, WorkerRunError> {
-	let shutdown = run.runtime.worker_shutdown_signal.clone();
-	let database_operation_timeout = run.runtime.config.database_operation_timeout;
-	let mut worker = tokio::spawn(super::run_loop::run_queue_worker_loop(run.runtime));
-	let recovery = async {
-		loop {
-			tokio::select! {
-				biased;
-				() = shutdown.wait_until_cancellation_requested() => return Ok(()),
-				() = tokio::time::sleep(run.recovery.interval) => {}
+	let mut runtime_shutdown_forwarded = *runtime_shutdown_rx.borrow();
+	if runtime_shutdown_forwarded {
+		shutdown.request_cancellation();
+	}
+
+	let mut worker_task = tokio::spawn(super::run_loop::run_queue_worker_loop(runtime));
+
+	let recovery_fut = {
+		let ctx = Arc::clone(&ctx);
+		let shutdown = shutdown.clone();
+		async move {
+			let result =
+				run_recovery_loop(ctx, reclaim, database_operation_timeout, shutdown.clone()).await;
+			if result.is_err() {
+				shutdown.request_cancellation();
 			}
-			let recovered = tokio::select! {
-				biased;
-				result = run.queue.recover_stale_claims_automatically(
-					&run.pool,
-					run.recovery.interval,
-					run.recovery.batch_size,
-					database_operation_timeout,
-				) => result,
-				() = shutdown.wait_until_cancellation_requested() => return Ok(()),
-			};
-			match recovered {
-				Ok(_) => {}
-				// A pass that its own timeout or a transient database failure ended runs again
-				// at the next interval.
-				Err(
-					RecoverStaleClaimsError::TimedOut { .. }
-					| RecoverStaleClaimsError::CommitTimedOut { .. },
-				) => {}
-				Err(error) if crate::db::is_transient_database_failure(&error) => {}
-				Err(error) => return Err(WorkerRunError::StaleClaimRecovery(error)),
+			result
+		}
+	};
+	let cleanup_fut = {
+		let ctx = Arc::clone(&ctx);
+		let shutdown = shutdown.clone();
+		async move {
+			let result =
+				run_cleanup_loop(ctx, cleanup, database_operation_timeout, shutdown.clone()).await;
+			if result.is_err() {
+				shutdown.request_cancellation();
+			}
+			result
+		}
+	};
+	// Cooperatively join both maintenance loops so a failure in one requests cancellation and
+	// lets the other cleanly release any held lease before returning.
+	let maintenance = async {
+		let (recovery_result, cleanup_result) = tokio::join!(recovery_fut, cleanup_fut);
+		match (recovery_result, cleanup_result) {
+			(Ok(()), Ok(())) => Ok(()),
+			(Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+			(Err(recovery_error), Err(cleanup_error)) => Err(ParanoidError::multiple(
+				"queue worker recovery and cleanup loops both failed",
+				vec![recovery_error, cleanup_error],
+			)),
+		}
+	};
+	tokio::pin!(maintenance);
+
+	let (joined_worker, maintenance_result) = loop {
+		tokio::select! {
+			biased;
+			shutting_down = wait_for_runtime_shutdown(&mut runtime_shutdown_rx),
+				if !runtime_shutdown_forwarded =>
+			{
+				runtime_shutdown_forwarded = true;
+				if shutting_down {
+					shutdown.request_cancellation();
+				}
+			}
+			joined = &mut worker_task => {
+				shutdown.request_cancellation();
+				break (joined, maintenance.await);
+			}
+			result = &mut maintenance => {
+				shutdown.request_cancellation();
+				break (worker_task.await, result);
 			}
 		}
 	};
-	let cleanup = async {
-		let Some(cleanup) = &run.cleanup else {
-			return Ok(());
-		};
-		let pass = CleanupPass {
-			queue: run.queue.clone(),
-			pool: run.pool.clone(),
-			deletion: cleanup.deletion,
-			delay_between_passes: cleanup.delay_between_passes,
-			database_operation_timeout,
-			shutdown: shutdown.clone(),
-		};
-		cleanup
-			.cron
-			.run_until_stopped(
-				shutdown.wait_until_cancellation_requested(),
-				move |ctx| {
-					let pass = pass.clone();
-					async move { pass.run(&ctx).await }
-				},
-				|error| match error {
-					DeleteFinishedJobsError::TimedOut { .. }
-					| DeleteFinishedJobsError::CommitTimedOut { .. } => {
-						crate::fleet::PgCronTaskErrorAction::Continue
-					}
-					error if crate::db::is_transient_database_failure(error) => {
-						crate::fleet::PgCronTaskErrorAction::Continue
-					}
-					_ => crate::fleet::PgCronTaskErrorAction::Stop,
-				},
-			)
-			.await
-			.map_err(|error| WorkerRunError::Cleanup(Box::new(error)))
-	};
-	let maintained = async { tokio::try_join!(recovery, cleanup) };
-	tokio::pin!(maintained);
-	let (joined, maintenance) = tokio::select! {
-		joined = &mut worker => {
-			shutdown.request_cancellation();
-			(joined, maintained.await)
-		}
-		result = &mut maintained => {
-			shutdown.request_cancellation();
-			(worker.await, result)
-		}
-	};
-	let result = super::job::queue_worker_run_loop_result_from_join_result(joined);
-	match (result, maintenance) {
-		(Err(worker), Err(maintenance)) => Err(WorkerRunError::MultipleFailures {
-			failures: vec![worker, maintenance],
-		}),
+
+	// Drop the runtime work guard only after the worker loop and maintenance tasks have exited.
+	drop(work_guard);
+
+	let worker_result = queue_worker_run_loop_result_from_join_result(joined_worker);
+	match (worker_result, maintenance_result) {
+		(Err(worker_error), Err(maintenance_error)) => Err(ParanoidError::multiple(
+			"queue worker loop and maintenance loop both failed",
+			vec![worker_error, maintenance_error],
+		)),
 		(result, Ok(_)) => result,
-		(Ok(_), Err(error)) => Err(error),
+		(Ok(_), Err(maintenance_error)) => Err(maintenance_error),
 	}
 }
 
-/// What one cleanup of a native worker needs.
-#[derive(Clone)]
-struct CleanupPass {
-	queue: PgNativeQueueGroup,
-	pool: WritePool,
-	deletion: NativeFinishedDeletion,
-	delay_between_passes: Duration,
-	database_operation_timeout: Duration,
-	shutdown: RuntimeCancellationSignal,
+async fn wait_for_runtime_shutdown(runtime_shutdown_rx: &mut watch::Receiver<bool>) -> bool {
+	runtime_shutdown_rx
+		.wait_for(|shutting_down| *shutting_down)
+		.await
+		.is_ok()
 }
 
-impl CleanupPass {
-	/// Runs cleanup passes until a pass deletes fewer records of every kind than its limit, the
-	/// cron's leadership is lost, or the worker's shutdown is requested. Earlier committed
-	/// batches remain committed if shutdown interrupts a pass.
-	async fn run(&self, ctx: &crate::fleet::PgLeaseTaskCtx) -> Result<(), DeleteFinishedJobsError> {
-		let limit = self.deletion.limit;
+async fn run_recovery_loop(
+	ctx: Arc<RuntimeContext>,
+	reclaim: Option<ValidatedWorkerReclaim>,
+	database_operation_timeout: Option<Duration>,
+	shutdown: RuntimeCancellationSignal,
+) -> Result<(), ParanoidError> {
+	let Some(reclaim) = reclaim else {
+		shutdown.wait_until_cancellation_requested().await;
+		return Ok(());
+	};
+	loop {
+		tokio::select! {
+			biased;
+			() = shutdown.wait_until_cancellation_requested() => return Ok(()),
+			() = sleep_for(reclaim.interval) => {}
+		}
+		let result = run_bounded_write_transaction_or_stop(
+			&ctx.app_pool,
+			c::QUEUE_RECLAIM_STALE_LABEL,
+			database_operation_timeout,
+			async {
+				shutdown.wait_until_cancellation_requested().await;
+				0
+			},
+			async |tx| {
+				ctx.admit(tx).await?;
+				crate::queue::storage::maintenance::reclaim_stale_running_jobs(
+					tx,
+					&ctx,
+					reclaim.batch_size,
+				)
+				.await
+			},
+		)
+		.await;
+		match result {
+			Ok(_) => {}
+			Err(error) if error.permits_worker_retry() => {}
+			Err(error) => return Err(error),
+		}
+	}
+}
+
+async fn run_cleanup_loop(
+	ctx: Arc<RuntimeContext>,
+	cleanup: Option<ValidatedWorkerCleanup>,
+	database_operation_timeout: Option<Duration>,
+	shutdown: RuntimeCancellationSignal,
+) -> Result<(), ParanoidError> {
+	let Some(cleanup) = cleanup else {
+		shutdown.wait_until_cancellation_requested().await;
+		return Ok(());
+	};
+	let lease_key = LeaseKey::from_parts([c::QUEUE_CLEANUP_LEASE_KEY])
+		.expect("queue cleanup lease key is valid");
+	let heartbeat_interval =
+		(cleanup.lease_duration.as_duration() / 2).max(Duration::from_micros(1));
+	let renewal_policy = ClaimRenewalPolicy::Renew {
+		heartbeat_interval,
+		max_consecutive_failures: NonZeroU32::new(1).expect("1 is non-zero"),
+	};
+	let supervisor = TaskSupervisor::new(
+		LeaseClaimBackend::new_on_background_pool(
+			Arc::clone(&ctx),
+			lease_key,
+			cleanup.lease_duration,
+			renewal_policy,
+		),
+		Arc::clone(&ctx.lifecycle),
+	);
+
+	loop {
+		if shutdown.is_cancellation_requested() {
+			return Ok(());
+		}
+
+		let guard = match supervisor
+			.acquire_until_stopped(
+				AcquireWaitPolicy::FixedWithHint {
+					interval: cleanup.interval,
+				},
+				shutdown.wait_until_cancellation_requested(),
+			)
+			.await
+		{
+			Ok(WaitingAcquireOutcome::Acquired(guard)) => guard,
+			Ok(WaitingAcquireOutcome::Stopped) => return Ok(()),
+			Ok(WaitingAcquireOutcome::Rejected(never)) => match never {},
+			Err(error)
+				if error.kind() == ParanoidErrorKind::RuntimeStopped
+					|| shutdown.is_cancellation_requested()
+					|| !ctx.lifecycle.is_running() =>
+			{
+				return Ok(());
+			}
+			Err(error) => {
+				if error.permits_worker_retry() {
+					tokio::select! {
+						biased;
+						() = shutdown.wait_until_cancellation_requested() => return Ok(()),
+						() = sleep_for(cleanup.interval.as_duration()) => continue,
+					}
+				}
+				return Err(error);
+			}
+		};
+
+		let loss_signal = guard.loss_signal();
+		let mut fatal_error: Option<ParanoidError> = None;
 		loop {
-			if matches!(ctx.leadership(), crate::fleet::PgLeadership::Lost) {
-				return Ok(());
+			if shutdown.is_cancellation_requested() || loss_signal.is_lost() {
+				break;
 			}
-			let counts = tokio::select! {
-				() = self.shutdown.wait_until_cancellation_requested() => return Ok(()),
-				counts = self.queue.delete_finished(
-					&self.pool,
-					self.deletion,
-					Some(self.database_operation_timeout),
-				) => counts?,
-			};
-			if counts.completed < limit && counts.failed < limit && counts.dead_letters < limit {
-				return Ok(());
+
+			let pass_result = run_bounded_write_transaction_or_stop(
+				&ctx.app_pool,
+				c::QUEUE_CLEANUP_LABEL,
+				database_operation_timeout,
+				async {
+					tokio::select! {
+						biased;
+						() = shutdown.wait_until_cancellation_requested() => {}
+						() = loss_signal.wait_until_lost() => {}
+					}
+					PgQueueCleanupResult::default()
+				},
+				async |tx| {
+					ctx.admit(tx).await?;
+					crate::queue::storage::maintenance::cleanup(tx, &ctx, cleanup.pass).await
+				},
+			)
+			.await;
+
+			if shutdown.is_cancellation_requested() || loss_signal.is_lost() {
+				break;
 			}
-			tokio::select! {
-				() = self.shutdown.wait_until_cancellation_requested() => return Ok(()),
-				() = tokio::time::sleep(self.delay_between_passes) => {}
+
+			match pass_result {
+				Ok(counts) => {
+					if counts.completed_count < cleanup.pass.max_deletions_per_category.get()
+						&& counts.failed_count < cleanup.pass.max_deletions_per_category.get()
+						&& counts.dead_letter_count < cleanup.pass.max_deletions_per_category.get()
+					{
+						break;
+					}
+					if !cleanup.delay_between_passes.is_zero() {
+						tokio::select! {
+							biased;
+							() = shutdown.wait_until_cancellation_requested() => break,
+							() = loss_signal.wait_until_lost() => break,
+							() = sleep_for(cleanup.delay_between_passes) => {}
+						}
+					}
+				}
+				Err(error) => {
+					if !error.permits_worker_retry() {
+						fatal_error = Some(error);
+					}
+					break;
+				}
 			}
+		}
+
+		let _ = guard.release().await;
+		if let Some(error) = fatal_error {
+			return Err(error);
+		}
+		if shutdown.is_cancellation_requested() {
+			return Ok(());
+		}
+		tokio::select! {
+			biased;
+			() = shutdown.wait_until_cancellation_requested() => return Ok(()),
+			() = sleep_for(cleanup.interval.as_duration()) => {}
 		}
 	}
 }

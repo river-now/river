@@ -60,6 +60,8 @@ enum ChildOwnership {
 	},
 	/// The reaper thread owns the child and reaps it.
 	TransferredToReaper,
+	/// Another waiter already reaped this child. Its PID is no longer ours.
+	AlreadyReaped,
 }
 impl Backend {
 	pub(super) fn spawn(
@@ -139,11 +141,16 @@ impl Backend {
 		let status = receiver
 			.await
 			.map_err(|_| io::Error::other("process reaper stopped"))?;
-		*exit_observation = ExitObservation::Observed;
+		if matches!(&status, Err(error) if error.raw_os_error() == Some(rustix::io::Errno::CHILD.raw_os_error()))
+		{
+			self.ownership = ChildOwnership::AlreadyReaped;
+		} else {
+			*exit_observation = ExitObservation::Observed;
+		}
 		status
 	}
 	fn send_signal(&self, signal: Signal) -> io::Result<()> {
-		if matches!(self.ownership, ChildOwnership::TransferredToReaper) {
+		if !matches!(self.ownership, ChildOwnership::Owned { .. }) {
 			return Ok(());
 		}
 		let result = match self.termination_scope {
@@ -224,6 +231,9 @@ fn observe_exit_without_reaping(pid: Pid) -> io::Result<ExitStatus> {
 
 impl Drop for Backend {
 	fn drop(&mut self) {
+		if !matches!(self.ownership, ChildOwnership::Owned { .. }) {
+			return;
+		}
 		// The child remains unreaped until this final signal, preventing process ID reuse.
 		let _ = self.force_termination();
 		// No caller waits for the reaping result after the backend drops.

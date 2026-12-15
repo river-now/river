@@ -14,10 +14,10 @@ export type JsonStringifyError =
 	| { readonly kind: "invalid-indent" }
 	/** Root value has no JSON representation, such as `undefined`, a function, or a symbol. */
 	| { readonly kind: "no-json-value" }
-	/** Native `JSON.stringify` threw while converting the value. */
+	/** Conversion or formatting failed, including output exceeding the runtime's string limit. */
 	| {
 			readonly kind: "serialization-failed";
-			/** Underlying error thrown by `JSON.stringify`. */
+			/** Underlying error thrown during conversion or formatting. */
 			readonly cause: unknown;
 	  };
 
@@ -44,13 +44,19 @@ export function stringifyJsonStable(
 	value: unknown,
 	options: JsonStringifyOptions,
 ): Result.Result<string, JsonStringifyError> {
-	const indent =
-		options.format.kind === "compact" ? "" : options.format.indent;
-	if (options.format.kind === "pretty" && !/^[\t ]+$/.test(indent)) {
+	const { format } = options;
+	const { kind } = format;
+	const indent = kind === "compact" ? "" : format.indent;
+	if (kind === "pretty" && !/^[\t ]+$/.test(indent)) {
 		return Result.fail({ kind: "invalid-indent" });
 	}
 	const serialized = Result.try({
-		try: () => JSON.stringify(value),
+		try: () => {
+			const text = JSON.stringify(value);
+			return text === undefined
+				? undefined
+				: renderJson(parseSerializedJson(text), indent);
+		},
 		catch: (cause): JsonStringifyError => {
 			return {
 				kind: "serialization-failed",
@@ -59,14 +65,12 @@ export function stringifyJsonStable(
 		},
 	});
 	if (Result.isFailure(serialized)) {
-		return serialized;
+		return Result.fail(serialized.failure);
 	}
 	if (serialized.success === undefined) {
 		return Result.fail({ kind: "no-json-value" });
 	}
-	return Result.succeed(
-		renderJson(parseSerializedJson(serialized.success), indent),
-	);
+	return Result.succeed(serialized.success);
 }
 
 type JsonObjectEntry = {

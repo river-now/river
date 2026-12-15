@@ -7,7 +7,7 @@
 //! [`JsonObjectPositions`] once per type and check incoming JSON slices before
 //! deserializing.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 
@@ -28,7 +28,7 @@ impl JsonObjectPositions {
 	pub fn of<T: TsGen>() -> crate::tsgen::Result<Option<Self>> {
 		let mut registry = TypeRegistry::default();
 		T::collect_type_defs_for(TypePhase::Deserialize, &mut registry)?;
-		let graph = TypeGraph::new(T::type_ref_for(TypePhase::Deserialize), registry)?;
+		let graph = TypeGraph::new(T::type_ref_for(TypePhase::Deserialize), &registry)?;
 		let positions = Self {
 			defs: graph
 				.type_defs
@@ -38,7 +38,7 @@ impl JsonObjectPositions {
 			root: graph.root,
 		};
 		Ok(positions
-			.declares_object(&positions.root, &mut Vec::new())
+			.declares_object(&positions.root, &mut HashSet::new())
 			.then_some(positions))
 	}
 
@@ -56,13 +56,17 @@ impl JsonObjectPositions {
 	/// in one object, every occurrence must be admitted, and the last
 	/// occurrence decides whether the object has a variant's shape.
 	///
-	/// The check reads `body` once and builds no tree of its values. It checks
+	/// After UTF-8 validation, one parse checks
 	/// each value against every type position that applies to it at once, and
 	/// it skips a value that no type position declares with `IgnoredAny`, so
-	/// memory usage grows with the nesting depth of the type rather than with
-	/// the size of `body`.
+	/// it builds no tree of the document's values. The parser may need scratch
+	/// space for escaped strings and enforces its default recursion limit.
 	pub fn admits(&self, body: &[u8]) -> bool {
-		let mut deserializer = serde_json::Deserializer::from_slice(body);
+		// IgnoredAny skips string contents without validating their encoding.
+		let Ok(body) = std::str::from_utf8(body) else {
+			return false;
+		};
+		let mut deserializer = serde_json::Deserializer::from_str(body);
 		let root = [&self.root];
 		let check = ValueCheck {
 			positions: self,
@@ -74,24 +78,20 @@ impl JsonObjectPositions {
 		}
 	}
 
-	/// Reports whether `type_ref` reaches an object. `named` holds the keys of
-	/// the named types that enclose the current position.
-	fn declares_object<'a>(&'a self, type_ref: &'a TypeRef, named: &mut Vec<&'a str>) -> bool {
+	/// Visit each named definition once, including shared subgraphs and cycles.
+	fn declares_object<'a>(&'a self, type_ref: &'a TypeRef, named: &mut HashSet<&'a str>) -> bool {
 		match type_ref {
 			TypeRef::Parameter(_) | TypeRef::Documented { .. } => {
 				unreachable!("TypeGraph contains concrete undocumented expressions")
 			}
 			TypeRef::Named { key, .. } => {
-				if named.contains(&key.as_str()) {
+				if !named.insert(key) {
 					return false;
 				}
 				let Some(def) = self.defs.get(key) else {
 					return false;
 				};
-				named.push(key);
-				let declares = self.declares_object(def, named);
-				named.pop();
-				declares
+				self.declares_object(def, named)
 			}
 			TypeRef::Object(_) => true,
 			TypeRef::Intersection(parts) | TypeRef::Union(parts) | TypeRef::Tuple(parts) => {

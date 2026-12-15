@@ -28,15 +28,19 @@ const FUNCTION_BODY_TEMPLATE: &str = r##"(moduleUrl, paths, importModule) {
 	}
 	const LAZY_PROP = Symbol.for(CFG.lazyPropKey);
 	const APPLY_PROP = Symbol.for(CFG.applyPropKey);
-	const preload = document.createElement("link");
-	preload.rel = "modulepreload";
-	preload.href = moduleUrl;
-	document.head.append(preload);
+	let preload;
+	if (moduleUrl !== "") {
+		preload = document.createElement("link");
+		preload.rel = "modulepreload";
+		preload.href = moduleUrl;
+		document.head.append(preload);
+	}
 
+	const order = [...new Set(paths)];
 	const links = [
 		...document.head.querySelectorAll('link[rel~="stylesheet"]'),
 	];
-	const targets = paths.map((path) => {
+	const targets = order.map((path) => {
 		const href = new URL(path, document.baseURI).href;
 		return links.find((link) => {
 			return (
@@ -49,7 +53,7 @@ const FUNCTION_BODY_TEMPLATE: &str = r##"(moduleUrl, paths, importModule) {
 		});
 	});
 	let previous;
-	const ready = paths.map((path, index) => {
+	const ready = order.map((path, index) => {
 		let link = targets[index];
 		let loaded;
 		if (link) {
@@ -73,10 +77,9 @@ const FUNCTION_BODY_TEMPLATE: &str = r##"(moduleUrl, paths, importModule) {
 				};
 			});
 			link[LAZY_PROP] = loaded;
-			const later = targets.slice(index + 1).find(Boolean);
 			document.head.insertBefore(
 				link,
-				previous ? previous.nextSibling : later || null,
+				previous ? previous.nextSibling : targets.find(Boolean) || null,
 			);
 		}
 		link.setAttribute(CFG.persistentAttr, "");
@@ -84,8 +87,8 @@ const FUNCTION_BODY_TEMPLATE: &str = r##"(moduleUrl, paths, importModule) {
 		return loaded;
 	});
 	return Promise.allSettled(ready)
-		.then(importModule)
-		.finally(() => preload.remove());
+		.then(() => importModule())
+		.finally(() => preload?.remove());
 }
 "##;
 

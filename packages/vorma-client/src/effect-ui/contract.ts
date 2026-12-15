@@ -14,7 +14,7 @@ export const EFFECT_UI_CONTRACT = {
 	serviceIds: {
 		commands: {
 			navigate: "@vorma/client/effect-ui/Navigate",
-			go: "@vorma/client/effect-ui/Go",
+			traverseHistory: "@vorma/client/effect-ui/TraverseHistory",
 			prefetch: "@vorma/client/effect-ui/Prefetch",
 			preloadAssets: "@vorma/client/effect-ui/PreloadAssets",
 			revalidate: "@vorma/client/effect-ui/Revalidate",
@@ -30,7 +30,7 @@ export const EFFECT_UI_CONTRACT = {
 		link: "VormaLink",
 	},
 	sharedKeyNames: {
-		adapterCtx: "VormaAdapterCtx",
+		uiAdapterCtx: "VormaUiAdapterCtx",
 		committedFrameRevision: "VormaCommittedFrameRevision",
 		positionSlot: "VormaPositionSlot",
 		clientState: "VormaClientState",

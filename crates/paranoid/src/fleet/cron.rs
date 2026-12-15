@@ -1,125 +1,94 @@
-//! Public cron operations of the native runtime.
+//! Distributed periodic cron coordinator built on [`PgLease`] and [`TaskSupervisor`].
 
-use std::error::Error;
 use std::fmt;
 use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::time::{Instant, sleep, sleep_until};
+use primitives_rs::time::sleep_for;
 
 use crate::db::Database;
-use crate::fleet::lease::PgNativeLease;
-use crate::fleet::lease::handle::{
-	PgLeaseAcquireWaitOptions, PgLeaseKeyError, PgLeaseRelease, PgLeaseRunError, PgLeaseRunOptions,
-	PgLeaseTaskCtx,
+use crate::error::{ClaimRelease, ParanoidError, ParanoidErrorKind, TaskError};
+use crate::fleet::lease::{
+	LeaseClaimBackend, PgLease, PgLeaseAcquireWaitOptions, PgLeaseHolder, PgLeaseRunOptions,
 };
-use crate::fleet::lease::owned_driver::acquire::{
-	NativeLeaseAcquireError, NativeLeaseAcquireFields, NativeLeaseAcquisition,
+use crate::fleet::namespace_keys::cron_lease_key;
+use crate::fleet::supervisor::{
+	ActiveClaimGuard, ClaimContext, TaskSupervisor, WaitingAcquireOutcome,
 };
-use crate::fleet::lease::owned_driver::close::{
-	NativeLeaseCloseWait, NativeLeaseCloseWaitError, NativeLeaseCloseWaitResult,
-};
-use crate::fleet::lease::owned_driver::loss::NativeLeaseAuthorityObservation;
-use crate::fleet::lease::owned_driver::options::NativeLeaseAcquisitionChoice;
-use crate::fleet::lease::owned_driver::{NativeLeaseDriverError, NativeOwnedLeaseClient};
-use crate::fleet::{
-	CronKey, HolderPrefix, PgLease, PgLeaseError, PgLeaseHolder, RandomnessError,
-	generate_jittered_acquire_retry_delay,
-};
+use crate::fleet::{CronKey, LeaseKey, generate_jittered_acquire_retry_delay};
+use crate::installation::context::RuntimeContext;
 
-/// The inputs of a cron handle.
+/// Configuration for [`PgCron`].
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PgCronFields {
-	/// The cron's key.
-	pub key: CronKey,
-	/// The positive time between the end of one run of the task and the start of the next.
+pub struct PgCronConfig {
+	/// Positive interval between the end of one task run and the start of the next.
 	pub interval: Duration,
-	/// The lease options of the cron's leadership.
+	/// Lease claim and automatic renewal options while holding leadership.
 	pub lease_options: PgLeaseRunOptions,
-	/// The acquire retry delays while the cron waits for leadership.
+	/// Retry delays while contending for leadership.
 	pub acquire_wait_options: PgLeaseAcquireWaitOptions,
 }
 
-/// One cron of the runtime's installation: a task that runs periodically on whichever process
-/// holds the cron's leadership.
+/// One distributed cron coordinator backed by `paranoid_leases`.
 ///
-/// Leadership is a lease that Paranoid renews automatically. On an installation imported from
-/// v10, the cron uses the lease key that v10's `Store::cron` uses for the same key, so a leader
-/// of this handle and a v10 leader of that key exclude each other while both releases run.
+/// Runs a periodic task on whichever process holds leadership, renewing the lease automatically
+/// on the runtime's background pool and re-contending cleanly after transient errors or loss.
+#[derive(Clone)]
 pub struct PgCron {
+	ctx: Arc<RuntimeContext>,
 	key: CronKey,
-	interval: Duration,
-	native: PgNativeLease,
-	holder_prefix: HolderPrefix,
-	lease_options: PgLeaseRunOptions,
-	acquire_wait_options: PgLeaseAcquireWaitOptions,
-	close_wait: NativeLeaseCloseWait,
+	lease_key: LeaseKey,
+	config: PgCronConfig,
 }
 
 impl PgCron {
-	pub(crate) fn new(
-		fields: PgCronFields,
-		native: PgNativeLease,
-		holder_prefix: HolderPrefix,
-	) -> Result<Self, PgCronError> {
-		if fields.interval.is_zero() {
-			return Err(PgCronError::IntervalIsZero);
+	pub(crate) fn new(ctx: Arc<RuntimeContext>, key: CronKey, config: PgCronConfig) -> Self {
+		let lease_key = cron_lease_key(&key);
+		Self {
+			ctx,
+			key,
+			lease_key,
+			config,
 		}
-		if primitives_rs::time::Deadline::new_after(fields.interval).is_err() {
-			return Err(PgCronError::LocalClockDomain);
-		}
-		let close_wait = native.close_wait();
-		Ok(Self {
-			key: fields.key,
-			interval: fields.interval,
-			native,
-			holder_prefix,
-			lease_options: fields.lease_options,
-			acquire_wait_options: fields.acquire_wait_options,
-			close_wait,
-		})
 	}
 
-	/// The cron's key.
+	/// Returns the cron's key.
 	pub fn key(&self) -> &CronKey {
 		&self.key
 	}
 
-	/// Reports the current live leader, if any. The report grants nothing.
+	/// Fetches the current live leader at the database clock reading, if any.
+	///
+	/// The returned snapshot is diagnostic only and grants no authority.
 	pub async fn fetch_live_leader(
 		&self,
 		database: impl Database,
-	) -> Result<Option<PgLeaseHolder>, PgLeaseError> {
-		PgLease::new(self.native.clone(), self.holder_prefix.clone())
+	) -> Result<Option<PgLeaseHolder>, ParanoidError> {
+		PgLease::new(Arc::clone(&self.ctx), self.lease_key.clone())
 			.fetch_live_holder(database)
 			.await
 	}
 
-	/// Runs `task_fn` on this process whenever it holds leadership, until `stop_signal` resolves or
-	/// `on_task_error` returns `Stop`.
+	/// Runs `task_fn` periodically whenever this process holds leadership, until `stop_signal`
+	/// resolves, the runtime shuts down, or `on_task_error` returns [`PgCronTaskErrorAction::Stop`].
 	///
-	/// The cron waits for leadership with the acquire retry delays of its lease options. While
-	/// it holds leadership, the cron runs the task at once and then again each time `interval`
-	/// passes after the previous run returned. A stop never interrupts a running task. After it
-	/// loses or releases leadership, the cron waits one jittered acquire retry interval and
-	/// contends again. An attempt to acquire leadership that fails with a transient database
-	/// failure (a connection failure, an unavailable server, a serialization failure, a
-	/// deadlock, an unavailable lock, a canceled statement, or exhausted server resources) is
-	/// retried after one jittered acquire retry interval; any other acquisition failure stops
-	/// the cron with an error.
+	/// A stop request lets an in-flight invocation finish. A successful return confirms that
+	/// this process has stopped running the cron. Lease release is best effort, so a successor
+	/// may need to wait for expiry. When a task error stops the cron, [`TaskError::Task`]
+	/// reports whether release was confirmed.
 	pub fn run_until_stopped<E, StopSignal, TaskFn, TaskFuture, OnTaskError>(
 		&self,
 		stop_signal: StopSignal,
 		task_fn: TaskFn,
 		on_task_error: OnTaskError,
-	) -> impl Future<Output = Result<(), PgCronRunError<E>>>
+	) -> impl Future<Output = Result<(), TaskError<E>>>
 	where
 		StopSignal: Future<Output = ()>,
-		TaskFn: FnMut(PgLeaseTaskCtx) -> TaskFuture,
+		TaskFn: FnMut(ClaimContext<PgLeaseHolder>) -> TaskFuture,
 		TaskFuture: Future<Output = Result<(), E>>,
 		OnTaskError: FnMut(&E) -> PgCronTaskErrorAction,
 	{
-		// The boxed task keeps its captured state out of the futures that run it.
 		self.run_until_stopped_boxed(stop_signal, Box::new(task_fn), on_task_error)
 	}
 
@@ -128,193 +97,180 @@ impl PgCron {
 		stop_signal: StopSignal,
 		mut task_fn: Box<TaskFn>,
 		mut on_task_error: OnTaskError,
-	) -> Result<(), PgCronRunError<E>>
+	) -> Result<(), TaskError<E>>
 	where
 		StopSignal: Future<Output = ()>,
-		TaskFn: FnMut(PgLeaseTaskCtx) -> TaskFuture,
+		TaskFn: FnMut(ClaimContext<PgLeaseHolder>) -> TaskFuture,
 		TaskFuture: Future<Output = Result<(), E>>,
 		OnTaskError: FnMut(&E) -> PgCronTaskErrorAction,
 	{
+		if self.config.interval.is_zero() {
+			return Err(TaskError::Paranoid(ParanoidError::invalid_input(
+				"interval",
+				"the cron interval must be positive",
+			)));
+		}
+		if primitives_rs::time::Deadline::new_after(self.config.interval).is_err() {
+			return Err(TaskError::Paranoid(ParanoidError::invalid_input(
+				"interval",
+				"the cron interval exceeds the local monotonic clock domain",
+			)));
+		}
+
 		tokio::pin!(stop_signal);
-		let owner = self.lease_options.owner_options(&self.holder_prefix);
+		let mut shutdown_rx = self.ctx.lifecycle.subscribe_shutdown();
+		let supervisor = TaskSupervisor::new(
+			LeaseClaimBackend::new(
+				Arc::clone(&self.ctx),
+				self.lease_key.clone(),
+				self.config.lease_options,
+			),
+			Arc::clone(&self.ctx.lifecycle),
+		);
+
 		loop {
-			let acquired = tokio::select! {
-				biased;
-				() = &mut stop_signal => return Ok(()),
-				acquired = self.native.acquire_owned(NativeLeaseAcquireFields {
-					options: &owner,
-					acquisition: NativeLeaseAcquisitionChoice::Waiting(
-						self.acquire_wait_options.waiting,
-					),
-				}) => acquired,
-			};
+			if *shutdown_rx.borrow() {
+				return Ok(());
+			}
+			let acquired = supervisor
+				.acquire_until_stopped(
+					self.config.acquire_wait_options.wait_policy(),
+					stop_signal.as_mut(),
+				)
+				.await;
+
 			match acquired {
-				Ok(NativeLeaseAcquisition::Acquired(client)) => {
+				Ok(WaitingAcquireOutcome::Acquired(guard)) => {
 					match self
-						.run_tenure(client, &mut stop_signal, &mut task_fn, &mut on_task_error)
+						.run_tenure(
+							guard,
+							&mut stop_signal,
+							&mut shutdown_rx,
+							&mut task_fn,
+							&mut on_task_error,
+						)
 						.await
 					{
 						TenureEnd::Stopped => return Ok(()),
 						TenureEnd::TaskStopped { error, release } => {
-							return Err(PgCronRunError::Task { error, release });
+							return Err(TaskError::task_with_release(error, release));
 						}
 						TenureEnd::Ended => {}
 					}
 				}
-				Ok(NativeLeaseAcquisition::Denied(_)) => {
-					unreachable!("a waiting acquisition returns only when it acquires the lease")
-				}
-				// An acquisition that met a transient database failure, or that committed after
-				// its claim could no longer be used, is attempted again.
-				Err(NativeLeaseAcquireError::Start { source, observer })
-					if matches!(source.as_ref(), NativeLeaseDriverError::AuthorityLost)
-						|| crate::db::is_transient_database_failure(source.as_ref()) =>
-				{
-					if let Some(observer) = observer {
-						drop(observer.wait(&self.close_wait).await);
+				Ok(WaitingAcquireOutcome::Stopped) => return Ok(()),
+				Ok(WaitingAcquireOutcome::Rejected(never)) => match never {},
+				Err(error) if error.kind() == ParanoidErrorKind::RuntimeStopped => return Ok(()),
+				Err(error) if error.is_transient() => {}
+				Err(error) => return Err(TaskError::Paranoid(error)),
+			}
+
+			let delay = generate_jittered_acquire_retry_delay(
+				self.config.acquire_wait_options.initial().as_duration(),
+				Some(self.config.acquire_wait_options.max_interval()),
+			)?;
+
+			tokio::select! {
+				biased;
+				() = &mut stop_signal => return Ok(()),
+				changed = shutdown_rx.changed() => {
+					if changed.is_err() || *shutdown_rx.borrow() {
+						return Ok(());
 					}
 				}
-				Err(source) => {
-					return Err(PgCronRunError::Lease(PgLeaseRunError::from_acquire(source)));
-				}
-			}
-			let delay = generate_jittered_acquire_retry_delay(
-				self.acquire_wait_options.waiting.acquire_retry_interval,
-			)
-			.map_err(PgCronRunError::Randomness)?;
-			tokio::select! {
-				() = &mut stop_signal => return Ok(()),
-				() = sleep(delay) => {}
+				() = sleep_for(delay) => {}
 			}
 		}
 	}
 
 	async fn run_tenure<E, StopSignal, TaskFn, TaskFuture, OnTaskError>(
 		&self,
-		mut client: NativeOwnedLeaseClient,
+		guard: ActiveClaimGuard<LeaseClaimBackend>,
 		stop_signal: &mut std::pin::Pin<&mut StopSignal>,
+		shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
 		task_fn: &mut TaskFn,
 		on_task_error: &mut OnTaskError,
 	) -> TenureEnd<E>
 	where
 		StopSignal: Future<Output = ()>,
-		TaskFn: FnMut(PgLeaseTaskCtx) -> TaskFuture,
+		TaskFn: FnMut(ClaimContext<PgLeaseHolder>) -> TaskFuture,
 		TaskFuture: Future<Output = Result<(), E>>,
 		OnTaskError: FnMut(&E) -> PgCronTaskErrorAction,
 	{
-		let mut loss = client.loss_observer();
+		let loss = guard.loss_signal();
 		let end = loop {
-			// An error means that the task did not run because leadership was lost or the lease
-			// driver closed; the cron contends again.
-			let Ok(outcome) = client
-				.run_effect(async |context| Box::pin(task_fn(PgLeaseTaskCtx::from(context))).await)
-				.await
-			else {
-				break TenureEnd::Ended;
+			let task_ctx = tokio::select! {
+				biased;
+				() = stop_signal.as_mut() => break TenureEnd::Stopped,
+				() = loss.wait_until_lost() => break TenureEnd::Ended,
+				context = guard.context(|claim| claim.to_holder()) => match context {
+					Ok(context) => context,
+					Err(_) => break TenureEnd::Ended,
+				},
 			};
-			if let Err(error) = outcome.output {
+			if !self.ctx.lifecycle.is_running() {
+				break TenureEnd::Stopped;
+			}
+			if loss.is_lost() {
+				break TenureEnd::Ended;
+			}
+			if let Err(error) = Box::pin(task_fn(task_ctx)).await {
 				match on_task_error(&error) {
 					PgCronTaskErrorAction::Continue => {}
 					PgCronTaskErrorAction::ReleaseLeadership => break TenureEnd::Ended,
 					PgCronTaskErrorAction::Stop => {
-						let release = close(client, &self.close_wait).await;
-						return TenureEnd::TaskStopped { error, release };
+						let settlement = guard.release().await;
+						return TenureEnd::TaskStopped {
+							error,
+							release: settlement.release,
+						};
 					}
 				}
 			}
-			if matches!(
-				outcome.authority_at_completion,
-				NativeLeaseAuthorityObservation::Lost { .. }
-			) {
+			if loss.is_lost() {
 				break TenureEnd::Ended;
 			}
-			// An interval that reaches past the monotonic clock's range never elapses.
-			let next_run = Instant::now().checked_add(self.interval);
 			tokio::select! {
+				biased;
 				() = stop_signal.as_mut() => break TenureEnd::Stopped,
-				_ = loss.wait_until_lost() => break TenureEnd::Ended,
-				() = async {
-					match next_run {
-						Some(next_run) => sleep_until(next_run).await,
-						None => std::future::pending().await,
+				changed = shutdown_rx.changed() => {
+					if changed.is_err() || *shutdown_rx.borrow() {
+						break TenureEnd::Stopped;
 					}
-				} => {}
+				}
+				() = loss.wait_until_lost() => break TenureEnd::Ended,
+				() = sleep_for(self.config.interval) => {}
 			}
 		};
-		close(client, &self.close_wait).await;
+
+		let _ = guard.release().await;
 		end
+	}
+}
+
+impl fmt::Debug for PgCron {
+	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+		formatter
+			.debug_struct("PgCron")
+			.field("key", &self.key)
+			.field("interval", &self.config.interval)
+			.finish()
 	}
 }
 
 enum TenureEnd<E> {
 	Stopped,
-	TaskStopped { error: E, release: PgLeaseRelease },
+	TaskStopped { error: E, release: ClaimRelease },
 	Ended,
 }
 
-async fn close(client: NativeOwnedLeaseClient, wait: &NativeLeaseCloseWait) -> PgLeaseRelease {
-	let outcome: Result<NativeLeaseCloseWaitResult, NativeLeaseCloseWaitError> =
-		client.close().wait(wait).await;
-	PgLeaseRelease::from_close_wait(&outcome)
-}
-
-/// What a cron does after its task returns an error.
+/// Action taken by [`PgCron`] after a task execution returns an error.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PgCronTaskErrorAction {
-	/// Keep leadership and run the task again after the interval.
+	/// Keep leadership and execute again after the configured interval.
 	Continue,
-	/// Release leadership and contend for it again.
+	/// Release leadership and contend again.
 	ReleaseLeadership,
-	/// Release leadership and return the task's error.
+	/// Release leadership and stop the cron with the task's error.
 	Stop,
-}
-
-/// A cron handle that the runtime could not build.
-#[derive(Debug, thiserror::Error)]
-pub enum PgCronError {
-	/// The interval is zero.
-	#[error("the cron interval must be positive")]
-	IntervalIsZero,
-	/// The interval exceeds the local monotonic clock domain.
-	#[error("the cron interval exceeds the local monotonic clock domain")]
-	LocalClockDomain,
-	/// The cron key cannot become a lease key.
-	#[error("the cron key cannot become a lease key")]
-	LeaseKey(#[source] PgLeaseKeyError),
-}
-
-/// A cron stopped with an error.
-#[derive(Debug)]
-pub enum PgCronRunError<E> {
-	/// The task returned an error, and the task-error policy chose `Stop`.
-	Task {
-		/// The task's error.
-		error: E,
-		/// Whether the cron confirmed the release of leadership.
-		release: PgLeaseRelease,
-	},
-	/// Acquiring leadership failed with a failure that the cron does not retry.
-	Lease(PgLeaseRunError),
-	/// The local random source failed while the cron computed a retry delay.
-	Randomness(RandomnessError),
-}
-
-impl<E> fmt::Display for PgCronRunError<E> {
-	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-		match self {
-			Self::Task { .. } => formatter.write_str("the cron task failed"),
-			Self::Lease(_) => formatter.write_str("the cron could not acquire leadership"),
-			Self::Randomness(_) => formatter.write_str("the cron retry delay failed"),
-		}
-	}
-}
-
-impl<E: Error + 'static> Error for PgCronRunError<E> {
-	fn source(&self) -> Option<&(dyn Error + 'static)> {
-		match self {
-			Self::Task { error, .. } => Some(error),
-			Self::Lease(source) => Some(source),
-			Self::Randomness(source) => Some(source),
-		}
-	}
 }

@@ -3,6 +3,8 @@ use std::path::{Component, Path, PathBuf};
 /// A nonempty native relative path with no parent, root, or drive components.
 ///
 /// Parsing normalizes repeated separators and current-dir components.
+/// On Windows, colons are rejected in every component to exclude drive
+/// prefixes and alternate data streams.
 /// Non-Unicode file names remain valid. This type checks syntax; [`super::Dir`]
 /// resolves each component without following symbolic links.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -13,6 +15,12 @@ impl RelativePath {
 	pub fn new(path: impl AsRef<Path>) -> Result<Self, InvalidRelativePath> {
 		let path = path.as_ref();
 		if path.as_os_str().as_encoded_bytes().contains(&0) {
+			return Err(InvalidRelativePath);
+		}
+		// A drive prefix inside a path can appear as a normal component and
+		// then reset the accumulated path when pushed in isolation.
+		#[cfg(windows)]
+		if path.as_os_str().as_encoded_bytes().contains(&b':') {
 			return Err(InvalidRelativePath);
 		}
 		let mut normalized = PathBuf::new();

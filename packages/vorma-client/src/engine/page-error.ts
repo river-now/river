@@ -69,7 +69,3 @@ export function toBrowserPageError(
 ): PageError {
 	return { ...input, ...readBrowserFailureFields(input.cause) };
 }
-
-export function toBootPageError(cause: unknown): PageError {
-	return { kind: "boot-failure", cause, ...readBrowserFailureFields(cause) };
-}

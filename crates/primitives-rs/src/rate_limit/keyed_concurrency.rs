@@ -27,9 +27,9 @@ pub struct KeyedConcurrency<K: Eq + Hash> {
 }
 struct Inner<K> {
 	config: Config,
-	state: Mutex<State<K>>,
+	state: Mutex<PermitCounts<K>>,
 }
-struct State<K> {
+struct PermitCounts<K> {
 	total: usize,
 	counts: HashMap<K, NonZeroUsize>,
 }
@@ -81,7 +81,7 @@ impl<K: Eq + Hash + Clone> KeyedConcurrency<K> {
 		Ok(Self {
 			inner: Arc::new(Inner {
 				config,
-				state: Mutex::new(State {
+				state: Mutex::new(PermitCounts {
 					total: 0,
 					counts: HashMap::new(),
 				}),

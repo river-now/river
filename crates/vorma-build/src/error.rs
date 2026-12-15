@@ -54,6 +54,29 @@ pub enum BuildError {
 	#[error("artifact publication failed: {0}")]
 	Publication(String),
 
+	/// The build is active. Retrying the build cannot undo publication.
+	#[error("published build {client_build_id}, but cleanup failed: {message}")]
+	PublishedWithCleanupFailure {
+		/// Identifier in the active manifest.
+		client_build_id: String,
+		/// The failed cleanup operation.
+		message: String,
+	},
+
+	/// The supervisor could not confirm the subprocess outcome.
+	#[error("process supervision failed: {0}")]
+	ProcessSupervision(#[from] primitives_rs::processes::child_processes::ProcessError),
+
+	/// Development failed and the supervisor also failed to stop the server.
+	#[error("{cause}. Server cleanup also failed: {cleanup}")]
+	DevCleanup {
+		/// The initial development error.
+		#[source]
+		cause: Box<BuildError>,
+		/// The error that the supervisor returned during cleanup.
+		cleanup: Box<BuildError>,
+	},
+
 	/// Development orchestration or server supervision failed.
 	#[error("development session error: {0}")]
 	Dev(String),

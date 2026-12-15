@@ -1,6 +1,7 @@
 import * as Result from "effect/Result";
 import { MAX_COOKIE_HEADER_SIZE } from "../../../contract.ts";
 import { decodePercentText } from "../../../encoding/percent/index.ts";
+import { trimHttpWhitespace } from "../../syntax.ts";
 import { COOKIE_NAME_PATTERN, COOKIE_VALUE_PATTERN } from "../syntax.ts";
 
 /** Failure returned while locating and syntax-checking a raw cookie header entry. */
@@ -22,10 +23,13 @@ export type CookieHeaderParseError =
 	  };
 
 /** Parses a unique raw cookie value from a Cookie header without percent decoding. */
-export function parseRawCookieValue(
-	header: string,
-	name: string,
-): Result.Result<string | undefined, RawCookieHeaderParseError> {
+export function parseRawCookieValue({
+	header,
+	name,
+}: {
+	readonly header: string;
+	readonly name: string;
+}): Result.Result<string | undefined, RawCookieHeaderParseError> {
 	if (!COOKIE_NAME_PATTERN.test(name)) {
 		return Result.fail({ kind: "invalid-name" });
 	}
@@ -37,7 +41,7 @@ export function parseRawCookieValue(
 		| { readonly kind: "valid"; readonly value: string }
 		| { readonly kind: "invalid" } = { kind: "absent" };
 	for (const rawPair of header.split(";")) {
-		const pair = rawPair.replace(/^[ \t]+|[ \t]+$/g, "");
+		const pair = trimHttpWhitespace(rawPair);
 		const separator = pair.indexOf("=");
 		// The requested name is valid, so a pair with an invalid name never matches it.
 		if (separator < 0 || pair.slice(0, separator) !== name) {
@@ -81,7 +85,7 @@ export function parseCookieValue(
 	header: string,
 	options: { readonly name: string; readonly encoding: "raw" | "percent" },
 ): Result.Result<string | undefined, CookieHeaderParseError> {
-	const raw = parseRawCookieValue(header, options.name);
+	const raw = parseRawCookieValue({ header, name: options.name });
 	if (Result.isFailure(raw) || raw.success === undefined) {
 		return raw;
 	}

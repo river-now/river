@@ -5,25 +5,21 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
-import * as PubSub from "effect/PubSub";
 import type * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import * as Result from "effect/Result";
 import * as Scope from "effect/Scope";
-import * as Stream from "effect/Stream";
 import { createActivityTracker } from "primitives-ts/async-work/activity-indicator";
 import { getErrorMsg } from "primitives-ts/error-msgs";
-import type {
-	NavTarget,
-	RawApiEndpointCall,
-	RawTarget,
-} from "../protocol/generated-types.ts";
 import { preloadAssetsEffect } from "./asset-preload.ts";
 import { clientStateAtom, coreStateAtom } from "./atoms.ts";
-import { awaitBoot, closeBootMetadata, settleBoot } from "./boot-metadata.ts";
+import { awaitReady, closeBootMetadata, settleBoot } from "./boot-metadata.ts";
 import { bootClient } from "./boot.ts";
 import { createClientCache } from "./client-cache.ts";
 import { createClientLoaderRegistry } from "./client-loaders.ts";
-import { releaseAllUnreleasedOutputs } from "./commit.ts";
+import {
+	interruptFrameCommitWaiters,
+	releaseAllUnreleasedOutputs,
+} from "./commit.ts";
 import { INITIAL_CORE_STATE } from "./core-state.ts";
 import type { ClientCtx, RendererBinding } from "./ctx.ts";
 import { callApiEndpointEffect } from "./endpoints.ts";
@@ -34,9 +30,20 @@ import {
 	NavError,
 	PrefetchError,
 } from "./errors.ts";
-import { registerNavFailureReporter, reportFailure } from "./events.ts";
+import {
+	createClientEvents,
+	registerNavFailureReporter,
+	reportFailure,
+} from "./events.ts";
 import { INITIAL_FRESHNESS, retireDemand } from "./freshness.ts";
+import type { RuntimeApp } from "./generated-types.ts";
+import type {
+	NavTarget,
+	RawApiEndpointCall,
+	RawTarget,
+} from "./generated-types.ts";
 import type { NavigationHost } from "./host.ts";
+import { checkHistoryDelta } from "./host.ts";
 import { createImmediatePackRegistry } from "./immediate-packs.ts";
 import { cancelActiveImmediateReconciliation } from "./immediate-reconciliation.ts";
 import { closeActiveCandidate, restartPendingNav, startNav } from "./nav.ts";
@@ -64,8 +71,7 @@ import {
 	toTargetHref,
 } from "./targets.ts";
 import type {
-	ClientEvent,
-	CoreOptions,
+	SharedClientOptions,
 	InvalidateClientDataOptions,
 	NavOptions,
 	NavResult,
@@ -79,7 +85,7 @@ import { trackWorkOnCtx } from "./work-indicator.ts";
 /*
 Creating a client context starts nothing and touches no host APIs. Each client
 instance owns an Effect v4 runtime (`ClientRuntime`), a scoped `AtomRegistry`,
-an unbounded `PubSub` for client events, and per-instance caches with zero
+a bounded buffer for client events, and per-instance caches with zero
 document singletons or module-level mutable globals.
 */
 
@@ -88,7 +94,7 @@ export function createClientCtx(input: {
 	readonly registry: AtomRegistry.AtomRegistry;
 	readonly services?: Context.Context<never>;
 	readonly getServices?: () => Context.Context<never>;
-	readonly options: CoreOptions<any, any, any>;
+	readonly options: SharedClientOptions<RuntimeApp, any, any, any>;
 	readonly renderer: RendererBinding;
 	readonly clock?: Clock.Clock;
 }): ClientCtx {
@@ -103,7 +109,6 @@ export function createClientCtx(input: {
 	const scope = Scope.makeUnsafe("sequential");
 	const documentScope = Scope.makeUnsafe("sequential");
 	const runtime = createClientRuntime(scope, readServices);
-	const eventsPubSub = Effect.runSync(PubSub.unbounded<ClientEvent>());
 
 	input.registry.set(coreStateAtom, INITIAL_CORE_STATE);
 
@@ -133,12 +138,12 @@ export function createClientCtx(input: {
 		releaseFrameOutputs: () => undefined,
 		acknowledgedRevision: 0,
 		frameCommitWaiters: new Map(),
-		unreleasedDepartingOutputs: new Set(),
+		unreleasedDepartingOutputs: new Map(),
 		registry: input.registry,
 		coreState: INITIAL_CORE_STATE,
-		eventsPubSub,
+		clientEvents: createClientEvents(),
 		navStartListeners: new Set(),
-		loaders: createClientLoaderRegistry(scope, (cause) => {
+		clientLoaderRegistry: createClientLoaderRegistry(scope, (cause) => {
 			reportFailure(ctx, "pattern-matching", cause);
 		}),
 		routeCache: createRouteCacheStore(scope),
@@ -185,7 +190,7 @@ function advanceGeneration(ctx: ClientCtx): void {
 	};
 	closeScope(previous.scope);
 	evictQueryCache(ctx);
-	ctx.loaders.clearConfirmedPaths();
+	ctx.clientLoaderRegistry.clearConfirmedPaths();
 	cancelActiveImmediateReconciliation(ctx);
 	ctx.immediatePacks.clear();
 	retireAllRouteCache(ctx);
@@ -198,7 +203,7 @@ function advanceGeneration(ctx: ClientCtx): void {
 }
 
 export type ManagedClient = {
-	readonly client: VormaClientService;
+	readonly client: VormaClientService<RuntimeApp>;
 	readonly boot: () => Effect.Effect<void, ClientBootError>;
 	readonly dispose: () => void;
 	readonly disposeEffect: () => Effect.Effect<void>;
@@ -225,11 +230,9 @@ export function createManagedClientFromCtx(ctx: ClientCtx): ManagedClient {
 		});
 	}
 
-	/** Stops everything that the client owns. A failed boot keeps its failure screen mounted. */
-	function closeClientEffect(options: {
-		readonly unmount: boolean;
-	}): Effect.Effect<void> {
+	function closeClientEffect(): Effect.Effect<void> {
 		return Effect.gen(function* () {
+			interruptFrameCommitWaiters(ctx);
 			const frame = getCoreState(ctx).frame;
 			if (frame?.entryKey !== undefined) {
 				ctx.host.rememberScroll(
@@ -254,23 +257,21 @@ export function createManagedClientFromCtx(ctx: ClientCtx): ManagedClient {
 			}
 			closeBootMetadata(ctx);
 			settleBoot(ctx, false);
-			yield* PubSub.shutdown(ctx.eventsPubSub);
+			yield* ctx.clientEvents.shutdown;
 			const stopping = yield* Effect.forkChild(
 				Scope.close(ctx.scope, Exit.void),
 				{
 					startImmediately: true,
 				},
 			);
-			if (options.unmount) {
-				yield* closeRendererEffect(ctx);
-			}
+			yield* closeRendererEffect(ctx);
 			yield* closeDocumentEffect();
 			yield* Fiber.join(stopping);
 		});
 	}
 
 	function navigate(
-		target: NavTarget & NavOptions,
+		target: NavTarget<RuntimeApp> & NavOptions,
 	): Effect.Effect<NavResult, NavError> {
 		return Effect.suspend(() => {
 			const runtimeTarget = target as RawTarget & NavOptions;
@@ -288,13 +289,7 @@ export function createManagedClientFromCtx(ctx: ClientCtx): ManagedClient {
 				);
 			}
 			return Effect.gen(function* () {
-				const lifecycle = getCoreState(ctx).lifecycle;
-				if (lifecycle === "pre-boot" || lifecycle === "booting") {
-					const booted = yield* awaitBoot(ctx);
-					if (!booted) {
-						return yield* Effect.interrupt;
-					}
-				}
+				yield* awaitReady(ctx);
 				return yield* startNav(ctx, {
 					href: href.success,
 					replace: runtimeTarget.replace === true,
@@ -316,7 +311,7 @@ export function createManagedClientFromCtx(ctx: ClientCtx): ManagedClient {
 	 * the reason that the target is invalid, with its cause.
 	 */
 	function resolveSameOriginPage(
-		target: NavTarget,
+		target: NavTarget<RuntimeApp>,
 		msgForOtherOrigin: string,
 	): Result.Result<URL, { readonly msg: string; readonly cause: unknown }> {
 		const baseHref = ctx.host.getCurrentHref();
@@ -340,24 +335,8 @@ export function createManagedClientFromCtx(ctx: ClientCtx): ManagedClient {
 		return Result.succeed(url.success);
 	}
 
-	/** Waits for boot, and interrupts unless the client is then ready. */
-	function awaitReady(): Effect.Effect<void> {
-		return Effect.gen(function* () {
-			const lifecycle = getCoreState(ctx).lifecycle;
-			if (lifecycle === "pre-boot" || lifecycle === "booting") {
-				const booted = yield* awaitBoot(ctx);
-				if (!booted) {
-					return yield* Effect.interrupt;
-				}
-			}
-			if (getCoreState(ctx).lifecycle !== "ready") {
-				return yield* Effect.interrupt;
-			}
-		});
-	}
-
 	function prefetch(
-		target: NavTarget,
+		target: NavTarget<RuntimeApp>,
 	): Effect.Effect<PrefetchResult, PrefetchError> {
 		return Effect.suspend(() => {
 			const url = resolveSameOriginPage(
@@ -373,14 +352,14 @@ export function createManagedClientFromCtx(ctx: ClientCtx): ManagedClient {
 				);
 			}
 			return Effect.andThen(
-				awaitReady(),
+				awaitReady(ctx),
 				prefetchDestinationEffect(ctx, { url: url.success }),
 			);
 		});
 	}
 
 	function preloadAssets(
-		target: NavTarget,
+		target: NavTarget<RuntimeApp>,
 	): Effect.Effect<void, AssetPreloadError> {
 		return Effect.suspend(() => {
 			const url = resolveSameOriginPage(
@@ -396,7 +375,7 @@ export function createManagedClientFromCtx(ctx: ClientCtx): ManagedClient {
 				);
 			}
 			return Effect.andThen(
-				awaitReady(),
+				awaitReady(ctx),
 				preloadAssetsEffect(ctx, { url: url.success }),
 			);
 		});
@@ -424,16 +403,7 @@ export function createManagedClientFromCtx(ctx: ClientCtx): ManagedClient {
 		readonly skipWorkIndicator?: boolean;
 	}): Effect.Effect<RevalidationResult, RevalidationError> {
 		return Effect.gen(function* () {
-			const lifecycle = getCoreState(ctx).lifecycle;
-			if (lifecycle === "pre-boot" || lifecycle === "booting") {
-				const booted = yield* awaitBoot(ctx);
-				if (!booted) {
-					return yield* Effect.interrupt;
-				}
-			}
-			if (getCoreState(ctx).lifecycle !== "ready") {
-				return yield* Effect.interrupt;
-			}
+			yield* awaitReady(ctx);
 			return yield* requestRevalidation({
 				immediate: false,
 				skipWorkIndicator: options?.skipWorkIndicator === true,
@@ -445,16 +415,7 @@ export function createManagedClientFromCtx(ctx: ClientCtx): ManagedClient {
 		options?: InvalidateClientDataOptions,
 	): Effect.Effect<RevalidationResult, RevalidationError> {
 		return Effect.gen(function* () {
-			const lifecycle = getCoreState(ctx).lifecycle;
-			if (lifecycle === "pre-boot" || lifecycle === "booting") {
-				const booted = yield* awaitBoot(ctx);
-				if (!booted) {
-					return yield* Effect.interrupt;
-				}
-			}
-			if (getCoreState(ctx).lifecycle !== "ready") {
-				return yield* Effect.interrupt;
-			}
+			yield* awaitReady(ctx);
 			const scoped =
 				options !== undefined &&
 				(options.destinations !== undefined ||
@@ -514,10 +475,10 @@ export function createManagedClientFromCtx(ctx: ClientCtx): ManagedClient {
 		});
 	}
 
-	function go(delta: number): Effect.Effect<void, NavError> {
+	function traverseHistory(delta: number): Effect.Effect<void, NavError> {
 		return Effect.suspend(() => {
-			if (!Number.isInteger(delta)) {
-				const msg = `History traversal delta must be a finite integer (received ${String(delta)}).`;
+			if (!checkHistoryDelta(delta)) {
+				const msg = `History traversal delta must be a signed 32-bit integer (received ${String(delta)}).`;
 				return Effect.fail(
 					new NavError({
 						stage: "target",
@@ -527,25 +488,11 @@ export function createManagedClientFromCtx(ctx: ClientCtx): ManagedClient {
 				);
 			}
 			return Effect.gen(function* () {
-				const lifecycle = getCoreState(ctx).lifecycle;
-				if (lifecycle === "pre-boot" || lifecycle === "booting") {
-					const booted = yield* awaitBoot(ctx);
-					if (!booted) {
-						return yield* Effect.interrupt;
-					}
-				}
-				const current = getCoreState(ctx);
-				if (
-					current.lifecycle !== "ready" ||
-					current.frame === undefined ||
-					ctx.navMachine.kind === "disposed"
-				) {
-					return yield* Effect.interrupt;
-				}
+				yield* awaitReady(ctx);
 				if (delta === 0) {
 					return;
 				}
-				const moved = ctx.host.moveHistory(delta);
+				const moved = ctx.host.traverseHistory(delta);
 				if (Result.isFailure(moved)) {
 					const msg =
 						getErrorMsg(moved.failure) ??
@@ -562,20 +509,20 @@ export function createManagedClientFromCtx(ctx: ClientCtx): ManagedClient {
 		});
 	}
 
-	function back(): Effect.Effect<void, NavError> {
-		return go(-1);
+	function goBackInHistory(): Effect.Effect<void, NavError> {
+		return traverseHistory(-1);
 	}
 
-	function forward(): Effect.Effect<void, NavError> {
-		return go(1);
+	function goForwardInHistory(): Effect.Effect<void, NavError> {
+		return traverseHistory(1);
 	}
 
-	const client: VormaClientService = {
+	const client: VormaClientService<RuntimeApp> = {
 		registry: ctx.registry,
 		navigate,
-		go,
-		back,
-		forward,
+		traverseHistory,
+		goBackInHistory,
+		goForwardInHistory,
 		prefetch,
 		preloadAssets,
 		toHref: toTargetHref,
@@ -587,7 +534,7 @@ export function createManagedClientFromCtx(ctx: ClientCtx): ManagedClient {
 		revalidate,
 		invalidateClientData,
 		trackWork: (effect) => trackWorkOnCtx(ctx, effect),
-		events: Stream.fromPubSub(ctx.eventsPubSub),
+		events: ctx.clientEvents.events,
 		syncUrl: (options) => syncUrlOnCtx(ctx, options),
 		getState: Effect.sync(() => ctx.registry.get(clientStateAtom)),
 	};
@@ -600,6 +547,7 @@ export function createManagedClientFromCtx(ctx: ClientCtx): ManagedClient {
 			if (getCoreState(ctx).lifecycle !== "pre-boot") {
 				return Effect.fail(
 					new ClientBootError({
+						reason: "disposed",
 						msg: "A client boots once, and never after it is disposed.",
 						cause: new Error(
 							"The client already started or was disposed.",
@@ -615,7 +563,7 @@ export function createManagedClientFromCtx(ctx: ClientCtx): ManagedClient {
 				};
 			});
 			return ctx.runtime.provideServices(
-				bootClient(ctx, { teardownFn: closeClientEffect }),
+				bootClient(ctx).pipe(Effect.onError(disposeEffect)),
 			);
 		});
 	}
@@ -630,9 +578,7 @@ export function createManagedClientFromCtx(ctx: ClientCtx): ManagedClient {
 				// can stop waiting without interrupting the client's finalizers.
 				writeCoreState(ctx, { ...coreState, lifecycle: "disposed" });
 				Effect.runCallback(
-					ctx.runtime.provideServices(
-						closeClientEffect({ unmount: true }),
-					),
+					ctx.runtime.provideServices(closeClientEffect()),
 					{
 						onExit: (exit) => {
 							Deferred.doneUnsafe(disposed, exit);

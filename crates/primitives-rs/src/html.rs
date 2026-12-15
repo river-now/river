@@ -1,9 +1,9 @@
 //! HTML element construction, context-specific escaping, and attribute composition.
 //!
 //! ```
-//! use primitives_rs::html::{Child, El};
+//! use primitives_rs::html::{Child, Element};
 //!
-//! let html = El::new("p")
+//! let html = Element::new("p")
 //!     .set_attr("class", "notice")
 //!     .add_child(Child::Text("A < B".into()))
 //!     .render()?;
@@ -15,6 +15,6 @@
 //! contexts; it does not sanitize arbitrary HTML or enforce HTML content models.
 
 mod elements;
-pub use elements::{AttrValue, Attrs, Child, El, Error, PreparedEl};
+pub use elements::{AttrValue, Attrs, Child, Element, Error, PreparedElement};
 pub mod escaping;
 pub mod names;

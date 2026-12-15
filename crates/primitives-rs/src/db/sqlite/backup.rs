@@ -11,6 +11,9 @@
 //! to support atomic rename without replacement. On Windows, the filesystem backend
 //! returns [`std::io::ErrorKind::Unsupported`] for this publication mode.
 //! Applications must not rename or unlink an open database or its journal files.
+//! Both operations reject existing destination companions before staging and
+//! again before publication. Only the destination name can be reserved atomically.
+//! Exclude concurrent changes to its journal, WAL and shared memory paths.
 //!
 //! A backup or recovered copy contains database pages, including any recoverable
 //! deleted content that SQLite retains in those pages. Neither operation encrypts
@@ -21,7 +24,7 @@
 //! source with a hot rollback journal fails in [`super::Connection::backup_to_file`]
 //! because recovery requires writes. Online backup does not bypass recovery or
 //! fall back to raw file copying. When a source database and its companion
-//! journals form an offline snapshot with no active writer or attached database,
+//! journals form an offline snapshot with all handles closed and no attached database,
 //! call [`recover_offline_to_file`] explicitly to recover a standalone copy
 //! without modifying the source files.
 //!
@@ -304,11 +307,25 @@ pub(super) fn prepare_destination(
 		Err(error) if error.kind() == io::ErrorKind::NotFound => {}
 		Err(error) => return Err(error),
 	}
-	Ok(PreparedDestination {
+	let prepared = PreparedDestination {
 		parent_path: destination.parent,
 		dir,
 		name,
-	})
+	};
+	prepared.check_companions()?;
+	Ok(prepared)
+}
+
+impl PreparedDestination {
+	fn check_companions(&self) -> io::Result<()> {
+		if has_companion(&self.dir, self.name.as_path().as_os_str())? {
+			return Err(io::Error::new(
+				io::ErrorKind::AlreadyExists,
+				"SQLite destination already has a companion file",
+			));
+		}
+		Ok(())
+	}
 }
 
 pub(super) fn create_private_staged_file(
@@ -334,10 +351,9 @@ pub(super) fn open_staged_sqlite_connection(path: &Path) -> rusqlite::Result<rus
 	)
 }
 
-pub(super) fn find_unconsumed_companion(staged_dir: &Dir, base_name: &str) -> io::Result<bool> {
-	for suffix in [SQLITE_JOURNAL_SUFFIX, SQLITE_WAL_SUFFIX, SQLITE_SHM_SUFFIX] {
-		let companion = format!("{base_name}{suffix}");
-		match staged_dir.inner.symlink_metadata(&companion) {
+pub(super) fn has_companion(dir: &Dir, base_name: impl AsRef<OsStr>) -> io::Result<bool> {
+	for companion in database_file_names(base_name.as_ref()).into_iter().skip(1) {
+		match dir.inner.symlink_metadata(companion) {
 			Err(error) if error.kind() == io::ErrorKind::NotFound => {}
 			Ok(_) => return Ok(true),
 			Err(error) => return Err(error),
@@ -354,6 +370,7 @@ pub(super) fn publish_staged_file(
 	durability: Durability,
 ) -> Result<(), WriteError> {
 	let permissions = resolve_publication_permissions(staged_dir, permissions)?;
+	destination.check_companions()?;
 	destination.dir.move_file_atomically(
 		&destination.name,
 		FileMoveSource {

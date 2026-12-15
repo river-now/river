@@ -5,7 +5,7 @@ import type {
 	FreshnessDemand,
 	FreshnessFacts,
 	RevalidationExit,
-	Waiter,
+	RevalidationWaiter,
 } from "./ctx.ts";
 import type { RevalidationState } from "./types.ts";
 
@@ -40,7 +40,9 @@ export function getFreshnessAttempt(facts: FreshnessFacts): FreshnessAttempt {
 		: IDLE_ATTEMPT;
 }
 
-function getAttemptWaiters(facts: FreshnessFacts): ReadonlyArray<Waiter> {
+function getAttemptWaiters(
+	facts: FreshnessFacts,
+): ReadonlyArray<RevalidationWaiter> {
 	const attempt = getFreshnessAttempt(facts);
 	return attempt.phase === "running" || attempt.phase === "awaiting-queries"
 		? attempt.waiters
@@ -48,7 +50,7 @@ function getAttemptWaiters(facts: FreshnessFacts): ReadonlyArray<Waiter> {
 }
 
 function settleWaiters(
-	waiters: ReadonlyArray<Waiter>,
+	waiters: ReadonlyArray<RevalidationWaiter>,
 	exit: RevalidationExit,
 ): ReadonlyArray<() => void> {
 	return waiters.map((waiter) => () => waiter(exit));
@@ -59,7 +61,7 @@ export function registerDemand(
 	facts: FreshnessFacts,
 	input: {
 		readonly sequence: number;
-		readonly waiter: Waiter | undefined;
+		readonly waiter: RevalidationWaiter | undefined;
 		readonly skipWorkIndicator: boolean;
 		readonly queryRead?: symbol;
 		readonly scoped?: boolean;

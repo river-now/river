@@ -1,8 +1,8 @@
-import { createVormaClient } from "@vorma/client/react";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
+import { createVormaClient } from "./vorma.gen.ts";
 
 const client = createVormaClient({
 	// The application mounts its renderer and returns its synchronous unmount function.

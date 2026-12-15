@@ -2,16 +2,17 @@ import type * as Context from "effect/Context";
 import * as Option from "effect/Option";
 import * as Atom from "effect/reactivity/Atom";
 import * as Result from "effect/Result";
+import { INITIAL_CORE_STATE } from "./core-state.ts";
+import type { CommittedFrame, CoreState, CoreFrame } from "./core-state.ts";
+import { InvalidTargetError } from "./errors.ts";
+import type { RuntimeApp } from "./generated-types.ts";
 import type {
 	AnyPatternMatch,
 	NavTarget,
 	PatternMatch,
 	RawTarget,
 	ViewPattern,
-} from "../protocol/generated-types.ts";
-import { INITIAL_CORE_STATE } from "./core-state.ts";
-import type { CommittedFrame, CoreState, Frame } from "./core-state.ts";
-import { InvalidTargetError } from "./errors.ts";
+} from "./generated-types.ts";
 import {
 	computeLinkStateWithCurrentPage,
 	NO_LINK_MATCH,
@@ -61,14 +62,14 @@ export const refreshEpochAtom: Atom.Atom<number> = Atom.readable((get) =>
 	get(writableRefreshEpochAtom),
 );
 
-const pageByFrame = new WeakMap<Frame, PageState>();
+const pageByFrame = new WeakMap<CoreFrame, PageState<RuntimeApp>>();
 
-function derivePage(frame: Frame): PageState {
+function derivePage(frame: CoreFrame): PageState<RuntimeApp> {
 	const cached = pageByFrame.get(frame);
 	if (cached !== undefined) {
 		return cached;
 	}
-	const page: PageState = {
+	const page: PageState<RuntimeApp> = {
 		href: frame.href,
 		historyEntryKey: frame.entryKey,
 		historyState: frame.historyState,
@@ -80,7 +81,7 @@ function derivePage(frame: Frame): PageState {
 	return page;
 }
 
-/** Internal committed core frame atom; projected once by `adapter-api.ts` for renderer adapters. */
+/** Internal committed core frame atom; projected once by `ui-adapter-api.ts` for UI adapters. */
 export const coreCommittedFrameAtom: Atom.Atom<CommittedFrame | undefined> =
 	Atom.readable((get) => get(coreStateAtom).frame);
 
@@ -94,7 +95,7 @@ function equalsOptionRef<A>(
 }
 
 /** Derived public `PageState` atom; `Option.none()` before the first page commits. */
-export const pageStateAtom: Atom.Atom<Option.Option<PageState>> =
+export const pageStateAtom: Atom.Atom<Option.Option<PageState<RuntimeApp>>> =
 	Atom.withEquality(
 		Atom.readable((get) => {
 			const frame = get(coreStateAtom).frame;
@@ -127,26 +128,26 @@ export const navStateAtom: Atom.Atom<NavState> = Atom.withEquality(
 export const revalidationStateAtom: Atom.Atom<RevalidationState> =
 	Atom.readable((get) => get(coreStateAtom).revalidation);
 
-/** Derived boolean atom indicating whether the debounced work indicator is visible. */
+/** Derived boolean atom indicating whether the work indicator is active. */
 export const workIndicatorActiveAtom: Atom.Atom<boolean> = Atom.readable(
-	(get) => get(coreStateAtom).workIndicatorVisible,
+	(get) => get(coreStateAtom).workIndicatorActive,
 );
 
-/** Derived active-work state atom (prefetches, endpoint calls, and work indicator visibility). */
+/** Derived active-work state atom (prefetches, endpoint calls, and work indicator state). */
 export const workStateAtom: Atom.Atom<WorkState> = Atom.withEquality(
 	Atom.readable((get) => {
 		const core = get(coreStateAtom);
 		return {
 			prefetches: core.prefetches,
 			apiEndpointCalls: core.apiEndpointCalls,
-			workIndicatorVisible: core.workIndicatorVisible,
+			workIndicatorActive: core.workIndicatorActive,
 		};
 	}),
 	(left, right) => {
 		return (
 			Object.is(left.prefetches, right.prefetches) &&
 			Object.is(left.apiEndpointCalls, right.apiEndpointCalls) &&
-			left.workIndicatorVisible === right.workIndicatorVisible
+			left.workIndicatorActive === right.workIndicatorActive
 		);
 	},
 );
@@ -161,54 +162,61 @@ export const buildSkewAtom: Atom.Atom<Option.Option<BuildSkew>> =
 	);
 
 /** Derived full `ClientState` snapshot atom; `Option.none()` before the first page commits. */
-export const clientStateAtom: Atom.Atom<Option.Option<ClientState>> =
-	Atom.withEquality(
-		Atom.readable((get) => {
-			const core = get(coreStateAtom);
-			if (core.frame === undefined) {
-				return Option.none();
-			}
-			const page = derivePage(core.frame);
-			return Option.some<ClientState>({
-				page,
-				nav: core.nav,
-				lastNavResult: core.lastNavResult,
-				revalidation: core.revalidation,
-				prefetches: core.prefetches,
-				apiEndpointCalls: core.apiEndpointCalls,
-				workIndicator: { visible: core.workIndicatorVisible },
-				buildSkew: core.buildSkew,
-			});
-		}),
-		(left, right) => {
-			if (Option.isNone(left)) {
-				return Option.isNone(right);
-			}
-			if (Option.isNone(right)) {
-				return false;
-			}
-			const l = left.value;
-			const r = right.value;
-			return (
-				Object.is(l.page, r.page) &&
-				Object.is(l.nav, r.nav) &&
-				Object.is(l.lastNavResult, r.lastNavResult) &&
-				Object.is(l.revalidation, r.revalidation) &&
-				Object.is(l.prefetches, r.prefetches) &&
-				Object.is(l.apiEndpointCalls, r.apiEndpointCalls) &&
-				l.workIndicator.visible === r.workIndicator.visible &&
-				Object.is(l.buildSkew, r.buildSkew)
-			);
-		},
-	);
+export const clientStateAtom: Atom.Atom<
+	Option.Option<ClientState<RuntimeApp>>
+> = Atom.withEquality(
+	Atom.readable((get) => {
+		const core = get(coreStateAtom);
+		if (core.frame === undefined) {
+			return Option.none();
+		}
+		const page = derivePage(core.frame);
+		return Option.some<ClientState<RuntimeApp>>({
+			page,
+			nav: core.nav,
+			lastNavResult: core.lastNavResult,
+			revalidation: core.revalidation,
+			prefetches: core.prefetches,
+			apiEndpointCalls: core.apiEndpointCalls,
+			workIndicator: { active: core.workIndicatorActive },
+			buildSkew: core.buildSkew,
+		});
+	}),
+	(left, right) => {
+		if (Option.isNone(left)) {
+			return Option.isNone(right);
+		}
+		if (Option.isNone(right)) {
+			return false;
+		}
+		const leftState = left.value;
+		const rightState = right.value;
+		return (
+			Object.is(leftState.page, rightState.page) &&
+			Object.is(leftState.nav, rightState.nav) &&
+			Object.is(leftState.lastNavResult, rightState.lastNavResult) &&
+			Object.is(leftState.revalidation, rightState.revalidation) &&
+			Object.is(leftState.prefetches, rightState.prefetches) &&
+			Object.is(
+				leftState.apiEndpointCalls,
+				rightState.apiEndpointCalls,
+			) &&
+			leftState.workIndicator.active ===
+				rightState.workIndicator.active &&
+			Object.is(leftState.buildSkew, rightState.buildSkew)
+		);
+	},
+);
 
 /** Internal family yielding the matched entry for a route pattern from `pageStateAtom`. */
 export const patternMatchAtomFamily: (
 	pattern: string,
-) => Atom.Atom<Option.Option<AnyPatternMatch>> = Atom.family(
-	(pattern: string): Atom.Atom<Option.Option<AnyPatternMatch>> => {
+) => Atom.Atom<Option.Option<AnyPatternMatch<RuntimeApp>>> = Atom.family(
+	(
+		pattern: string,
+	): Atom.Atom<Option.Option<AnyPatternMatch<RuntimeApp>>> => {
 		return Atom.withEquality(
-			Atom.readable((get): Option.Option<AnyPatternMatch> => {
+			Atom.readable((get): Option.Option<AnyPatternMatch<RuntimeApp>> => {
 				const page = get(pageStateAtom);
 				if (Option.isNone(page)) {
 					return Option.none();
@@ -224,11 +232,11 @@ export const patternMatchAtomFamily: (
 );
 
 /** Read-only atom for one pattern's committed match, with its exact generated types. */
-export function getPatternMatchAtom<Pattern extends ViewPattern>(
+export function getPatternMatchAtom<Pattern extends ViewPattern<RuntimeApp>>(
 	pattern: Pattern,
-): Atom.Atom<Option.Option<PatternMatch<Pattern>>> {
+): Atom.Atom<Option.Option<PatternMatch<RuntimeApp, Pattern>>> {
 	return patternMatchAtomFamily(pattern) as Atom.Atom<
-		Option.Option<PatternMatch<Pattern>>
+		Option.Option<PatternMatch<RuntimeApp, Pattern>>
 	>;
 }
 
@@ -238,25 +246,15 @@ export type LinkAtomSnapshot = {
 	readonly state: LinkState;
 	/** Whether the link matches the committed page pathname and query string for `aria-current="page"`. */
 	readonly isCurrentPage: boolean;
-	/** Whether the client is in the `boot-failed` state, where links degrade to plain anchors. */
-	readonly bootFailed: boolean;
 };
 
 const EMPTY_LINK_SNAPSHOT: LinkAtomSnapshot = {
 	state: NO_LINK_MATCH,
 	isCurrentPage: false,
-	bootFailed: false,
-};
-
-const BOOT_FAILED_LINK_SNAPSHOT: LinkAtomSnapshot = {
-	state: NO_LINK_MATCH,
-	isCurrentPage: false,
-	bootFailed: true,
 };
 
 type LinkRawInputs =
 	| { readonly kind: "unbooted" }
-	| { readonly kind: "boot-failed" }
 	| {
 			readonly kind: "ready";
 			readonly committedHref: string;
@@ -265,7 +263,6 @@ type LinkRawInputs =
 	  };
 
 const LINK_RAW_UNBOOTED: LinkRawInputs = { kind: "unbooted" };
-const LINK_RAW_BOOT_FAILED: LinkRawInputs = { kind: "boot-failed" };
 
 function equalsLinkRawInputs(
 	left: LinkRawInputs,
@@ -290,7 +287,7 @@ function equalsLinkRawInputs(
 /*
 Isolates the exact URL and route-pattern inputs that links depend on so that
 unrelated state updates (API endpoint calls, prefetches, work indicator
-visibility, revalidation, build skew, lastNavResult) never trigger URL parsing
+activity, revalidation, build skew, lastNavResult) never trigger URL parsing
 or wake any link atom.
 */
 const linkRawInputsAtom: Atom.Atom<LinkRawInputs> = Atom.withEquality(
@@ -298,9 +295,6 @@ const linkRawInputsAtom: Atom.Atom<LinkRawInputs> = Atom.withEquality(
 		const core = get(coreStateAtom);
 		if (core.frame === undefined) {
 			return LINK_RAW_UNBOOTED;
-		}
-		if (core.frame.error?.error.kind === "boot-failure") {
-			return LINK_RAW_BOOT_FAILED;
 		}
 		return {
 			kind: "ready",
@@ -316,7 +310,6 @@ const linkRawInputsAtom: Atom.Atom<LinkRawInputs> = Atom.withEquality(
 
 type LinkMatchBase =
 	| { readonly kind: "unbooted" }
-	| { readonly kind: "boot-failed" }
 	| {
 			readonly kind: "ready";
 			readonly facts: ParsedLinkMatchFacts | undefined;
@@ -350,7 +343,6 @@ function equalsLinkAtomSnapshot(
 	right: LinkAtomSnapshot,
 ): boolean {
 	return (
-		left.bootFailed === right.bootFailed &&
 		left.isCurrentPage === right.isCurrentPage &&
 		equalsLinkState(left.state, right.state)
 	);
@@ -401,9 +393,6 @@ export const linkSnapshotAtomFamily = Atom.family((key: LinkAtomKey) => {
 		if (base.kind === "unbooted") {
 			return EMPTY_LINK_SNAPSHOT;
 		}
-		if (base.kind === "boot-failed") {
-			return BOOT_FAILED_LINK_SNAPSHOT;
-		}
 		if (key.href === undefined) {
 			return EMPTY_LINK_SNAPSHOT;
 		}
@@ -416,7 +405,6 @@ export const linkSnapshotAtomFamily = Atom.family((key: LinkAtomKey) => {
 		return {
 			state: computed.state,
 			isCurrentPage: computed.isCurrentPage,
-			bootFailed: false,
 		};
 	}).pipe(Atom.withEquality(equalsLinkAtomSnapshot));
 });
@@ -434,7 +422,7 @@ export const linkStateAtomFamily = Atom.family((key: LinkAtomKey) => {
  * `InvalidTargetError` if the target cannot be encoded.
  */
 export function getLinkStateAtom(
-	target: NavTarget,
+	target: NavTarget<RuntimeApp>,
 	rules?: LinkStateRules,
 ): Result.Result<Atom.Atom<LinkState>, InvalidTargetError> {
 	const runtimeTarget = target as RawTarget;

@@ -1,6 +1,56 @@
 use crate::error::{PgTestHarnessError, PgTestHarnessPhase};
 use std::time::Duration;
 
+/// Settings for the PgBouncer containers managed by a [`crate::PgTestHarness`].
+///
+/// Each duration must be at least one millisecond, each pool bound at least one, and
+/// [`max_prepared_statements`](Self::max_prepared_statements) at least zero.
+#[derive(Clone, Debug)]
+pub struct PgBouncerConfig {
+	/// The PgBouncer image, as `name:tag`, `name@sha256:digest`, or `name:tag@sha256:digest`.
+	/// The digest takes precedence over the tag. Its entry point must be
+	/// PgBouncer, which receives the path of a configuration file as its only argument. The
+	/// harness gives the configured container user ownership of that file and the user list, both
+	/// with mode 0600. The image must run PgBouncer as a non-root user or start it with an option
+	/// that drops root privileges. PgBouncer must be version 1.21.0 or later (see
+	/// [`expected_version`](Self::expected_version)).
+	pub image: String,
+	/// The PgBouncer version, as `major.minor.patch`, at least 1.21.0. Startup fails when
+	/// PgBouncer reports another version.
+	///
+	/// The harness writes `max_prepared_statements` into the PgBouncer configuration and reads it
+	/// back at startup, and PgBouncer has that setting from 1.21.0, so the harness accepts no
+	/// earlier version.
+	pub expected_version: String,
+	/// How long each PgBouncer start request and readiness wait may take. Pulling an image,
+	/// creating the container, and copying files into it are not part of this narrower time.
+	pub startup_timeout: Duration,
+	/// The `max_client_conn` of each PgBouncer, from 1 to 2,147,483,647.
+	pub max_clients: u32,
+	/// The `default_pool_size` of each PgBouncer, from 1 to 2,147,483,647. A PgBouncer keeps
+	/// one pool for each pair of a database and a role.
+	pub pool_size: u32,
+	/// The `max_prepared_statements` of each PgBouncer, from 0 to 2,147,483,647. The harness
+	/// writes it into the configuration and verifies it at startup. Paranoid does not depend on
+	/// the value.
+	pub max_prepared_statements: u32,
+}
+
+/// Which PgBouncer pooler containers a [`crate::PgTestHarness`] starts alongside PostgreSQL.
+///
+/// Disabled poolers reserve no loopback TCP ports, pull no PgBouncer image, and create no
+/// containers.
+#[derive(Clone, Debug)]
+pub enum PgTestHarnessPoolers {
+	/// Start only PostgreSQL, with no PgBouncer containers.
+	None,
+	/// Start PostgreSQL and one PgBouncer container in transaction pooling mode.
+	TransactionOnly(PgBouncerConfig),
+	/// Start PostgreSQL and two PgBouncer containers, one in transaction pooling mode and one in
+	/// statement pooling mode.
+	TransactionAndStatement(PgBouncerConfig),
+}
+
 /// Every setting of the harness. The harness has no defaults: each field is the caller's choice.
 ///
 /// Each duration must be at least one millisecond, and each count at least one.
@@ -10,8 +60,8 @@ use std::time::Duration;
 /// The harness also reads these environment variables of the test process:
 ///
 /// - `DOCKER_HOST` is the address of the container runtime, as a URL with the scheme `unix`,
-///   `tcp`, or `http`. When it is not set, the address is the first of these sockets that
-///   exists: `/var/run/docker.sock`, `$XDG_RUNTIME_DIR/.docker/run/docker.sock`,
+///   `tcp`, or `http`. When it is not set or empty, the address is the first of these sockets that
+///   exists: `/var/run/docker.sock`, `$XDG_RUNTIME_DIR/docker.sock`,
 ///   `$HOME/.docker/run/docker.sock`, and `$HOME/.docker/desktop/docker.sock`. A reservation
 ///   record names the runtime by this address.
 /// - `DOCKER_TLS_VERIFY` must be unset or empty: the harness connects to the runtime without
@@ -36,7 +86,8 @@ use std::time::Duration;
 ///   phase and a connection in the [`ClientConnect`](PgTestHarnessPhase::ClientConnect) phase.
 #[derive(Clone, Debug)]
 pub struct PgTestHarnessConfig {
-	/// The PostgreSQL image, as `name:tag` or `name@sha256:digest`. A container runtime that
+	/// The PostgreSQL image, as `name:tag`, `name@sha256:digest`, or `name:tag@sha256:digest`.
+	/// The digest takes precedence over the tag. A container runtime that
 	/// enforces fully qualified names, such as Podman, needs the registry in the name. Its entry
 	/// point must be the one of the official PostgreSQL images: it starts as root, reads the
 	/// superuser's password from the file that `POSTGRES_PASSWORD_FILE` names (a file of the user
@@ -57,20 +108,8 @@ pub struct PgTestHarnessConfig {
 	/// `CREATEROLE`, such as the writer, runs with `COPY ... FROM PROGRAM` after it grants
 	/// itself `pg_execute_server_program`.
 	pub pg_image: String,
-	/// The PgBouncer image, in the same form, which both PgBouncer containers run. Its entry
-	/// point must be PgBouncer, which receives the path of a configuration file as its only
-	/// argument. The harness gives the configured container user ownership of that file and
-	/// the user list, both with mode 0600. The image must run PgBouncer as a non-root user
-	/// or start it with an option that drops root privileges. PgBouncer must be version
-	/// 1.21.0 or later (see [`expected_pgbouncer_version`](Self::expected_pgbouncer_version)).
-	pub pgbouncer_image: String,
-	/// The PgBouncer version, as `major.minor.patch`, at least 1.21.0. Startup fails when
-	/// PgBouncer reports another version.
-	///
-	/// The harness writes `max_prepared_statements` into the PgBouncer configuration and reads it
-	/// back at startup, and PgBouncer has that setting from 1.21.0, so the harness accepts no
-	/// earlier version.
-	pub expected_pgbouncer_version: String,
+	/// Which PgBouncer pooler containers, if any, the harness starts alongside PostgreSQL.
+	pub poolers: PgTestHarnessPoolers,
 	/// How long the complete startup may take, including runtime discovery, image pulls,
 	/// creation, file copies, readiness, role provisioning, and verification. Individual
 	/// readiness limits cannot extend this shared deadline. Cleanup has a separate budget.
@@ -82,9 +121,6 @@ pub struct PgTestHarnessConfig {
 	/// How long the PostgreSQL start request and readiness wait may take. Pulling an image,
 	/// creating the container, and copying files into it are not part of this narrower time.
 	pub pg_startup_timeout: Duration,
-	/// How long each PgBouncer start request and readiness wait may take. Pulling an image,
-	/// creating the container, and copying files into it are not part of this narrower time.
-	pub pgbouncer_startup_timeout: Duration,
 	/// How long a container may take to stop before the runtime kills it. The runtime counts
 	/// whole seconds, so a fraction rounds up.
 	pub container_stop_timeout: Duration,
@@ -95,23 +131,15 @@ pub struct PgTestHarnessConfig {
 	/// How long one statement that the harness runs on its own connections may take.
 	pub client_query_timeout: Duration,
 	/// The statement timeout of the [`StatementTimeout`](crate::PgTestHarnessRole::StatementTimeout)
-	/// role, at most 2,147,483,647 milliseconds.
+	/// role. Use whole milliseconds from 1 through 2,147,483,647.
 	pub statement_timeout: Duration,
-	/// PostgreSQL's `max_connections`, from 4 to 262,143. Both PgBouncer servers and every
+	/// PostgreSQL's `max_connections`, from 4 to 262,143. Any enabled PgBouncer servers and every
 	/// direct connection share this limit. PostgreSQL reserves three of these connections for
 	/// superusers, so the roles of the harness share the rest, and it fails to start when this
 	/// value and the number of its background processes together exceed 262,143.
 	pub pg_max_connections: u32,
-	/// The `max_client_conn` of each PgBouncer, from 1 to 2,147,483,647.
-	pub pgbouncer_max_clients: u32,
-	/// The `default_pool_size` of each PgBouncer, from 1 to 2,147,483,647. A PgBouncer keeps
-	/// one pool for each pair of a database and a role.
-	pub pgbouncer_pool_size: u32,
-	/// The `max_prepared_statements` of each PgBouncer, from 0 to 2,147,483,647. The harness
-	/// writes it into the configuration and verifies it at startup. Paranoid does not depend on the value.
-	pub pgbouncer_max_prepared_statements: u32,
-	/// How many times the harness draws a loopback port for each of its three ports before it
-	/// gives up because another harness holds the selected port; from 1 to 2,147,483,647.
+	/// How many times the harness draws a loopback port for each reserved port before it gives up
+	/// because another harness holds the selected port; from 1 to 2,147,483,647.
 	pub port_reservation_attempts: u32,
 }
 
@@ -121,75 +149,107 @@ pub(crate) struct ImageReference {
 	pub(crate) reference: String,
 }
 
+/// Validated PgBouncer settings shared by enabled pooler containers.
+#[derive(Clone, Debug)]
+pub(crate) struct ParsedPgBouncerConfig {
+	pub(crate) image: ImageReference,
+	pub(crate) expected_version: String,
+	pub(crate) startup_timeout: Duration,
+	pub(crate) max_clients: u32,
+	pub(crate) pool_size: u32,
+	pub(crate) max_prepared_statements: u32,
+}
+
+/// Validated pooler selection.
+#[derive(Clone, Debug)]
+pub(crate) enum ParsedPoolers {
+	None,
+	TransactionOnly(ParsedPgBouncerConfig),
+	TransactionAndStatement(ParsedPgBouncerConfig),
+}
+
+impl ParsedPoolers {
+	pub(crate) fn count(&self) -> usize {
+		match self {
+			Self::None => 0,
+			Self::TransactionOnly(_) => 1,
+			Self::TransactionAndStatement(_) => 2,
+		}
+	}
+}
+
 /// The configuration after its checks, in the units the harness uses.
 #[derive(Clone, Debug)]
 pub(crate) struct ParsedConfig {
 	pub(crate) pg_image: ImageReference,
-	pub(crate) pgbouncer_image: ImageReference,
-	pub(crate) expected_pgbouncer_version: String,
+	pub(crate) poolers: ParsedPoolers,
 	pub(crate) startup_timeout: Duration,
 	pub(crate) cleanup_timeout: Duration,
 	pub(crate) pg_startup_timeout: Duration,
-	pub(crate) pgbouncer_startup_timeout: Duration,
 	pub(crate) container_stop_timeout_secs: i32,
 	pub(crate) client_connect_timeout: Duration,
 	pub(crate) client_query_timeout: Duration,
 	pub(crate) statement_timeout_millis: u32,
 	pub(crate) pg_max_connections: u32,
-	pub(crate) pgbouncer_max_clients: u32,
-	pub(crate) pgbouncer_pool_size: u32,
-	pub(crate) pgbouncer_max_prepared_statements: u32,
 	pub(crate) port_reservation_attempts: u32,
+}
+
+impl PgBouncerConfig {
+	fn parse(&self) -> Result<ParsedPgBouncerConfig, PgTestHarnessError> {
+		Ok(ParsedPgBouncerConfig {
+			image: parse_image(&self.image, "pgbouncer_image")?,
+			expected_version: parse_version(&self.expected_version)?,
+			startup_timeout: parse_lifecycle_budget(
+				self.startup_timeout,
+				"pgbouncer_startup_timeout",
+			)?,
+			max_clients: parse_count(self.max_clients, "pgbouncer_max_clients")?,
+			pool_size: parse_count(self.pool_size, "pgbouncer_pool_size")?,
+			max_prepared_statements: parse_count_or_zero(
+				self.max_prepared_statements,
+				"pgbouncer_max_prepared_statements",
+			)?,
+		})
+	}
 }
 
 impl PgTestHarnessConfig {
 	pub(crate) fn parse(&self) -> Result<ParsedConfig, PgTestHarnessError> {
 		let stop_timeout_secs =
-			parse_duration(self.container_stop_timeout, "container_stop_timeout")?.as_secs()
-				+ u64::from(self.container_stop_timeout.subsec_nanos() > 0);
+			parse_duration(self.container_stop_timeout, "container_stop_timeout")?
+				.as_secs()
+				.saturating_add(u64::from(self.container_stop_timeout.subsec_nanos() > 0));
+		let poolers = match &self.poolers {
+			PgTestHarnessPoolers::None => ParsedPoolers::None,
+			PgTestHarnessPoolers::TransactionOnly(pgbouncer) => {
+				ParsedPoolers::TransactionOnly(pgbouncer.parse()?)
+			}
+			PgTestHarnessPoolers::TransactionAndStatement(pgbouncer) => {
+				ParsedPoolers::TransactionAndStatement(pgbouncer.parse()?)
+			}
+		};
 		Ok(ParsedConfig {
 			pg_image: parse_image(&self.pg_image, "pg_image")?,
-			pgbouncer_image: parse_image(&self.pgbouncer_image, "pgbouncer_image")?,
-			expected_pgbouncer_version: parse_version(&self.expected_pgbouncer_version)?,
+			poolers,
 			startup_timeout: parse_lifecycle_budget(self.startup_timeout, "startup_timeout")?,
 			cleanup_timeout: parse_lifecycle_budget(self.cleanup_timeout, "cleanup_timeout")?,
 			pg_startup_timeout: parse_lifecycle_budget(
 				self.pg_startup_timeout,
 				"pg_startup_timeout",
 			)?,
-			pgbouncer_startup_timeout: parse_lifecycle_budget(
-				self.pgbouncer_startup_timeout,
-				"pgbouncer_startup_timeout",
-			)?,
 			container_stop_timeout_secs: i32::try_from(stop_timeout_secs).map_err(|_| {
 				config_error("container_stop_timeout must be at most 2,147,483,647 seconds")
 			})?,
-			client_connect_timeout: parse_duration(
+			client_connect_timeout: parse_lifecycle_budget(
 				self.client_connect_timeout,
 				"client_connect_timeout",
 			)?,
-			client_query_timeout: parse_duration(
+			client_query_timeout: parse_lifecycle_budget(
 				self.client_query_timeout,
 				"client_query_timeout",
 			)?,
-			statement_timeout_millis: u32::try_from(
-				parse_duration(self.statement_timeout, "statement_timeout")?.as_millis(),
-			)
-			.ok()
-			.filter(|millis| *millis <= MAX_COUNT)
-			.ok_or_else(|| {
-				config_error("statement_timeout must be at most 2,147,483,647 milliseconds")
-			})?,
+			statement_timeout_millis: parse_statement_timeout(self.statement_timeout)?,
 			pg_max_connections: parse_pg_max_connections(self.pg_max_connections)?,
-			pgbouncer_max_clients: parse_count(
-				self.pgbouncer_max_clients,
-				"pgbouncer_max_clients",
-			)?,
-			pgbouncer_pool_size: parse_count(self.pgbouncer_pool_size, "pgbouncer_pool_size")?,
-			pgbouncer_max_prepared_statements: parse_count_or_zero(
-				self.pgbouncer_max_prepared_statements,
-				"pgbouncer_max_prepared_statements",
-			)?,
 			port_reservation_attempts: parse_count(
 				self.port_reservation_attempts,
 				"port_reservation_attempts",
@@ -245,6 +305,21 @@ fn parse_duration(value: Duration, name: &str) -> Result<Duration, PgTestHarness
 	Ok(value)
 }
 
+fn parse_statement_timeout(value: Duration) -> Result<u32, PgTestHarnessError> {
+	let millis = parse_duration(value, "statement_timeout")?.as_millis();
+	if value > Duration::from_millis(u64::from(MAX_COUNT)) {
+		return Err(config_error(
+			"statement_timeout must be at most 2,147,483,647 milliseconds",
+		));
+	}
+	if !value.subsec_nanos().is_multiple_of(1_000_000) {
+		return Err(config_error(
+			"statement_timeout must be a whole number of milliseconds",
+		));
+	}
+	Ok(millis as u32)
+}
+
 fn parse_lifecycle_budget(value: Duration, name: &str) -> Result<Duration, PgTestHarnessError> {
 	let value = parse_duration(value, name)?;
 	if primitives_rs::time::Deadline::new_after(value).is_err() {
@@ -285,27 +360,59 @@ fn parse_version(value: &str) -> Result<String, PgTestHarnessError> {
 fn parse_image(value: &str, name: &str) -> Result<ImageReference, PgTestHarnessError> {
 	let invalid = || {
 		config_error(format!(
-			"{name} must be NAME:TAG or NAME@sha256:DIGEST without whitespace or NUL"
+			"{name} must be NAME:TAG or NAME[:TAG]@sha256:DIGEST without whitespace or NUL"
 		))
 	};
-	if value
-		.chars()
-		.any(|character| character.is_whitespace() || character == '\0')
-	{
-		return Err(invalid());
-	}
-	// A colon before the last slash belongs to a registry port, so it does not start a tag.
-	let tag_separator = value
-		.rfind(':')
-		.filter(|separator| value.rfind('/').is_none_or(|slash| *separator > slash));
-	let Some(separator) = tag_separator else {
-		return Err(invalid());
+	let (named, digest) = match value.split_once('@') {
+		Some((named, digest)) => {
+			let hex = digest
+				.strip_prefix(crate::contract::IMAGE_DIGEST_PREFIX)
+				.ok_or_else(invalid)?;
+			if hex.len() != 64
+				|| !hex
+					.bytes()
+					.all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+			{
+				return Err(invalid());
+			}
+			(named, Some(digest))
+		}
+		None => (value, None),
 	};
-	let (image_name, tag) = (&value[..separator], &value[separator + 1..]);
-	if image_name.is_empty() || tag.is_empty() {
+	let image_name = match named.rsplit_once(':') {
+		Some((image_name, tag)) if !tag.contains('/') => {
+			if tag.is_empty()
+				|| tag.len() > 128
+				|| tag.starts_with(['.', '-'])
+				|| !tag
+					.bytes()
+					.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+			{
+				return Err(invalid());
+			}
+			image_name
+		}
+		_ if digest.is_some() => named,
+		_ => return Err(invalid()),
+	};
+	// Only a registry prefix may contain a port or an IPv6 address. The
+	// container runtime checks the remaining repository naming rules.
+	if image_name.split('/').enumerate().any(|(i, part)| {
+		part.is_empty()
+			|| part == "."
+			|| part == ".."
+			|| !part.bytes().all(|b| {
+				b.is_ascii_alphanumeric()
+					|| matches!(b, b'_' | b'.' | b'-')
+					|| (i == 0 && image_name.contains('/') && matches!(b, b':' | b'[' | b']'))
+			})
+	}) {
 		return Err(invalid());
 	}
 	Ok(ImageReference {
-		reference: value.to_owned(),
+		reference: match digest {
+			Some(digest) => format!("{image_name}@{digest}"),
+			None => value.to_owned(),
+		},
 	})
 }
