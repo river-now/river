@@ -86,3 +86,5 @@ export type {
 } from "../engine/types.ts";
 
 export type { ActiveTheme, ThemeStorageError } from "../engine/theme.ts";
+
+export type { ClientContract } from "../protocol/wire.ts";

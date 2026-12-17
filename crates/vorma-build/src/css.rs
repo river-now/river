@@ -26,7 +26,10 @@ use oxc_ast::ast::{
 	UnaryOperator,
 };
 use oxc_ast_visit::Visit as VisitJs;
-use rolldown_common::{ModuleType, side_effects::HookSideEffects};
+use rolldown_common::{
+	ImportAttributes, ImportKind, ImportRecordMeta, ModuleIdx, ModuleTable, ModuleType, Output,
+	OutputAsset, side_effects::HookSideEffects,
+};
 use rolldown_plugin::{
 	HookLoadArgs, HookLoadOutput, HookLoadReturn, HookNoopReturn, HookResolveIdArgs,
 	HookResolveIdOutput, HookResolveIdReturn, HookTransformAstArgs, HookTransformAstReturn,
@@ -34,14 +37,12 @@ use rolldown_plugin::{
 };
 
 use crate::contract::{
-	CSS_FILE_SUFFIX, CSS_MODULE_FILE_SUFFIX, CSS_PLUGIN_NAME, LAZY_STYLES_FILE_PREFIX,
-	PUBLIC_ASSET_SPECIFIER_PREFIX, VIRTUAL_CSS_FROM_QUERY, VIRTUAL_CSS_MOD_PREFIX,
-	VIRTUAL_CSS_PREFIX,
+	CSS_FILE_SUFFIX, CSS_MODULE_FILE_SUFFIX, CSS_PLUGIN_NAME, PUBLIC_ASSET_SPECIFIER_PREFIX,
+	VIRTUAL_CSS_FROM_QUERY, VIRTUAL_CSS_MOD_PREFIX, VIRTUAL_CSS_PREFIX,
+	inline_lazy_stylesheet_loader, lazy_stylesheet_loader_file_name, lazy_stylesheet_loader_module,
 };
 use crate::error::BuildError;
 use crate::public_assets::{StaticPublicAssetProjection, to_published_file_url};
-
-mod lazy;
 
 /// Result of compiling one CSS entrypoint with LightningCSS.
 #[derive(Clone, Debug)]
@@ -92,6 +93,10 @@ pub(crate) struct CompiledCssArtifact {
 /// Shared state accumulated by [`VormaCssPlugin`] during one Rolldown build pass.
 #[derive(Debug, Default)]
 pub(crate) struct CssBuildTracker {
+	pub(crate) parsed_modules: Vec<ModuleIdx>,
+	required_externals: BTreeMap<ModuleIdx, Vec<RequiredExternal>>,
+	/// Include nested @import sources in the invalidation set of every CSS root.
+	sources_by_css_root: BTreeMap<String, BTreeSet<PathBuf>>,
 	/// Static imports in source order for each parsed module.
 	pub(crate) imports: BTreeMap<String, Vec<String>>,
 	/// Dynamic imports in source order for each parsed module.
@@ -108,21 +113,186 @@ pub(crate) struct CssBuildTracker {
 	specifier_usage: BTreeMap<(String, String), CssModuleSpecifierUsage>,
 	/// Watched CSS source files encountered during bundling.
 	pub(crate) watched_files: BTreeSet<PathBuf>,
-	/// Importing chunk names and the shared stylesheet loader, when multiple chunks use dynamic imports.
-	pub(crate) lazy_runtime: Option<(String, BTreeSet<String>)>,
+	/// The loader and its importers when multiple chunks use dynamic imports
+	/// or a single importer could shadow `globalThis`.
+	pub(crate) lazy_loader: Option<LazyStylesheetLoader>,
+}
+
+#[derive(Debug)]
+pub(crate) struct LazyStylesheetLoader {
+	file_name: &'static str,
+	pub(crate) url: String,
+	pub(crate) importers: BTreeSet<String>,
+}
+
+impl LazyStylesheetLoader {
+	fn new(asset_base_url: &str) -> Self {
+		let file_name = lazy_stylesheet_loader_file_name();
+		Self {
+			url: to_published_file_url(asset_base_url, file_name),
+			file_name,
+			importers: BTreeSet::new(),
+		}
+	}
+
+	// Rendered imports promise immutable bytes at this content-addressed URL.
+	// Output hooks can change both the bundle and the files written by Rolldown.
+	pub(crate) fn verify_output(
+		&self,
+		outputs: &[Output],
+		public_dir: &Path,
+	) -> Result<(), BuildError> {
+		let mut matching = outputs
+			.iter()
+			.filter(|output| output.filename() == self.file_name);
+		let source = lazy_stylesheet_loader_module().as_bytes();
+		if !matches!(matching.next(), Some(Output::Asset(asset)) if asset.source.as_bytes() == source)
+			|| matching.next().is_some()
+		{
+			return Err(BuildError::Bundle(format!(
+				"expected exactly one unchanged stylesheet loader {:?}",
+				self.file_name
+			)));
+		}
+		let path = public_dir.join(self.file_name);
+		if fs::read(&path).map_err(|err| BuildError::io(&path, err))? != source {
+			return Err(BuildError::Bundle(format!(
+				"stylesheet loader {:?} changed on disk",
+				self.file_name
+			)));
+		}
+		Ok(())
+	}
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct RequiredExternal {
+	specifier: String,
+	kind: ImportKind,
+	attributes: ImportAttributes,
+}
+
+/// Edges of the invalidated subgraph. A change to these edges needs a new
+/// resolver snapshot and fresh plugin state, including the watch inventory.
+pub(crate) struct InvalidatedModules {
+	pub(crate) ids: BTreeSet<String>,
+	imports: BTreeMap<String, Vec<String>>,
+	dynamic_imports: BTreeMap<String, Vec<String>>,
+	css_sources: BTreeMap<String, BTreeSet<PathBuf>>,
+}
+
+impl InvalidatedModules {
+	pub(crate) fn changed_edges(&self, tracker: &CssBuildTracker) -> bool {
+		let imports_differ_fn = |id: &String| {
+			self.imports.get(id) != tracker.imports.get(id)
+				|| self.dynamic_imports.get(id) != tracker.dynamic_imports.get(id)
+		};
+		self.ids.iter().any(imports_differ_fn) || self.css_sources != tracker.sources_by_css_root
+	}
+}
+
+impl CssBuildTracker {
+	/// Rolldown populates the import records after `moduleParsed`. The resolved
+	/// IDs alone collapse optional and required imports of the same module.
+	pub(crate) fn update_required_externals(&mut self, modules: &ModuleTable) -> bool {
+		let mut changed = false;
+		for &index in &self.parsed_modules {
+			let required: Vec<_> = modules[index]
+				.import_records()
+				.iter()
+				.filter(|record| {
+					!record.meta.contains(ImportRecordMeta::InTryCatchBlock)
+						&& record
+							.resolved_module
+							.is_some_and(|target| modules[target].as_external().is_some())
+				})
+				.map(|record| RequiredExternal {
+					specifier: record.module_request.to_string(),
+					kind: record.kind,
+					attributes: record.attributes.clone(),
+				})
+				.collect();
+			if required.is_empty() {
+				changed |= self.required_externals.remove(&index).is_some();
+			} else if self.required_externals.get(&index) != Some(&required) {
+				self.required_externals.insert(index, required);
+				changed = true;
+			}
+		}
+		changed
+	}
+
+	pub(crate) fn invalidate(&mut self, edits: &[PathBuf]) -> Option<InvalidatedModules> {
+		let mut ids = BTreeSet::new();
+		for path in edits {
+			// A rename can remove this ID and change its importer in one batch.
+			// Let a fresh scan discover the replacement from the entry points.
+			if !path.is_file() {
+				return None;
+			}
+			let name = path.to_str()?;
+			if self.imports.contains_key(name) {
+				ids.insert(name.to_owned());
+				continue;
+			}
+			let mut found = false;
+			for (root, sources) in &self.sources_by_css_root {
+				if !sources.contains(path) {
+					continue;
+				}
+				self.compiled.remove(root);
+				self.compiled_modules.remove(root);
+				for id in self
+					.imports
+					.keys()
+					.filter(|id| css_module_path(id) == Some(root.as_str()))
+				{
+					ids.insert(id.clone());
+					found = true;
+				}
+			}
+			if !found {
+				return None;
+			}
+		}
+		if ids.is_empty() {
+			return None;
+		}
+		self.parsed_modules.clear();
+		self.lazy_loader = None;
+		self.specifier_usage
+			.retain(|(importer, _), _| !ids.contains(importer));
+		self.resolved_css_module_imports
+			.retain(|(importer, _), _| !ids.contains(importer));
+		self.analyzed_modules.retain(|id| !ids.contains(id));
+		let imports = ids
+			.iter()
+			.filter_map(|id| Some((id.clone(), self.imports.get(id)?.clone())))
+			.collect();
+		let dynamic_imports = ids
+			.iter()
+			.filter_map(|id| Some((id.clone(), self.dynamic_imports.remove(id)?)))
+			.collect();
+		Some(InvalidatedModules {
+			ids,
+			imports,
+			dynamic_imports,
+			css_sources: self.sources_by_css_root.clone(),
+		})
+	}
 }
 
 /// Returns reachable static chunks in preload order. Dynamic imports begin a separate graph.
 pub(crate) fn static_chunk_imports<'a, I: IntoIterator<Item = &'a str>>(
 	entry: &'a str,
-	imports: impl Fn(&'a str) -> I,
+	read_imports_fn: impl Fn(&'a str) -> I,
 ) -> Vec<&'a str> {
 	let mut seen = BTreeSet::from([entry]);
 	let mut queue = VecDeque::from([entry]);
 	let mut ordered = Vec::new();
 	while let Some(id) = queue.pop_front() {
 		ordered.push(id);
-		for child in imports(id) {
+		for child in read_imports_fn(id) {
 			if seen.insert(child) {
 				queue.push_back(child);
 			}
@@ -407,13 +577,13 @@ fn split_url_suffix(rest: &str) -> (&str, &str) {
 /// optionally minifying the output.
 fn bundle_css_file(
 	entry: &Path,
-	is_module: bool,
+	module_config: Option<css_modules::Config>,
 	minify: bool,
 	urls_by_key: &BTreeMap<String, String>,
 ) -> Result<BundledCss, BuildError> {
 	let fs_provider = FileProvider::new();
 	let parser_options = ParserOptions {
-		css_modules: is_module.then(css_modules::Config::default),
+		css_modules: module_config,
 		..ParserOptions::default()
 	};
 	let mut bundler = CssBundler::new(&fs_provider, None, parser_options);
@@ -500,7 +670,7 @@ pub(crate) fn bundle_critical_css(
 	let Some(path) = critical_css_file else {
 		return Ok(Default::default());
 	};
-	let bundled = bundle_css_file(path, false, minify, urls_by_key)?;
+	let bundled = bundle_css_file(path, None, minify, urls_by_key)?;
 	Ok((bundled.code, bundled.sources))
 }
 
@@ -510,7 +680,7 @@ pub(crate) fn bundle_critical_css(
 #[derive(Debug)]
 pub(crate) struct VormaCssPlugin {
 	pub(crate) public_assets: Arc<StaticPublicAssetProjection>,
-	pub(crate) serve_url_path_prefix: String,
+	pub(crate) asset_base_url: String,
 	pub(crate) minify: bool,
 	pub(crate) tracker: Arc<Mutex<CssBuildTracker>>,
 }
@@ -518,9 +688,14 @@ pub(crate) struct VormaCssPlugin {
 #[derive(Default)]
 struct DynamicImports<'a> {
 	literals: Vec<(&'a str, oxc_span::Span)>,
+	shadows_global_this: bool,
 }
 
 impl<'a> VisitJs<'a> for DynamicImports<'a> {
+	fn visit_binding_identifier(&mut self, identifier: &oxc_ast::ast::BindingIdentifier<'a>) {
+		self.shadows_global_this |= identifier.name == "globalThis";
+	}
+
 	fn visit_import_expression(&mut self, expr: &oxc_ast::ast::ImportExpression<'a>) {
 		if let oxc_ast::ast::Expression::StringLiteral(literal) = &expr.source
 			&& let Some(value) = literal.value.as_str()
@@ -543,6 +718,7 @@ impl Plugin for VormaCssPlugin {
 			| HookUsage::ModuleParsed
 			| HookUsage::RenderStart
 			| HookUsage::RenderChunk
+			| HookUsage::GenerateBundle
 	}
 
 	fn transform_ast_meta(&self) -> Option<PluginHookMeta> {
@@ -579,12 +755,13 @@ impl Plugin for VormaCssPlugin {
 		&self,
 		_ctx: &PluginContext,
 		info: Arc<rolldown_common::ModuleInfo>,
-		_module: &rolldown_common::NormalModule,
+		module: &rolldown_common::NormalModule,
 	) -> HookNoopReturn {
 		let mut tracker = self
 			.tracker
 			.lock()
 			.expect("CSS tracker lock is not poisoned");
+		tracker.parsed_modules.push(module.idx);
 		tracker.imports.insert(
 			info.id.to_string(),
 			info.imported_ids.iter().map(ToString::to_string).collect(),
@@ -617,14 +794,52 @@ impl Plugin for VormaCssPlugin {
 			.lock()
 			.expect("CSS tracker lock is not poisoned");
 		tracker
-			.prune_unused_css_modules(&self.serve_url_path_prefix)
+			.prune_unused_css_modules(&self.asset_base_url)
 			.map_err(|err| anyhow!("{err}"))?;
+		Ok(())
+	}
+
+	fn generate_bundle_meta(&self) -> Option<PluginHookMeta> {
+		Some(PluginHookMeta {
+			order: Some(PluginOrder::Pre),
+		})
+	}
+
+	async fn generate_bundle(
+		&self,
+		_ctx: &PluginContext,
+		args: &mut rolldown_plugin::HookGenerateBundleArgs<'_>,
+	) -> HookNoopReturn {
+		let tracker = self
+			.tracker
+			.lock()
+			.expect("CSS tracker lock is not poisoned");
+		if let Some(loader) = &tracker.lazy_loader {
+			if args
+				.bundle
+				.iter()
+				.any(|output| output.filename() == loader.file_name)
+			{
+				return Err(anyhow!(
+					"conflicting output for stylesheet loader {:?}",
+					loader.file_name
+				));
+			}
+			// Rolldown's file emitter suppresses identical assets on partial rebuilds.
+			// Each stage needs the complete bundle before application output hooks run.
+			args.bundle.push(Output::Asset(Arc::new(OutputAsset {
+				filename: loader.file_name.into(),
+				source: lazy_stylesheet_loader_module().to_owned().into(),
+				names: Vec::new(),
+				original_file_names: Vec::new(),
+			})));
+		}
 		Ok(())
 	}
 
 	async fn render_chunk(
 		&self,
-		ctx: &PluginContext,
+		_ctx: &PluginContext,
 		args: &rolldown_plugin::HookRenderChunkArgs<'_>,
 	) -> rolldown_plugin::HookRenderChunkReturn {
 		if args.chunk.dynamic_imports.is_empty() {
@@ -690,7 +905,7 @@ impl Plugin for VormaCssPlugin {
 			code.prepend_right(
 				span.start,
 				format!(
-					"{load_style}(new URL({}, import.meta.url), {urls}, () => ",
+					"{load_style}({}, import.meta.url, {urls}, () => ",
 					serde_json::to_string(specifier)?
 				),
 			)
@@ -702,42 +917,26 @@ impl Plugin for VormaCssPlugin {
 		if !rewritten {
 			return Ok(None);
 		}
-		if args
-			.chunks
-			.values()
-			.filter(|chunk| !chunk.dynamic_imports.is_empty())
-			.take(2)
-			.count()
-			== 1
+		// After linking, generated references no longer participate in scope
+		// resolution. Isolate the loader if the chunk could capture its global.
+		if !imports.shadows_global_this
+			&& args
+				.chunks
+				.values()
+				.filter(|chunk| !chunk.dynamic_imports.is_empty())
+				.take(2)
+				.count()
+				== 1
 		{
-			code.prepend(lazy::inline_function(&load_style));
+			code.prepend(inline_lazy_stylesheet_loader(&load_style));
 		} else {
-			if tracker.lazy_runtime.is_none() {
-				let lazy_module = lazy::export_module();
-				let hash = blake3::hash(lazy_module.as_bytes()).to_hex();
-				let filename = format!("{LAZY_STYLES_FILE_PREFIX}{}.js", &hash.as_str()[..12]);
-				ctx.emit_file(
-					rolldown_common::EmittedAsset {
-						file_name: Some(filename.clone().into()),
-						source: lazy_module.to_owned().into(),
-						..Default::default()
-					},
-					None,
-					None,
-				)?;
-				tracker.lazy_runtime = Some((
-					to_published_file_url(&self.serve_url_path_prefix, &filename),
-					BTreeSet::new(),
-				));
-			}
-			let (url, importers) = tracker
-				.lazy_runtime
-				.as_mut()
-				.expect("shared stylesheet loader is initialized");
-			importers.insert(args.chunk.filename.to_string());
+			let loader = tracker
+				.lazy_loader
+				.get_or_insert_with(|| LazyStylesheetLoader::new(&self.asset_base_url));
+			loader.importers.insert(args.chunk.filename.to_string());
 			code.prepend(format!(
 				"import {load_style} from {};\n",
-				serde_json::to_string(url)?
+				serde_json::to_string(&loader.url)?
 			));
 		}
 		Ok(Some(rolldown_plugin::HookRenderChunkOutput {
@@ -761,6 +960,24 @@ impl Plugin for VormaCssPlugin {
 		args: &HookResolveIdArgs<'_>,
 	) -> HookResolveIdReturn {
 		let Some(importer) = args.importer else {
+			if css_module_path(args.specifier).is_some()
+				&& self
+					.tracker
+					.lock()
+					.expect("CSS tracker lock is not poisoned")
+					.imports
+					.contains_key(args.specifier)
+			{
+				return Ok(Some(HookResolveIdOutput {
+					id: args.specifier.into(),
+					side_effects: Some(if args.specifier.starts_with(VIRTUAL_CSS_MOD_PREFIX) {
+						HookSideEffects::False
+					} else {
+						HookSideEffects::NoTreeshake
+					}),
+					..Default::default()
+				}));
+			}
 			return Ok(None);
 		};
 		if args.specifier.starts_with('\0')
@@ -859,7 +1076,7 @@ impl Plugin for VormaCssPlugin {
 			let path = Path::new(canonical_str);
 			let bundled = bundle_css_file(
 				path,
-				is_module,
+				is_module.then(css_modules::Config::default),
 				self.minify,
 				&self.public_assets.urls_by_key,
 			)
@@ -874,6 +1091,10 @@ impl Plugin for VormaCssPlugin {
 			tracker
 				.watched_files
 				.extend(bundled.sources.iter().cloned());
+			tracker.sources_by_css_root.insert(
+				canonical_str.to_owned(),
+				bundled.sources.iter().cloned().collect(),
+			);
 			if is_module && let Some(css_module_exports) = bundled.css_module_exports.clone() {
 				tracker.compiled_modules.insert(
 					canonical_str.to_owned(),
@@ -887,7 +1108,7 @@ impl Plugin for VormaCssPlugin {
 			}
 			tracker.compiled.insert(
 				canonical_str.to_owned(),
-				css_artifact(path, is_module, bundled.code, &self.serve_url_path_prefix),
+				css_artifact(path, is_module, bundled.code, &self.asset_base_url),
 			);
 		}
 
@@ -910,7 +1131,7 @@ fn css_artifact(
 	source_path: &Path,
 	is_module: bool,
 	code: String,
-	serve_url_path_prefix: &str,
+	asset_base_url: &str,
 ) -> CompiledCssArtifact {
 	let hash = blake3::hash(code.as_bytes());
 	let hash_hex = hash.to_hex().to_string();
@@ -935,7 +1156,7 @@ fn css_artifact(
 		})
 		.collect();
 	let file_name = format!("{sanitized_stem}-{suffix}{CSS_FILE_SUFFIX}");
-	let url = to_published_file_url(serve_url_path_prefix, &file_name);
+	let url = to_published_file_url(asset_base_url, &file_name);
 	CompiledCssArtifact {
 		file_name,
 		url,
@@ -976,7 +1197,7 @@ enum ObjectBindingKind {
 ///
 /// Any dynamic property access, rest destructuring, aliasing, mutation, method
 /// invocation, value escape, or wildcard re-export marks the specifier as
-/// [`CssModuleSpecifierUsage::Opaque`] so no CSS rule can ever be pruned unsafely.
+/// [`CssModuleSpecifierUsage::Opaque`] so that pruning preserves every potentially used rule.
 pub(crate) fn analyze_module_specifier_usage(
 	program: &oxc_ast::ast::Program<'_>,
 ) -> BTreeMap<String, CssModuleSpecifierUsage> {
@@ -1090,13 +1311,20 @@ struct SpecifierUsageVisitor<'a> {
 	usage: &'a mut BTreeMap<String, CssModuleSpecifierUsage>,
 }
 
-impl SpecifierUsageVisitor<'_> {
+#[derive(Clone, Copy)]
+struct ImportedObject<'a> {
+	specifier: &'a str,
+	kind: ObjectBindingKind,
+}
+
+impl<'bindings> SpecifierUsageVisitor<'bindings> {
 	fn mark_opaque(&mut self, specifier: &str) {
 		self.usage
 			.insert(specifier.to_owned(), CssModuleSpecifierUsage::Opaque);
 	}
 
-	fn record_static_access(&mut self, specifier: &str, kind: ObjectBindingKind, property: &str) {
+	fn record_static_access(&mut self, binding: ImportedObject<'_>, property: &str) {
+		let ImportedObject { specifier, kind } = binding;
 		if kind == ObjectBindingKind::Namespace && property == "default" {
 			self.mark_opaque(specifier);
 			return;
@@ -1113,10 +1341,7 @@ impl SpecifierUsageVisitor<'_> {
 		}
 	}
 
-	fn tracked_binding<'b>(
-		&'b self,
-		expr: &Expression<'_>,
-	) -> Option<(&'b str, ObjectBindingKind)> {
+	fn tracked_binding(&self, expr: &Expression<'_>) -> Option<ImportedObject<'bindings>> {
 		let mut current = expr;
 		loop {
 			match current {
@@ -1124,7 +1349,10 @@ impl SpecifierUsageVisitor<'_> {
 				Expression::TSNonNullExpression(inner) => current = &inner.expression,
 				Expression::Identifier(ident) => {
 					let (specifier, kind) = self.object_bindings.get(ident.name.as_str())?;
-					return Some((specifier.as_str(), *kind));
+					return Some(ImportedObject {
+						specifier,
+						kind: *kind,
+					});
 				}
 				_ => return None,
 			}
@@ -1138,17 +1366,25 @@ impl SpecifierUsageVisitor<'_> {
 				Expression::ParenthesizedExpression(inner) => current = &inner.expression,
 				Expression::TSNonNullExpression(inner) => current = &inner.expression,
 				Expression::StaticMemberExpression(member) => {
-					return self.tracked_binding(&member.object).map(|(spec, _)| spec);
+					return self
+						.tracked_binding(&member.object)
+						.map(|binding| binding.specifier);
 				}
 				Expression::ComputedMemberExpression(member) => {
-					return self.tracked_binding(&member.object).map(|(spec, _)| spec);
+					return self
+						.tracked_binding(&member.object)
+						.map(|binding| binding.specifier);
 				}
 				Expression::ChainExpression(chain) => match &chain.expression {
 					ChainElement::StaticMemberExpression(member) => {
-						return self.tracked_binding(&member.object).map(|(spec, _)| spec);
+						return self
+							.tracked_binding(&member.object)
+							.map(|binding| binding.specifier);
 					}
 					ChainElement::ComputedMemberExpression(member) => {
-						return self.tracked_binding(&member.object).map(|(spec, _)| spec);
+						return self
+							.tracked_binding(&member.object)
+							.map(|binding| binding.specifier);
 					}
 					_ => return None,
 				},
@@ -1211,12 +1447,11 @@ impl<'a> VisitJs<'a> for SpecifierUsageVisitor<'_> {
 
 	fn visit_variable_declarator(&mut self, decl: &oxc_ast::ast::VariableDeclarator<'a>) {
 		if let Some(init) = &decl.init
-			&& let Some((specifier, kind)) = self.tracked_binding(init)
+			&& let Some(binding) = self.tracked_binding(init)
 			&& let BindingPattern::ObjectPattern(obj_pat) = &decl.id
 		{
-			let specifier = specifier.to_owned();
 			if obj_pat.rest.is_some() {
-				self.mark_opaque(&specifier);
+				self.mark_opaque(binding.specifier);
 				oxc_ast_visit::walk::walk_object_pattern(self, obj_pat);
 				return;
 			}
@@ -1232,14 +1467,14 @@ impl<'a> VisitJs<'a> for SpecifierUsageVisitor<'_> {
 			}
 			if all_static {
 				for key in keys {
-					self.record_static_access(&specifier, kind, key);
+					self.record_static_access(binding, key);
 				}
-				// Walk the pattern itself so any default initializer expression
+				// Walk the pattern itself so that any default initializer expression
 				// referencing the tracked binding is still observed.
 				oxc_ast_visit::walk::walk_object_pattern(self, obj_pat);
 				return;
 			}
-			self.mark_opaque(&specifier);
+			self.mark_opaque(binding.specifier);
 			oxc_ast_visit::walk::walk_object_pattern(self, obj_pat);
 			return;
 		}
@@ -1259,18 +1494,16 @@ impl<'a> VisitJs<'a> for SpecifierUsageVisitor<'_> {
 	fn visit_expression(&mut self, expr: &Expression<'a>) {
 		match expr {
 			Expression::StaticMemberExpression(member) => {
-				if let Some((specifier, kind)) = self.tracked_binding(&member.object) {
-					let specifier = specifier.to_owned();
-					self.record_static_access(&specifier, kind, member.property.name.as_str());
+				if let Some(binding) = self.tracked_binding(&member.object) {
+					self.record_static_access(binding, member.property.name.as_str());
 					return;
 				}
 			}
 			Expression::ComputedMemberExpression(member) => {
-				if let Some((specifier, kind)) = self.tracked_binding(&member.object)
+				if let Some(binding) = self.tracked_binding(&member.object)
 					&& let Some(key) = static_string_expr(&member.expression)
 				{
-					let specifier = specifier.to_owned();
-					self.record_static_access(&specifier, kind, key);
+					self.record_static_access(binding, key);
 					return;
 				}
 			}
@@ -1288,18 +1521,16 @@ impl<'a> VisitJs<'a> for SpecifierUsageVisitor<'_> {
 	fn visit_chain_element(&mut self, element: &ChainElement<'a>) {
 		match element {
 			ChainElement::StaticMemberExpression(member) => {
-				if let Some((specifier, kind)) = self.tracked_binding(&member.object) {
-					let specifier = specifier.to_owned();
-					self.record_static_access(&specifier, kind, member.property.name.as_str());
+				if let Some(binding) = self.tracked_binding(&member.object) {
+					self.record_static_access(binding, member.property.name.as_str());
 					return;
 				}
 			}
 			ChainElement::ComputedMemberExpression(member) => {
-				if let Some((specifier, kind)) = self.tracked_binding(&member.object)
+				if let Some(binding) = self.tracked_binding(&member.object)
 					&& let Some(key) = static_string_expr(&member.expression)
 				{
-					let specifier = specifier.to_owned();
-					self.record_static_access(&specifier, kind, key);
+					self.record_static_access(binding, key);
 					return;
 				}
 			}
@@ -1324,11 +1555,10 @@ impl<'a> VisitJs<'a> for SpecifierUsageVisitor<'_> {
 
 impl CssBuildTracker {
 	/// Prunes provably unreferenced local class and ID rules from compiled
-	/// `*.module.css` files whose importers only access statically known export
-	/// names.
+	/// `*.module.css` files when all importers access only statically known export names.
 	pub(crate) fn prune_unused_css_modules(
 		&mut self,
-		serve_url_path_prefix: &str,
+		asset_base_url: &str,
 	) -> Result<(), BuildError> {
 		let compiled_modules: Vec<(String, CompiledCssModule)> = self
 			.compiled_modules
@@ -1337,6 +1567,17 @@ impl CssBuildTracker {
 			.collect();
 
 		for (canonical_path, compiled_module) in compiled_modules {
+			// Restore the full source first. A newly opaque consumer must undo
+			// pruning from a previous graph even if no CSS file changed.
+			self.compiled.insert(
+				canonical_path.clone(),
+				css_artifact(
+					&compiled_module.source_path,
+					true,
+					compiled_module.code.clone(),
+					asset_base_url,
+				),
+			);
 			let virtual_id = format!("{VIRTUAL_CSS_MOD_PREFIX}{canonical_path}");
 
 			// Any dynamic import of a CSS Module keeps all classes conservatively.
@@ -1421,7 +1662,7 @@ impl CssBuildTracker {
 					&compiled_module.source_path,
 					true,
 					pruned_code,
-					serve_url_path_prefix,
+					asset_base_url,
 				),
 			);
 		}
@@ -1466,8 +1707,8 @@ fn compute_unused_hashed_symbols(
 		.collect()
 }
 
-/// Removes style rules whose selectors all require an unused hashed CSS Module
-/// local class or ID, while preserving `:global(...)`, `@keyframes`,
+/// Removes a style rule if all selectors require an unused hashed CSS Module
+/// class or ID. Preserves `:global(...)`, `@keyframes`,
 /// `@font-face`, `@layer` (including empty `@layer` blocks), `@property`,
 /// `:root`, custom properties, `:not(...)`, and any selector list containing
 /// at least one used selector.

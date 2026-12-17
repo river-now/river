@@ -8,6 +8,8 @@
 //!   single-CTE atomic value publish + lease verification/release.
 
 pub(crate) mod cleanup;
+mod local;
+pub(crate) use local::LocalFills;
 
 use std::error::Error as StdError;
 use std::fmt;
@@ -16,7 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use primitives_rs::time::sleep_for;
-use sqlx::Row;
+
 use tokio::time::Instant;
 
 use crate::contract::constants as c;
@@ -33,8 +35,8 @@ use crate::fleet::lease::{
 };
 use crate::fleet::namespace_keys::{cache_lease_key, cache_record_key, validated_cache_key_parts};
 use crate::fleet::supervisor::{
-	AcquireAttempt, ClaimBackend, ClaimContext, ClaimFinalizeSettlement, ClaimRenewalPolicy,
-	OwnedClaim, TaskSupervisor, WaitingAcquireOutcome,
+	AcquireAttempt, BackendAcquireResult, ClaimBackend, ClaimContext, ClaimFinalizeSettlement,
+	ClaimRegistration, ClaimRenewalPolicy, OwnedClaim, TaskSupervisor, WaitingAcquireOutcome,
 };
 use crate::installation::context::RuntimeContext;
 use crate::installation::format_fence::{check_row_format_version, write_format_version};
@@ -152,10 +154,21 @@ impl PgCoalescingCacheOptions {
 pub struct CacheReader;
 
 /// A cache handle with this mode can compute, publish and invalidate entries.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone)]
 pub struct CacheWriter {
+	fills: Arc<LocalFills>,
 	writer_version: WriterVersion,
 	options: PgCoalescingCacheOptions,
+}
+
+impl fmt::Debug for CacheWriter {
+	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+		formatter
+			.debug_struct("CacheWriter")
+			.field("writer_version", &self.writer_version)
+			.field("options", &self.options)
+			.finish_non_exhaustive()
+	}
 }
 
 /// One distributed coalescing cache backed by `paranoid_counters`, `paranoid_kv`, and
@@ -167,13 +180,13 @@ pub struct PgCoalescingCache<T, C, Mode = CacheWriter> {
 	mode: Mode,
 }
 
-impl<T, C, Mode: Copy> Clone for PgCoalescingCache<T, C, Mode> {
+impl<T, C, Mode: Clone> Clone for PgCoalescingCache<T, C, Mode> {
 	fn clone(&self) -> Self {
 		Self {
 			ctx: Arc::clone(&self.ctx),
 			key: self.key.clone(),
 			schema: Arc::clone(&self.schema),
-			mode: self.mode,
+			mode: self.mode.clone(),
 		}
 	}
 }
@@ -232,8 +245,10 @@ impl<T, C, Mode> PgCoalescingCache<T, C, Mode> {
 		let ctx = &self.ctx;
 		let reader_capabilities =
 			V1CacheReaderCapabilities::from_schema(self.schema.capabilities());
-		let raw = ctx
-			.read(database, c::CACHE_FETCH_LABEL, async |tx| {
+		let raw = if let Some(pool) = ctx.native_pool(&database) {
+			read_native_cache_entry(ctx, pool, cache_key, &entry_key).await?
+		} else {
+			ctx.read(database, c::CACHE_FETCH_LABEL, async |tx| {
 				if let Some(v1_entry) = fetch_cache_in_v1(
 					tx,
 					ctx,
@@ -283,7 +298,8 @@ impl<T, C, Mode> PgCoalescingCache<T, C, Mode> {
 						payload: entry.payload,
 					}))
 			})
-			.await?;
+			.await?
+		};
 
 		match raw {
 			Some(entry) => self
@@ -299,6 +315,7 @@ impl<T, C, Mode> PgCoalescingCache<T, C, Mode> {
 impl<T, C> PgCoalescingCache<T, C> {
 	pub(crate) fn new(
 		ctx: Arc<RuntimeContext>,
+		fills: Arc<LocalFills>,
 		config: PgCoalescingCacheConfig<T, C>,
 	) -> Result<Self, InvalidInputError> {
 		let writer_version = WriterVersion::new(&config.schema, config.writer_version)?;
@@ -307,6 +324,7 @@ impl<T, C> PgCoalescingCache<T, C> {
 			key: config.key,
 			schema: config.schema,
 			mode: CacheWriter {
+				fills,
 				writer_version,
 				options: config.options,
 			},
@@ -334,19 +352,35 @@ impl<T, C> PgCoalescingCache<T, C> {
 		let entry_key = cache_lease_key(&self.key, &validated_parts)?;
 		let cache_key = &self.key;
 		let ctx = &self.ctx;
-		ctx.write(database, c::CACHE_EVICT_LABEL, async |tx| {
-			if let Some(deleted) =
-				delete_cache_entry_in_v1(tx, ctx, cache_key.as_str(), &validated_parts).await?
-			{
-				return Ok(deleted);
-			}
-			if delete_v1_cache_entry_for_migrating(tx, ctx, cache_key.as_str(), &validated_parts)
+		ctx.write_single(
+			database,
+			c::CACHE_EVICT_LABEL,
+			async |tx| {
+				if let Some(deleted) =
+					delete_cache_entry_in_v1(tx, ctx, cache_key.as_str(), &validated_parts).await?
+				{
+					return Ok(Some(deleted));
+				}
+				if delete_v1_cache_entry_for_migrating(
+					tx,
+					ctx,
+					cache_key.as_str(),
+					&validated_parts,
+				)
 				.await?
-			{
-				return Ok(true);
-			}
-			delete_entry_v2(tx, &ctx.layout, cache_key, &entry_key).await
-		})
+				{
+					return Ok(Some(true));
+				}
+				Ok(None)
+			},
+			|| eviction_query(&ctx.layout, cache_key, &entry_key),
+			async |_, (existing, deleted)| {
+				if let Some(found) = existing {
+					check_row_format_version(found)?;
+				}
+				Ok(deleted)
+			},
+		)
 		.await
 	}
 
@@ -372,7 +406,7 @@ impl<T, C> PgCoalescingCache<T, C> {
 		let parts = validated_cache_key_parts(key_parts)?;
 		let lease = cache_lease_key(&self.key, &parts)?;
 		let ctx = &self.ctx;
-		ctx.write(database, c::CACHE_INVALIDATE_LABEL, async |tx| {
+		ctx.write_with_savepoint(database, c::CACHE_INVALIDATE_LABEL, async |tx| {
 			match tx.storage_mode() {
 				RuntimeMode::V1Coexisting => {
 					return Err(ParanoidError::precondition_failed(
@@ -413,17 +447,27 @@ impl<T, C> PgCoalescingCache<T, C> {
 			.ok_or_else(ParanoidError::runtime_stopped)?;
 		let ctx = &self.ctx;
 		let key = &self.key;
-		ctx.write(database, c::CACHE_INVALIDATE_ALL_LABEL, async |tx| {
-			if invalidate_all_cache_in_v1(tx, ctx, key.as_str())
-				.await?
-				.is_some()
-			{
-				return Ok(());
-			}
-			crate::upgrade::from_v1::fleet::maybe_lazy_migrate_cache_epoch(tx, ctx, key.as_str())
+		ctx.write_single(
+			database,
+			c::CACHE_INVALIDATE_ALL_LABEL,
+			async |tx| {
+				if invalidate_all_cache_in_v1(tx, ctx, key.as_str())
+					.await?
+					.is_some()
+				{
+					return Ok(Some(()));
+				}
+				crate::upgrade::from_v1::fleet::maybe_lazy_migrate_cache_epoch(
+					tx,
+					ctx,
+					key.as_str(),
+				)
 				.await?;
-			invalidate_all_v2(tx, &ctx.layout, key).await
-		})
+				Ok(None)
+			},
+			|| invalidate_all_query(&ctx.layout, key),
+			async |tx, row| validate_invalidate_all(tx, &ctx.layout, key, row).await,
+		)
 		.await
 	}
 
@@ -450,6 +494,19 @@ impl<T, C> PgCoalescingCache<T, C> {
 		self.fetch_or_compute_boxed(validated_parts, Box::new(compute_fn))
 	}
 
+	fn decode_hit<E>(
+		&self,
+		entry: &RawCachedEntry,
+	) -> Result<PgCoalescingCacheFetchResult<T, E>, ParanoidError>
+	where
+		C: StdError + Send + Sync + 'static,
+	{
+		self.schema
+			.decode(entry.schema_version, &entry.payload)
+			.map(PgCoalescingCacheFetchResult::Cached)
+			.map_err(|e| ParanoidError::codec(e, None, None, None))
+	}
+
 	async fn fetch_or_compute_boxed<E, ComputeFn>(
 		&self,
 		parts: Result<Vec<String>, InvalidInputError>,
@@ -459,9 +516,61 @@ impl<T, C> PgCoalescingCache<T, C> {
 		C: StdError + Send + Sync + 'static,
 		ComputeFn: AsyncFnOnce(ClaimContext<PgLeaseHolder>) -> Result<T, E>,
 	{
+		super::supervisor::require_claim_runtime()?;
 		let version = self.mode.writer_version;
 		let validated_parts = parts?;
 		let lease_key = cache_lease_key(&self.key, &validated_parts)?;
+
+		let wait_deadline = sleep_for(self.mode.options.lease_wait_timeout);
+		tokio::pin!(wait_deadline);
+		let pool = &self.ctx.app_pool;
+		let owner = if let Some(pool) = self.ctx.native_pool::<crate::db::Read>(&pool) {
+			let mut shutdown = self.ctx.lifecycle.subscribe_shutdown();
+			let read = async || {
+				let _work = self
+					.ctx
+					.lifecycle
+					.enter_work()
+					.ok_or_else(ParanoidError::runtime_stopped)?;
+				read_native_cache_entry(&self.ctx, pool, &self.key, &lease_key).await
+			};
+			let lookup = async {
+				if let Some(entry) = read().await? {
+					return Ok::<_, ParanoidError>(LocalLookup::Cached(entry));
+				}
+				loop {
+					match self.mode.fills.lead_or_wait(&lease_key).await {
+						local::Turn::Lead(owner) => return Ok(LocalLookup::Owner(owner)),
+						local::Turn::Observe(observation) => {
+							// Every member began before this snapshot. Share only
+							// committed bytes, never the leader's decoded value.
+							if let Some(entry) = observation
+								.get_or_try_init(|| async {
+									read().await.map(|entry| entry.map(Arc::new))
+								})
+								.await?
+							{
+								return Ok(LocalLookup::Shared(Arc::clone(entry)));
+							}
+						}
+					}
+				}
+			};
+			let outcome = tokio::select! {
+				biased;
+				_ = shutdown.wait_for(|stopped| *stopped) => return Err(ParanoidError::runtime_stopped()),
+				() = &mut wait_deadline => return Err(cache_wait_timeout()),
+				result = lookup => result?,
+			};
+			match outcome {
+				LocalLookup::Cached(entry) => return self.decode_hit(&entry),
+				LocalLookup::Shared(entry) => return self.decode_hit(&entry),
+				LocalLookup::Owner(owner) => Some(owner),
+			}
+		} else {
+			// The V1 writer and its envelope require admission even on a hit.
+			None
+		};
 
 		let writer_is_json = self
 			.schema
@@ -477,7 +586,7 @@ impl<T, C> PgCoalescingCache<T, C> {
 				ctx: Arc::clone(&self.ctx),
 				cache_key: self.key.clone(),
 				key_parts: validated_parts,
-				lease_key,
+				lease_key: lease_key.clone(),
 				reader_capabilities,
 				writer_version: version.version(),
 				writer_is_json,
@@ -487,7 +596,6 @@ impl<T, C> PgCoalescingCache<T, C> {
 			Arc::clone(&self.ctx.lifecycle),
 		);
 
-		let wait_deadline = sleep_for(self.mode.options.lease_wait_timeout);
 		let guard = match supervisor
 			.acquire_until_stopped(
 				self.mode.options.acquire_wait_options.wait_policy(),
@@ -496,19 +604,12 @@ impl<T, C> PgCoalescingCache<T, C> {
 			.await?
 		{
 			WaitingAcquireOutcome::Acquired(guard) => guard,
-			WaitingAcquireOutcome::Rejected(raw_entry) => {
-				let decoded = self
-					.schema
-					.decode(raw_entry.schema_version, &raw_entry.payload)
-					.map_err(|e| ParanoidError::codec(e, None, None, None))?;
-				return Ok(PgCoalescingCacheFetchResult::Cached(decoded));
-			}
-			WaitingAcquireOutcome::Stopped => {
-				return Err(ParanoidError::timeout(
-					"timed out waiting for another holder's cache computation",
-				));
-			}
+			WaitingAcquireOutcome::Rejected(raw_entry) => return self.decode_hit(&raw_entry),
+			WaitingAcquireOutcome::Stopped => return Err(cache_wait_timeout()),
 		};
+		if let Some(owner) = &owner {
+			owner.computing(guard.loss_signal());
+		}
 
 		let task_ctx = guard.context(|claim| claim.lease.to_holder()).await?;
 		let compute = || Box::pin((*compute_fn)(task_ctx));
@@ -601,6 +702,16 @@ impl<T, C> PgCoalescingCache<T, C> {
 			},
 		))
 	}
+}
+
+enum LocalLookup<'a> {
+	Cached(RawCachedEntry),
+	Shared(Arc<RawCachedEntry>),
+	Owner(local::FillOwner<'a>),
+}
+
+fn cache_wait_timeout() -> ParanoidError {
+	ParanoidError::timeout("timed out waiting for another holder's cache computation")
 }
 
 /// The result of a fetch that can compute on a miss.
@@ -716,15 +827,10 @@ impl ClaimBackend for CacheClaimBackend {
 		self.lease_options.renewal_policy()
 	}
 
-	fn acquisition(&self) -> (&crate::db::Pool<Write>, &'static str) {
-		(&self.ctx.app_pool, c::CACHE_FETCH_LABEL)
-	}
-
 	async fn try_acquire(
 		&self,
-		tx: &mut Tx<'_, Write>,
-	) -> Result<AcquireAttempt<Self::Claim, Self::BusyDetail, Self::RejectReason>, ParanoidError>
-	{
+		registration: ClaimRegistration<Self>,
+	) -> BackendAcquireResult<Self> {
 		let holder_id =
 			crate::fleet::HolderPrefix::generate_holder_id_for_prefix(&self.ctx.holder_prefix)?;
 		let lease_token = Token::generate()?;
@@ -735,8 +841,10 @@ impl ClaimBackend for CacheClaimBackend {
 		let key_parts = &self.key_parts;
 		let lease_key = &self.lease_key;
 
-		let outcome = ctx
-			.write(tx, c::CACHE_FETCH_LABEL, async |tx| {
+		ctx.write_single_then(
+			&ctx.app_pool,
+			c::CACHE_FETCH_LABEL,
+			async |tx| {
 				if let Some(v1_outcome) = try_acquire_cache_in_v1(
 					tx,
 					ctx,
@@ -752,61 +860,67 @@ impl ClaimBackend for CacheClaimBackend {
 				)
 				.await?
 				{
-					return match v1_outcome {
+					return Ok(Some(match v1_outcome {
 						V1CacheAcquireOutcome::Fresh(entry) => {
-							Ok(CacheAcquireSqlOutcome::Fresh(RawCachedEntry {
+							CacheAcquireSqlOutcome::Fresh(RawCachedEntry {
 								schema_version: entry.schema_version,
 								payload: entry.payload,
-							}))
+							})
 						}
 						V1CacheAcquireOutcome::Acquired {
 							fencing_token,
 							expires_at,
 							epoch_at_acquire,
-						} => Ok(CacheAcquireSqlOutcome::Acquired {
+						} => CacheAcquireSqlOutcome::Acquired {
 							fencing_token: FencingToken::from_i64(fencing_token)?,
 							expires_at,
 							epoch_at_acquire,
-						}),
-						V1CacheAcquireOutcome::Busy => Ok(CacheAcquireSqlOutcome::Busy),
-					};
+						},
+						V1CacheAcquireOutcome::Busy => CacheAcquireSqlOutcome::Busy,
+					}));
 				}
 				self.migrate_fill(tx).await?;
-				check_cache_or_acquire_lease_v2(tx, self, &holder_id, lease_token.as_bytes()).await
-			})
-			.await?;
-
-		Ok(match outcome {
-			CacheAcquireSqlOutcome::Fresh(entry) => AcquireAttempt::Rejected(entry),
-			CacheAcquireSqlOutcome::Acquired {
-				fencing_token,
-				expires_at,
-				epoch_at_acquire,
-			} => AcquireAttempt::Acquired(CacheLeaseClaim {
-				lease: PgLeaseClaim::from_parts(
-					self.lease_key.clone(),
-					holder_id,
-					fencing_token,
-					lease_token,
-					expires_at,
-					usable_until,
-				),
-				epoch_at_acquire,
-			}),
-			CacheAcquireSqlOutcome::Busy => AcquireAttempt::Busy {
-				retry_after_hint: None,
-				detail: (),
+				Ok(None)
 			},
-		})
+			|| cache_grant_query(self, &holder_id, lease_token.as_bytes()),
+			async |tx, row| validate_cache_grant(tx, &ctx.layout, cache_key, lease_key, row).await,
+			|tx, outcome| {
+				registration.register(
+					tx,
+					match outcome {
+						CacheAcquireSqlOutcome::Fresh(entry) => AcquireAttempt::Rejected(entry),
+						CacheAcquireSqlOutcome::Acquired {
+							fencing_token,
+							expires_at,
+							epoch_at_acquire,
+						} => AcquireAttempt::Acquired(CacheLeaseClaim {
+							lease: PgLeaseClaim::from_parts(
+								self.lease_key.clone(),
+								holder_id.clone(),
+								fencing_token,
+								lease_token.clone(),
+								expires_at,
+								usable_until,
+							),
+							epoch_at_acquire,
+						}),
+						CacheAcquireSqlOutcome::Busy => AcquireAttempt::Busy {
+							retry_after_hint: None,
+							detail: (),
+						},
+					},
+				)
+			},
+		)
+		.await
 	}
 
-	async fn try_renew(&self, claim: &Self::Claim) -> Result<Option<Self::Claim>, ParanoidError> {
+	async fn try_renew(
+		&self,
+		claim: &mut Self::Claim,
+	) -> Result<Option<Self::Claim>, ParanoidError> {
 		let renewed = PgLease::new(Arc::clone(&self.ctx), self.lease_key.clone())
-			.try_renew(
-				&self.ctx.background_pool,
-				&claim.lease,
-				self.lease_options.claim_duration(),
-			)
+			.renew_managed(&mut claim.lease, self.lease_options.claim_duration())
 			.await?;
 		Ok(renewed.map(|lease| CacheLeaseClaim {
 			lease,
@@ -832,27 +946,35 @@ impl ClaimBackend for CacheClaimBackend {
 		let schema_identifier = self.reader_capabilities.identifier;
 		let writer_is_json = self.writer_is_json;
 		let ttl_micros = self.value_ttl.positive_micros();
-		ctx.write(&ctx.background_pool, c::CACHE_PUBLISH_LABEL, async |tx| {
-			if tx.storage_mode() == RuntimeMode::V1Coexisting {
-				return Ok(publish_cache_and_release_in_v1(
-					tx,
-					ctx,
-					cache_key.as_str(),
-					key_parts,
-					lease_key.as_str(),
-					claim.lease.token_bytes(),
-					claim.epoch_at_acquire,
-					schema_identifier,
-					input.schema_version,
-					writer_is_json,
-					&input.payload,
-					ttl_micros,
-				)
-				.await?);
-			}
-			self.migrate_fill(tx).await?;
-			publish_and_release_v2(tx, self, claim, input).await
-		})
+		ctx.write_single(
+			&ctx.background_pool,
+			c::CACHE_PUBLISH_LABEL,
+			async |tx| {
+				if tx.storage_mode() == RuntimeMode::V1Coexisting {
+					return Ok(Some(
+						publish_cache_and_release_in_v1(
+							tx,
+							ctx,
+							cache_key.as_str(),
+							key_parts,
+							lease_key.as_str(),
+							claim.lease.token_bytes(),
+							claim.epoch_at_acquire,
+							schema_identifier,
+							input.schema_version,
+							writer_is_json,
+							&input.payload,
+							ttl_micros,
+						)
+						.await?,
+					));
+				}
+				self.migrate_fill(tx).await?;
+				Ok(None)
+			},
+			|| publish_query(self, claim, &input),
+			async |tx, row| validate_publication(tx, &ctx.layout, cache_key, lease_key, row).await,
+		)
 		.await
 	}
 }
@@ -873,6 +995,15 @@ async fn fetch_fresh_entry_v2_with_epoch(
 	cache_key: &CoalescingCacheKey,
 	lease_key: &LeaseKey,
 ) -> Result<(Option<(i64, RawCachedEntry)>, i64), ParanoidError> {
+	let query = cache_read_query(layout, cache_key, lease_key);
+	decode_cached_entry(tx.fetch_one_as(c::CACHE_FETCH_LABEL, query).await?)
+}
+
+fn cache_read_query(
+	layout: &PgLayout,
+	cache_key: &CoalescingCacheKey,
+	lease_key: &LeaseKey,
+) -> crate::db::PortableQuery {
 	let epoch_domain = c::COUNTER_DOMAIN_CACHE_EPOCH;
 	let kv_domain = KvDomain::CacheEntry.as_i16();
 	let sql = audited_sql!(
@@ -900,64 +1031,80 @@ async fn fetch_fresh_entry_v2_with_epoch(
 		kv_domain = &kv_domain,
 		clock = &PgStatementMicrosSql,
 	);
-	let row = tx
-		.fetch_one(
-			c::CACHE_FETCH_LABEL,
-			owned_portable_query(&sql)
-				.bind_validated(cache_key.as_str())
-				.bind_validated(cache_key.as_str().as_bytes())
-				.bind_validated(cache_record_key(lease_key)),
-		)
-		.await
-		.map_err(ParanoidError::from_database_error)?;
+	owned_portable_query(sql)
+		.bind_validated(cache_key.as_str())
+		.bind_validated(cache_key.as_str().as_bytes())
+		.bind_validated(cache_record_key(lease_key))
+}
 
-	if let Some(epoch_format_version) = row
-		.try_get::<Option<i16>, _>(0)
-		.map_err(|e| decode_error(c::CACHE_FETCH_LABEL, sql.as_str(), e))?
-	{
-		check_row_format_version(epoch_format_version)?;
+async fn read_native_cache_entry(
+	ctx: &RuntimeContext,
+	pool: &crate::db::pool::PoolInner,
+	cache_key: &CoalescingCacheKey,
+	lease_key: &LeaseKey,
+) -> Result<Option<RawCachedEntry>, ParanoidError> {
+	let query = cache_read_query(&ctx.layout, cache_key, lease_key);
+	let template = query.statement_template().to_owned();
+	let row = ctx
+		.mode
+		.read_native_point(&ctx.layout, pool, c::CACHE_FETCH_LABEL, None, query)
+		.await?;
+	let (entry, epoch) = decode_cached_entry(
+		crate::db::FromRow::from_row(&row)
+			.map_err(|error| decode_error(c::CACHE_FETCH_LABEL, &template, error))?,
+	)?;
+	Ok(entry.and_then(|(stored_epoch, value)| (stored_epoch >= epoch).then_some(value)))
+}
+
+type CacheReadRow = (
+	Option<i16>,
+	Option<i64>,
+	Option<i16>,
+	Option<i64>,
+	Option<i32>,
+	Option<Bytea>,
+	Option<i64>,
+	i64,
+);
+
+fn decode_cached_entry(
+	(
+		epoch_format,
+		current_epoch,
+		entry_format,
+		entry_epoch,
+		schema_version,
+		body,
+		expires_at,
+		now_micros,
+	): CacheReadRow,
+) -> Result<(Option<(i64, RawCachedEntry)>, i64), ParanoidError> {
+	if let Some(found) = epoch_format {
+		check_row_format_version(found)?;
 	}
-	let current_epoch: i64 = row
-		.try_get::<Option<i64>, _>(1)
-		.map_err(|e| decode_error(c::CACHE_FETCH_LABEL, sql.as_str(), e))?
-		.unwrap_or(0);
-
-	let Some(entry_format_version) = row
-		.try_get::<Option<i16>, _>(2)
-		.map_err(|e| decode_error(c::CACHE_FETCH_LABEL, sql.as_str(), e))?
-	else {
+	let current_epoch = current_epoch.unwrap_or(0);
+	let Some(found) = entry_format else {
 		return Ok((None, current_epoch));
 	};
-	check_row_format_version(entry_format_version)?;
-
-	let entry_epoch: i64 = row
-		.try_get::<Option<i64>, _>(3)
-		.map_err(|e| decode_error(c::CACHE_FETCH_LABEL, sql.as_str(), e))?
+	check_row_format_version(found)?;
+	let entry_epoch = entry_epoch
 		.ok_or_else(|| ParanoidError::invalid_state("stored cache entry is missing epoch"))?;
-	let schema_version_i32: i32 = row
-		.try_get::<Option<i32>, _>(4)
-		.map_err(|e| decode_error(c::CACHE_FETCH_LABEL, sql.as_str(), e))?
-		.ok_or_else(|| {
-			ParanoidError::invalid_state("stored cache entry is missing schema_version")
-		})?;
-	let Bytea(payload) = row
-		.try_get::<Bytea, _>(5)
-		.map_err(|e| decode_error(c::CACHE_FETCH_LABEL, sql.as_str(), e))?;
-	let expires_at: Option<i64> = row
-		.try_get(6)
-		.map_err(|e| decode_error(c::CACHE_FETCH_LABEL, sql.as_str(), e))?;
-	let now_micros: i64 = row
-		.try_get(7)
-		.map_err(|e| decode_error(c::CACHE_FETCH_LABEL, sql.as_str(), e))?;
-
+	let schema_version_i32 = schema_version.ok_or_else(|| {
+		ParanoidError::invalid_state("stored cache entry is missing schema_version")
+	})?;
+	let Bytea(payload) = body
+		.ok_or_else(|| ParanoidError::invalid_state("stored cache entry is missing its payload"))?;
 	if expires_at.is_some_and(|expires_at_value| expires_at_value <= now_micros) {
 		return Ok((None, current_epoch));
 	}
-	let schema_version = u32::try_from(schema_version_i32).map_err(|_| {
-		ParanoidError::invalid_state(format!(
-			"stored cache schema_version {schema_version_i32} is not positive"
-		))
-	})?;
+	let schema_version = u32::try_from(schema_version_i32)
+		.ok()
+		.filter(|value| *value > 0)
+		.ok_or_else(|| {
+			ParanoidError::invalid_state(format!(
+				"stored cache schema_version {schema_version_i32} is not positive"
+			))
+		})?;
 	Ok((
 		Some((
 			entry_epoch,
@@ -970,24 +1117,23 @@ async fn fetch_fresh_entry_v2_with_epoch(
 	))
 }
 
-async fn check_cache_or_acquire_lease_v2(
-	tx: &mut Tx<'_, Write>,
+fn cache_grant_query(
 	backend: &CacheClaimBackend,
 	holder_id: &HolderId,
 	lease_token: &[u8; 32],
-) -> Result<CacheAcquireSqlOutcome, ParanoidError> {
+) -> crate::db::PortableQuery {
 	let layout = &backend.ctx.layout;
 	let cache_key = &backend.cache_key;
 	let lease_key = &backend.lease_key;
 	let duration_micros = backend.lease_options.claim_duration().positive_micros();
-	let format_version = write_format_version();
+
 	let max_format_version = c::MAX_SUPPORTED_FORMAT_VERSION;
 	let epoch_domain = c::COUNTER_DOMAIN_CACHE_EPOCH;
 	let kv_domain = KvDomain::CacheEntry.as_i16();
 	let lease_domain = c::LEASE_DOMAIN_LEASE;
 	let token_hash = hash_lease_token(lease_token);
 	let sql = audited_sql!(
-		"WITH db_clock AS MATERIALIZED (SELECT {clock} AS now_micros), \
+		"db_clock AS MATERIALIZED (SELECT {clock} AS now_micros), \
 		 ep AS MATERIALIZED ( \
 			SELECT format_version, value \
 			FROM {counters_t} \
@@ -1021,42 +1167,22 @@ async fn check_cache_or_acquire_lease_v2(
 					OR EXISTS (SELECT 1 FROM existing_lease WHERE format_version OPERATOR(pg_catalog.<) 1 OR format_version OPERATOR(pg_catalog.>) {max_format_version}) \
 				) AS has_bad_format_version \
 		 ), \
-		 acquired AS ( \
-			INSERT INTO {leases_t} AS tbl ( \
-				domain, key, format_version, last_fencing_token, holder_id, token_hash, expires_at, updated_at \
-			) \
-			SELECT \
-				{lease_domain}, \
-				$4::pg_catalog.text COLLATE pg_catalog.\"C\", \
-				{format_version}, \
-				1::pg_catalog.int8, \
-				$5::pg_catalog.text COLLATE pg_catalog.\"C\", \
-				$6, \
-				db_clock.now_micros OPERATOR(pg_catalog.+) $7, \
-				db_clock.now_micros \
-			FROM db_clock, fresh_check \
+		 grantable AS MATERIALIZED ( \
+			SELECT $4::pg_catalog.text AS requested_key, fresh_check.current_epoch FROM eligible, db_clock, fresh_check \
 			WHERE NOT fresh_check.is_fresh \
 			  AND NOT fresh_check.has_bad_format_version \
 			  AND NOT EXISTS ( \
 				SELECT 1 FROM existing_lease \
 				WHERE expires_at IS NOT NULL AND expires_at OPERATOR(pg_catalog.>) db_clock.now_micros \
 			  ) \
-			ON CONFLICT (domain, key) DO UPDATE SET \
-				format_version = EXCLUDED.format_version, \
-				cache_invalidated = FALSE, \
-				last_fencing_token = tbl.last_fencing_token OPERATOR(pg_catalog.+) 1::pg_catalog.int8, \
-				holder_id = EXCLUDED.holder_id, \
-				token_hash = EXCLUDED.token_hash, \
-				(updated_at, expires_at) = ( \
-					SELECT now_micros, now_micros OPERATOR(pg_catalog.+) $7 \
-					FROM (SELECT {grant_clock} AS now_micros) AS granted \
-				) \
-			WHERE tbl.format_version OPERATOR(pg_catalog.>=) 1 \
-			  AND tbl.format_version OPERATOR(pg_catalog.<=) {max_format_version} \
-			  AND (tbl.expires_at IS NULL OR tbl.expires_at OPERATOR(pg_catalog.<=) {grant_clock}) \
-			  AND tbl.last_fencing_token OPERATOR(pg_catalog.=) (SELECT last_fencing_token FROM existing_lease) \
-			  AND tbl.expires_at IS NOT DISTINCT FROM (SELECT expires_at FROM existing_lease) \
-			RETURNING last_fencing_token, expires_at \
+		 ), \
+		 acquired AS MATERIALIZED ( \
+			SELECT granted.grant_token AS last_fencing_token, granted.grant_expires_at AS expires_at \
+			FROM grantable e CROSS JOIN LATERAL {schema} . {grant_lease}( \
+				{lease_domain}, e.requested_key, $5::pg_catalog.text, $6::pg_catalog.bytea, $7::pg_catalog.int8, \
+				$2::pg_catalog.bytea, $3::pg_catalog.bytea, e.current_epoch, \
+				{write_format}, {max_format_version} \
+			) granted \
 		 ) \
 		 SELECT \
 			(SELECT format_version FROM ep), \
@@ -1071,8 +1197,8 @@ async fn check_cache_or_acquire_lease_v2(
 			EXISTS ( \
 				SELECT 1 FROM existing_lease \
 				WHERE expires_at IS NOT NULL AND expires_at OPERATOR(pg_catalog.>) (SELECT now_micros FROM db_clock) \
-			) \
-		 FROM fresh_check \
+			), admission.* \
+		 FROM admission CROSS JOIN fresh_check \
 		 LEFT JOIN en ON TRUE \
 		 LEFT JOIN acquired ON TRUE",
 		counters_t = &layout.counters,
@@ -1082,111 +1208,130 @@ async fn check_cache_or_acquire_lease_v2(
 		leases_t = &layout.leases,
 		lease_domain = &lease_domain,
 		clock = &PgStatementMicrosSql,
-		grant_clock = &PgClockMicrosSql,
-		format_version = &format_version,
+		schema = layout.schema(),
+		grant_lease = &layout.grant_lease,
+		write_format = &write_format_version(),
 		max_format_version = &max_format_version,
 	);
-	let row = tx
-		.fetch_one(
-			c::CACHE_FETCH_LABEL,
-			owned_portable_query(&sql)
-				.bind_validated(cache_key.as_str())
-				.bind_validated(cache_key.as_str().as_bytes())
-				.bind_validated(cache_record_key(lease_key))
-				.bind_validated(lease_key.as_str())
-				.bind_validated(holder_id.as_str())
-				.bind_validated(token_hash.as_slice())
-				.bind_validated(duration_micros),
-		)
-		.await
-		.map_err(ParanoidError::from_database_error)?;
+	owned_portable_query(&sql)
+		.bind_validated(cache_key.as_str())
+		.bind_validated(cache_key.as_str().as_bytes())
+		.bind_validated(cache_record_key(lease_key))
+		.bind_validated(lease_key.as_str())
+		.bind_validated(holder_id.as_str())
+		.bind_validated(token_hash.as_slice())
+		.bind_validated(duration_micros)
+}
 
-	for col in 0..3 {
-		if let Some(found) = row
-			.try_get::<Option<i16>, _>(col)
-			.map_err(|e| decode_error(c::CACHE_FETCH_LABEL, sql.as_str(), e))?
-		{
-			check_row_format_version(found)?;
-		}
+type CacheGrantRow = (
+	Option<i16>,
+	Option<i16>,
+	Option<i16>,
+	i64,
+	bool,
+	Option<i32>,
+	Option<Bytea>,
+	Option<i64>,
+	Option<i64>,
+	bool,
+);
+
+struct CacheGrantRecheck {
+	cached: CacheReadRow,
+	lease_format: Option<i16>,
+}
+
+impl crate::db::FromRow for CacheGrantRecheck {
+	fn from_row(row: &crate::db::PgRow) -> Result<Self, crate::db::DriverError> {
+		Ok(Self {
+			cached: crate::db::FromRow::from_row(row)?,
+			lease_format: row.try_get(8)?,
+		})
 	}
+}
 
-	let current_epoch: i64 = row
-		.try_get(3)
-		.map_err(|e| decode_error(c::CACHE_FETCH_LABEL, sql.as_str(), e))?;
-	let is_fresh: bool = row
-		.try_get(4)
-		.map_err(|e| decode_error(c::CACHE_FETCH_LABEL, sql.as_str(), e))?;
-
+async fn validate_cache_grant(
+	tx: &mut Tx<'_, Write>,
+	layout: &PgLayout,
+	cache_key: &CoalescingCacheKey,
+	lease_key: &LeaseKey,
+	(
+		epoch_format,
+		entry_format,
+		lease_format,
+		current_epoch,
+		is_fresh,
+		version,
+		body,
+		fencing,
+		expires,
+		held,
+	): CacheGrantRow,
+) -> Result<CacheAcquireSqlOutcome, ParanoidError> {
+	for found in [epoch_format, entry_format, lease_format]
+		.into_iter()
+		.flatten()
+	{
+		check_row_format_version(found)?;
+	}
 	if is_fresh {
-		let schema_version_i32: i32 = row
-			.try_get::<Option<i32>, _>(5)
-			.map_err(|e| decode_error(c::CACHE_FETCH_LABEL, sql.as_str(), e))?
+		let schema_version = version
+			.filter(|version| *version > 0)
 			.ok_or_else(|| {
-				ParanoidError::invalid_state("stored cache entry is missing schema_version")
-			})?;
-		let Bytea(payload) = row
-			.try_get::<Bytea, _>(6)
-			.map_err(|e| decode_error(c::CACHE_FETCH_LABEL, sql.as_str(), e))?;
-		let schema_version = u32::try_from(schema_version_i32).map_err(|_| {
-			ParanoidError::invalid_state(format!(
-				"stored cache schema_version {schema_version_i32} is not positive"
-			))
+				ParanoidError::invalid_state(
+					"stored cache entry requires a positive schema version",
+				)
+			})?
+			.cast_unsigned();
+		let Bytea(payload) = body.ok_or_else(|| {
+			ParanoidError::invalid_state("stored cache entry is missing its payload")
 		})?;
 		return Ok(CacheAcquireSqlOutcome::Fresh(RawCachedEntry {
 			schema_version,
 			payload,
 		}));
 	}
-
-	let fencing_raw: Option<i64> = row
-		.try_get(7)
-		.map_err(|e| decode_error(c::CACHE_FETCH_LABEL, sql.as_str(), e))?;
-	let expires_at: Option<i64> = row
-		.try_get(8)
-		.map_err(|e| decode_error(c::CACHE_FETCH_LABEL, sql.as_str(), e))?;
-	let existing_lease_held: bool = row
-		.try_get(9)
-		.map_err(|e| decode_error(c::CACHE_FETCH_LABEL, sql.as_str(), e))?;
-
-	match (fencing_raw, expires_at) {
-		(Some(fencing_raw), Some(expires_at)) => {
-			let fencing_token = FencingToken::from_i64(fencing_raw)?;
-			Ok(CacheAcquireSqlOutcome::Acquired {
-				fencing_token,
-				expires_at,
-				epoch_at_acquire: current_epoch,
-			})
-		}
-		_ => {
-			if !existing_lease_held {
-				let verify_sql = audited_sql!(
-					"SELECT format_version FROM {table} \
-					 WHERE domain OPERATOR(pg_catalog.=) {lease_domain} \
-					   AND key COLLATE pg_catalog.\"C\" OPERATOR(pg_catalog.=) $1::pg_catalog.text COLLATE pg_catalog.\"C\"",
-					table = &layout.leases,
-					lease_domain = &lease_domain,
-				);
-				if let Some(found) = tx
-					.fetch_optional_scalar::<i16>(
-						c::CACHE_FETCH_LABEL,
-						owned_portable_query(&verify_sql).bind_validated(lease_key.as_str()),
-					)
-					.await?
-				{
+	match (fencing, expires) {
+		(Some(token), Some(expires_at)) => Ok(CacheAcquireSqlOutcome::Acquired {
+			fencing_token: FencingToken::from_native(token)?,
+			expires_at,
+			epoch_at_acquire: current_epoch,
+		}),
+		(None, None) => {
+			if !held {
+				// A winner may have published while the grant waited on its lock.
+				// Recheck the lease and value in one new statement snapshot.
+				let lease =
+					super::lease::lease_format_query(layout, c::LEASE_DOMAIN_LEASE, lease_key);
+				let recheck = cache_read_query(layout, cache_key, lease_key)
+					.compose(lease, |cached, lease| {
+						format!("SELECT cached.*, ({lease}) FROM ({cached}) cached")
+					});
+				let CacheGrantRecheck {
+					cached,
+					lease_format,
+				} = tx.fetch_point_as(c::CACHE_FETCH_LABEL, recheck).await?;
+				if let Some(found) = lease_format {
 					check_row_format_version(found)?;
+				}
+				let (cached, epoch) = decode_cached_entry(cached)?;
+				if let Some((stored, entry)) = cached
+					&& stored >= epoch
+				{
+					return Ok(CacheAcquireSqlOutcome::Fresh(entry));
 				}
 			}
 			Ok(CacheAcquireSqlOutcome::Busy)
 		}
+		_ => Err(super::lease::incomplete_grant()),
 	}
 }
 
-async fn publish_and_release_v2(
-	tx: &mut Tx<'_, Write>,
+fn publish_query(
 	backend: &CacheClaimBackend,
 	claim: &CacheLeaseClaim,
-	input: CachePublishPayload,
-) -> Result<Option<CacheWrite>, ParanoidError> {
+	input: &CachePublishPayload,
+) -> crate::db::PortableQuery {
 	let layout = &backend.ctx.layout;
 	let cache_key = &backend.cache_key;
 	let lease_key = &backend.lease_key;
@@ -1197,7 +1342,7 @@ async fn publish_and_release_v2(
 	let lease_domain = c::LEASE_DOMAIN_LEASE;
 	let token_hash = hash_lease_token(claim.lease.token_bytes());
 	let sql = audited_sql!(
-		"WITH epoch AS MATERIALIZED ( \
+		"epoch AS MATERIALIZED ( \
 			SELECT format_version, value FROM {counters_t} \
 			WHERE domain OPERATOR(pg_catalog.=) {epoch_domain} \
 			  AND key COLLATE pg_catalog.\"C\" OPERATOR(pg_catalog.=) $9::pg_catalog.text COLLATE pg_catalog.\"C\" \
@@ -1205,24 +1350,18 @@ async fn publish_and_release_v2(
 			SELECT format_version FROM {leases_t} \
 			WHERE domain OPERATOR(pg_catalog.=) {lease_domain} \
 			  AND key COLLATE pg_catalog.\"C\" OPERATOR(pg_catalog.=) $3::pg_catalog.text COLLATE pg_catalog.\"C\" \
-			FOR UPDATE \
+			AND EXISTS (SELECT 1 FROM eligible) FOR UPDATE \
 		 ), \
-		 db_clock AS MATERIALIZED (SELECT {clock} AS now_micros FROM existing_lease), \
 		 existing_entry AS MATERIALIZED ( \
 			SELECT format_version FROM {kv_t} \
 			WHERE domain OPERATOR(pg_catalog.=) {kv_domain} \
 			  AND namespace OPERATOR(pg_catalog.=) $1 \
 			  AND key OPERATOR(pg_catalog.=) $2 \
-			FOR UPDATE \
+			AND EXISTS (SELECT 1 FROM existing_lease) FOR UPDATE \
 		 ), \
+		 db_clock AS MATERIALIZED (SELECT {clock} AS now_micros FROM existing_lease LEFT JOIN existing_entry ON TRUE), \
 		 released_lease AS ( \
-			UPDATE {leases_t} \
-			SET \
-				format_version = {format_version}, \
-				holder_id = NULL, \
-				token_hash = NULL, \
-				expires_at = NULL, \
-				updated_at = (SELECT now_micros FROM db_clock) \
+			DELETE FROM {leases_t} \
 			WHERE domain OPERATOR(pg_catalog.=) {lease_domain} \
 			  AND key COLLATE pg_catalog.\"C\" OPERATOR(pg_catalog.=) $3::pg_catalog.text COLLATE pg_catalog.\"C\" \
 			  AND format_version OPERATOR(pg_catalog.>=) 1 \
@@ -1240,7 +1379,7 @@ async fn publish_and_release_v2(
 			  ) \
 			RETURNING cache_invalidated \
 		 ), \
-		 eligible AS MATERIALIZED ( \
+		 publishable AS MATERIALIZED ( \
 			SELECT 1 FROM released_lease WHERE NOT cache_invalidated \
 			  AND NOT EXISTS (SELECT 1 FROM epoch WHERE value OPERATOR(pg_catalog.>) $5) \
 		 ), \
@@ -1260,7 +1399,7 @@ async fn publish_and_release_v2(
 				     ELSE db_clock.now_micros OPERATOR(pg_catalog.+) $8::pg_catalog.int8 END, \
 				db_clock.now_micros \
 			FROM db_clock \
-			WHERE EXISTS (SELECT 1 FROM eligible) \
+			WHERE EXISTS (SELECT 1 FROM publishable) \
 			ON CONFLICT (domain, namespace, key) DO UPDATE SET \
 				format_version = EXCLUDED.format_version, \
 				schema_version = EXCLUDED.schema_version, \
@@ -1279,7 +1418,7 @@ async fn publish_and_release_v2(
 			EXISTS (SELECT 1 FROM released_lease) AS released, \
 			EXISTS (SELECT 1 FROM published) AS published, \
 			(SELECT format_version FROM epoch), \
-			EXISTS (SELECT 1 FROM eligible)",
+			EXISTS (SELECT 1 FROM publishable), admission.* FROM admission",
 		counters_t = &layout.counters,
 		epoch_domain = &c::COUNTER_DOMAIN_CACHE_EPOCH,
 		kv_t = &layout.kv,
@@ -1290,53 +1429,37 @@ async fn publish_and_release_v2(
 		format_version = &format_version,
 		max_format_version = &max_format_version,
 	);
-	let row = tx
-		.fetch_one(
-			c::CACHE_PUBLISH_LABEL,
-			owned_portable_query(&sql)
-				.bind_validated(cache_key.as_str().as_bytes())
-				.bind_validated(cache_record_key(lease_key))
-				.bind_validated(lease_key.as_str())
-				.bind_validated(token_hash.as_slice())
-				.bind_validated(claim.epoch_at_acquire)
-				.bind_validated(input.schema_version)
-				.bind_validated(input.payload.as_slice())
-				.bind_validated(ttl_micros)
-				.bind_validated(cache_key.as_str()),
-		)
-		.await
-		.map_err(ParanoidError::from_database_error)?;
+	owned_portable_query(&sql)
+		.bind_validated(cache_key.as_str().as_bytes())
+		.bind_validated(cache_record_key(lease_key))
+		.bind_validated(lease_key.as_str())
+		.bind_validated(token_hash.as_slice())
+		.bind_validated(claim.epoch_at_acquire)
+		.bind_validated(input.schema_version)
+		.bind_validated(input.payload.as_slice())
+		.bind_validated(ttl_micros)
+		.bind_validated(cache_key.as_str())
+}
 
-	let existing_entry_format_version: Option<i16> = row
-		.try_get(0)
-		.map_err(|e| decode_error(c::CACHE_PUBLISH_LABEL, sql.as_str(), e))?;
-	if let Some(found) = existing_entry_format_version {
-		check_row_format_version(found)?;
-	}
-	if let Some(found) = row
-		.try_get::<Option<i16>, _>(1)
-		.map_err(|e| decode_error(c::CACHE_PUBLISH_LABEL, sql.as_str(), e))?
-	{
-		check_row_format_version(found)?;
-	}
-	let released: bool = row
-		.try_get(2)
-		.map_err(|e| decode_error(c::CACHE_PUBLISH_LABEL, sql.as_str(), e))?;
-	let published: bool = row
-		.try_get(3)
-		.map_err(|e| decode_error(c::CACHE_PUBLISH_LABEL, sql.as_str(), e))?;
-	if let Some(found) = row
-		.try_get::<Option<i16>, _>(4)
-		.map_err(|e| decode_error(c::CACHE_PUBLISH_LABEL, sql.as_str(), e))?
+type PublicationRow = (Option<i16>, Option<i16>, bool, bool, Option<i16>, bool);
+
+async fn validate_publication(
+	tx: &mut Tx<'_, Write>,
+	layout: &PgLayout,
+	cache_key: &CoalescingCacheKey,
+	lease_key: &LeaseKey,
+	(entry_format, lease_format, released, published, epoch_format, eligible): PublicationRow,
+) -> Result<Option<CacheWrite>, ParanoidError> {
+	for found in [entry_format, lease_format, epoch_format]
+		.into_iter()
+		.flatten()
 	{
 		check_row_format_version(found)?;
 	}
 	if !released {
 		return Ok(None);
 	}
-	let eligible: bool = row
-		.try_get(5)
-		.map_err(|e| decode_error(c::CACHE_PUBLISH_LABEL, sql.as_str(), e))?;
+	let kv_domain = KvDomain::CacheEntry.as_i16();
 	if eligible && !published {
 		let verify_sql = audited_sql!(
 			"SELECT format_version FROM {table} \
@@ -1390,14 +1513,11 @@ async fn invalidate_entry_v2(
 		format_version = &format_version,
 		clock = &PgStatementMicrosSql,
 	);
-	let inserted = tx
-		.exec(
-			c::CACHE_INVALIDATE_LABEL,
-			owned_portable_query(&reserve).bind_validated(lease_key.as_str()),
-		)
-		.await?
-		.rows_affected()
-		== 1;
+	tx.exec(
+		c::CACHE_INVALIDATE_LABEL,
+		owned_portable_query(&reserve).bind_validated(lease_key.as_str()),
+	)
+	.await?;
 
 	// A publisher might have committed while we waited. READ COMMITTED gives
 	// this second statement a fresh snapshot. Only the holder can renew or
@@ -1422,15 +1542,16 @@ async fn invalidate_entry_v2(
 			  AND namespace OPERATOR(pg_catalog.=) $2 AND key OPERATOR(pg_catalog.=) $3 \
 			  AND NOT EXISTS (SELECT 1 FROM unsupported) \
 		 ), cleaned AS ( \
-			DELETE FROM {leases} WHERE $4::pg_catalog.bool AND domain OPERATOR(pg_catalog.=) {domain} \
+			DELETE FROM {leases} WHERE domain OPERATOR(pg_catalog.=) {domain} \
 			  AND key COLLATE pg_catalog.\"C\" OPERATOR(pg_catalog.=) $1::pg_catalog.text COLLATE pg_catalog.\"C\" \
-			  AND token_hash IS NULL AND last_fencing_token OPERATOR(pg_catalog.=) 0 \
+			  AND last_fencing_token IS NULL AND format_version OPERATOR(pg_catalog.=) {format_version} \
 		 ) SELECT (SELECT format_version FROM unsupported LIMIT 1)",
 		leases = &layout.leases,
 		kv = &layout.kv,
 		domain = &domain,
 		kv_domain = &c::KV_DOMAIN_CACHE_ENTRY,
 		max_format_version = &max_format_version,
+		format_version = &format_version,
 		clock = &PgStatementMicrosSql,
 	);
 	let unsupported: Option<i16> = tx
@@ -1439,8 +1560,7 @@ async fn invalidate_entry_v2(
 			owned_portable_query(&sql)
 				.bind_validated(lease_key.as_str())
 				.bind_validated(cache_key.as_str().as_bytes())
-				.bind_validated(cache_record_key(lease_key))
-				.bind_validated(inserted),
+				.bind_validated(cache_record_key(lease_key)),
 		)
 		.await?;
 	if let Some(found) = unsupported {
@@ -1449,16 +1569,15 @@ async fn invalidate_entry_v2(
 	Ok(())
 }
 
-async fn delete_entry_v2(
-	tx: &mut Tx<'_, Write>,
+fn eviction_query(
 	layout: &PgLayout,
 	cache_key: &CoalescingCacheKey,
 	lease_key: &LeaseKey,
-) -> Result<bool, ParanoidError> {
+) -> crate::db::PortableQuery {
 	let max_format_version = c::MAX_SUPPORTED_FORMAT_VERSION;
 	let kv_domain = KvDomain::CacheEntry.as_i16();
 	let sql = audited_sql!(
-		"WITH existing AS MATERIALIZED ( \
+		"existing AS MATERIALIZED ( \
 			SELECT format_version FROM {table} \
 			WHERE domain OPERATOR(pg_catalog.=) {kv_domain} \
 			  AND namespace OPERATOR(pg_catalog.=) $1 \
@@ -1466,50 +1585,30 @@ async fn delete_entry_v2(
 		 ), \
 		 deleted AS ( \
 			DELETE FROM {table} \
-			WHERE domain OPERATOR(pg_catalog.=) {kv_domain} \
+			WHERE EXISTS (SELECT 1 FROM eligible) AND domain OPERATOR(pg_catalog.=) {kv_domain} \
 			  AND namespace OPERATOR(pg_catalog.=) $1 \
 			  AND key OPERATOR(pg_catalog.=) $2 \
 			  AND format_version OPERATOR(pg_catalog.>=) 1 \
 			  AND format_version OPERATOR(pg_catalog.<=) {max_format_version} \
 			RETURNING 1 \
 		 ) \
-		 SELECT (SELECT format_version FROM existing), EXISTS (SELECT 1 FROM deleted)",
+		 SELECT (SELECT format_version FROM existing), EXISTS (SELECT 1 FROM deleted), admission.* FROM admission",
 		table = &layout.kv,
 		kv_domain = &kv_domain,
 		max_format_version = &max_format_version,
 	);
-	let row = tx
-		.fetch_one(
-			c::CACHE_EVICT_LABEL,
-			owned_portable_query(&sql)
-				.bind_validated(cache_key.as_str().as_bytes())
-				.bind_validated(cache_record_key(lease_key)),
-		)
-		.await
-		.map_err(ParanoidError::from_database_error)?;
-	if let Some(found) = row
-		.try_get::<Option<i16>, _>(0)
-		.map_err(|e| decode_error(c::CACHE_EVICT_LABEL, sql.as_str(), e))?
-	{
-		check_row_format_version(found)?;
-	}
-	let deleted: bool = row
-		.try_get(1)
-		.map_err(|e| decode_error(c::CACHE_EVICT_LABEL, sql.as_str(), e))?;
-	Ok(deleted)
+	owned_portable_query(&sql)
+		.bind_validated(cache_key.as_str().as_bytes())
+		.bind_validated(cache_record_key(lease_key))
 }
 
-async fn invalidate_all_v2(
-	tx: &mut Tx<'_, Write>,
-	layout: &PgLayout,
-	key: &CoalescingCacheKey,
-) -> Result<(), ParanoidError> {
+fn invalidate_all_query(layout: &PgLayout, key: &CoalescingCacheKey) -> crate::db::PortableQuery {
 	let format_version = write_format_version();
 	let max_format_version = c::MAX_SUPPORTED_FORMAT_VERSION;
 	let epoch_domain = c::COUNTER_DOMAIN_CACHE_EPOCH;
 	let max_i64 = i64::MAX;
 	let sql = audited_sql!(
-		"WITH db_clock AS MATERIALIZED (SELECT {clock} AS now_micros), \
+		"db_clock AS MATERIALIZED (SELECT {clock} AS now_micros FROM eligible), \
 		 existing AS MATERIALIZED ( \
 			SELECT format_version, value FROM {table} \
 			WHERE domain OPERATOR(pg_catalog.=) {epoch_domain} \
@@ -1535,7 +1634,7 @@ async fn invalidate_all_v2(
 		 ) \
 		 SELECT \
 			(SELECT format_version FROM existing), \
-			EXISTS (SELECT 1 FROM upserted)",
+			EXISTS (SELECT 1 FROM upserted), admission.* FROM admission",
 		table = &layout.counters,
 		epoch_domain = &epoch_domain,
 		clock = &PgStatementMicrosSql,
@@ -1543,22 +1642,19 @@ async fn invalidate_all_v2(
 		max_format_version = &max_format_version,
 		max_i64 = &max_i64,
 	);
-	let row = tx
-		.fetch_one(
-			c::CACHE_INVALIDATE_ALL_LABEL,
-			owned_portable_query(&sql).bind_validated(key.as_str()),
-		)
-		.await
-		.map_err(ParanoidError::from_database_error)?;
-	if let Some(found) = row
-		.try_get::<Option<i16>, _>(0)
-		.map_err(|e| decode_error(c::CACHE_INVALIDATE_ALL_LABEL, sql.as_str(), e))?
-	{
+	owned_portable_query(&sql).bind_validated(key.as_str())
+}
+
+async fn validate_invalidate_all(
+	tx: &mut Tx<'_, Write>,
+	layout: &PgLayout,
+	key: &CoalescingCacheKey,
+	(existing, wrote): (Option<i16>, bool),
+) -> Result<(), ParanoidError> {
+	let epoch_domain = c::COUNTER_DOMAIN_CACHE_EPOCH;
+	if let Some(found) = existing {
 		check_row_format_version(found)?;
 	}
-	let wrote: bool = row
-		.try_get(1)
-		.map_err(|e| decode_error(c::CACHE_INVALIDATE_ALL_LABEL, sql.as_str(), e))?;
 	if wrote {
 		return Ok(());
 	}
@@ -1587,6 +1683,6 @@ async fn invalidate_all_v2(
 	))
 }
 
-fn decode_error(label: &'static str, sql: &str, error: sqlx::Error) -> ParanoidError {
+fn decode_error(label: &'static str, sql: &str, error: crate::db::DriverError) -> ParanoidError {
 	ParanoidError::database(DatabaseError::for_statement(label, sql, error))
 }

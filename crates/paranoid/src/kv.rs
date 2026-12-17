@@ -1,12 +1,12 @@
 //! Key-value storage in `paranoid_kv`: byte values and key-addressed typed documents.
 //!
-//! [`PgRaw`] reads and writes uninterpreted byte values in either [`Namespace::Core`] or a named
-//! application namespace ([`Namespace::Named`]) obtained via
-//! [`Paranoid::raw`](crate::runtime::Paranoid::raw). [`PgRaw::encrypted`] returns a
-//! [`PgEncryptedRaw`] view that encrypts each value with associated data binding the handle's Raw
-//! namespace and the record key. [`PgDocument`]
-//! ([`Paranoid::document`](crate::runtime::Paranoid::document)) stores versioned typed documents
-//! for one [`DocumentScope`] with automatic schema upcasting and round-trip encode validation.
+//! Every collection has a [`RecordNamespace`] and a fixed kind and protection mode.
+//! [`PgRaw`], [`PgEncryptedRaw`], plain documents and encrypted documents each
+//! address disjoint storage even when the namespace and key bytes match.
+//! Choosing another handle never converts or falls back to an existing value.
+//! Encrypted collections authenticate the installation, domain, namespace
+//! and key. Typed encryption binds the schema identifier and version as well.
+//! [`PgDocument`] validates writes with the registered decoder.
 //!
 //! Every handle addresses values by a [`RecordKey`] of arbitrary bytes. Applications can construct
 //! structured text keys with [`Key`], convert a [`Key`] into a [`RecordKey`] with
@@ -123,6 +123,11 @@ pub struct AtomicMutationResult {
 	pub outcome: AtomicMutationOutcome,
 }
 
+mod collection;
+pub use collection::{
+	Documents, EncryptedBytes, EncryptedDocuments, PgDocuments, PgEncryptedDocuments,
+	PgEncryptedRaw, PgRaw, PgRecords, RawBytes, RecordReencryption,
+};
 pub(crate) mod document;
 pub(crate) mod entries;
 mod mutation;
@@ -131,40 +136,47 @@ mod scan;
 
 pub use crate::records::state_schema::{
 	StateDecoder, StateEncoder, StateRepresentationFormat, StateSchema, StateSchemaError,
-	StateSchemaFields, StateVersion,
+	StateStep, StateVersion, StateWriteError,
 };
 pub use crate::records::{
-	MAX_MANY_RECORD_ENTRIES, RawExpiredCleanupCommitted, RecordHeaderObservation, RecordIdentity,
-	RecordIdentityError, RecordKey, RecordMetadata, RecordNamespace,
+	MAX_MANY_RECORD_ENTRIES, RecordExpiredCleanupCommitted, RecordHeaderObservation,
+	RecordIdentity, RecordIdentityError, RecordKey, RecordMetadata, RecordNamespace,
 };
 
-pub use document::PgDocument;
-pub use document::schema::{DocumentReader, DocumentScope, DocumentWriter};
+pub use document::schema::{DocumentCodec, DocumentReader, DocumentWriter};
 pub use document::state::{
-	DocumentConditionalWriteResult, DocumentLiveMutationCurrent, DocumentLiveOrInitMutationResult,
-	DocumentLiveOrInitValue, DocumentManyObservation, DocumentManyReadEntry,
-	DocumentManyReadRequest, DocumentManyReadResult, DocumentManySetRequest,
-	DocumentManyWriteResult, DocumentMutation, DocumentMutationCurrent, DocumentMutationOutcome,
-	DocumentMutationResult, DocumentRead, DocumentSetEntry, DocumentSlotRequest,
-	DocumentSlotResult,
+	DocumentLiveMutationCurrent, DocumentLiveOrInitMutationResult, DocumentLiveOrInitValue,
+	DocumentMutation, DocumentMutationCurrent, DocumentMutationOutcome, DocumentMutationResult,
+	DocumentRead,
+};
+pub use document::{
+	PgDocument,
+	lookup::DocumentLookup,
+	representation::{EncodedDocument, PgEncodedDocuments},
 };
 pub use entries::revision::{RecordChange, RecordRevision, RecordSnapshot, RevisionOutcome};
 
-pub use raw::PgRaw;
-pub use raw::encrypted::PgEncryptedRaw;
 pub use raw::model::encryption::{
 	DecryptedRawLiveMutationCurrent, DecryptedRawLiveOrInitMutationResult,
-	DecryptedRawMutationCurrent, DecryptedRawMutationResult, DecryptedRawObservation,
-	DecryptedRawValue, EncryptedRawMutation, Namespace,
+	DecryptedRawMutationCurrent, DecryptedRawMutationResult, DecryptedRawValue,
+	EncryptedRawMutation,
 };
 pub use raw::model::types::{
-	ConditionalRawWriteResult, ObservedRawValue, RawExpiredCleanupRunRequest,
-	RawExpiredCleanupRunResult, RawLiveOrInitMutationResult, RawLiveOrInitValue,
-	RawManyObservation, RawManyReadEntry, RawManyReadRequest, RawManyReadResult, RawManySetRequest,
-	RawManyWriteResult, RawSetEntry, RawSlotRequest, RawSlotResult, RawSlotSelectionRequest,
-	RawValueObservation, RawValuePageEntry, RawWriteResult, RecordDeleteBatchRequest,
-	RecordDeleteBatchResult, RecordDeleteContention, RecordDeleteKind, RecordKeyEntry,
-	RecordKeyPrefix, RecordKeySelection, RecordLiveCount, RecordPage, RecordPageCursor,
-	RecordPageOutcome, RecordPageRequest, RecordPageVisibility, RecordSelectionDeleteRequest,
-	RecordSelectionDeleteResult,
+	ConditionalRecordWriteResult, ObservedRawValue, RawLiveOrInitMutationResult,
+	RawLiveOrInitValue, RecordDeleteBatchRequest, RecordDeleteBatchResult, RecordDeleteContention,
+	RecordDeleteKind, RecordExpiredCleanupRunRequest, RecordExpiredCleanupRunResult,
+	RecordKeyEntry, RecordKeyPrefix, RecordKeySelection, RecordLiveCount, RecordManyObservation,
+	RecordManyReadEntry, RecordManyReadRequest, RecordManyReadResult, RecordManySetRequest,
+	RecordManyWriteResult, RecordObservation, RecordPage, RecordPageCursor, RecordPageOutcome,
+	RecordPageRequest, RecordPageVisibility, RecordSelectionDeleteRequest,
+	RecordSelectionDeleteResult, RecordSetEntry, RecordSlotRequest, RecordSlotResult,
+	RecordValuePageEntry, RecordWriteResult,
 };
+
+/// The ordinary raw namespace that includes the installation-wide bytes
+/// from V1. This namespace is available throughout the online upgrade.
+/// Other namespaces and encrypted collections require cutover.
+pub fn core_raw_namespace() -> RecordNamespace {
+	RecordNamespace::new(crate::contract::constants::CORE_RAW_NAMESPACE.to_vec())
+		.expect("nonempty core namespace")
+}

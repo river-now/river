@@ -3,9 +3,14 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
+use primitives_rs::tsgen::{IntegerDomain, IntegerStringDomain};
 use serde::{Deserialize, Serialize};
 
 use crate::contract::TRANSPORT_QUERY_KEYS;
+
+mod derive;
+pub use derive::{SearchShapeError, derive_client_only_search_shape, derive_search_shape};
+pub(crate) use derive::{shape_from_graph, validate_client_only_search};
 
 fn is_false(value: &bool) -> bool {
 	!*value
@@ -84,6 +89,9 @@ pub enum SearchFieldShape {
 	ScalarArray {
 		/// Scalar type of each repeated query parameter value.
 		item: SearchScalar,
+		/// Present only when exactly this many query values are required.
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		length: Option<usize>,
 	},
 	/// Form 3: one query parameter carrying compact canonical JSON.
 	Json {
@@ -105,6 +113,12 @@ pub enum SearchJsonNode {
 	Literal(String),
 	/// A finite number.
 	Number,
+	/// A number representable by a finite binary32 value.
+	Float32,
+	/// An integer with exact safe numeric bounds.
+	Integer(IntegerDomain),
+	/// Decimal text accepted by the indicated integer type.
+	IntegerString(IntegerStringDomain),
 	/// A boolean.
 	Boolean,
 	/// A null value.
@@ -113,6 +127,13 @@ pub enum SearchJsonNode {
 	Nullable(usize),
 	/// A homogeneous array.
 	Array(usize),
+	/// A homogeneous array of exactly the declared length.
+	FixedArray {
+		/// Index of the element type.
+		item: usize,
+		/// Number of elements.
+		length: usize,
+	},
 	/// A fixed sequence of values.
 	Tuple(Vec<usize>),
 	/// At least one member must match.
@@ -128,6 +149,87 @@ pub enum SearchJsonNode {
 		/// Type of each value.
 		item: usize,
 	},
+}
+
+pub(crate) fn check_strings(values: &[String]) -> Result<(), &'static str> {
+	if values.is_empty() || !values.windows(2).all(|pair| pair[0] < pair[1]) {
+		return Err("search enum values must be nonempty, sorted and unique");
+	}
+	Ok(())
+}
+
+// All nodes must belong to the field. Edges that only wrap the current value
+// (union, intersection and nullable) must themselves form an acyclic graph.
+// A cycle through an object field or sequence element consumes a nested value.
+pub(crate) fn check_json_schema(schema: &[SearchJsonNode]) -> Result<(), &'static str> {
+	use SearchJsonNode as Node;
+
+	let mut reached = vec![false; schema.len()];
+	let mut pending = vec![0];
+	let mut incoming = vec![0usize; schema.len()];
+	while let Some(index) = pending.pop() {
+		let node = schema.get(index).ok_or("missing search JSON node")?;
+		if std::mem::replace(&mut reached[index], true) {
+			continue;
+		}
+		match node {
+			Node::Nullable(_) | Node::Union(_) | Node::Intersection(_) => {
+				let children = node.unguarded_children();
+				if children.is_empty() {
+					return Err("empty search JSON union or intersection");
+				}
+				for &child in children {
+					*incoming.get_mut(child).ok_or("missing search JSON node")? += 1;
+					pending.push(child);
+				}
+			}
+			Node::Record { key, item } => {
+				if let Some(values) = key.values() {
+					check_strings(values)?;
+				}
+				pending.push(*item);
+			}
+			Node::Integer(domain) if !domain.is_valid() => {
+				return Err("invalid search integer domain");
+			}
+			Node::IntegerString(domain) if !domain.is_valid() => {
+				return Err("invalid search integer domain");
+			}
+			Node::FixedArray { length, .. } if u32::try_from(*length).is_err() => {
+				return Err("invalid search array length");
+			}
+			Node::Array(item) | Node::FixedArray { item, .. } => pending.push(*item),
+			Node::Tuple(items) => pending.extend(items),
+			Node::Object(fields) => pending.extend(fields.values().map(|field| field.node)),
+			_ => {}
+		}
+	}
+	if reached.contains(&false) {
+		return Err("unreachable search JSON node");
+	}
+	pending.extend((0..schema.len()).filter(|&index| incoming[index] == 0));
+	while let Some(index) = pending.pop() {
+		for &child in schema[index].unguarded_children() {
+			incoming[child] -= 1;
+			if incoming[child] == 0 {
+				pending.push(child);
+			}
+		}
+	}
+	if incoming.into_iter().any(|count| count != 0) {
+		return Err("recursive search JSON type has no enclosing value constructor");
+	}
+	Ok(())
+}
+
+impl SearchJsonNode {
+	fn unguarded_children(&self) -> &[usize] {
+		match self {
+			Self::Nullable(inner) => std::slice::from_ref(inner),
+			Self::Union(members) | Self::Intersection(members) => members,
+			_ => &[],
+		}
+	}
 }
 
 /// A field of a nested JSON object.
@@ -146,12 +248,18 @@ pub struct SearchJsonField {
 pub enum SearchScalar {
 	/// UTF-8 string, optionally restricted to a finite set of string literals.
 	String {
-		/// Permitted literal values when restricted to a unit string enum.
+		/// Sorted, unique literal values when restricted to a nonempty unit string enum.
 		#[serde(default, skip_serializing_if = "Option::is_none")]
 		values: Option<Vec<String>>,
 	},
 	/// Finite JSON number.
 	Number,
+	/// A number representable by a finite binary32 value.
+	Float32,
+	/// An integer with exact safe numeric bounds.
+	Integer(IntegerDomain),
+	/// Decimal text accepted by the indicated integer type.
+	IntegerString(IntegerStringDomain),
 	/// Boolean accepting `true`, `false`, `1`, `0`, and `on` (ASCII case-insensitive).
 	Boolean,
 }
@@ -172,7 +280,7 @@ pub enum SearchJsonKind {
 pub enum PermittedStrings {
 	/// Any UTF-8 string.
 	Any,
-	/// Only the listed literal strings.
+	/// Only the listed literal strings, in sorted order without duplicates.
 	OneOf(Vec<String>),
 }
 

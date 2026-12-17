@@ -1,4 +1,4 @@
-//! Installation layout, format-version fencing, queue recovery policy, and internal installation
+//! Installation layout, format-version fencing, and internal installation
 //! metadata primitives.
 //!
 //! Applications start and inspect installations through [`Paranoid::start`](crate::runtime::Paranoid::start)
@@ -8,7 +8,6 @@
 //! tables and representations online without downtime.
 
 use primitives_rs::id::time_sortable::SortableId;
-use sqlx::Row;
 
 use crate::contract::constants as c;
 use crate::db::audited_sql::PgStatementMicrosSql;
@@ -27,20 +26,19 @@ pub(crate) mod instances;
 pub(crate) mod layout;
 pub(crate) mod lifecycle;
 pub(crate) mod mode;
-mod queue_recovery;
-
-pub use queue_recovery::{QueueDeadLetterPolicy, QueueRecoveryPolicy};
+pub(crate) mod pending_grant;
+pub(crate) mod recovery;
 
 use layout::{PgLayout, V1LegacyLayout, relation_exists};
-use mode::{OpenedStorage, RecordedUpgrade};
+use mode::{InstallationVersions, OpenedStorage, RecordedUpgrade};
 
 /// Specifies whether startup may create an installation in the primary database.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum InstallationPolicy {
-	/// Require an existing installation and use its recorded recovery policy.
+	/// Require an existing installation.
 	OpenExisting,
-	/// Create an installation if absent or require an exact recovery policy match.
-	CreateOrVerify(QueueRecoveryPolicy),
+	/// Create an installation if absent or verify its identity and protocol.
+	CreateOrVerify,
 }
 
 /// Whether opening an existing installation discovers the recorded installation ID or requires an
@@ -73,7 +71,6 @@ pub(crate) struct OpenedInstallation {
 	pub(crate) layout: PgLayout,
 	pub(crate) v1_layout: V1LegacyLayout,
 	pub(crate) storage: OpenedStorage,
-	pub(crate) queue_recovery: QueueRecoveryPolicy,
 }
 
 /// Inspects what is recorded in `schema` without modifying the database.
@@ -94,16 +91,14 @@ pub(crate) async fn insert_v2_installation_row(
 	tx: &mut Tx<'_, Write>,
 	layout: &PgLayout,
 	installation_id: SortableId,
-	queue_recovery: QueueRecoveryPolicy,
 	upgrade_state: Option<&serde_json::Value>,
 ) -> Result<(), DatabaseError> {
 	let sql = audited_sql!(
 		"WITH db_clock AS MATERIALIZED (SELECT {clock} AS now_micros) \
 		 INSERT INTO {table} (\
 			id, installation_id, schema_version, min_protocol_version, \
-			queue_stale_threshold_micros, queue_dead_letter_policy, \
 			upgrade_state, created_at, updated_at\
-		) SELECT 1, $1, $2, $3, $4, $5, $6, db_clock.now_micros, db_clock.now_micros FROM db_clock",
+		) SELECT 1, $1, $2, $3, $4, db_clock.now_micros, db_clock.now_micros FROM db_clock",
 		table = &layout.installation,
 		clock = &PgStatementMicrosSql,
 	);
@@ -113,8 +108,6 @@ pub(crate) async fn insert_v2_installation_row(
 			.bind_validated(installation_id.as_bytes().as_slice())
 			.bind_validated(c::PARANOID_SCHEMA_VERSION)
 			.bind_validated(c::PARANOID_PROTOCOL_VERSION)
-			.bind_validated(queue_recovery.stale_threshold_micros())
-			.bind_validated(queue_recovery.dead_letters().to_code())
 			.bind_validated(upgrade_state),
 	)
 	.await
@@ -151,14 +144,14 @@ pub(crate) async fn read_recorded_upgrade(
 			"the upgrade transaction addresses another installation",
 		));
 	}
-	if schema_version != c::PARANOID_SCHEMA_VERSION
-		|| min_protocol_version != c::PARANOID_PROTOCOL_VERSION
-	{
-		return Err(ParanoidError::unsupported_version(format!(
-			"unsupported installation schema {schema_version} or minimum protocol {min_protocol_version}"
-		)));
-	}
-	Ok(Some(RecordedUpgrade::decode(upgrade_state.as_ref())?))
+	RecordedUpgrade::for_installation(
+		InstallationVersions {
+			schema_version,
+			min_protocol_version,
+		},
+		upgrade_state.as_ref(),
+	)
+	.map(Some)
 }
 
 const INSTALLATION_TABLES_EXIST_TEMPLATE: crate::db::SqlTemplate =
@@ -206,17 +199,26 @@ pub(crate) async fn installation_state(
 	Ok(PgInstallationState::Absent)
 }
 
+pub(crate) fn check_schema_version(schema_version: i32) -> Result<(), ParanoidError> {
+	if schema_version == c::PARANOID_SCHEMA_VERSION {
+		Ok(())
+	} else {
+		Err(ParanoidError::unsupported_version(format!(
+			"recorded schema_version {schema_version} is unsupported by this binary (expected {})",
+			c::PARANOID_SCHEMA_VERSION
+		)))
+	}
+}
+
 pub(crate) async fn load_v2_installation(
 	tx: &mut Tx<'_, impl AccessMode>,
 	layout: &PgLayout,
 	v1_layout: &V1LegacyLayout,
 	identity: RecordedInstallationIdentity,
 ) -> Result<OpenedInstallation, ParanoidError> {
-	layout.validate_all_tables_exist(tx).await?;
-
 	let sql = audited_sql!(
 		"SELECT installation_id, schema_version, min_protocol_version, \
-		        queue_stale_threshold_micros, queue_dead_letter_policy, upgrade_state, {read_committed}, \
+		        upgrade_state, {read_committed}, \
 				EXISTS (SELECT 1 FROM {control} WHERE namespace OPERATOR(pg_catalog.=) $1 \
 				AND key OPERATOR(pg_catalog.=) $2 AND body OPERATOR(pg_catalog.=) $3 AND expires_at IS NULL) \
 		 FROM {table} WHERE id OPERATOR(pg_catalog.=) 1",
@@ -239,7 +241,7 @@ pub(crate) async fn load_v2_installation(
 			)
 		})?;
 
-	let fenced: bool = row.try_get(7).map_err(|error| {
+	let fenced: bool = row.try_get(5).map_err(|error| {
 		DatabaseError::for_statement(c::DB_INSTALLATION_OPEN_LABEL, sql.as_str(), error)
 	})?;
 	if !fenced {
@@ -247,7 +249,7 @@ pub(crate) async fn load_v2_installation(
 			"missing or invalid V1 control fence",
 		));
 	}
-	let read_committed: bool = row.try_get(6).map_err(|error| {
+	let read_committed: bool = row.try_get(4).map_err(|error| {
 		DatabaseError::for_statement(c::DB_INSTALLATION_OPEN_LABEL, sql.as_str(), error)
 	})?;
 	if !read_committed {
@@ -275,55 +277,26 @@ pub(crate) async fn load_v2_installation(
 	let schema_version: i32 = row.try_get(1).map_err(|error| {
 		DatabaseError::for_statement(c::DB_INSTALLATION_OPEN_LABEL, sql.as_str(), error)
 	})?;
-	if schema_version != c::PARANOID_SCHEMA_VERSION {
-		return Err(ParanoidError::config_mismatch(format!(
-			"recorded schema_version {schema_version} is unsupported by this binary (expected {})",
-			c::PARANOID_SCHEMA_VERSION
-		)));
-	}
-
 	let min_protocol_version: i32 = row.try_get(2).map_err(|error| {
 		DatabaseError::for_statement(c::DB_INSTALLATION_OPEN_LABEL, sql.as_str(), error)
 	})?;
-	if min_protocol_version > c::PARANOID_PROTOCOL_VERSION {
-		return Err(ParanoidError::config_mismatch(format!(
-			"recorded min_protocol_version {min_protocol_version} exceeds this binary's protocol_version {}",
-			c::PARANOID_PROTOCOL_VERSION
-		)));
-	}
-
-	let stale_micros: i64 = row.try_get(3).map_err(|error| {
-		DatabaseError::for_statement(c::DB_INSTALLATION_OPEN_LABEL, sql.as_str(), error)
-	})?;
-	let dead_letter_code: i16 = row.try_get(4).map_err(|error| {
-		DatabaseError::for_statement(c::DB_INSTALLATION_OPEN_LABEL, sql.as_str(), error)
-	})?;
-	let dead_letters = QueueDeadLetterPolicy::from_code(dead_letter_code).ok_or_else(|| {
-		ParanoidError::config_mismatch(format!(
-			"recorded queue_dead_letter_policy code {dead_letter_code} is invalid"
-		))
-	})?;
-	let queue_recovery = QueueRecoveryPolicy::from_positive_micros(stale_micros, dead_letters)
-		.map_err(|error| {
-			ParanoidError::config_mismatch(format!(
-				"recorded queue_recovery policy is invalid: {error}"
-			))
-		})?;
-
-	let upgrade_state: Option<serde_json::Value> = row.try_get(5).map_err(|error| {
+	let upgrade_state: Option<serde_json::Value> = row.try_get(3).map_err(|error| {
 		DatabaseError::for_statement(c::DB_INSTALLATION_OPEN_LABEL, sql.as_str(), error)
 	})?;
 	let storage = OpenedStorage::from_v2(
-		min_protocol_version,
-		RecordedUpgrade::decode(upgrade_state.as_ref())
-			.map_err(|error| ParanoidError::config_mismatch(error.to_string()))?,
+		InstallationVersions {
+			schema_version,
+			min_protocol_version,
+		},
+		upgrade_state.as_ref(),
 	)?;
+	// Reject unsupported storage before expecting the tables of our protocol.
+	layout.validate_all_tables_exist(tx).await?;
 
 	Ok(OpenedInstallation {
 		installation_id,
 		layout: layout.clone(),
 		v1_layout: v1_layout.clone(),
 		storage,
-		queue_recovery,
 	})
 }

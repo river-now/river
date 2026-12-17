@@ -1,6 +1,7 @@
 use super::observation::{
 	ObservationGuard, ObservationKind, ObservedOutcome, TaskEventKind, TaskInfo, emit,
 };
+use crate::coherence::{Access, AccessPlan, Freshness, ReadCollector, ReadSet, Reuse};
 use std::any::Any;
 use std::collections::HashMap;
 use std::fmt;
@@ -20,7 +21,7 @@ use tracing::{Instrument, Span};
 
 use super::runtime::{
 	ClearCache, CtxRole, RunCtx, RunId, RunRole, RuntimeState, TaskCtx, TaskIdentity, WaitGuard,
-	allocate_id, lock,
+	WaitPath, allocate_id, lock,
 };
 use super::shared_cache::{RetainedResultInsertion, SharedCache};
 
@@ -50,8 +51,9 @@ pub enum RetentionLimit {
 	Unbounded,
 }
 
-/// How task contexts in one runtime share work. Without a sharing policy,
-/// a task memoizes its outcomes within each context only.
+/// How task contexts in one runtime share work when the caller can validate
+/// its freshness. Without a sharing policy, a task memoizes its outcomes
+/// within each context only.
 #[derive(Clone, Copy, Debug)]
 pub enum TaskSharing {
 	/// Concurrent calls in different contexts join one run. A completed
@@ -78,6 +80,14 @@ impl fmt::Display for TaskSharingError {
 }
 
 impl std::error::Error for TaskSharingError {}
+
+/// Panic payload for a waiter when another caller already received the
+/// original payload from the same run. See [`Task::run`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SharedTaskPanic {
+	/// The task definition for the shared run that panicked.
+	pub task: TaskInfo,
+}
 
 /// An application failure, a cancellation, or a dependency cycle.
 #[derive(Debug)]
@@ -132,18 +142,18 @@ impl<Failure: fmt::Display> fmt::Display for Error<Failure> {
 impl<Failure: fmt::Debug + fmt::Display> std::error::Error for Error<Failure> {}
 
 /// Input-keyed asynchronous work. Calls with equal input in one task context
-/// share one run and its outcome.
+/// can share a run and reuse its outcome while the dependencies remain valid.
 ///
 /// A task body reads the application state from [`TaskCtx::state`]. Every
-/// other fact that affects a result, including every caller-dependent fact
-/// such as a viewer or a tenant, belongs in the input so that a result
-/// depends only on the task, its input, and the state of its runtime.
+/// caller-dependent fact such as a viewer or a tenant belongs in the input.
+/// Record dependencies on mutable data through [`TaskCtx::reads`].
 ///
 /// A task is usually a static in a `std::sync::LazyLock`.
 pub struct Task<State, Input, Output, Failure> {
 	identity: Arc<TaskIdentity>,
 	body_fn: TaskBody<State, Input, Output, Failure>,
 	sharing: Option<TaskSharing>,
+	freshness: Option<Freshness>,
 	location: &'static Location<'static>,
 }
 
@@ -169,8 +179,22 @@ where
 			identity: Arc::new(TaskIdentity::new(allocate_id(&NEXT_TASK_ID))),
 			body_fn: Arc::new(move |ctx, input| body_fn(ctx, input).boxed()),
 			sharing: None,
+			freshness: None,
 			location: Location::caller(),
 		}
+	}
+
+	/// Choose a validation policy for this task. Without a policy, inherit
+	/// the caller's boundary (local on a local runtime, database-verified
+	/// on a provider-backed runtime). A stronger caller or child requirement
+	/// still applies. A result inherits the policies of its task and its
+	/// dependencies. The caller's policy applies only to this call. A caller
+	/// that cannot validate a current entry runs independently and preserves
+	/// that entry for callers that can validate it.
+	pub fn set_freshness(mut self, freshness: Freshness) -> Self {
+		self.identity = Arc::new(TaskIdentity::new(allocate_id(&NEXT_TASK_ID)));
+		self.freshness = Some(freshness);
+		self
 	}
 
 	/// Shares this task's work across the task contexts of a runtime.
@@ -196,23 +220,85 @@ where
 		Ok(self)
 	}
 
-	/// Resolves an input in this context: it returns a memoized outcome,
-	/// joins the run in progress, or starts a run. Each run executes as its
+	/// Resolves an input by returning a memoized outcome, joining a run
+	/// in progress, or starting a run. Each run executes as its
 	/// own Tokio task in the tracing span of the call that started it.
 	/// Dropping the returned future ends this caller's part in the run, and
 	/// the run stops when its last caller leaves.
 	///
 	/// # Panics
-	/// When a task body panics, exactly one caller waiting on that run
-	/// resumes the panic. The run is neither memoized nor retained, and the
-	/// other callers start or join a replacement run.
+	/// When the body panics, every caller still waiting on the run unwinds.
+	/// One caller receives the original panic payload and the others receive
+	/// [`SharedTaskPanic`]. Propagation does not invoke the panic hook again.
+	/// The run is never cached or retried automatically. A new call can
+	/// start another run even if the prior one performed effects before it
+	/// panicked.
 	pub async fn run(&self, ctx: &TaskCtx<State>, input: Input) -> Result<Arc<Output>, Failure> {
 		let observation = ObservationGuard::new(
 			&ctx.state.runtime.events,
 			self.info(),
 			ObservationKind::Call,
 		);
-		self.run_inner(ctx, input, observation).await
+		let span = Span::current();
+		let outcome = match &ctx.role {
+			CtxRole::Root => {
+				self.select_local_run(ctx, &input, &span)
+					.await
+					.into_outcome(self.location)
+					.await
+			}
+			CtxRole::Run(run) => {
+				let selection = tokio::select! {
+					biased;
+					() = run.cancel.cancelled() => {
+						if let Some(observation) = observation {
+							observation.finish(ObservedOutcome::Cancelled);
+						}
+						return Err(Error::Cancelled);
+					}
+					selection = self.select_local_run(ctx, &input, &span) => selection,
+				};
+				// Polling the selection first starts a new run before cancellation is
+				// observed, so the run's cleanup guard always exists.
+				let outcome = tokio::select! {
+					biased;
+					outcome = selection.into_outcome(self.location) => outcome,
+					() = run.cancel.cancelled() => {
+						if let Some(observation) = observation {
+							observation.finish(ObservedOutcome::Cancelled);
+						}
+						return Err(Error::Cancelled);
+					}
+				};
+				if matches!(outcome, RunOutcome::Settled(..)) && run.cancel.is_cancelled() {
+					if let Some(observation) = observation {
+						observation.finish(ObservedOutcome::Cancelled);
+					}
+					return Err(Error::Cancelled);
+				}
+				outcome
+			}
+		};
+		match outcome {
+			RunOutcome::Settled(outcome, reads) => {
+				if let Some(reads) = &reads {
+					ctx.reads().inherit(reads);
+				} else {
+					ctx.reads().unprovable();
+				}
+				if let Some(observation) = observation {
+					observation.finish(classify_outcome(&outcome));
+				}
+				outcome
+			}
+			RunOutcome::Panicked(panic) => {
+				ctx.reads().unprovable();
+				if let Some(observation) = observation {
+					observation.finish(ObservedOutcome::Panicked);
+				}
+				panic.resume_for(self.info())
+			}
+		}
 	}
 
 	/// Returns process-local identity and source metadata for telemetry filtering.
@@ -223,88 +309,85 @@ where
 		}
 	}
 
-	async fn run_inner(
+	async fn prepare_access(
 		&self,
 		ctx: &TaskCtx<State>,
-		input: Input,
-		observation: Option<ObservationGuard>,
-	) -> Result<Arc<Output>, Failure> {
-		let span = Span::current();
-		loop {
-			let outcome = match &ctx.role {
-				CtxRole::Root => {
-					self.select_local_run(ctx, &input, &span)
-						.into_outcome(self.location)
-						.await
-				}
-				CtxRole::Run(run) => {
-					if run.cancel.is_cancelled() {
-						if let Some(observation) = observation {
-							observation.finish(ObservedOutcome::Cancelled);
-						}
-						return Err(Error::Cancelled);
-					}
-					let selection = self.select_local_run(ctx, &input, &span);
-					// Polling the selection first starts a new run before cancellation is
-					// observed, so the run's cleanup guard always exists.
-					let outcome = tokio::select! {
-						biased;
-						outcome = selection.into_outcome(self.location) => outcome,
-						() = run.cancel.cancelled() => {
-							if let Some(observation) = observation {
-								observation.finish(ObservedOutcome::Cancelled);
-							}
-							return Err(Error::Cancelled);
-						}
-					};
-					if matches!(outcome, RunOutcome::Settled(_)) && run.cancel.is_cancelled() {
-						if let Some(observation) = observation {
-							observation.finish(ObservedOutcome::Cancelled);
-						}
-						return Err(Error::Cancelled);
-					}
-					outcome
-				}
-			};
-			match outcome {
-				RunOutcome::Settled(outcome) => {
-					if let Some(observation) = observation {
-						observation.finish(classify_outcome(&outcome));
-					}
-					return outcome;
-				}
-				RunOutcome::Panicked(panic) => {
-					if let Some(payload) = panic.take() {
-						if let Some(observation) = observation {
-							observation.finish(ObservedOutcome::Panicked);
-						}
-						std::panic::resume_unwind(payload);
-					}
-				}
+		input: &Input,
+		cache: &LocalCache<Input, Output, Failure>,
+	) -> Option<Access> {
+		let freshness = match ctx.plan_access(self.freshness) {
+			AccessPlan::Ready(access) => return Some(access),
+			AccessPlan::Check(freshness) => freshness,
+		};
+		let runtime = &ctx.state.runtime;
+		let mut check = std::pin::pin!(runtime.coherence.prepare_access(freshness));
+		if self.sharing.is_some() {
+			tokio::select! {
+				biased;
+				() = runtime.cancel.cancelled() => {}
+				access = &mut check => return Some(access),
+			}
+			// Only a current local outcome can survive shutdown. Keep any
+			// validation that can cover it, then recheck under the lock.
+			if !matches!(
+				lock(cache).entries.get(input),
+				Some(LocalEntry::Done(_, reads)) if runtime.coherence.can_validate(reads, freshness)
+			) {
+				return None;
 			}
 		}
+		Some(check.await)
 	}
 
-	fn select_local_run(
+	async fn select_local_run(
 		&self,
 		ctx: &TaskCtx<State>,
 		input: &Input,
 		span: &Span,
 	) -> RunSelection<Output, Failure> {
 		let runtime = &ctx.state.runtime;
+		let caller = ctx.role.run_id();
 		let cache = ctx
 			.state
 			.caches
 			.get_or_create::<LocalCache<Input, Output, Failure>>(&self.identity);
-		let mut entries = lock(&cache);
-		let found = match entries.get(input) {
-			Some(LocalEntry::Done(outcome)) => {
+		let Some(access) = self.prepare_access(ctx, input, &cache).await else {
+			return RunSelection::Cancelled;
+		};
+		// Application destructors may reenter this task. Release both locks first.
+		let mut removed_shared = Vec::new();
+		let removed_local;
+		let mut local = lock(&cache);
+		let shared_closed = self.sharing.is_some() && runtime.shared_execution_is_closed();
+		if !shared_closed
+			&& let Some(caller) = caller
+			&& local.isolated.iter().any(|(&run_id, active)| {
+				&active.input == input
+					&& runtime.has_wait_path(WaitPath {
+						from: run_id,
+						to: caller,
+					})
+			}) {
+			emit(&runtime.events, self.info(), TaskEventKind::CycleRejected);
+			return RunSelection::Cycle(None);
+		}
+		let entry = local.entries.get(input);
+		let mut isolated = matches!(access, Access::Bypass);
+		if let Some(LocalEntry::Done(outcome, reads)) = entry
+			&& runtime.coherence.is_current(reads)
+		{
+			if access.covers(reads.freshness(), &runtime.coherence) {
 				emit(&runtime.events, self.info(), TaskEventKind::MemoizedHit);
-				Some(RunSelection::Outcome(outcome.clone()))
+				return RunSelection::Outcome(outcome.clone(), reads.clone());
 			}
-			Some(LocalEntry::Running(entry)) => {
-				let selected = join_run(entry, runtime, ctx.role.run_id());
-				if let Some(selection) = &selected {
+			isolated = true;
+		}
+		if shared_closed {
+			return RunSelection::Cancelled;
+		}
+		if let Some(LocalEntry::Running(entry)) = entry {
+			match join_run(entry, runtime, caller, access) {
+				Join::Selected(selection) => {
 					emit(
 						&runtime.events,
 						self.info(),
@@ -314,154 +397,327 @@ where
 							TaskEventKind::ContextRunJoined
 						},
 					);
+					return selection;
 				}
-				selected
+				Join::Unavailable => isolated = true,
+				Join::Stale => {}
 			}
-			None => None,
-		};
-		found.unwrap_or_else(|| {
-			let run_id = runtime.create_run_id();
-			let run = create_local_run(LocalRun {
-				cache: Arc::clone(&cache),
-				run_id,
-				ctx: RunCtx {
-					state: Arc::clone(&ctx.state),
-					run: RunRole {
+		}
+		let (run_id, wait) = runtime.new_run(caller);
+		let shared = if let Some(sharing) = self.sharing {
+			if isolated {
+				None
+			} else {
+				self.select_shared(
+					SharedCall {
+						ctx,
+						input,
+						span,
+						access,
 						run_id,
-						cancel: CancellationToken::new(),
+						sharing,
 					},
+					&mut removed_shared,
+				)
+			}
+		} else {
+			None
+		};
+		// Publish a local registration only after selecting the actual body.
+		// Every joiner must observe changes to that body's live collector.
+		let (reads, body) = match shared {
+			Some(RunSelection::Outcome(outcome, reads)) => {
+				removed_local = local.entries.remove_entry(input);
+				local.entries.insert(
+					input.clone(),
+					LocalEntry::Done(outcome.clone(), reads.clone()),
+				);
+				drop(local);
+				drop(removed_local);
+				return RunSelection::Outcome(outcome, reads);
+			}
+			Some(selection @ (RunSelection::Cycle(_) | RunSelection::Cancelled)) => {
+				return selection;
+			}
+			Some(RunSelection::Wait { reads, run, wait }) => (reads, await_run(run, wait).boxed()),
+			None => {
+				isolated |= self.sharing.is_some();
+				let reads = self.collect_reads(runtime, input, access);
+				let body = spawn_body(BodyRun {
+					task: self.info(),
+					sharing: self.sharing,
+					body_fn: Arc::clone(&self.body_fn),
+					ctx: RunCtx {
+						reads: reads.clone(),
+						state: Arc::clone(&ctx.state),
+						run: RunRole {
+							access,
+							run_id,
+							cancel: if self.sharing.is_some() {
+								runtime.cancel.child_token()
+							} else {
+								CancellationToken::new()
+							},
+						},
+					},
+					input: input.clone(),
+					span: span.clone(),
+				})
+				.boxed();
+				(reads, body)
+			}
+		};
+		let registration = if isolated {
+			LocalRegistration::Isolated
+		} else {
+			LocalRegistration::Memoize(input.clone())
+		};
+		let run = run_local(Arc::clone(&cache), run_id, registration, body).boxed();
+		let (entry, selection) = start_run(run_id, wait, run, reads);
+		if isolated {
+			local.isolated.insert(
+				run_id,
+				IsolatedRun {
+					input: input.clone(),
+					reads: entry.reads,
 				},
-				input: input.clone(),
-				definition: self.definition(),
-				span: span.clone(),
-			});
-			let (entry, selection) = start_run(runtime, ctx.role.run_id(), run_id, run);
-			entries.insert(input.clone(), LocalEntry::Running(entry));
-			selection
-		})
+			);
+		} else {
+			removed_local = local.entries.remove_entry(input);
+			local
+				.entries
+				.insert(input.clone(), LocalEntry::Running(entry));
+			drop(local);
+			drop(removed_local);
+		}
+		selection
 	}
 
-	fn definition(&self) -> TaskDefinition<State, Input, Output, Failure> {
-		TaskDefinition {
-			identity: Arc::clone(&self.identity),
-			body_fn: Arc::clone(&self.body_fn),
-			sharing: self.sharing,
-			location: self.location,
-		}
-	}
-
-	/// Removes this input's memoized outcome in the context and its shared
-	/// state in the runtime. A run in progress may still finish for its
-	/// callers, but it cannot restore the removed entries.
-	pub fn invalidate(&self, ctx: &TaskCtx<State>, input: &Input) {
-		if let Some(shared) = ctx
-			.state
-			.runtime
-			.shared_caches
-			.find::<Mutex<SharedCache<Input, Output, Failure>>>(self.identity.id)
-		{
-			let removed = lock(&shared).remove(input);
-			drop(removed);
-		}
-		if let Some(local) = ctx
-			.state
-			.caches
-			.find::<LocalCache<Input, Output, Failure>>(self.identity.id)
-		{
-			let removed = lock(&local).remove_entry(input);
-			drop(removed);
-		}
-		emit(
-			&ctx.state.runtime.events,
-			self.info(),
-			TaskEventKind::Invalidated,
+	fn collect_reads(
+		&self,
+		runtime: &RuntimeState,
+		input: &Input,
+		access: Access,
+	) -> ReadCollector {
+		let reads = runtime.coherence.collect();
+		reads.start_task(
+			runtime.task_input(&self.identity, input),
+			access,
+			self.freshness,
 		);
+		reads
 	}
 
-	/// Removes each entry for which `predicate_fn` returns `true` for its input: the
-	/// memoized outcomes in the context, and the runs in progress and the
-	/// retained results in the runtime. A run in progress may still finish
-	/// for its callers, but it cannot store its result afterward.
+	fn select_shared(
+		&self,
+		call: SharedCall<'_, State, Input>,
+		removed: &mut Vec<super::shared_cache::Removed<Input, Output>>,
+	) -> Option<RunSelection<Output, Failure>> {
+		let runtime = &call.ctx.state.runtime;
+		let Some(cache) = runtime
+			.shared_caches
+			.get_or_create::<Mutex<SharedCache<Input, Output, Failure>>>(&self.identity)
+		else {
+			return Some(RunSelection::Cancelled);
+		};
+		let mut shared = lock(&cache);
+		if runtime.shared_execution_is_closed() {
+			return Some(RunSelection::Cancelled);
+		}
+		if matches!(call.sharing, TaskSharing::RetainResults { .. }) {
+			let lookup = shared.get_retained(
+				call.input,
+				Instant::now(),
+				call.access,
+				&runtime.coherence,
+				removed,
+			);
+			if lookup.expired_count > 0 {
+				emit(
+					&runtime.events,
+					self.info(),
+					TaskEventKind::ResultsExpired {
+						count: lookup.expired_count,
+					},
+				);
+			}
+			if let Some(hit) = lookup.hit {
+				emit(&runtime.events, self.info(), TaskEventKind::RetainedHit);
+				return Some(RunSelection::Outcome(Ok(hit.value), hit.reads));
+			}
+			if shared.has_retained(call.input) {
+				return None;
+			}
+		}
+		if let Some(entry) = shared.running(call.input) {
+			match join_run(entry, runtime, Some(call.run_id), call.access) {
+				Join::Selected(selection) => {
+					emit(
+						&runtime.events,
+						self.info(),
+						if matches!(selection, RunSelection::Cycle(_)) {
+							TaskEventKind::CycleRejected
+						} else {
+							TaskEventKind::RuntimeRunJoined
+						},
+					);
+					return Some(selection);
+				}
+				Join::Unavailable => return None,
+				Join::Stale => {}
+			}
+		}
+		let (run_id, wait) = runtime.new_run(Some(call.run_id));
+		let reads = self.collect_reads(runtime, call.input, call.access);
+		let future = run_shared(SharedRun {
+			task: self.info(),
+			cache: Arc::clone(&cache),
+			ctx: RunCtx {
+				reads: reads.clone(),
+				state: Arc::clone(&call.ctx.state),
+				run: RunRole {
+					access: call.access,
+					run_id,
+					cancel: runtime.cancel.child_token(),
+				},
+			},
+			run_id,
+			body_fn: Arc::clone(&self.body_fn),
+			sharing: call.sharing,
+			input: call.input.clone(),
+			span: call.span.clone(),
+		})
+		.boxed();
+		let (entry, selection) = start_run(run_id, wait, future, reads);
+		removed.extend(shared.remove(call.input));
+		shared.start_run(call.input.clone(), entry);
+		Some(selection)
+	}
+
+	/// Removes this input's memoized outcome and run registrations in the
+	/// context and its shared state in the runtime. A run in progress may
+	/// still finish for its callers, but it cannot restore the removed entries.
+	/// Results derived from that input become stale even if it was evicted.
+	/// Other contexts retain their own direct memoized outcomes. Invalidate
+	/// the underlying domain keys to cover those outcomes too.
+	pub fn invalidate(&self, ctx: &TaskCtx<State>, input: &Input) {
+		let runtime = &ctx.state.runtime;
+		let key = runtime.task_input(&self.identity, input);
+		self.invalidate_entries(ctx, |local, shared| {
+			runtime.coherence.invalidate_task_input(key);
+			(
+				local.entries.remove_entry(input),
+				local
+					.isolated
+					.extract_if(|_, active| &active.input == input)
+					.collect::<Vec<_>>(),
+				shared.and_then(|cache| cache.remove(input)),
+			)
+		});
+	}
+
+	/// Removes entries for which `predicate_fn` returns true. A run in
+	/// progress may still finish for its callers, but it cannot store its
+	/// result afterward. Derived results can outlive the child inputs needed
+	/// to evaluate the predicate, so this invalidates every result derived
+	/// from this task. Unselected inputs of the task itself stay available.
 	///
-	/// `predicate_fn` runs once for each input while this task holds the lock on
-	/// a collection with an entry for that input, and its result applies to every
-	/// collection. It must be cheap, and it must not call this task.
+	/// The predicate runs once per distinct input under this task's cache
+	/// locks. It must be cheap and must not call this task.
 	pub fn invalidate_where(
 		&self,
 		ctx: &TaskCtx<State>,
 		mut predicate_fn: impl FnMut(&Input) -> bool,
 	) {
+		let runtime = &ctx.state.runtime;
 		let mut selections = HashMap::new();
-		if let Some(shared) = ctx
-			.state
-			.runtime
-			.shared_caches
-			.find::<Mutex<SharedCache<Input, Output, Failure>>>(self.identity.id)
-		{
-			let mut removed = Vec::new();
-			let mut shared = lock(&shared);
-			shared.remove_where(
-				|input| {
-					let selected = predicate_fn(input);
-					selections.insert(input.clone(), selected);
-					selected
-				},
-				&mut removed,
-			);
-		}
-		if let Some(local) = ctx
-			.state
-			.caches
-			.find::<LocalCache<Input, Output, Failure>>(self.identity.id)
-		{
-			let mut removed = Vec::new();
-			removed.extend(lock(&local).extract_if(|input, _| {
-				selections
+		let mut removed_shared = Vec::new();
+		let mut removed_local = Vec::new();
+		let mut removed_isolated = Vec::new();
+		self.invalidate_entries(ctx, move |local, shared| {
+			let invalidation = runtime
+				.coherence
+				.invalidate_task(runtime.task_key(&self.identity));
+			let mut select_once = |input: &Input| {
+				if let Some(&selected) = selections.get(input) {
+					return selected;
+				}
+				let selected = predicate_fn(input);
+				selections.insert(input.clone(), selected);
+				selected
+			};
+			if let Some(shared) = shared {
+				shared.remove_where(&mut select_once, invalidation, &mut removed_shared);
+			}
+			removed_isolated.extend(local.isolated.extract_if(|_, active| {
+				let selected = select_once(&active.input);
+				if !selected {
+					active.reads.preserve_origin(invalidation);
+				}
+				selected
+			}));
+			// Local keys are unique and visited last, so local-only inputs
+			// need no copy in the selection map.
+			removed_local.extend(local.entries.extract_if(|input, entry| {
+				let selected = selections
 					.get(input)
 					.copied()
-					.unwrap_or_else(|| predicate_fn(input))
+					.unwrap_or_else(|| predicate_fn(input));
+				if !selected {
+					match entry {
+						LocalEntry::Done(_, reads) => reads.preserve_origin(invalidation),
+						LocalEntry::Running(running) => running.reads.preserve_origin(invalidation),
+					}
+				}
+				selected
 			}));
-		}
-		emit(
-			&ctx.state.runtime.events,
-			self.info(),
-			TaskEventKind::Invalidated,
-		);
+		});
 	}
 
 	/// Removes every input's entries for this task in the context and in the
 	/// runtime.
 	pub fn invalidate_all(&self, ctx: &TaskCtx<State>) {
-		if let Some(shared) = ctx
-			.state
-			.runtime
-			.shared_caches
-			.find::<Mutex<SharedCache<Input, Output, Failure>>>(self.identity.id)
-		{
-			shared.clear();
-		}
-		if let Some(local) = ctx
+		let runtime = &ctx.state.runtime;
+		self.invalidate_entries(ctx, |local, shared| {
+			runtime
+				.coherence
+				.invalidate_task(runtime.task_key(&self.identity));
+			(std::mem::take(local), shared.map(std::mem::take))
+		});
+	}
+
+	// Selection and invalidation both lock the context before the runtime.
+	// Neither a hit on a removed entry nor publication of a replacement can
+	// intervene between the revision change and the cache edits.
+	fn invalidate_entries<Removed>(
+		&self,
+		ctx: &TaskCtx<State>,
+		mut invalidate_fn: impl FnMut(
+			&mut LocalEntries<Input, Output, Failure>,
+			Option<&mut SharedCache<Input, Output, Failure>>,
+		) -> Removed,
+	) {
+		let runtime = &ctx.state.runtime;
+		let local = ctx
 			.state
 			.caches
-			.find::<LocalCache<Input, Output, Failure>>(self.identity.id)
-		{
-			let removed = std::mem::take(&mut *lock(&local));
-			drop(removed);
-		}
-		emit(
-			&ctx.state.runtime.events,
-			self.info(),
-			TaskEventKind::Invalidated,
-		);
+			.get_or_create::<LocalCache<Input, Output, Failure>>(&self.identity);
+		let shared = self.sharing.and_then(|_| {
+			runtime
+				.shared_caches
+				.get_or_create::<Mutex<SharedCache<Input, Output, Failure>>>(&self.identity)
+		});
+		let removed = {
+			let mut local = lock(&local);
+			let mut shared = shared.as_ref().map(|cache| lock(cache));
+			invalidate_fn(&mut local, shared.as_deref_mut())
+		};
+		// The predicate operation accumulates removed entries in its captures.
+		// Keep the closure outside the locks even if a predicate unwinds.
+		drop(invalidate_fn);
+		drop(removed);
+		emit(&runtime.events, self.info(), TaskEventKind::Invalidated);
 	}
-}
-
-/// What a run needs from its task's definition.
-struct TaskDefinition<State, Input, Output, Failure> {
-	identity: Arc<TaskIdentity>,
-	body_fn: TaskBody<State, Input, Output, Failure>,
-	sharing: Option<TaskSharing>,
-	location: &'static Location<'static>,
 }
 
 type Outcome<Output, Failure> = Result<Arc<Output>, Failure>;
@@ -469,20 +725,20 @@ type Run<Output, Failure> = Shared<BoxFuture<'static, RunOutcome<Output, Failure
 
 /// How a run ended, as observed by every caller waiting on it.
 enum RunOutcome<Output, Failure> {
-	Settled(Outcome<Output, Failure>),
+	Settled(Outcome<Output, Failure>, Option<ReadSet>),
 	Panicked(Arc<PanicPayload>),
 }
 
 impl<Output, Failure> Clone for RunOutcome<Output, Failure> {
 	fn clone(&self) -> Self {
 		match self {
-			Self::Settled(outcome) => Self::Settled(outcome.clone()),
+			Self::Settled(outcome, reads) => Self::Settled(outcome.clone(), reads.clone()),
 			Self::Panicked(panic) => Self::Panicked(Arc::clone(panic)),
 		}
 	}
 }
 
-/// A body's panic, which the first waiting caller to take it resumes.
+/// Rust panic payloads need not be cloneable. Only one waiter can take the original.
 struct PanicPayload(Mutex<PanicPayloadState>);
 
 enum PanicPayloadState {
@@ -495,25 +751,48 @@ impl PanicPayload {
 		Arc::new(Self(Mutex::new(PanicPayloadState::Available(payload))))
 	}
 
-	fn take(&self) -> Option<Box<dyn Any + Send>> {
-		match std::mem::replace(&mut *lock(&self.0), PanicPayloadState::Claimed) {
-			PanicPayloadState::Available(payload) => Some(payload),
-			PanicPayloadState::Claimed => None,
+	fn resume_for(&self, task: TaskInfo) -> ! {
+		let payload = std::mem::replace(&mut *lock(&self.0), PanicPayloadState::Claimed);
+		std::panic::resume_unwind(match payload {
+			PanicPayloadState::Available(original) => original,
+			PanicPayloadState::Claimed => Box::new(SharedTaskPanic { task }),
+		})
+	}
+}
+
+type LocalCache<Input, Output, Failure> = Mutex<LocalEntries<Input, Output, Failure>>;
+
+struct LocalEntries<Input, Output, Failure> {
+	entries: HashMap<Input, LocalEntry<Output, Failure>>,
+	// Calls that cannot reuse or replace an entry still participate in
+	// cycle detection until they settle or their input is invalidated.
+	isolated: HashMap<RunId, IsolatedRun<Input>>,
+}
+
+struct IsolatedRun<Input> {
+	input: Input,
+	reads: ReadCollector,
+}
+
+impl<Input, Output, Failure> Default for LocalEntries<Input, Output, Failure> {
+	fn default() -> Self {
+		Self {
+			entries: HashMap::new(),
+			isolated: HashMap::new(),
 		}
 	}
 }
 
-type LocalCache<Input, Output, Failure> = Mutex<HashMap<Input, LocalEntry<Output, Failure>>>;
-
 enum LocalEntry<Output, Failure> {
 	Running(RunningEntry<Output, Failure>),
-	Done(Outcome<Output, Failure>),
+	Done(Outcome<Output, Failure>, ReadSet),
 }
 
 /// A cache's weak registration for a run. Shared future ownership determines
 /// whether a caller can join it; an expired registration requires replacement.
 pub(super) struct RunningEntry<Output, Failure> {
 	pub(super) run_id: RunId,
+	pub(super) reads: ReadCollector,
 	run: WeakShared<BoxFuture<'static, RunOutcome<Output, Failure>>>,
 }
 
@@ -533,12 +812,14 @@ impl<Input: Clone + Eq + Hash, Output, Failure> ClearCache
 }
 
 enum RunSelection<Output, Failure> {
-	Outcome(Outcome<Output, Failure>),
+	Outcome(Outcome<Output, Failure>, ReadSet),
 	Wait {
 		run: Run<Output, Failure>,
 		wait: Option<WaitGuard>,
+		reads: ReadCollector,
 	},
-	Cycle(Run<Output, Failure>),
+	Cycle(Option<Run<Output, Failure>>),
+	Cancelled,
 }
 
 impl<Output, Failure> RunSelection<Output, Failure> {
@@ -547,219 +828,114 @@ impl<Output, Failure> RunSelection<Output, Failure> {
 		task_location: &'static Location<'static>,
 	) -> RunOutcome<Output, Failure> {
 		match self {
-			Self::Outcome(outcome) => RunOutcome::Settled(outcome),
-			Self::Wait { run, wait } => {
-				let outcome = run.await;
-				drop(wait);
-				outcome
-			}
+			Self::Outcome(outcome, reads) => RunOutcome::Settled(outcome, Some(reads)),
+			Self::Cancelled => RunOutcome::Settled(Err(Error::Cancelled), None),
+			Self::Wait { run, wait, .. } => await_run(run, wait).await,
 			Self::Cycle(run) => {
 				drop(run);
-				RunOutcome::Settled(Err(Error::Cycle { task_location }))
+				RunOutcome::Settled(Err(Error::Cycle { task_location }), None)
 			}
 		}
 	}
+}
+
+async fn await_run<Output, Failure>(
+	run: Run<Output, Failure>,
+	wait: Option<WaitGuard>,
+) -> RunOutcome<Output, Failure> {
+	let outcome = run.await;
+	drop(wait);
+	outcome
+}
+
+enum Join<Output, Failure> {
+	Selected(RunSelection<Output, Failure>),
+	Unavailable,
+	Stale,
 }
 
 fn join_run<Output, Failure>(
 	entry: &RunningEntry<Output, Failure>,
 	runtime: &Arc<RuntimeState>,
 	caller: Option<RunId>,
-) -> Option<RunSelection<Output, Failure>> {
-	let run = entry.run.upgrade()?;
-	Some(match runtime.start_wait(caller, entry.run_id) {
-		Ok(wait) => RunSelection::Wait { run, wait },
-		Err(()) => RunSelection::Cycle(run),
+	access: Access,
+) -> Join<Output, Failure> {
+	// Do not upgrade the weak reference until the caller owns a wait or
+	// must report a cycle. The last strong reference runs cache cleanup.
+	let wait = runtime.start_wait(caller, entry.run_id);
+	if wait.is_ok() {
+		match entry.reads.joinability(access) {
+			Reuse::Current => {}
+			Reuse::Unavailable => return Join::Unavailable,
+			Reuse::Stale => return Join::Stale,
+		}
+	}
+	let Some(run) = entry.run.upgrade() else {
+		return Join::Stale;
+	};
+	Join::Selected(match wait {
+		Ok(wait) => RunSelection::Wait {
+			run,
+			wait,
+			reads: entry.reads.clone(),
+		},
+		Err(()) => RunSelection::Cycle(Some(run)),
 	})
 }
 
 fn start_run<Output, Failure>(
-	runtime: &Arc<RuntimeState>,
-	caller: Option<RunId>,
 	run_id: RunId,
+	wait: Option<WaitGuard>,
 	future: BoxFuture<'static, RunOutcome<Output, Failure>>,
+	reads: ReadCollector,
 ) -> (RunningEntry<Output, Failure>, RunSelection<Output, Failure>) {
 	let run = future.shared();
 	let entry = RunningEntry {
+		reads: reads.clone(),
 		run_id,
 		run: run.downgrade().expect("an unpolled run has not completed"),
 	};
-	let wait = runtime
-		.start_wait(caller, run_id)
-		.unwrap_or_else(|()| unreachable!("a new run waits on nothing"));
-	(entry, RunSelection::Wait { run, wait })
+	(entry, RunSelection::Wait { run, wait, reads })
 }
 
-struct LocalRun<State, Input, Output, Failure> {
+enum LocalRegistration<Input> {
+	Memoize(Input),
+	Isolated,
+}
+
+async fn run_local<Input: Eq + Hash, Output, Failure>(
 	cache: Arc<LocalCache<Input, Output, Failure>>,
-	ctx: RunCtx<State>,
 	run_id: RunId,
-	input: Input,
-	definition: TaskDefinition<State, Input, Output, Failure>,
-	span: Span,
-}
-
-fn create_local_run<State, Input, Output, Failure>(
-	run: LocalRun<State, Input, Output, Failure>,
-) -> BoxFuture<'static, RunOutcome<Output, Failure>>
-where
-	State: Send + Sync + 'static,
-	Input: Clone + Eq + Hash + Send + Sync + 'static,
-	Output: Send + Sync + 'static,
-	Failure: Send + Sync + 'static,
-{
-	async move {
-		let cleanup = LocalRunGuard {
-			state: LocalRunGuardState::Running {
-				cache: Arc::clone(&run.cache),
-				input: run.input.clone(),
-				run_id: run.run_id,
-				cancel: run.ctx.run.cancel.clone(),
-			},
-		};
-		let outcome = match run.definition.sharing {
-			None => {
-				spawn_body(BodyRun {
-					task: TaskInfo {
-						id: run.definition.identity.id,
-						location: run.definition.location,
-					},
-					body_fn: run.definition.body_fn,
-					ctx: run.ctx,
-					input: run.input.clone(),
-					span: run.span,
-				})
-				.await
-			}
-			Some(sharing) => {
-				call_shared(SharedCall {
-					identity: run.definition.identity,
-					sharing,
-					location: run.definition.location,
-					body_fn: run.definition.body_fn,
-					ctx: run.ctx,
-					input: run.input.clone(),
-					span: run.span,
-				})
-				.await
-			}
-		};
-		if let RunOutcome::Settled(settled) = &outcome
-			&& !matches!(settled, Err(Error::Cancelled | Error::Cycle { .. }))
+	registration: LocalRegistration<Input>,
+	body: BoxFuture<'static, RunOutcome<Output, Failure>>,
+) -> RunOutcome<Output, Failure> {
+	let guard = LocalRunGuard {
+		cache,
+		run_id,
+		registration,
+	};
+	let outcome = body.await;
+	if let LocalRegistration::Memoize(input) = &guard.registration
+		&& let RunOutcome::Settled(settled, Some(reads)) = &outcome
+		&& !matches!(settled, Err(Error::Cancelled | Error::Cycle { .. }))
+	{
+		let mut local = lock(&guard.cache);
+		if let Some(entry) = local.entries.get_mut(input)
+			&& matches!(entry, LocalEntry::Running(current) if current.run_id == run_id)
 		{
-			{
-				let mut cache = lock(&run.cache);
-				if matches!(
-					cache.get(&run.input),
-					Some(LocalEntry::Running(entry)) if entry.run_id == run.run_id
-				) {
-					cache.insert(run.input, LocalEntry::Done(settled.clone()));
-				}
-			}
-			cleanup.complete();
+			*entry = LocalEntry::Done(settled.clone(), reads.clone());
 		}
-		outcome
 	}
-	.boxed()
+	outcome
 }
 
-struct SharedCall<State, Input, Output, Failure> {
-	identity: Arc<TaskIdentity>,
+struct SharedCall<'a, State, Input> {
+	ctx: &'a TaskCtx<State>,
+	input: &'a Input,
+	span: &'a Span,
+	run_id: RunId,
+	access: Access,
 	sharing: TaskSharing,
-	location: &'static Location<'static>,
-	body_fn: TaskBody<State, Input, Output, Failure>,
-	ctx: RunCtx<State>,
-	input: Input,
-	span: Span,
-}
-
-async fn call_shared<State, Input, Output, Failure>(
-	call: SharedCall<State, Input, Output, Failure>,
-) -> RunOutcome<Output, Failure>
-where
-	State: Send + Sync + 'static,
-	Input: Clone + Eq + Hash + Send + Sync + 'static,
-	Output: Send + Sync + 'static,
-	Failure: Send + Sync + 'static,
-{
-	let runtime = &call.ctx.state.runtime;
-	if runtime.shared_execution_is_closed() {
-		return RunOutcome::Settled(Err(Error::Cancelled));
-	}
-	let Some(cache) = runtime
-		.shared_caches
-		.get_or_create::<Mutex<SharedCache<Input, Output, Failure>>>(&call.identity)
-	else {
-		return RunOutcome::Settled(Err(Error::Cancelled));
-	};
-	let selection = {
-		let mut removed = Vec::new();
-		let mut state = lock(&cache);
-		if runtime.shared_execution_is_closed() {
-			return RunOutcome::Settled(Err(Error::Cancelled));
-		}
-		let task_info = TaskInfo {
-			id: call.identity.id,
-			location: call.location,
-		};
-		let (retained, expired) = match call.sharing {
-			TaskSharing::RetainResults { .. } => {
-				state.get_retained(&call.input, Instant::now(), &mut removed)
-			}
-			TaskSharing::InFlight => (None, 0),
-		};
-		if expired > 0 {
-			emit(
-				&runtime.events,
-				task_info,
-				TaskEventKind::ResultsExpired { count: expired },
-			);
-		}
-		if let Some(value) = retained {
-			emit(&runtime.events, task_info, TaskEventKind::RetainedHit);
-			RunSelection::Outcome(Ok(value))
-		} else if let Some(selection) = state
-			.running(&call.input)
-			.and_then(|entry| join_run(entry, runtime, Some(call.ctx.run.run_id)))
-		{
-			emit(
-				&runtime.events,
-				task_info,
-				if matches!(selection, RunSelection::Cycle(_)) {
-					TaskEventKind::CycleRejected
-				} else {
-					TaskEventKind::RuntimeRunJoined
-				},
-			);
-			selection
-		} else {
-			let run_id = runtime.create_run_id();
-			let future = run_shared(SharedRun {
-				task: TaskInfo {
-					id: call.identity.id,
-					location: call.location,
-				},
-				cache: Arc::clone(&cache),
-				ctx: RunCtx {
-					state: Arc::clone(&call.ctx.state),
-					run: RunRole {
-						run_id,
-						cancel: runtime.cancel.child_token(),
-					},
-				},
-				run_id,
-				body_fn: call.body_fn,
-				sharing: call.sharing,
-				input: call.input.clone(),
-				span: call.span,
-			})
-			.boxed();
-			let (entry, selection) = start_run(runtime, Some(call.ctx.run.run_id), run_id, future);
-			state.start_run(call.input, entry);
-			selection
-		}
-	};
-	selection.into_outcome(call.location).await
 }
 
 struct SharedRun<State, Input: Eq + Hash, Output, Failure> {
@@ -790,51 +966,51 @@ where
 	let runtime = Arc::clone(&run.ctx.state.runtime);
 	let outcome = spawn_body(BodyRun {
 		task: run.task,
+		sharing: Some(run.sharing),
 		body_fn: run.body_fn,
 		ctx: run.ctx,
 		input: run.input.clone(),
 		span: run.span,
 	})
 	.await;
-	if runtime.shared_execution_is_closed() {
-		return RunOutcome::Settled(Err(Error::Cancelled));
-	}
-	if let (TaskSharing::RetainResults { ttl, result_limit }, RunOutcome::Settled(Ok(value))) =
-		(run.sharing, &outcome)
+	if let (
+		TaskSharing::RetainResults { result_limit, .. },
+		RunOutcome::Settled(Ok(value), Some(reads)),
+	) = (run.sharing, &outcome)
 	{
 		let mut removed = Vec::new();
 		let mut cache = lock(&run.cache);
 		let now = Instant::now();
-		let expires_at = match ttl {
-			// An expiry beyond the clock's range never arrives.
-			RetentionTtl::ExpiresAfter(ttl) => now.checked_add(ttl),
-			RetentionTtl::Forever => None,
-		};
 		if !runtime.shared_execution_is_closed()
-			&& let Some((expired, evicted)) = cache.retain_result(
+			&& reads.current_for_sharing(&runtime.coherence)
+			&& let Some(counts) = cache.retain_result(
 				run.run_id,
 				RetainedResultInsertion {
 					input: &run.input,
 					value: Arc::clone(value),
 					now,
-					expires_at,
+					reads: reads.clone(),
 					limit: result_limit,
 				},
 				&mut removed,
 			) {
-			if expired > 0 {
+			if counts.expired_count > 0 {
 				emit(
 					&runtime.events,
 					run.task,
-					TaskEventKind::ResultsExpired { count: expired },
+					TaskEventKind::ResultsExpired {
+						count: counts.expired_count,
+					},
 				);
 			}
 			emit(&runtime.events, run.task, TaskEventKind::ResultRetained);
-			if evicted > 0 {
+			if counts.evicted_count > 0 {
 				emit(
 					&runtime.events,
 					run.task,
-					TaskEventKind::ResultsEvicted { count: evicted },
+					TaskEventKind::ResultsEvicted {
+						count: counts.evicted_count,
+					},
 				);
 			}
 		}
@@ -846,6 +1022,7 @@ where
 /// the call that started the run.
 struct BodyRun<State, Input, Output, Failure> {
 	task: TaskInfo,
+	sharing: Option<TaskSharing>,
 	body_fn: TaskBody<State, Input, Output, Failure>,
 	ctx: RunCtx<State>,
 	input: Input,
@@ -863,7 +1040,9 @@ where
 	Output: Send + Sync + 'static,
 	Failure: Send + Sync + 'static,
 {
+	let shared_runtime = run.sharing.map(|_| Arc::clone(&run.ctx.state.runtime));
 	let cancel_on_abort = run.ctx.run.cancel.clone();
+	let reads = run.ctx.reads.clone();
 	let span = run.span.clone();
 	let owned = BodyExecution {
 		state: BodyExecutionState::Running {
@@ -871,13 +1050,38 @@ where
 			cancel: cancel_on_abort,
 		},
 	};
-	let joined = owned.join().await;
-	match joined {
-		Ok(outcome) => outcome,
-		Err(error) if error.is_panic() => {
-			RunOutcome::Panicked(PanicPayload::new(error.into_panic()))
+	// Shutdown can occur after the body finishes but before its first
+	// waiter joins it, even when validation forced an isolated execution.
+	// Catch a panic dropping the discarded result here so that every
+	// waiter receives the panic and the shared future is never poisoned.
+	let panic = match owned.join().await {
+		Ok(outcome @ RunOutcome::Settled(..))
+			if shared_runtime.is_some_and(|runtime| runtime.shared_execution_is_closed()) =>
+		{
+			match std::panic::catch_unwind(AssertUnwindSafe(|| drop(outcome))) {
+				Ok(()) => return RunOutcome::Settled(Err(Error::Cancelled), None),
+				Err(payload) => payload,
+			}
 		}
-		Err(_) => RunOutcome::Settled(Err(Error::Cancelled)),
+		Ok(outcome) => return outcome,
+		Err(error) if error.is_panic() => error.into_panic(),
+		Err(_) => return RunOutcome::Settled(Err(Error::Cancelled), None),
+	};
+	reads.unprovable();
+	RunOutcome::Panicked(PanicPayload::new(panic))
+}
+
+/// A cancelled body can panic in its destructor outside the guarded poll,
+/// even after the last caller has left and no one will join the Tokio task.
+struct RevokeReadsOnPanic<'a> {
+	reads: &'a ReadCollector,
+}
+
+impl Drop for RevokeReadsOnPanic<'_> {
+	fn drop(&mut self) {
+		if std::thread::panicking() {
+			self.reads.unprovable();
+		}
 	}
 }
 
@@ -891,7 +1095,7 @@ where
 	Failure: Send + Sync + 'static,
 {
 	if run.ctx.run.cancel.is_cancelled() {
-		return RunOutcome::Settled(Err(Error::Cancelled));
+		return RunOutcome::Settled(Err(Error::Cancelled), None);
 	}
 	let observation = ObservationGuard::new(
 		&run.ctx.state.runtime.events,
@@ -902,11 +1106,14 @@ where
 	);
 	let BodyRun {
 		body_fn,
+		sharing,
 		ctx,
 		input,
 		..
 	} = run;
 	let cancel = ctx.run.cancel.clone();
+	let reads = ctx.reads.clone();
+	let _revoke_on_panic = RevokeReadsOnPanic { reads: &reads };
 	let ctx = ctx.into_task_ctx();
 	// The body's state is discarded after a panic, and the run's caches use
 	// poison-tolerant locks, so observing the unwind cannot expose broken state.
@@ -914,18 +1121,39 @@ where
 	// it returns its future is captured as well.
 	let outcome = tokio::select! {
 		biased;
+		() = cancel.cancelled() => return RunOutcome::Settled(Err(Error::Cancelled), None),
 		outcome = AssertUnwindSafe(async move { body_fn(ctx, input).await }).catch_unwind() => outcome,
-		() = cancel.cancelled() => return RunOutcome::Settled(Err(Error::Cancelled)),
 	};
 	let outcome = match outcome {
-		Err(payload) => RunOutcome::Panicked(PanicPayload::new(payload)),
-		Ok(_) if cancel.is_cancelled() => RunOutcome::Settled(Err(Error::Cancelled)),
-		Ok(outcome) => RunOutcome::Settled(outcome.map(Arc::new)),
+		Err(payload) => {
+			reads.unprovable();
+			RunOutcome::Panicked(PanicPayload::new(payload))
+		}
+		Ok(discarded) if cancel.is_cancelled() => {
+			// A destructor can panic. Dispose of the result before reporting cancellation.
+			drop(discarded);
+			RunOutcome::Settled(Err(Error::Cancelled), None)
+		}
+		Ok(outcome) => {
+			let mut proof = reads.snapshot();
+			// A parent inherits the same deadline even when this call could
+			// not use the runtime's shared slot.
+			if outcome.is_ok()
+				&& let Some(TaskSharing::RetainResults {
+					ttl: RetentionTtl::ExpiresAfter(ttl),
+					..
+				}) = sharing
+				&& let Some(proof) = &mut proof
+			{
+				proof.limit_expiry(Instant::now().checked_add(ttl));
+			}
+			RunOutcome::Settled(outcome.map(Arc::new), proof)
+		}
 	};
 	if let Some(observation) = observation {
 		observation.finish(match &outcome {
 			RunOutcome::Panicked(_) => ObservedOutcome::Panicked,
-			RunOutcome::Settled(result) => classify_outcome(result),
+			RunOutcome::Settled(result, _) => classify_outcome(result),
 		});
 	}
 	outcome
@@ -964,43 +1192,30 @@ impl<Output> Drop for BodyExecution<Output> {
 }
 
 struct LocalRunGuard<Input: Eq + Hash, Output, Failure> {
-	state: LocalRunGuardState<Input, Output, Failure>,
-}
-
-impl<Input: Eq + Hash, Output, Failure> LocalRunGuard<Input, Output, Failure> {
-	fn complete(mut self) {
-		self.state = LocalRunGuardState::Completed;
-	}
-}
-
-enum LocalRunGuardState<Input: Eq + Hash, Output, Failure> {
-	Running {
-		cancel: CancellationToken,
-		cache: Arc<LocalCache<Input, Output, Failure>>,
-		input: Input,
-		run_id: RunId,
-	},
-	Completed,
+	cache: Arc<LocalCache<Input, Output, Failure>>,
+	run_id: RunId,
+	registration: LocalRegistration<Input>,
 }
 
 impl<Input: Eq + Hash, Output, Failure> Drop for LocalRunGuard<Input, Output, Failure> {
 	fn drop(&mut self) {
-		let LocalRunGuardState::Running {
-			cancel,
-			cache,
-			input,
-			run_id,
-		} = &self.state
-		else {
-			return;
-		};
-		cancel.cancel();
-		let mut cache = lock(cache);
-		if matches!(
-			cache.get(input),
-			Some(LocalEntry::Running(entry)) if entry.run_id == *run_id
-		) {
-			cache.remove(input);
+		let mut local = lock(&self.cache);
+		match &self.registration {
+			LocalRegistration::Isolated => {
+				let removed = local.isolated.remove(&self.run_id);
+				drop(local);
+				drop(removed);
+			}
+			LocalRegistration::Memoize(input) => {
+				if matches!(
+					local.entries.get(input),
+					Some(LocalEntry::Running(entry)) if entry.run_id == self.run_id
+				) {
+					let removed = local.entries.remove_entry(input);
+					drop(local);
+					drop(removed);
+				}
+			}
 		}
 	}
 }

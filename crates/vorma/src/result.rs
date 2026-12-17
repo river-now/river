@@ -186,13 +186,13 @@ impl StdError for InvalidResultError {}
 
 /// Defines the header and cookie methods that every result value has.
 macro_rules! response_meta_methods {
-	($type:ty $(, $generic:ident)?) => {
-		impl$(<$generic>)? $type {
+	($type:ty $(, $($generic:ident),+)?) => {
+		impl$(<$($generic),+>)? $type {
 			/// Replaces the header's values with this value. The name and value
 			/// accept anything that converts to a header name or value, as
 			/// `http`'s response builder does. An invalid name or value makes the
 			/// result invalid and Vorma answers 500. Leave `Content-Length` and
-            /// `Transfer-Encoding` to the host server. Vorma supplies an exact body length.
+            /// `Transfer-Encoding` to the host server.
 			pub fn set_header<Name, Value>(mut self, name: Name, value: Value) -> Self
 			where
 				Name: TryInto<HeaderName>,
@@ -440,6 +440,17 @@ impl<Output> Respond<Output> {
 
 status_method!(Respond<Output>, Output);
 response_meta_methods!(Respond<Output>, Output);
+
+/// A typed sequence of server-sent events. Headers and cookies are finalized
+/// before the producer runs. Later failures cannot change the HTTP response.
+#[must_use]
+pub struct EventStream<Event, DeclaredError = NoDeclaredError> {
+	pub(crate) pending: crate::event_stream::PendingEventStream,
+	pub(crate) meta: ResponseMeta,
+	pub(crate) types: std::marker::PhantomData<fn(Event, DeclaredError)>,
+}
+
+response_meta_methods!(EventStream<Event, DeclaredError>, Event, DeclaredError);
 
 type ExtensionInserter = Box<dyn FnOnce(&mut http::Extensions) + Send + Sync>;
 

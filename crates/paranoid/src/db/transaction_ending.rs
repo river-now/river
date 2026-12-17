@@ -55,7 +55,10 @@ pub(super) enum PendingTransactionEnding {
 
 impl PendingTransactionEnding {
 	/// A rollback in place of a requested commit, which `primary` prevented.
-	pub(super) fn rejected_commit(operation_label: &'static str, primary: sqlx::Error) -> Self {
+	pub(super) fn rejected_commit(
+		operation_label: &'static str,
+		primary: crate::db::DriverError,
+	) -> Self {
 		Self::RejectedCommit {
 			primary: DatabaseError::for_transaction(
 				operation_label,
@@ -123,7 +126,7 @@ impl PendingTransactionEnding {
 		}
 	}
 
-	pub(super) fn abandoned_error(&self, driver_error: sqlx::Error) -> DatabaseError {
+	pub(super) fn abandoned_error(&self, driver_error: crate::db::DriverError) -> DatabaseError {
 		match self {
 			Self::RejectedCommit { primary, .. } => {
 				primary

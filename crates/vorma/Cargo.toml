@@ -1,6 +1,6 @@
 [package]
 name = "vorma"
-version = "0.86.0-pre.17"
+version = "0.86.0-pre.18"
 edition = "2024"
 rust-version = "1.94"
 license = "MIT OR Apache-2.0"
@@ -10,6 +10,10 @@ keywords = ["fullstack", "framework", "web", "rolldown"]
 categories = ["web-programming::http-server", "web-programming"]
 publish = false
 include = ["/Cargo.toml", "/LICENSE", "/src/**/*.rs", "!**/tests/**"]
+
+[features]
+coherence = ["primitives-rs/crypto", "tokio/time"]
+request-testing = ["tokio/time", "tokio/macros"]
 
 [dependencies]
 blake3 = "1.8.5"
@@ -23,7 +27,7 @@ futures-util = { version = "0.3", default-features = false, features = [
 http = "1"
 http-body = "1"
 http-body-util = "0.1"
-primitives-rs = { version = "0.0.1-pre.17", default-features = false, features = [
+primitives-rs = { version = "0.0.1-pre.18", default-features = false, features = [
 	"cookie-headers",
 	"cross-origin-protection",
 	"csp",
@@ -36,6 +40,7 @@ primitives-rs = { version = "0.0.1-pre.17", default-features = false, features =
 	"media-types-by-extension",
 	"path-matcher",
 	"range-requests",
+	"sse",
 	"tasks",
 	"tsgen",
 ] }
@@ -49,11 +54,12 @@ tokio = { version = "1.54.2", default-features = false, features = [
 	"rt",
 	"sync",
 ] }
+tokio-util = { version = "0.7", default-features = false, features = ["rt"] }
 tower-layer = "0.3"
 tower-service = "0.3"
 tracing = "0.1"
-vorma-contract = { path = "../vorma-contract", version = "0.86.0-pre.17" }
-vorma-macros = { path = "../vorma-macros", version = "0.86.0-pre.17" }
+vorma-contract = { path = "../vorma-contract", version = "0.86.0-pre.18" }
+vorma-macros = { path = "../vorma-macros", version = "=0.86.0-pre.18" }
 
 [package.metadata.release]
 family = "vorma"

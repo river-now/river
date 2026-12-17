@@ -57,7 +57,7 @@ macro_rules! safe_integer {
 		#[cfg(feature = "tsgen")]
 		impl crate::tsgen::TsGen for $name {
 			fn type_ref() -> crate::tsgen::TypeRef {
-				crate::tsgen::TypeRef::Integer
+				crate::tsgen::TypeRef::integer(Self::MIN as i64..=Self::MAX as i64)
 			}
 		}
 	};

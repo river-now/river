@@ -1,19 +1,23 @@
 import * as Effect from "effect/Effect";
 import * as Result from "effect/Result";
-import { DOCUMENT_PROTOCOL } from "../../protocol/contract.ts";
-import { validatePrefetchDelayMillis } from "../link-intent.ts";
-import type { LinkStateRules, NavOptions } from "../public-client.ts";
+import { validatePrefetchDelayMillis } from "../engine/link-intent.ts";
+import type { LinkStateRules, NavOptions } from "../engine/public-client.ts";
 import {
 	checkNavigableHref,
 	reportUnhandledNavError,
-} from "../ui-adapter-api.ts";
+} from "../engine/ui-adapter-api.ts";
 import type {
 	LinkAtomSnapshot,
 	VormaUiAdapterHost,
-} from "../ui-adapter-api.ts";
+} from "../engine/ui-adapter-api.ts";
+import {
+	DOCUMENT_PROTOCOL,
+	LINK_INTERACTION_EVENTS,
+	POINTER_TYPES,
+} from "../protocol/contract.ts";
 
 /*
-The renderer-neutral part of every UI adapter's `Link`: single-pass link state
+Browser link behavior shared across renderers: single-pass link state
 computation, click/pointer-down navigation with pre-nav intent reset, and
 touchstart/pointerdown speculative prefetching.
 */
@@ -21,13 +25,13 @@ touchstart/pointerdown speculative prefetching.
 /** Shared navigation, prefetch, and link-state behavior props accepted by every UI adapter's `Link`. */
 export type LinkBehaviorProps = {
 	/** Prefetch policy for this link: `"intent"` prefetches on hover/focus/touch, and `"none"` disables automatic prefetching. */
-	readonly prefetch?: "intent" | "none";
+	readonly prefetch?: "intent" | "none" | undefined;
 	/** Delay in milliseconds before hover or focus starts a prefetch under `prefetch: "intent"`; must be finite and between 0 and 2,147,483,647 milliseconds. Defaults to 100. */
-	readonly prefetchDelayMillis?: number;
+	readonly prefetchDelayMillis?: number | undefined;
 	/** When true, starts SPA navigation on primary mouse or pen `pointerdown` and suppresses the following click. */
-	readonly navigateOnPointerDown?: boolean;
+	readonly navigateOnPointerDown?: boolean | undefined;
 	/** Rules controlling how active and pending matching attributes are computed for this link. */
-	readonly linkStateRules?: LinkStateRules;
+	readonly linkStateRules?: LinkStateRules | undefined;
 	/** When true, replaces the current browser history entry instead of pushing a new entry. */
 	readonly replace?: NavOptions["replace"];
 	/** When false, preserves scroll position instead of scrolling to the top on navigation. */
@@ -37,10 +41,31 @@ export type LinkBehaviorProps = {
 	/** Structured-cloneable user history state stored on the navigated history entry. */
 	readonly historyState?: unknown;
 	/** When true, excludes this navigation from the client work indicator. */
-	readonly skipWorkIndicator?: boolean;
+	readonly skipWorkIndicator?: boolean | undefined;
 	/** When true, forces a server round trip even when only client-only search parameters changed. */
-	readonly forceServerPreparation?: boolean;
+	readonly forceServerPreparation?: boolean | undefined;
 };
+
+/** An undefined prop forwards the default. Explicit overrides include false and null. */
+export function withLinkDefaults<Props extends object>(input: {
+	readonly defaults: Partial<Props> | undefined;
+	readonly overrides: Props;
+}): Props {
+	const { defaults, overrides } = input;
+	if (defaults === undefined) {
+		return overrides;
+	}
+	const merged = { ...overrides };
+	for (const name in defaults) {
+		if (Object.hasOwn(defaults, name) && merged[name] === undefined) {
+			const value = defaults[name];
+			if (value !== undefined) {
+				merged[name] = value;
+			}
+		}
+	}
+	return merged;
+}
 
 /** Copies navigation overrides from link props and omits absent overrides. */
 export function pickDefinedNavOptions(input: {
@@ -97,7 +122,7 @@ export function computeLinkStateAttrsFromSnapshot<AriaCurrent>(input: {
 	};
 }
 
-/** Structural anchor shape satisfied by browser `HTMLAnchorElement` without coupling core engine code to DOM types. */
+/** Anchor attributes and document context consulted before intercepting a click. */
 export type LinkAnchorLike = {
 	readonly getAttribute: (name: string) => string | null;
 	readonly ownerDocument?: {
@@ -124,19 +149,126 @@ export type LinkPointerDownFacts = LinkClickFacts & {
 	readonly pointerType: string;
 };
 
+function anchorEvent(
+	node: HTMLAnchorElement,
+	event: MouseEvent,
+): LinkClickFacts {
+	return {
+		currentTarget: node,
+		get defaultPrevented() {
+			return event.defaultPrevented;
+		},
+		metaKey: event.metaKey,
+		altKey: event.altKey,
+		ctrlKey: event.ctrlKey,
+		shiftKey: event.shiftKey,
+		button: event.button,
+		detail: event.detail,
+		preventDefault: () => event.preventDefault(),
+	};
+}
+
+// A renderer with delegated capture handlers has already run the application's
+// handlers. The native event still carries cancellation, click count and target.
+export function attachAnchorInteraction(
+	node: HTMLAnchorElement,
+	interaction: LinkInteraction,
+) {
+	return Effect.gen(function* () {
+		const controller = new AbortController();
+		yield* Effect.addFinalizer(() => {
+			return Effect.sync(() => {
+				controller.abort();
+				interaction.reset();
+			});
+		});
+		const options = { signal: controller.signal };
+		const passive = { ...options, passive: true };
+		const events = LINK_INTERACTION_EVENTS;
+		node.addEventListener(
+			events.click,
+			(event) => {
+				interaction.handleClick({
+					event: anchorEvent(node, event),
+					callApplicationHandlerFn: () => undefined,
+				});
+			},
+			options,
+		);
+		node.addEventListener(
+			events.pointerDown,
+			(event) => {
+				interaction.handlePointerDown({
+					event: {
+						...anchorEvent(node, event),
+						pointerType: event.pointerType,
+					},
+					callApplicationHandlerFn: () => undefined,
+				});
+			},
+			options,
+		);
+		node.addEventListener(
+			events.keyDown,
+			interaction.endPointerActivation,
+			options,
+		);
+		node.addEventListener(
+			events.dragStart,
+			interaction.endPointerActivation,
+			options,
+		);
+		node.addEventListener(
+			events.pointerEnter,
+			() => interaction.startIntent("pointer"),
+			options,
+		);
+		node.addEventListener(
+			events.pointerLeave,
+			() => interaction.endIntent("pointer"),
+			options,
+		);
+		node.addEventListener(
+			events.focus,
+			() => interaction.startIntent("focus"),
+			options,
+		);
+		node.addEventListener(
+			events.blur,
+			() => interaction.endIntent("focus"),
+			options,
+		);
+		node.addEventListener(
+			events.touchStart,
+			() => interaction.startIntent("touch"),
+			passive,
+		);
+		node.addEventListener(
+			events.pointerCancel,
+			interaction.cancelPointer,
+			options,
+		);
+		node.addEventListener(
+			events.touchCancel,
+			interaction.cancelPointer,
+			passive,
+		);
+	});
+}
+
 function toAsciiLowercase(text: string): string {
 	return text.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
 }
 
 function readAnchorTarget(anchor: LinkAnchorLike): string {
-	const own = anchor.getAttribute("target");
+	const own = anchor.getAttribute(DOCUMENT_PROTOCOL.attrs.target);
 	if (own !== null) {
 		return own;
 	}
 	return (
 		anchor.ownerDocument
-			?.querySelector?.("base[target]")
-			?.getAttribute("target") ?? ""
+			?.querySelector?.(DOCUMENT_PROTOCOL.baseTargetSelector)
+			?.getAttribute(DOCUMENT_PROTOCOL.attrs.target) ?? ""
 	);
 }
 
@@ -146,7 +278,7 @@ export function checkBrowserHandlesLinkClick(
 ): boolean {
 	const anchor = event.currentTarget;
 	const target = toAsciiLowercase(readAnchorTarget(anchor));
-	const href = anchor.getAttribute("href");
+	const href = anchor.getAttribute(DOCUMENT_PROTOCOL.attrs.href);
 	const effectiveBaseHref =
 		baseHref ??
 		(anchor.ownerDocument?.URL !== undefined &&
@@ -160,8 +292,8 @@ export function checkBrowserHandlesLinkClick(
 		event.ctrlKey ||
 		event.shiftKey ||
 		event.button !== 0 ||
-		(target !== "" && target !== "_self") ||
-		anchor.getAttribute("download") !== null ||
+		(target !== "" && target !== DOCUMENT_PROTOCOL.selfTarget) ||
+		anchor.getAttribute(DOCUMENT_PROTOCOL.attrs.download) !== null ||
 		href === null ||
 		!checkNavigableHref(href, effectiveBaseHref)
 	);
@@ -245,7 +377,7 @@ export function createLinkInteraction(input: {
 			const behavior = readBehaviorFn();
 			const baseHref = host.getBaseHref();
 			if (
-				event.pointerType === "touch" &&
+				event.pointerType === POINTER_TYPES.touch &&
 				behavior.prefetch === "intent" &&
 				checkNavigableHref(behavior.href, baseHref)
 			) {
@@ -253,8 +385,8 @@ export function createLinkInteraction(input: {
 			}
 			if (
 				behavior.navigateOnPointerDown !== true ||
-				(event.pointerType !== "mouse" &&
-					event.pointerType !== "pen") ||
+				(event.pointerType !== POINTER_TYPES.mouse &&
+					event.pointerType !== POINTER_TYPES.pen) ||
 				checkBrowserHandlesLinkClick(event, baseHref)
 			) {
 				return;

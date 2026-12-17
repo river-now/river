@@ -41,11 +41,11 @@ import type {
 import { VormaCommandsLayer } from "../commands.ts";
 import type { VormaCommandServices } from "../commands.ts";
 import { errorComponent } from "../read-only.ts";
+import { checkDefaultLinkAttrs } from "../schemas.ts";
 import type {
 	DefaultErrorProps,
 	DefaultLinkProps,
 	EffectUiErrorComponent,
-	EffectUiRuntimeComponent,
 } from "../schemas.ts";
 import { effectUiAdapterCtxAtom } from "../services.ts";
 import type { EffectUiAdapterCtx } from "../services.ts";
@@ -95,6 +95,7 @@ export function createVormaTestLayer<App extends AppContract>(
 			"Pass either `client` or `state`/`handlers` to createVormaTestLayer, not both.",
 		);
 	}
+	checkDefaultLinkAttrs(options?.defaultLinkProps);
 	const baseLayer: Layer.Layer<VormaClient | AtomRegistry.AtomRegistry> =
 		Layer.effectContext(
 			Effect.gen(function* () {
@@ -113,7 +114,7 @@ export function createVormaTestLayer<App extends AppContract>(
 					host: activeClient.host,
 					defaultErrorComponent: errorComponent(
 						options?.defaultErrorComponent ?? DefaultTestError,
-					) as unknown as EffectUiRuntimeComponent,
+					),
 					defaultLinkProps: options?.defaultLinkProps,
 				};
 				activeClient.registry.set(

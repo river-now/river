@@ -1,6 +1,6 @@
 use super::PgSqlState;
 use super::operation_observer::OperationFaultError;
-use sqlx::postgres::PgDatabaseError;
+
 use std::error::Error as StdError;
 use std::fmt;
 use std::sync::Arc;
@@ -38,7 +38,7 @@ impl TransactionPhase {
 /// Whether and why repeating the failed database work might succeed.
 ///
 /// The classification comes from the SQLSTATE that PostgreSQL reported or, when it reported
-/// none, from the kind of `sqlx` failure. It describes the failure and does not decide a retry
+/// none, from the kind of driver failure. It describes the failure and does not decide a retry
 /// policy: whether to repeat work depends on whether the work is safe to repeat.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RetryClassification {
@@ -93,13 +93,15 @@ impl RetryClassification {
 		}
 	}
 
-	fn from_sqlx_error(error: &sqlx::Error) -> Self {
+	fn from_driver_error(error: &crate::db::DriverError) -> Self {
 		match error {
-			sqlx::Error::Io(_)
-			| sqlx::Error::Tls(_)
-			| sqlx::Error::PoolTimedOut
-			| sqlx::Error::PoolClosed
-			| sqlx::Error::WorkerCrashed => Self::ConnectionFailure,
+			crate::db::DriverError::UncertainStatement(cause)
+			| crate::db::DriverError::RejectedCommit(cause) => Self::from_driver_error(cause),
+			crate::db::DriverError::Io(_)
+			| crate::db::DriverError::Tls(_)
+			| crate::db::DriverError::PoolTimedOut
+			| crate::db::DriverError::PoolClosed
+			| crate::db::DriverError::WorkerStopped => Self::ConnectionFailure,
 			_ => Self::NotRetryable,
 		}
 	}
@@ -117,7 +119,7 @@ impl RetryClassification {
 /// column, schema, or data type that the failure concerns, the error carries them too.
 ///
 /// PostgreSQL's messages and details can contain row values, and Paranoid's portable queries
-/// carry values as literals in the statement text. The error therefore does not print or
+/// can explicitly inline literal arguments. The error therefore does not print or
 /// expose the driver's error by default: [`source`](StdError::source) returns `None`, and
 /// neither `Display` nor `Debug` includes statement text, driver details or identifiers.
 /// A template can contain inline literals, and PostgreSQL functions can include row data
@@ -133,7 +135,7 @@ struct DatabaseErrorDetails {
 	sql_state: Option<PgSqlState>,
 	retry: RetryClassification,
 	identifiers: ReportedIdentifiers,
-	driver_error: Arc<sqlx::Error>,
+	driver_error: Arc<crate::db::DriverError>,
 	rollback_error: Option<Arc<DatabaseError>>,
 }
 
@@ -186,11 +188,8 @@ struct ReportedIdentifiers {
 }
 
 impl ReportedIdentifiers {
-	fn from_driver_error(driver_error: &sqlx::Error) -> Self {
-		let Some(pg_error) = driver_error
-			.as_database_error()
-			.and_then(|database_error| database_error.try_downcast_ref::<PgDatabaseError>())
-		else {
+	fn from_driver_error(driver_error: &crate::db::DriverError) -> Self {
+		let Some(pg_error) = driver_error.server_error() else {
 			return Self::default();
 		};
 		Self {
@@ -213,16 +212,16 @@ impl DatabaseError {
 		operation_label: &'static str,
 		statement: Option<&str>,
 		phase: Option<TransactionPhase>,
-		driver_error: Arc<sqlx::Error>,
+		driver_error: Arc<crate::db::DriverError>,
 	) -> Self {
 		let sql_state = driver_error
-			.as_database_error()
-			.and_then(|database_error| database_error.code())
+			.server_error()
+			.map(|database_error| database_error.code())
 			.map(PgSqlState::from_code);
 		let retry = match &sql_state {
 			Some(sql_state) => RetryClassification::from_sql_state_code(sql_state.as_str()),
 			None => OperationFaultError::retry_in_driver_error(&driver_error)
-				.unwrap_or_else(|| RetryClassification::from_sqlx_error(&driver_error)),
+				.unwrap_or_else(|| RetryClassification::from_driver_error(&driver_error)),
 		};
 		Self(Arc::new(DatabaseErrorDetails {
 			operation_label,
@@ -241,7 +240,7 @@ impl DatabaseError {
 	pub(crate) fn for_statement(
 		operation_label: &'static str,
 		statement: &str,
-		driver_error: sqlx::Error,
+		driver_error: crate::db::DriverError,
 	) -> Self {
 		Self::new(
 			operation_label,
@@ -257,7 +256,7 @@ impl DatabaseError {
 		operation_label: &'static str,
 		phase: TransactionPhase,
 		statement: Option<&str>,
-		driver_error: sqlx::Error,
+		driver_error: crate::db::DriverError,
 	) -> Self {
 		Self::new(
 			operation_label,
@@ -270,13 +269,16 @@ impl DatabaseError {
 	pub(super) fn for_transaction_shared_driver(
 		operation_label: &'static str,
 		phase: TransactionPhase,
-		driver_error: Arc<sqlx::Error>,
+		driver_error: Arc<crate::db::DriverError>,
 	) -> Self {
 		Self::new(operation_label, None, Some(phase), driver_error)
 	}
 
 	/// Connecting or acquiring a connection failed.
-	pub(super) fn for_connection(operation_label: &'static str, driver_error: sqlx::Error) -> Self {
+	pub(super) fn for_connection(
+		operation_label: &'static str,
+		driver_error: crate::db::DriverError,
+	) -> Self {
 		Self::new(operation_label, None, None, Arc::new(driver_error))
 	}
 
@@ -319,31 +321,6 @@ impl DatabaseError {
 		self.0.rollback_error.as_deref()
 	}
 
-	#[cfg(test)]
-	pub(crate) fn query_for_tests(sql_state: Option<PgSqlState>) -> Self {
-		let mut error = Self::for_statement(
-			"test.query",
-			"SELECT 1",
-			sqlx::Error::Io(std::io::Error::other("test")),
-		);
-		if let Some(sql_state) = sql_state {
-			Arc::make_mut(&mut error.0).retry =
-				RetryClassification::from_sql_state_code(sql_state.as_str());
-			Arc::make_mut(&mut error.0).sql_state = Some(sql_state);
-		}
-		error
-	}
-
-	#[cfg(test)]
-	pub(crate) fn transaction_for_tests() -> Self {
-		Self::for_transaction(
-			"test.transaction",
-			TransactionPhase::Commit,
-			None,
-			sqlx::Error::Io(std::io::Error::other("test")),
-		)
-	}
-
 	/// The label of the Paranoid operation that was running, such as `kv.native_store.get_bytes`.
 	///
 	/// These are the labels that [`DatabaseOperationObserver`](super::DatabaseOperationObserver)
@@ -372,6 +349,20 @@ impl DatabaseError {
 	/// commit and `phase` reports the commit phase.
 	pub fn commit_outcome_is_unknown(&self) -> bool {
 		matches!(self.0.phase, Some(FailedPhase::Commit { attempted: true }))
+			&& !matches!(
+				self.driver_error(),
+				crate::db::DriverError::RejectedCommit(_)
+			)
+	}
+
+	/// A standalone application statement may have executed before communication
+	/// failed. Repeating it can duplicate its effects. Even a successful command
+	/// tag does not establish implicit commit until the server confirms readiness.
+	pub fn statement_outcome_is_unknown(&self) -> bool {
+		matches!(
+			self.driver_error(),
+			crate::db::DriverError::UncertainStatement(_)
+		)
 	}
 
 	/// The SQLSTATE that PostgreSQL reported, when it reported one.
@@ -397,6 +388,7 @@ impl DatabaseError {
 	/// outcome is known. Inspect [`Self::retry`] for the primary failure alone.
 	pub fn is_transient(&self) -> bool {
 		!self.commit_outcome_is_unknown()
+			&& !self.statement_outcome_is_unknown()
 			&& self.0.retry != RetryClassification::NotRetryable
 			&& self.rollback_error().is_none_or(Self::is_transient)
 	}
@@ -437,12 +429,12 @@ impl DatabaseError {
 		self.0.identifiers.data_type.as_deref()
 	}
 
-	/// The error that the `sqlx` driver returned.
+	/// The error that the `PostgreSQL` driver returned.
 	///
 	/// The driver's message and detail can contain the values of the rows that the statement
 	/// read or wrote, and the statement text of a portable query contains its values as
 	/// literals. Do not write this error to logs that are not allowed to hold such values.
-	pub fn driver_error(&self) -> &sqlx::Error {
+	pub fn driver_error(&self) -> &crate::db::DriverError {
 		&self.0.driver_error
 	}
 }

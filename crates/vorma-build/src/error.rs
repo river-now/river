@@ -7,6 +7,22 @@ use thiserror::Error;
 /// Failure returned by a `vorma-build` build, validation, or development run.
 #[derive(Debug, Error)]
 pub enum BuildError {
+	/// Invalid request file or incomplete test operation.
+	#[error("request test: {0}")]
+	RequestTest(String),
+
+	/// A shutdown signal interrupted the operation before publication.
+	#[error("build interrupted")]
+	Interrupted,
+
+	/// Reading from an operating-system shutdown channel failed.
+	#[error("shutdown channel error: {0}")]
+	ShutdownChannel(std::io::Error),
+
+	/// Shutdown signals could not be supervised.
+	#[error("shutdown signal error: {0}")]
+	ShutdownSignal(#[from] primitives_rs::processes::shutdown_signals::ShutdownSignalError),
+
 	/// The build configuration contains an invalid or conflicting setting.
 	#[error("invalid Vorma build configuration: {0}")]
 	InvalidConfig(String),
@@ -37,7 +53,7 @@ pub enum BuildError {
 	#[error("browser bundle failed: {0}")]
 	Bundle(String),
 
-	/// Generating or writing `vorma.gen.ts` failed.
+	/// Generating or writing `vorma.gen.app.ts` failed.
 	#[error("TypeScript contract generation failed: {0}")]
 	TsGen(String),
 

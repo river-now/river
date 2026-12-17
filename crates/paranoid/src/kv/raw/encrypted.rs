@@ -1,48 +1,41 @@
-//! Authenticated-encryption view over [`PgRaw`].
-
-use std::fmt;
-use std::num::NonZeroU32;
+//! Authenticated encrypted byte collections.
 
 use primitives_rs::crypto::encryption::EncryptError;
-use primitives_rs::crypto::keysets::Keyset;
+
 use primitives_rs::secret_bytes::SecretBytes;
 
-use crate::db::{Database, Read, Write};
+use crate::db::{Database, Read, Tx, Write};
 use crate::error::{ParanoidError, TaskError};
 use crate::kv::entries::MissingKeyPolicy;
 use crate::kv::raw::model::encryption::{
 	DecryptedRawLiveMutationCurrent, DecryptedRawLiveOrInitMutationResult,
-	DecryptedRawMutationCurrent, DecryptedRawMutationResult, DecryptedRawObservation,
-	DecryptedRawValue, EncryptedRawMutation, PublishedItemEncryption,
+	DecryptedRawMutationCurrent, DecryptedRawMutationResult, DecryptedRawValue,
+	EncryptedRawMutation, RecordEncryption,
 };
 use crate::kv::raw::model::types::{
-	ConditionalRawWriteResult, RawLiveOrInitValue, RawSlotResult, RawSlotSelectionRequest,
-	RawWriteResult,
+	ConditionalRecordWriteResult, RawLiveOrInitValue, RecordObservation, RecordSlotRequest,
+	RecordSlotResult, RecordWriteResult,
 };
-use crate::kv::raw::{PgRaw, plan_raw_mutation};
-use crate::kv::{AtomicMutation, KeyLifetime, StateTimestampMicros, Ttl};
+use crate::kv::raw::plan_raw_mutation;
+use crate::kv::{AtomicMutation, StateTimestampMicros, Ttl};
 use crate::kv::{RecordChange, RecordRevision, RecordSnapshot, RevisionOutcome};
-use crate::records::{RecordHeaderObservation, RecordKey};
+use crate::kv::{
+	RecordManyObservation, RecordManyReadEntry, RecordManyReadRequest, RecordManyReadResult,
+	RecordManySetRequest, RecordManyWriteResult, RecordPageOutcome, RecordPageRequest,
+	RecordValuePageEntry,
+};
+use crate::records::RecordKey;
 
-/// Authenticated-encryption view over a [`PgRaw`] handle using a caller-supplied [`Keyset`].
-///
-/// Every value is authenticated with associated data containing the domain header
-/// `paranoid.kv.raw.v1\0`, the handle's Raw domain (core Raw or named application Raw namespace),
-/// and the length-prefixed bytes of any [`RecordKey`] (including empty, NUL, and non-UTF-8 keys).
-#[derive(Clone)]
-pub struct PgEncryptedRaw<'k> {
-	raw: PgRaw,
-	keyset: &'k Keyset,
-}
+use crate::kv::PgEncryptedRaw;
 
-impl<'k> PgEncryptedRaw<'k> {
-	pub(crate) fn new(raw: PgRaw, keyset: &'k Keyset) -> Self {
-		Self { raw, keyset }
-	}
-
-	/// Returns the underlying [`PgRaw`] handle.
-	pub fn raw(&self) -> &PgRaw {
-		&self.raw
+impl PgEncryptedRaw {
+	fn encryption(&self, key: &RecordKey) -> Result<RecordEncryption<'_>, ParanoidError> {
+		RecordEncryption::raw(
+			&self.kind.0,
+			self.entries.ctx.installation_id,
+			self.namespace(),
+			key,
+		)
 	}
 
 	/// Reads a live value for a later conditional write without retaining a lock.
@@ -52,15 +45,15 @@ impl<'k> PgEncryptedRaw<'k> {
 		database: impl Database<Read>,
 		key: &RecordKey,
 	) -> Result<Option<RecordSnapshot<DecryptedRawValue>>, ParanoidError> {
-		self.raw
-			.entries
-			.snapshot(database, key, |entry| {
-				let plaintext =
-					PublishedItemEncryption::new(self.keyset, self.raw.namespace(), key)?
-						.decrypt(&entry.body)?;
-				Ok(DecryptedRawValue::new(plaintext, entry.metadata))
-			})
-			.await
+		let pending = self.entries.pending_read();
+		pending.finish(
+			self.entries
+				.snapshot(database, key, |entry| {
+					let plaintext = self.encryption(key)?.decrypt(&entry.body)?;
+					Ok(DecryptedRawValue::new(plaintext, entry.metadata))
+				})
+				.await,
+		)
 	}
 
 	/// Reads and decrypts one live record's plaintext, returning `None` when absent or expired.
@@ -69,14 +62,21 @@ impl<'k> PgEncryptedRaw<'k> {
 		database: impl Database<Read>,
 		key: &RecordKey,
 	) -> Result<Option<SecretBytes>, ParanoidError> {
-		let envelope = self.raw.get_bytes(database, key).await?;
-		envelope
-			.map(|bytes| {
-				PublishedItemEncryption::new(self.keyset, self.raw.namespace(), key)?
-					.decrypt(&bytes)
-					.map_err(ParanoidError::from)
-			})
-			.transpose()
+		let pending = self.entries.pending_read();
+		let envelope = self
+			.entries
+			.get(database, key)
+			.await?
+			.map(|entry| entry.body);
+		pending.finish(
+			envelope
+				.map(|bytes| {
+					self.encryption(key)?
+						.decrypt(&bytes)
+						.map_err(ParanoidError::from)
+				})
+				.transpose(),
+		)
 	}
 
 	/// Reads and decrypts one live record together with its metadata and database clock reading.
@@ -84,19 +84,106 @@ impl<'k> PgEncryptedRaw<'k> {
 		&self,
 		database: impl Database<Read>,
 		key: &RecordKey,
-	) -> Result<DecryptedRawObservation, ParanoidError> {
-		let observed = self.raw.get_bytes_observation(database, key).await?;
-		let (value, observed_at) = observed.into_parts();
-		let decrypted = value
-			.map(|value| -> Result<_, ParanoidError> {
-				let (envelope, metadata) = value.into_parts();
-				let plaintext =
-					PublishedItemEncryption::new(self.keyset, self.raw.namespace(), key)?
-						.decrypt(&envelope)?;
-				Ok(DecryptedRawValue::new(plaintext, metadata))
-			})
-			.transpose()?;
-		Ok(DecryptedRawObservation::new(decrypted, observed_at))
+	) -> Result<RecordObservation<DecryptedRawValue>, ParanoidError> {
+		let pending = self.entries.pending_read();
+		let (value, observed_at) = self.entries.observe(database, key).await?;
+		let decrypted = value.map(|row| self.decrypt_entry(key, row)).transpose()?;
+		pending.finish(Ok(crate::kv::RecordObservation::new(
+			decrypted,
+			observed_at,
+		)))
+	}
+
+	/// Reads a live encrypted record with a shared lock until the transaction ends.
+	pub async fn get_bytes_observation_with_lock(
+		&self,
+		tx: &mut Tx<'_, Write>,
+		key: &RecordKey,
+	) -> Result<RecordObservation<DecryptedRawValue>, ParanoidError> {
+		let (entry, observed_at) = self.entries.observe_for_share(tx, key).await?;
+		let value = entry.map(|row| self.decrypt_entry(key, row)).transpose()?;
+		Ok(crate::kv::RecordObservation::new(value, observed_at))
+	}
+
+	fn decrypt_entry(
+		&self,
+		key: &RecordKey,
+		row: crate::kv::entries::StoredEntry,
+	) -> Result<DecryptedRawValue, ParanoidError> {
+		Ok(DecryptedRawValue::new(
+			self.encryption(key)?.decrypt(&row.body)?,
+			row.metadata,
+		))
+	}
+
+	/// Authenticates the whole result before returning any plaintext to the caller.
+	pub async fn get_many(
+		&self,
+		database: impl Database<Read>,
+		request: &RecordManyReadRequest,
+	) -> Result<RecordManyReadResult<DecryptedRawValue>, ParanoidError> {
+		let pending = self.entries.pending_read();
+		if !self.entries.ctx.lifecycle.is_running() {
+			return Err(ParanoidError::runtime_stopped());
+		}
+		if request.is_empty() {
+			return pending.finish(Ok(RecordManyReadResult::Empty));
+		}
+		let (rows, observed_at) = self.entries.get_many(database, request.keys()).await?;
+		let mut entries = Vec::with_capacity(rows.len());
+		for (key, row) in request.keys().iter().zip(rows) {
+			let value = row
+				.map(|entry| self.decrypt_entry(key, entry))
+				.transpose()?;
+			entries.push(RecordManyReadEntry::new(key.clone(), value));
+		}
+		pending.finish(Ok(RecordManyReadResult::Observed(
+			RecordManyObservation::new(entries, observed_at),
+		)))
+	}
+
+	/// Encrypts all values before the first write and stores them at one database time.
+	pub async fn set_many(
+		&self,
+		database: impl Database<Write>,
+		request: RecordManySetRequest<&[u8]>,
+	) -> Result<RecordManyWriteResult, ParanoidError> {
+		if !self.entries.ctx.lifecycle.is_running() {
+			return Err(ParanoidError::runtime_stopped());
+		}
+		if request.is_empty() {
+			return Ok(RecordManyWriteResult::Empty);
+		}
+		let (keys, values, ttl) = request.into_parts();
+		let mut bodies = Vec::with_capacity(keys.len());
+		for (key, value) in keys.iter().zip(values) {
+			bodies.push(self.encryption(key)?.encrypt(value)?);
+		}
+		let outcome = self
+			.entries
+			.set_many(database, &keys, None, &bodies, ttl)
+			.await?;
+		Ok(RecordManyWriteResult::Written {
+			count: keys.len(),
+			outcome,
+		})
+	}
+
+	/// Authenticates every returned record. The byte limit covers keys and ciphertext.
+	pub async fn read_page(
+		&self,
+		database: impl Database<Read>,
+		request: &RecordPageRequest,
+	) -> Result<RecordPageOutcome<RecordValuePageEntry<DecryptedRawValue>>, ParanoidError> {
+		let pending = self.entries.pending_read();
+		pending.finish(
+			self.entries
+				.read_values(database, request, |key, entry| {
+					let value = self.decrypt_entry(&key, entry)?;
+					Ok(RecordValuePageEntry { key, value })
+				})
+				.await,
+		)
 	}
 
 	/// Applies a change to the revision's key only if it remains live and unchanged.
@@ -107,18 +194,9 @@ impl<'k> PgEncryptedRaw<'k> {
 		revision: &RecordRevision<DecryptedRawValue>,
 		change: RecordChange<&[u8]>,
 	) -> Result<RevisionOutcome<DecryptedRawValue>, ParanoidError> {
-		self.raw
-			.entries
+		self.entries
 			.apply_if_current(database, revision, change, |value| {
-				Ok((
-					None,
-					PublishedItemEncryption::new(
-						self.keyset,
-						self.raw.namespace(),
-						revision.key(),
-					)?
-					.encrypt(value)?,
-				))
+				Ok((None, self.encryption(revision.key())?.encrypt(value)?))
 			})
 			.await
 	}
@@ -130,10 +208,9 @@ impl<'k> PgEncryptedRaw<'k> {
 		key: &RecordKey,
 		plaintext: &[u8],
 		ttl: Ttl,
-	) -> Result<RawWriteResult, ParanoidError> {
-		let envelope = PublishedItemEncryption::new(self.keyset, self.raw.namespace(), key)?
-			.encrypt(plaintext)?;
-		self.raw.set_bytes(database, key, envelope, ttl).await
+	) -> Result<RecordWriteResult, ParanoidError> {
+		let envelope = self.encryption(key)?.encrypt(plaintext)?;
+		self.entries.set(database, key, None, &envelope, ttl).await
 	}
 
 	/// Encrypts `plaintext` for `key` and stores it only when `key` is absent or expired.
@@ -143,110 +220,23 @@ impl<'k> PgEncryptedRaw<'k> {
 		key: &RecordKey,
 		plaintext: &[u8],
 		ttl: Ttl,
-	) -> Result<ConditionalRawWriteResult, ParanoidError> {
-		let envelope = PublishedItemEncryption::new(self.keyset, self.raw.namespace(), key)?
-			.encrypt(plaintext)?;
-		self.raw
-			.set_bytes_if_absent(database, key, envelope, ttl)
+	) -> Result<ConditionalRecordWriteResult, ParanoidError> {
+		let envelope = self.encryption(key)?.encrypt(plaintext)?;
+		self.entries
+			.set_if_absent(database, key, None, &envelope, ttl)
 			.await
-	}
-
-	/// Deletes `key` (live or expired) without decrypting it, returning whether a row existed.
-	pub async fn delete(
-		&self,
-		database: impl Database<Write>,
-		key: &RecordKey,
-	) -> Result<bool, ParanoidError> {
-		self.raw.delete(database, key).await
-	}
-
-	/// Deletes `key` only when it currently holds a live record.
-	pub async fn delete_live(
-		&self,
-		database: impl Database<Write>,
-		key: &RecordKey,
-	) -> Result<(), ParanoidError> {
-		self.raw.delete_live(database, key).await
-	}
-
-	/// Returns whether `key` currently holds a live record without reading or decrypting its body.
-	pub async fn exists(
-		&self,
-		database: impl Database<Read>,
-		key: &RecordKey,
-	) -> Result<bool, ParanoidError> {
-		self.raw.exists(database, key).await
-	}
-
-	/// Reads the record's metadata and database clock without reading or decrypting its body.
-	pub async fn get_header(
-		&self,
-		database: impl Database<Read>,
-		key: &RecordKey,
-	) -> Result<RecordHeaderObservation, ParanoidError> {
-		self.raw.get_header(database, key).await
-	}
-
-	/// Returns the live record's remaining lifetime, or `None` when absent or expired.
-	pub async fn lifetime(
-		&self,
-		database: impl Database<Read>,
-		key: &RecordKey,
-	) -> Result<Option<KeyLifetime>, ParanoidError> {
-		self.raw.lifetime(database, key).await
-	}
-
-	/// Updates `updated_at` on a live record without changing its ciphertext or expiration.
-	pub async fn touch(
-		&self,
-		database: impl Database<Write>,
-		key: &RecordKey,
-	) -> Result<(), ParanoidError> {
-		self.raw.touch(database, key).await
-	}
-
-	/// Replaces a live record's expiration with `ttl` counted from the database clock.
-	pub async fn set_ttl(
-		&self,
-		database: impl Database<Write>,
-		key: &RecordKey,
-		ttl: Ttl,
-	) -> Result<(), ParanoidError> {
-		self.raw.set_ttl(database, key, ttl).await
-	}
-
-	/// Marks a live record expired at the current database clock.
-	pub async fn expire(
-		&self,
-		database: impl Database<Write>,
-		key: &RecordKey,
-	) -> Result<(), ParanoidError> {
-		self.raw.expire(database, key).await
-	}
-
-	/// Examines up to the requested number of expired rows. A zero count
-	/// can mean that all examined rows were locked. Use the installation
-	/// cleanup cursor to continue past locked windows.
-	pub async fn cleanup_expired(
-		&self,
-		database: impl Database<Write>,
-		limit: NonZeroU32,
-	) -> Result<u64, ParanoidError> {
-		self.raw.cleanup_expired(database, limit).await
 	}
 
 	/// Reserves the first available candidate in byte order and encrypts the plaintext once for that key.
 	pub async fn acquire_slot(
 		&self,
 		database: impl Database<Write>,
-		selection: RawSlotSelectionRequest,
-		plaintext: &[u8],
-	) -> Result<RawSlotResult, ParanoidError> {
-		self.raw
-			.entries
+		request: RecordSlotRequest<&[u8]>,
+	) -> Result<RecordSlotResult, ParanoidError> {
+		let (selection, plaintext) = request.into_parts();
+		self.entries
 			.acquire_slot(database, &selection, |key| {
-				let encryption =
-					PublishedItemEncryption::new(self.keyset, self.raw.namespace(), key)?;
+				let encryption = self.encryption(key)?;
 				Ok((None, encryption.encrypt(plaintext)?))
 			})
 			.await
@@ -262,9 +252,8 @@ impl<'k> PgEncryptedRaw<'k> {
 			DecryptedRawMutationCurrent<'current>,
 		) -> Result<EncryptedRawMutation, C>,
 	) -> Result<DecryptedRawMutationResult, TaskError<C>> {
-		let encryption = PublishedItemEncryption::new(self.keyset, self.raw.namespace(), key)?;
-		self.raw
-			.entries
+		let encryption = self.encryption(key)?;
+		self.entries
 			.run_mutation(database, key, MissingKeyPolicy::Reserve, |slot| {
 				let observed_at = slot.observed_at;
 				let previous = slot
@@ -296,9 +285,8 @@ impl<'k> PgEncryptedRaw<'k> {
 			DecryptedRawLiveMutationCurrent<'current>,
 		) -> Result<EncryptedRawMutation, C>,
 	) -> Result<DecryptedRawMutationResult, TaskError<C>> {
-		let encryption = PublishedItemEncryption::new(self.keyset, self.raw.namespace(), key)?;
-		self.raw
-			.entries
+		let encryption = self.encryption(key)?;
+		self.entries
 			.run_mutation(database, key, MissingKeyPolicy::Observe, |slot| {
 				let observed_at = slot.observed_at;
 				let live_body =
@@ -332,9 +320,8 @@ impl<'k> PgEncryptedRaw<'k> {
 			DecryptedRawLiveMutationCurrent<'current>,
 		) -> Result<EncryptedRawMutation, C>,
 	) -> Result<DecryptedRawLiveOrInitMutationResult, TaskError<C>> {
-		let encryption = PublishedItemEncryption::new(self.keyset, self.raw.namespace(), key)?;
-		self.raw
-			.entries
+		let encryption = self.encryption(key)?;
+		self.entries
 			.run_mutation(database, key, MissingKeyPolicy::Reserve, |slot| {
 				let observed_at = slot.observed_at;
 				let (value_seen, init_ttl) = match slot.live_row() {
@@ -376,17 +363,8 @@ impl<'k> PgEncryptedRaw<'k> {
 	}
 }
 
-impl fmt::Debug for PgEncryptedRaw<'_> {
-	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-		formatter
-			.debug_struct("PgEncryptedRaw")
-			.field("is_core", &self.raw.is_core())
-			.finish_non_exhaustive()
-	}
-}
-
 fn encode_encrypted_mutation(
-	encryption: &PublishedItemEncryption<'_>,
+	encryption: &RecordEncryption<'_>,
 	mutation: EncryptedRawMutation,
 	initialized: Option<(&SecretBytes, Ttl)>,
 ) -> Result<AtomicMutation, EncryptError> {

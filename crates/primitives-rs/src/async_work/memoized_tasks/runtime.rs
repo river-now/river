@@ -1,3 +1,8 @@
+use crate::coherence::{
+	Access, AccessPlan, Coherence, Freshness, ReadCollector, RuntimeTask, TaskInput, WriteCollector,
+};
+use std::hash::{BuildHasher, Hash, RandomState};
+
 use super::observation::{
 	EventSender, ObservationOptions, ObservationOptionsError, TaskEvent, TaskEventKind,
 };
@@ -28,15 +33,30 @@ impl<State> Clone for TaskRuntime<State> {
 	}
 }
 
+static NEXT_RUNTIME_ID: AtomicU64 = AtomicU64::new(1);
+
 impl<State> TaskRuntime<State> {
 	/// Creates a runtime that holds `state`, which every task context of the
 	/// runtime gives to task bodies through [`TaskCtx::state`]. `state` is the
 	/// state itself or an `Arc` of it that other code also holds.
 	///
-	/// Retention expiry reads Tokio's clock, so a test can pause and advance
-	/// time with `tokio::time`.
+	/// The runtime uses Tokio's clock to expire retained results, so a test
+	/// can pause and advance time with `tokio::time`.
 	pub fn new(state: impl Into<Arc<State>>) -> Self {
-		Self::create(state.into(), None)
+		Self::new_with_coherence(state, Coherence::new())
+	}
+
+	/// Attach a source of dependency invalidations. With an external provider,
+	/// unconfigured top-level reads validate against the database. Local-only
+	/// sources use process-local freshness. Nested reads inherit their caller's
+	/// validation boundary and may request stronger guarantees.
+	pub fn new_with_coherence(state: impl Into<Arc<State>>, coherence: Coherence) -> Self {
+		Self::create(state.into(), None, coherence)
+	}
+
+	/// The dependency source shared by all contexts of this runtime.
+	pub fn coherence(&self) -> &Coherence {
+		&self.owner.state.coherence
 	}
 
 	/// Creates a runtime with bounded passive telemetry. No subscriber callback
@@ -45,9 +65,18 @@ impl<State> TaskRuntime<State> {
 		state: impl Into<Arc<State>>,
 		options: ObservationOptions,
 	) -> Result<Self, ObservationOptionsError> {
+		Self::new_with_coherence_and_observation(state, Coherence::new(), options)
+	}
+
+	/// Attach both a dependency source and a bounded observation channel.
+	pub fn new_with_coherence_and_observation(
+		state: impl Into<Arc<State>>,
+		coherence: Coherence,
+		options: ObservationOptions,
+	) -> Result<Self, ObservationOptionsError> {
 		let capacity = options.event_capacity.get();
 		// Tokio rounds to a power of two and stores one synchronized slot
-		// with a receiver count, sequence number and optional event per item.
+		// with a receiver count, sequence number, and optional event per item.
 		type EventSlot = Mutex<(usize, u64, Option<TaskEvent>)>;
 		if capacity
 			.checked_next_power_of_two()
@@ -56,7 +85,7 @@ impl<State> TaskRuntime<State> {
 			return Err(ObservationOptionsError);
 		}
 		let (sender, _) = broadcast::channel(capacity);
-		Ok(Self::create(state.into(), Some(sender)))
+		Ok(Self::create(state.into(), Some(sender), coherence))
 	}
 
 	/// Subscribes to future events, or returns `None` when observation is disabled.
@@ -71,10 +100,13 @@ impl<State> TaskRuntime<State> {
 			.map(broadcast::Sender::subscribe)
 	}
 
-	fn create(state: Arc<State>, events: EventSender) -> Self {
+	fn create(state: Arc<State>, events: EventSender, coherence: Coherence) -> Self {
 		Self {
 			owner: Arc::new(RuntimeOwner {
 				state: Arc::new(RuntimeState {
+					coherence,
+					id: allocate_id(&NEXT_RUNTIME_ID),
+					input_hasher: RandomState::new(),
 					cancel: CancellationToken::new(),
 					next_run_id: AtomicU64::new(1),
 					waits: Mutex::new(WaitGraph::default()),
@@ -103,13 +135,24 @@ impl<State> TaskRuntime<State> {
 				runtime: Arc::clone(&self.owner.state),
 				app_state: Arc::clone(&self.owner.app_state),
 				caches: TaskCaches::default(),
+				writes: WriteCollector::default(),
+				boundary: Mutex::new(None),
 			}),
 			role: CtxRole::Root,
+			reads: self.coherence().collect(),
 		}
 	}
 
-	/// Stops shared runs and releases retained results. Shared tasks cannot
-	/// start again in this runtime. Closing twice has no further effect.
+	/// Requests cancellation of shared runs and detaches the shared caches.
+	/// Concurrent calls to `close` can return while the caller that detached
+	/// the caches is still dropping retained entries. Closing twice has no
+	/// further effect.
+	///
+	/// New task calls cannot start or join shared runs, but contexts can
+	/// still reuse their own completed outcomes after the usual freshness
+	/// checks. If a shared body finishes before shutdown but no caller has
+	/// joined it yet, the callers still receive cancellation. Panics still
+	/// propagate to waiting callers.
 	pub fn close(&self) {
 		self.owner.state.close();
 	}
@@ -132,6 +175,7 @@ impl<State> Drop for RuntimeOwner<State> {
 pub struct TaskCtx<State> {
 	pub(crate) state: Arc<CtxState<State>>,
 	pub(crate) role: CtxRole,
+	reads: ReadCollector,
 }
 
 impl<State> Clone for TaskCtx<State> {
@@ -139,11 +183,57 @@ impl<State> Clone for TaskCtx<State> {
 		Self {
 			state: Arc::clone(&self.state),
 			role: self.role.clone(),
+			reads: self.reads.clone(),
 		}
 	}
 }
 
 impl<State> TaskCtx<State> {
+	/// Dependencies of this task or top-level operation. Record reads here
+	/// even for missing values. Nested task outcomes propagate automatically.
+	pub fn reads(&self) -> &ReadCollector {
+		&self.reads
+	}
+
+	/// The operation's transaction outcomes. Perform writes outside shared
+	/// task bodies because a single run can serve multiple callers.
+	pub fn writes(&self) -> &WriteCollector {
+		&self.state.writes
+	}
+
+	/// The source shared with the runtime and its other contexts.
+	pub fn coherence(&self) -> &Coherence {
+		&self.state.runtime.coherence
+	}
+
+	/// Isolate the reads for one top-level result. The new context shares the
+	/// request's task memoization, validation boundary, and committed writes.
+	/// Inside a task, its collector stays attached to capture all child calls.
+	pub fn fork_reads(&self) -> Self {
+		let mut ctx = self.clone();
+		if matches!(ctx.role, CtxRole::Root) {
+			ctx.reads = self.coherence().collect();
+		}
+		ctx
+	}
+
+	/// Establish a common validation boundary for a batch of top-level calls
+	/// in this request. Database freshness refers to this snapshot or later.
+	/// Call again after an external write. On failure, calls bypass reuse.
+	pub async fn prepare_reads(&self, freshness: Freshness) -> bool {
+		let access = self.coherence().prepare_access(freshness).await;
+		*lock(&self.state.boundary) = Some(access);
+		matches!(access, Access::Prepared(_))
+	}
+
+	pub(super) fn plan_access(&self, policy: Option<Freshness>) -> AccessPlan {
+		let inherited = match &self.role {
+			CtxRole::Root => *lock(&self.state.boundary),
+			CtxRole::Run(run) => Some(run.access),
+		};
+		self.coherence().plan_access(inherited, policy)
+	}
+
 	/// The application state of the runtime that created this context.
 	pub fn state(&self) -> &Arc<State> {
 		&self.state.app_state
@@ -172,6 +262,7 @@ impl CtxRole {
 /// A run's identity and the cancellation that stops it.
 #[derive(Clone)]
 pub(crate) struct RunRole {
+	pub(crate) access: Access,
 	pub(crate) run_id: RunId,
 	pub(crate) cancel: CancellationToken,
 }
@@ -179,6 +270,7 @@ pub(crate) struct RunRole {
 /// The context of one run: the memoized outcomes of the context that started
 /// the run, the run's cancellation, and the run as the caller of nested calls.
 pub(crate) struct RunCtx<State> {
+	pub(crate) reads: ReadCollector,
 	pub(crate) state: Arc<CtxState<State>>,
 	pub(crate) run: RunRole,
 }
@@ -189,6 +281,7 @@ impl<State> RunCtx<State> {
 		TaskCtx {
 			state: self.state,
 			role: CtxRole::Run(self.run),
+			reads: self.reads,
 		}
 	}
 }
@@ -197,9 +290,14 @@ pub(crate) struct CtxState<State> {
 	pub(crate) runtime: Arc<RuntimeState>,
 	pub(crate) app_state: Arc<State>,
 	pub(crate) caches: TaskCaches,
+	writes: WriteCollector,
+	boundary: Mutex<Option<Access>>,
 }
 
 pub(crate) struct RuntimeState {
+	pub(crate) coherence: Coherence,
+	id: u64,
+	input_hasher: RandomState,
 	pub(crate) events: EventSender,
 	shared_admission: AtomicU8,
 	pub(crate) cancel: CancellationToken,
@@ -216,6 +314,20 @@ enum SharedAdmissionState {
 }
 
 impl RuntimeState {
+	pub(super) fn task_key(&self, task: &TaskIdentity) -> RuntimeTask {
+		RuntimeTask {
+			runtime_id: self.id,
+			task_id: task.id,
+		}
+	}
+
+	pub(super) fn task_input(&self, task: &TaskIdentity, input: &impl Hash) -> TaskInput {
+		TaskInput {
+			task: self.task_key(task),
+			input_hash: self.input_hasher.hash_one(input),
+		}
+	}
+
 	fn close(&self) {
 		let first_close = self
 			.shared_admission
@@ -226,8 +338,9 @@ impl RuntimeState {
 				Ordering::Acquire,
 			)
 			.is_ok();
-		// Every closer completes cancellation and cache clearing before returning,
-		// including a closer that races with the first close operation.
+		// Every closer ensures cancellation has been requested and the caches
+		// are detached before returning. Only the caller that detaches them
+		// drops retained entries outside the locks. Other callers need not wait.
 		self.cancel.cancel();
 		self.shared_caches.close();
 		if first_close && let Some(sender) = &self.events {
@@ -247,8 +360,18 @@ impl RuntimeState {
 		}
 	}
 
-	pub(crate) fn create_run_id(&self) -> RunId {
-		RunId(allocate_id(&self.next_run_id))
+	pub(super) fn new_run(self: &Arc<Self>, caller: Option<RunId>) -> (RunId, Option<WaitGuard>) {
+		// Register the incoming edge before choosing a shared dependency.
+		// That dependency may already be waiting for this caller.
+		let run_id = RunId(allocate_id(&self.next_run_id));
+		let wait = self
+			.start_wait(caller, run_id)
+			.unwrap_or_else(|()| unreachable!("a new run waits on nothing"));
+		(run_id, wait)
+	}
+
+	pub(super) fn has_wait_path(&self, path: WaitPath) -> bool {
+		lock(&self.waits).reaches(path)
 	}
 
 	pub(crate) fn start_wait(
@@ -284,9 +407,9 @@ impl RuntimeState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct RunId(pub(crate) u64);
 
-struct WaitPath {
-	from: RunId,
-	to: RunId,
+pub(super) struct WaitPath {
+	pub(super) from: RunId,
+	pub(super) to: RunId,
 }
 
 #[derive(Default)]
@@ -391,14 +514,6 @@ impl TaskCaches {
 			.downcast()
 			.unwrap_or_else(|_| unreachable!("one task identity has one cache type"))
 	}
-
-	pub(crate) fn find<Cache: Send + Sync + 'static>(&self, id: u64) -> Option<Arc<Cache>> {
-		Some(
-			Arc::clone(&lock(&self.0).entries.get(&id)?.1)
-				.downcast()
-				.unwrap_or_else(|_| unreachable!("one task identity has one cache type")),
-		)
-	}
 }
 
 pub(crate) trait ClearCache {
@@ -500,18 +615,6 @@ impl SharedCaches {
 		};
 		Some(
 			cache
-				.downcast()
-				.unwrap_or_else(|_| unreachable!("one task identity has one shared cache type")),
-		)
-	}
-
-	pub(crate) fn find<Cache: Send + Sync + 'static>(&self, id: u64) -> Option<Arc<Cache>> {
-		let guard = lock(&self.caches);
-		let SharedCachesState::Open(caches) = &*guard else {
-			return None;
-		};
-		Some(
-			Arc::clone(&caches.get(&id)?.cache)
 				.downcast()
 				.unwrap_or_else(|_| unreachable!("one task identity has one shared cache type")),
 		)

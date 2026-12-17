@@ -4,24 +4,39 @@ import * as Exit from "effect/Exit";
 import * as Result from "effect/Result";
 import * as Scope from "effect/Scope";
 import { getErrorMsg } from "primitives-ts/error-msgs";
-import type { BootstrapPayload } from "../protocol/wire.ts";
+import { HTTP_PROTOCOL } from "../protocol/contract.ts";
+import type {
+	BootstrapPayload,
+	ErrorViewReference,
+	ImmediatePack,
+} from "../protocol/wire.ts";
 import { readBootstrapPayload, readFailurePosition } from "../protocol/wire.ts";
 import { recordBootMetadata, settleBoot } from "./boot-metadata.ts";
 import { commitFrame, requestFrameConfirmation } from "./commit.ts";
 import type { ClientCtx } from "./ctx.ts";
 import { ClientBootError } from "./errors.ts";
 import { reportFailure } from "./events.ts";
-import type { HostHistoryEntry, HostScrollTarget } from "./host.ts";
+import { EMPTY_HOST_STYLESHEETS } from "./host.ts";
+import type {
+	HostHistoryEntry,
+	HostScrollTarget,
+	HostResidentImmediatePack,
+	HostStylesheetSet,
+} from "./host.ts";
+import { cancelActiveImmediateReconciliation } from "./immediate-reconciliation.ts";
 import {
 	handlePageShowPersisted,
+	restartPendingNav,
 	handleTraversal,
 	handleTraversalReturnSettled,
 } from "./nav.ts";
 import type { PreparationOutcome, PreparedPage } from "./prepare.ts";
-import { prepareBootPage, startPreparation } from "./prepare.ts";
+import { prepareFullPage, startPreparation } from "./prepare.ts";
+import { pageForHost } from "./read-page.ts";
 import { mountRenderer } from "./renderer-ownership.ts";
 import {
 	checkRevalidationOptions,
+	cancelActiveRevalidation,
 	handleFocusRevalidation,
 	registerRevalidationDemand,
 } from "./revalidation.ts";
@@ -30,7 +45,7 @@ import {
 	retireAllRouteCache,
 } from "./route-cache.ts";
 import { closeScope, MAX_TIMER_MILLIS } from "./runtime.ts";
-import { getCoreState } from "./state.ts";
+import { getCoreState, updateState } from "./state.ts";
 import { readDestination, resolveHttpRedirectUrl } from "./targets.ts";
 import { activeThemeAtom, THEME_ENABLED } from "./theme.ts";
 import { startWorkIndicator } from "./work-indicator.ts";
@@ -42,6 +57,81 @@ runtime hooks and event listeners.
 */
 
 const MAX_BOOT_TRAVERSAL_RETRIES = 5;
+
+function remapBundles<
+	T extends { readonly cssBundles?: ReadonlyArray<string> },
+>(input: T, replacements: ReadonlyMap<string, string>): T {
+	if (!input.cssBundles?.some((path) => replacements.has(path))) {
+		return input;
+	}
+	return {
+		...input,
+		cssBundles: input.cssBundles.map(
+			(path) => replacements.get(path) ?? path,
+		),
+	};
+}
+
+function remapErrorStyles<
+	T extends { readonly errorView?: ErrorViewReference },
+>(input: T, replacements: ReadonlyMap<string, string>): T {
+	if (!input.errorView) {
+		return input;
+	}
+	const errorView = remapBundles(input.errorView, replacements);
+	return errorView === input.errorView ? input : { ...input, errorView };
+}
+
+function remapPacks(
+	packs: ReadonlyArray<ImmediatePack>,
+	replacements: ReadonlyMap<string, string>,
+) {
+	// Pack styles reference positions in this array. Converging URLs must
+	// retain their ordinals even though they use a single link.
+	return packs.map((pack) => {
+		return {
+			...pack,
+			cssBundleUrls: pack.cssBundleUrls.map(
+				(path) => replacements.get(path) ?? path,
+			),
+		};
+	});
+}
+
+// Boots can admit the same payload before either completes. Its URL
+// references belong to each admission, even if another boot has already
+// consumed the document's data element by the time the host attaches.
+function collectBootstrapStylesheets(
+	payload: BootstrapPayload,
+): ReadonlyArray<string> {
+	return [
+		...payload.immediatePacks.flatMap((pack) => pack.cssBundleUrls),
+		...payload.routes.flatMap((record) => {
+			return [
+				...(record.cssBundles ?? []),
+				...(record.errorView?.cssBundles ?? []),
+			];
+		}),
+		...(payload.failure?.errorView?.cssBundles ?? []),
+	];
+}
+
+function remapHostPacks(
+	packs: ReadonlyArray<HostResidentImmediatePack>,
+	replacements: ReadonlyMap<string, string>,
+) {
+	return packs.map((pack) => {
+		const routes = pack.routes.map((route) => {
+			return remapErrorStyles(
+				remapBundles(route, replacements),
+				replacements,
+			);
+		});
+		return routes.some((route, index) => route !== pack.routes[index])
+			? { ...pack, routes }
+			: pack;
+	});
+}
 
 /** The first page's scroll: the entry's remembered position, else its hash. */
 function selectFirstScroll(
@@ -59,14 +149,133 @@ function selectFirstScroll(
 		: { hash: url.hash, scrollToTopIfMissing: false };
 }
 
+function failBoot(
+	ctx: ClientCtx,
+	cause: unknown,
+	msg: string,
+): Effect.Effect<never, ClientBootError> {
+	return Effect.gen(function* () {
+		settleBoot(ctx, false);
+		if (getCoreState(ctx).lifecycle === "disposed") {
+			return yield* Effect.fail(
+				new ClientBootError({
+					reason: "disposed",
+					msg: "The client was disposed during boot.",
+					cause,
+				}),
+			);
+		}
+		reportFailure(ctx, "boot", cause);
+		return yield* Effect.fail(
+			new ClientBootError({ reason: "failure", msg, cause }),
+		);
+	});
+}
+
+export type AdmittedBootstrap = {
+	readonly payload: BootstrapPayload;
+	readonly disposeFn: (() => void) | undefined;
+};
+
+/** Read exactly once before constructing application services or loading any
+ * views. A server payload cannot choose the contract for this client. */
+export function admitBootstrap(
+	ctx: ClientCtx,
+): Effect.Effect<AdmittedBootstrap, ClientBootError> {
+	return Effect.gen(function* () {
+		const bootstrap = ctx.host.readBootstrapData();
+		if (bootstrap.kind === "missing") {
+			return yield* failBoot(ctx, bootstrap.cause, bootstrap.msg);
+		}
+		let payload: BootstrapPayload;
+		if (bootstrap.kind === "parsed") {
+			payload = bootstrap.payload;
+			if (payload.failure !== undefined) {
+				const index = readFailurePosition(
+					payload.failure.positionIndex,
+					payload.routes,
+				);
+				if (Result.isFailure(index)) {
+					return yield* failBoot(
+						ctx,
+						index.failure,
+						"The bootstrap failure does not follow the successful routes.",
+					);
+				}
+			}
+		} else {
+			const parsed = Result.try(
+				() => JSON.parse(bootstrap.text) as unknown,
+			);
+			if (Result.isFailure(parsed)) {
+				return yield* failBoot(
+					ctx,
+					parsed.failure,
+					"The bootstrap data is not JSON.",
+				);
+			}
+			const validated = readBootstrapPayload(parsed.success);
+			if (Result.isFailure(validated)) {
+				return yield* failBoot(
+					ctx,
+					validated.failure,
+					"The bootstrap data is not Vorma's.",
+				);
+			}
+			payload = validated.success;
+		}
+
+		const expected = ctx.clientContract;
+		if (
+			ctx.host.moduleDelivery === "bundled" &&
+			ctx.options.loadModuleFn !== undefined
+		) {
+			const msg = "A bundled host cannot use a browser module loader.";
+			return yield* failBoot(ctx, new Error(msg), msg);
+		}
+		if (
+			expected.protocolVersion !== HTTP_PROTOCOL.version ||
+			payload.protocolVersion !== expected.protocolVersion ||
+			payload.contractVersion !== expected.contractVersion ||
+			payload.apiVersion !== expected.apiVersion ||
+			!payload.runtimeVersion ||
+			payload.runtimeVersion === HTTP_PROTOCOL.bundledRuntime
+		) {
+			return yield* failBoot(
+				ctx,
+				{
+					expected,
+					protocolVersion: payload.protocolVersion,
+					contractVersion: payload.contractVersion,
+					apiVersion: payload.apiVersion,
+				},
+				"The initial server response is incompatible with this client.",
+			);
+		}
+		recordBootMetadata(ctx, {
+			...expected,
+			clientBuildId: payload.clientBuildId,
+			runtimeVersion:
+				ctx.host.moduleDelivery === "bundled"
+					? HTTP_PROTOCOL.bundledRuntime
+					: payload.runtimeVersion,
+		});
+		return {
+			payload: pageForHost(ctx, payload),
+			disposeFn: bootstrap.disposeFn,
+		};
+	});
+}
+
 export function bootClient(
 	ctx: ClientCtx,
+	admitted?: AdmittedBootstrap,
 ): Effect.Effect<void, ClientBootError> {
 	return Effect.gen(function* () {
 		const mountTarget = ctx.host.resolveMountTarget(
 			ctx.options.mountTarget,
 		);
-		const bootstrap = ctx.host.readBootstrapData();
+
 		const url = new URL(ctx.host.getCurrentHref());
 
 		function readCurrentEntry(): HostHistoryEntry | undefined {
@@ -80,71 +289,18 @@ export function bootClient(
 
 		const entry = readCurrentEntry();
 
-		function failBoot(
-			cause: unknown,
-			msg: string,
-		): Effect.Effect<never, ClientBootError> {
-			return Effect.gen(function* () {
-				settleBoot(ctx, false);
-				if (getCoreState(ctx).lifecycle === "disposed") {
-					return yield* Effect.fail(
-						new ClientBootError({
-							reason: "disposed",
-							msg: "The client was disposed during boot.",
-							cause,
-						}),
-					);
-				}
-				reportFailure(ctx, "boot", cause);
-				return yield* Effect.fail(
-					new ClientBootError({ reason: "failure", msg, cause }),
-				);
-			});
-		}
-
 		if (Result.isFailure(mountTarget)) {
 			return yield* failBoot(
+				ctx,
 				mountTarget.failure.cause,
 				mountTarget.failure.msg,
 			);
 		}
-		if (bootstrap.kind === "missing") {
-			return yield* failBoot(bootstrap.cause, bootstrap.msg);
-		}
-		let payload: BootstrapPayload;
-		if (bootstrap.kind === "parsed") {
-			payload = bootstrap.payload;
-			if (payload.failure !== undefined) {
-				const index = readFailurePosition(
-					payload.failure.positionIndex,
-					payload.routes,
-				);
-				if (Result.isFailure(index)) {
-					return yield* failBoot(
-						index.failure,
-						"The bootstrap failure does not follow the successful routes.",
-					);
-				}
-			}
-		} else {
-			const parsed = Result.try(
-				() => JSON.parse(bootstrap.text) as unknown,
-			);
-			if (Result.isFailure(parsed)) {
-				return yield* failBoot(
-					parsed.failure,
-					"The bootstrap data is not JSON.",
-				);
-			}
-			const validated = readBootstrapPayload(parsed.success);
-			if (Result.isFailure(validated)) {
-				return yield* failBoot(
-					validated.failure,
-					"The bootstrap data is not Vorma's.",
-				);
-			}
-			payload = validated.success;
-		}
+		const bootstrap = admitted ?? (yield* admitBootstrap(ctx));
+		let payload = bootstrap.payload;
+		let initialCss: HostStylesheetSet | undefined;
+		let hasOutdatedBootstrapStyles = false;
+		let hostPacks = ctx.host.residentImmediatePacks ?? [];
 		if (THEME_ENABLED && ctx.host.installTheme !== undefined) {
 			// Mounted views can still read the theme while the renderer unmounts.
 			// The document scope closes after unmount or when boot fails.
@@ -153,51 +309,156 @@ export function bootClient(
 					ctx.host.installTheme({
 						onChangeFn: (theme) =>
 							ctx.registry.set(activeThemeAtom, theme),
-						onStorageErrorFn: (error) =>
-							reportFailure(ctx, "theme", error),
+						onStorageErrorFn: (error) => {
+							reportFailure(
+								ctx,
+								{ source: "theme", operation: "storage" },
+								error,
+							);
+						},
 					}),
 				),
 				ctx.generation.documentScope,
 			);
 			if (Result.isFailure(installed)) {
-				reportFailure(ctx, "theme", installed.failure);
+				reportFailure(
+					ctx,
+					{ source: "theme", operation: "install" },
+					installed.failure,
+				);
 			}
 		}
-		recordBootMetadata(ctx, {
-			clientBuildId: payload.clientBuildId,
-		});
-		yield* Scope.provide(
-			ctx.host.attachRuntimeHooks({
-				devMode: payload.devMode,
-				onDevRevalidate: () => {
-					registerRevalidationDemand(ctx, {
-						immediate: false,
-						skipWorkIndicator: true,
-						waiter: undefined,
-					});
-				},
-				onDevCssLinks: () => {
-					if (getCoreState(ctx).lifecycle === "ready") {
-						retireAllRouteCache(ctx);
-					}
-				},
-			}),
-			ctx.scope,
-		);
-		if (
-			ctx.host.residentImmediatePacks !== undefined &&
-			ctx.host.residentImmediatePacks.length > 0
+		// A dev signal can arrive after the old response but before a dynamic
+		// import or stylesheet settles. Retire its owners before accepting URLs
+		// from the new graph. Endpoint operations have independent lifetimes.
+		function checkReadyForAssetUpdate(): boolean {
+			const { lifecycle } = getCoreState(ctx);
+			if (lifecycle === "ready") {
+				return true;
+			}
+			// A change before the first commit can invalidate the bootstrap itself.
+			// The fresh document names the announced revision, so it cannot replay it.
+			if (lifecycle !== "disposed") {
+				const reloaded = ctx.host.leaveDocument({
+					load: { kind: "reload" },
+				});
+				if (Result.isFailure(reloaded)) {
+					reportFailure(ctx, "boot", reloaded.failure);
+				}
+			}
+			return false;
+		}
+		function refreshAssets(): void {
+			if (!checkReadyForAssetUpdate()) {
+				return;
+			}
+			cancelActiveImmediateReconciliation(ctx);
+			cancelActiveRevalidation(ctx, { abandonRunningAttempt: true });
+			ctx.immediatePacks.clear();
+			ctx.clientLoaderRegistry.clearDeployment();
+			retireAllRouteCache(ctx);
+			registerRevalidationDemand(ctx, {
+				immediate: false,
+				skipWorkIndicator: true,
+				waiter: undefined,
+			});
+			restartPendingNav(ctx);
+		}
+		function commitDevCssUpdate(
+			pairs: ReadonlyArray<readonly [string, string]> | undefined,
 		) {
-			ctx.immediatePacks.registerHostPacks(
-				ctx,
-				ctx.host.residentImmediatePacks,
+			const frame = getCoreState(ctx).frame;
+			const replaced = new Map(pairs);
+			const remapped = remapHostPacks(hostPacks, replaced);
+			const changed = remapped.filter(
+				(pack, index) => pack !== hostPacks[index],
 			);
+			hostPacks = remapped;
+			if (changed.length > 0) {
+				ctx.immediatePacks.registerHostPacks(ctx, changed);
+			}
+			// The browser's swap owns active links and retains the applied link
+			// on failure. Only future preparations adopt the new references.
+			retireAllRouteCache(ctx);
+			ctx.immediatePacks.clear();
+			if (frame !== undefined) {
+				const updated = {
+					...frame,
+					immediatePacks: remapPacks(frame.immediatePacks, replaced),
+					records: frame.records.map((record) => {
+						return remapErrorStyles(record, replaced);
+					}),
+				};
+				updateState(ctx, (state) => {
+					return state.frame === frame
+						? { ...state, frame: updated }
+						: state;
+				});
+				ctx.immediatePacks.registerServerPacks(ctx, updated);
+			}
+			ctx.replacePendingPageReads();
 		}
-		const head = ctx.host.readInitialHead();
+		if (ctx.host.moduleDelivery !== "bundled") {
+			const handoff = yield* Scope.provide(
+				ctx.host.attachRuntimeHooks({
+					devMode: payload.devMode,
+					bootstrapStylesheets: payload.devMode
+						? collectBootstrapStylesheets(payload)
+						: undefined,
+					onDevRevalidate: refreshAssets,
+					planDevCssUpdate: (pairs) => {
+						return getCoreState(ctx).lifecycle === "ready"
+							? {
+									kind: "ready",
+									commitFn: () => commitDevCssUpdate(pairs),
+								}
+							: { kind: "declined" };
+					},
+				}),
+				ctx.scope,
+			);
+			if (handoff !== undefined) {
+				const { applied, latest } = handoff;
+				initialCss = handoff.stylesheets;
+				for (const [original, active] of applied) {
+					if (active !== (latest.get(original) ?? original)) {
+						hasOutdatedBootstrapStyles = true;
+						break;
+					}
+				}
+				// The first frame uses the links that actually loaded. Future
+				// pack and error preparations must use the latest graph even
+				// when a displayed style is still waiting for its replacement.
+				payload = {
+					...payload,
+					routes: payload.routes.map((record) => {
+						return remapErrorStyles(
+							remapBundles(record, applied),
+							latest,
+						);
+					}),
+					failure:
+						payload.failure &&
+						remapErrorStyles(payload.failure, applied),
+					immediatePacks: remapPacks(payload.immediatePacks, latest),
+				};
+				hostPacks = remapHostPacks(hostPacks, latest);
+			}
+		}
+		if (hostPacks.length > 0) {
+			ctx.immediatePacks.registerHostPacks(ctx, hostPacks);
+		}
+		const head =
+			ctx.host.moduleDelivery === "bundled"
+				? Result.succeed([])
+				: ctx.host.readInitialHead();
 		if (Result.isFailure(head)) {
-			return yield* failBoot(head.failure, head.failure.msg);
+			return yield* failBoot(ctx, head.failure, head.failure.msg);
 		}
-		const initialStylesheets = ctx.host.readInitialStylesheets();
+		const initialStylesheets =
+			ctx.host.moduleDelivery === "bundled"
+				? EMPTY_HOST_STYLESHEETS
+				: (initialCss ?? ctx.host.readInitialStylesheets());
 		const bootstrapDestination = payload.destination;
 
 		let prepared: PreparedPage | undefined;
@@ -224,8 +485,11 @@ export function bootClient(
 			if (canUseBootstrapPayload) {
 				candidateScope = Scope.forkUnsafe(ctx.scope, "sequential");
 				candidateDocumentUpdate = "skip";
-				outcome = yield* prepareBootPage(ctx, {
+				outcome = yield* prepareFullPage(ctx, {
+					coherence: payload.coherence,
+					assetBuildId: payload.clientBuildId,
 					records: payload.routes,
+					read: { kind: "bootstrap" },
 					guaranteedPrefixLength: payload.guaranteedPrefixLength,
 					serverFailure: payload.failure,
 					immediatePacks: payload.immediatePacks,
@@ -234,6 +498,7 @@ export function bootClient(
 					head: head.success,
 					documentAttrs: payload.documentAttrs,
 					stylesheets: initialStylesheets,
+					stylesheetsReady: Effect.void,
 					scope: candidateScope,
 				}).pipe(
 					Effect.onInterrupt(() => {
@@ -325,6 +590,7 @@ export function bootClient(
 				const cause =
 					outcome.kind === "failure" ? outcome.cause : outcome;
 				return yield* failBoot(
+					ctx,
 					cause,
 					getErrorMsg(cause) ??
 						"The first page could not be prepared.",
@@ -337,6 +603,11 @@ export function bootClient(
 			if (readDestination(latestUrl) !== readDestination(targetUrl)) {
 				closeScope(candidateScope);
 				continue;
+			}
+			if (canUseBootstrapPayload && hasOutdatedBootstrapStyles) {
+				// A pending or failed live edit can keep the old link on
+				// screen. Never reuse that graph on a future visit.
+				outcome.cacheWrite.state = { kind: "retired" };
 			}
 			prepared = outcome;
 			preparedScope = candidateScope;
@@ -369,6 +640,7 @@ export function bootClient(
 		if (Result.isFailure(revalidationOptions)) {
 			closeScope(preparedScope);
 			return yield* failBoot(
+				ctx,
 				revalidationOptions.failure,
 				revalidationOptions.failure.message,
 			);
@@ -387,12 +659,14 @@ export function bootClient(
 			const configError = Cause.findError(indicator.cause);
 			if (configError._tag === "Success") {
 				return yield* failBoot(
+					ctx,
 					configError.success,
 					`The work indicator's ${configError.success.delay} delay must be between 0 and ${MAX_TIMER_MILLIS.toLocaleString("en-US")} milliseconds.`,
 				);
 			}
 			const cause = Cause.squash(indicator.cause);
 			return yield* failBoot(
+				ctx,
 				cause,
 				getErrorMsg(cause) ?? "The work indicator could not start.",
 			);
@@ -415,6 +689,7 @@ export function bootClient(
 		if (Result.isFailure(committed)) {
 			closeScope(preparedScope);
 			return yield* failBoot(
+				ctx,
 				committed.failure.cause,
 				"The first page could not be committed.",
 			);
@@ -423,6 +698,7 @@ export function bootClient(
 		if (Result.isFailure(mounted)) {
 			closeScope(preparedScope);
 			return yield* failBoot(
+				ctx,
 				mounted.failure,
 				"The renderer could not mount the application.",
 			);
@@ -435,6 +711,7 @@ export function bootClient(
 			if (Result.isFailure(confirmation)) {
 				closeScope(preparedScope);
 				return yield* failBoot(
+					ctx,
 					confirmation.failure.cause,
 					"The first page could not be committed.",
 				);

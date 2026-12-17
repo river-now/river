@@ -81,9 +81,8 @@ pub enum PgTestHarnessPoolers {
 ///   each other's loopback ports across separate directories through abstract Unix domain sockets;
 ///   on other operating systems, port exclusion between harnesses of different processes requires
 ///   that the processes share this directory.
-/// - `PGOPTIONS` must not be set: `sqlx` would send it as startup options on every connection
-///   of the harness, so startup fails in the [`Environment`](PgTestHarnessPhase::Environment)
-///   phase and a connection in the [`ClientConnect`](PgTestHarnessPhase::ClientConnect) phase.
+/// - PostgreSQL client environment variables, including `PGOPTIONS`, and
+///   password files have no effect on the harness or its connections.
 #[derive(Clone, Debug)]
 pub struct PgTestHarnessConfig {
 	/// The PostgreSQL image, as `name:tag`, `name@sha256:digest`, or `name:tag@sha256:digest`.

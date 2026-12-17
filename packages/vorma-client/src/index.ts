@@ -1,6 +1,6 @@
 /**
  * Shared browser utilities and generic contracts for Vorma.
- * Import application operations and specialized types from `vorma.gen.ts`.
+ * Import application operations and specialized types from `vorma.gen.app.ts`.
  * Run the application's `tsgen` command before type-checking.
  */
 export {
@@ -28,13 +28,15 @@ export {
 	revalidate,
 	trackWork,
 	AssetPreloadError,
-	BuildSkewError,
+	ApiVersionRejectedError,
 	ClientBootError,
 	ClientUnavailableError,
 	DeclaredEndpointError,
 	EndpointRejectedError,
 	EndpointSupersededError,
 	EndpointTransportError,
+	EndpointStreamInterruptedError,
+	EndpointStreamRedirectedError,
 	InvalidEndpointInputError,
 	InvalidTargetError,
 	NavError,
@@ -68,11 +70,16 @@ export type {
 	NotFoundViewPattern,
 	NotFoundViewServerOutput,
 	OrUndefined,
+	PagePattern,
 	PageTarget,
 	ParamName,
 	PatternMatch,
 	QueryApiEndpointCall,
-	RejectUndeclaredOptions,
+	ApiEndpointIdentity,
+	ApiEndpointEvent,
+	ApiEndpointStreamError,
+	ApiEndpointStreamOptions,
+	StreamApiEndpointCall,
 	StaticPublicAssetName,
 	TransitionMode,
 	ErrorViewPattern,
@@ -122,12 +129,14 @@ export type {
 	SharedClientOptions,
 	FailureSource,
 	InvalidateClientDataOptions,
+	RevalidationOptions,
 	MutationEndpointSuccess,
 	NavOptions,
 	NavResult,
 	NavSource,
 	NavState,
 	PageError,
+	PageRequestKind,
 	PageState,
 	PatternMatchSummary,
 	PreparedRoute,

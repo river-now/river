@@ -12,13 +12,14 @@
 //! with a combined KDF output and an addressing key independent of encryption
 //! rotation.
 //!
-//! [`password_derivation`], [`password_encryption`], and
-//! [`password_encrypted_key`] hedge Argon2id (BLAKE2b) and Balloon(SHA3-512)
+//! The `password-derivation` feature enables `password_derivation`,
+//! `password_encryption`, and `password_encrypted_key`. These modules
+//! hedge Argon2id (BLAKE2b) and Balloon(SHA3-512)
 //! (Keccak sponge) with explicit resource limits, combining both
 //! outputs through the shared hedged KDF, and seal payloads and keys through
 //! the shared envelope. The branches run sequentially with separate workspaces.
 //!
-//! [`signature`] provides the owned, versioned composite signature protocol,
+//! With the `signatures` feature, `signature` provides the owned, versioned composite signature protocol,
 //! which requires both SLH-DSA-SHA2-256f and ML-DSA-87, and [`algorithms`]
 //! exposes named algorithm modules with FIPS encodings.
 //!
@@ -27,7 +28,7 @@
 //! it. How a value becomes bytes is the caller's choice. A [`Keyset`](crate::crypto::keysets::Keyset) binds its
 //! keys to a purpose string, which separates the domains of different uses of
 //! the same keys. Randomness comes from the platform's secure random source.
-//! [`primitives_rs::random::secure_bytes`] and [`primitives_rs::secret_bytes`] also provide entropy and
+//! [`crate::random::secure_bytes`] and [`crate::secret_bytes`] also provide entropy and
 //! secret buffers without requiring encryption.
 //!
 //! Browser WASM consumers must enable `getrandom` 0.4's `wasm_js` feature in

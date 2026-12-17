@@ -11,8 +11,8 @@ import * as Scope from "effect/Scope";
 
 export { MAX_TIMER_MILLIS } from "primitives-ts/__internal";
 
-function defaultCleanupErrorHandler(cause: unknown): void {
-	console.error("A Vorma cleanup failed.", cause);
+function defaultCleanupErrorHandler(): void {
+	console.error("A Vorma cleanup failed.");
 }
 
 /** Reports whether an Effect `Scope` has already closed. */

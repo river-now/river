@@ -6,11 +6,14 @@ use std::sync::LazyLock;
 use serde::Serialize;
 
 use crate::contract::{
-	CRITICAL_CSS_ELEMENT_ID, CSS_BUNDLE_ATTR, CSS_PRELOAD_ATTR, DEV_CONFIG_ELEMENT_ID,
-	DEV_CRITICAL_CSS_PATH, DEV_CSS_LINKS_EVENT, DEV_EVENT_CSS, DEV_EVENT_CSS_LINKS,
-	DEV_EVENT_ERROR, DEV_EVENT_READY, DEV_EVENT_REBUILDING, DEV_EVENT_RELOAD, DEV_EVENT_REVALIDATE,
-	DEV_EVENTS_ORIGIN_HEADER, DEV_OVERLAY_ELEMENT_ID, DEV_READINESS_PATH, DEV_REVALIDATE_EVENT,
-	DEV_SNAPSHOT_EVENT, HOST_HOOKS_SYMBOL_KEY,
+	CRITICAL_CSS_ELEMENT_ID, CSS_BUNDLE_ATTR, CSS_PERSISTENT_ATTR, CSS_PRELOAD_ATTR,
+	CSS_UNAPPLIED_MEDIA, DATA_ELEMENT_ID, DEV_BROWSER_BINDINGS, DEV_CONFIG_ELEMENT_ID,
+	DEV_CRITICAL_CSS_PATH, DEV_CSS_HANDOFF_SYMBOL_KEY, DEV_CSS_LINKS_EVENT, DEV_EVENT_CSS,
+	DEV_EVENT_CSS_LINKS, DEV_EVENT_ERROR, DEV_EVENT_READY, DEV_EVENT_REBUILDING, DEV_EVENT_RELOAD,
+	DEV_EVENT_REVALIDATE, DEV_EVENTS_ORIGIN_HEADER, DEV_OVERLAY_ALERT_ROLE, DEV_OVERLAY_ELEMENT_ID,
+	DEV_OVERLAY_STATUS_ROLE, DEV_READINESS_PATH, DEV_REVALIDATE_EVENT, DEV_SNAPSHOT_EVENT,
+	DevBrowserBindings, HOST_HOOKS_SYMBOL_KEY, LAZY_STYLESHEET_SYMBOL_KEY,
+	REQUESTED_STYLESHEET_SYMBOL_KEY,
 };
 
 /// Wire names for development Server-Sent Events `kind` discriminants.
@@ -38,6 +41,8 @@ pub struct DevEventKinds {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DevBrowserConfig<'a> {
+	#[serde(flatten)]
+	bindings: DevBrowserBindings,
 	/// Loopback SSE URL for development updates.
 	pub events_url: &'a str,
 	/// SSE event name for the initial development state.
@@ -48,6 +53,8 @@ pub struct DevBrowserConfig<'a> {
 	pub readiness_path: &'static str,
 	/// Response header containing the active event server origin.
 	pub events_origin_header: &'static str,
+	/// Initial page payload with references to CSS outside the current view.
+	pub data_element_id: &'static str,
 	/// Element ID of the rebuild status overlay container.
 	pub overlay_id: &'static str,
 	/// Element ID of the inline critical CSS `<style>` element.
@@ -58,6 +65,16 @@ pub struct DevBrowserConfig<'a> {
 	pub css_bundle_attr: &'static str,
 	/// Attribute name marking preloaded Vorma-managed stylesheet links.
 	pub css_preload_attr: &'static str,
+	/// Attribute marking stylesheets that stay active across navigations.
+	pub css_persistent_attr: &'static str,
+	/// Media query that lets a stylesheet load without applying it.
+	pub css_unapplied_media: &'static str,
+	/// Document hook for resolving dynamic imports and handing development CSS to each host.
+	pub css_handoff_key: &'static str,
+	/// Pending dynamic imports can follow a live stylesheet replacement.
+	pub lazy_prop_key: &'static str,
+	/// The requested URL remains on the applied link across host changes.
+	pub requested_stylesheet_key: &'static str,
 	/// Global symbol registry key for registered `NavigationHost` hooks.
 	pub host_hooks_key: &'static str,
 	/// Window event name dispatched for in-place revalidation when no host hook is registered.
@@ -72,16 +89,23 @@ impl<'a> DevBrowserConfig<'a> {
 	/// Builds the runtime development browser configuration for `events_url`.
 	pub fn new(events_url: &'a str, revision: u64) -> Self {
 		Self {
+			bindings: DEV_BROWSER_BINDINGS,
 			events_url,
 			snapshot_event: DEV_SNAPSHOT_EVENT,
 			revision,
 			readiness_path: DEV_READINESS_PATH,
 			events_origin_header: DEV_EVENTS_ORIGIN_HEADER,
+			data_element_id: DATA_ELEMENT_ID,
 			overlay_id: DEV_OVERLAY_ELEMENT_ID,
 			critical_css_id: CRITICAL_CSS_ELEMENT_ID,
 			critical_css_query_prefix: format!("{DEV_CRITICAL_CSS_PATH}?"),
 			css_bundle_attr: CSS_BUNDLE_ATTR,
 			css_preload_attr: CSS_PRELOAD_ATTR,
+			css_persistent_attr: CSS_PERSISTENT_ATTR,
+			css_unapplied_media: CSS_UNAPPLIED_MEDIA,
+			css_handoff_key: DEV_CSS_HANDOFF_SYMBOL_KEY,
+			lazy_prop_key: LAZY_STYLESHEET_SYMBOL_KEY,
+			requested_stylesheet_key: REQUESTED_STYLESHEET_SYMBOL_KEY,
 			host_hooks_key: HOST_HOOKS_SYMBOL_KEY,
 			revalidate_event: DEV_REVALIDATE_EVENT,
 			css_links_event: DEV_CSS_LINKS_EVENT,
@@ -102,185 +126,10 @@ impl<'a> DevBrowserConfig<'a> {
 /// [`crate::contract::DEV_CLIENT_SCRIPT_PATH`].
 pub fn dev_client_script() -> &'static str {
 	static SCRIPT: LazyLock<String> = LazyLock::new(|| {
-		const TEMPLATE: &str = r##"(() => {
-	const configEl = document.getElementById(__VORMA_DEV_CONFIG_ID__);
-	if (!configEl || !configEl.textContent) return;
-	let CFG;
-	try {
-		CFG = JSON.parse(configEl.textContent);
-	} catch {
-		return;
-	}
-	const events = new EventSource(CFG.eventsUrl);
-	const hostHooks = () => globalThis[Symbol.for(CFG.hostHooksKey)];
-	let overlay;
-	let pendingCritical;
-	let criticalSwapSeq = 0;
-	function show(message, error) {
-		if (!overlay) {
-			overlay = document.createElement("div");
-			overlay.id = CFG.overlayId;
-			document.body.append(overlay);
-		}
-		overlay.textContent = message;
-		overlay.setAttribute("role", error ? "alert" : "status");
-	}
-	function clear() {
-		overlay?.remove();
-		overlay = undefined;
-	}
-	function swapCritical() {
-		pendingCritical?.remove();
-		const current = document.getElementById(CFG.criticalCssId);
-		const next = document.createElement("link");
-		pendingCritical = next;
-		next.rel = "stylesheet";
-		next.href = CFG.criticalCssQueryPrefix + Date.now() + "-" + (++criticalSwapSeq);
-		next.onload = () => {
-			if (pendingCritical !== next) return;
-			current?.remove();
-			next.id = CFG.criticalCssId;
-			pendingCritical = undefined;
-			clear();
-		};
-		next.onerror = () => {
-			if (pendingCritical !== next) return;
-			next.remove();
-			pendingCritical = undefined;
-			show("Stylesheet update failed.", true);
-		};
-		if (current) current.after(next);
-		else document.head.prepend(next);
-	}
-	// Events describe consecutive builds. The applied link can lag behind
-	// several builds if a download fails or another edit arrives first.
-	const latestByLink = new WeakMap();
-	const pendingLinks = new WeakSet();
-	function swapLinks(pairs) {
-		if (!Array.isArray(pairs) || pairs.length === 0) {
-			window.location.reload();
-			return;
-		}
-		const replacements = new Map(pairs);
-		const links = Array.from(document.querySelectorAll('link[rel="stylesheet"]'));
-		for (const link of links) {
-			if (pendingLinks.has(link) || link.hasAttribute(CFG.cssPreloadAttr)) continue;
-			const previous = latestByLink.get(link);
-			const newHref = replacements.get((previous ?? link).getAttribute("href"));
-			if (!newHref) continue;
-			previous?.remove();
-			if (link.getAttribute("href") === newHref) {
-				latestByLink.delete(link);
-				continue;
-			}
-			const next = link.cloneNode();
-			next.setAttribute("href", newHref);
-			next.removeAttribute(CFG.cssBundleAttr);
-			latestByLink.set(link, next);
-			pendingLinks.add(next);
-			next.onload = () => {
-				if (latestByLink.get(link) !== next || !link.isConnected ||
-					link.hasAttribute(CFG.cssPreloadAttr)) {
-					next.remove();
-					return;
-				}
-				latestByLink.delete(link);
-				pendingLinks.delete(next);
-				if (link.hasAttribute(CFG.cssBundleAttr)) {
-					next.setAttribute(CFG.cssBundleAttr, newHref);
-					hostHooks()?.onDevStylesheetReplaced?.({ previous: link, next });
-				}
-				link.remove();
-			};
-			next.onerror = () => {
-				next.remove();
-				if (latestByLink.get(link) === next && link.isConnected) {
-					show("Stylesheet update failed.", true);
-				}
-			};
-			link.after(next);
-		}
-		clear();
-		const hooks = hostHooks();
-		if (hooks && typeof hooks.onDevCssLinks === "function") {
-			hooks.onDevCssLinks(pairs);
-		} else {
-			window.dispatchEvent(new Event(CFG.cssLinksEvent));
-		}
-	}
-	let revision = CFG.revision;
-	function applyUpdate(event, snapshot) {
-		let msg;
-		try {
-			msg = JSON.parse(event.data);
-		} catch {
-			return;
-		}
-		const next = Number(event.lastEventId);
-		if (msg.kind === CFG.kinds.error) {
-			console.error("[vorma dev] Build error:", msg.msg);
-			show(msg.msg, true);
-			return;
-		}
-		if (msg.kind === CFG.kinds.rebuilding) {
-			show("Rebuilding…", false);
-			return;
-		}
-		// The server can serve a document before the runner announces its revision.
-		if (next === revision && event.lastEventId !== "") {
-			clear();
-			return;
-		}
-		// A stylesheet replacement or revalidation is relative to the
-		// previous build. A larger gap requires a fresh document.
-		if (next !== revision + 1) {
-			window.location.reload();
-			return;
-		}
-		revision = next;
-		switch (msg.kind) {
-			case CFG.kinds.ready: clear(); break;
-			case CFG.kinds.css: swapCritical(); break;
-			case CFG.kinds.cssLinks: swapLinks(msg.replacements); break;
-			case CFG.kinds.revalidate:
-				clear();
-				{
-					const hooks = hostHooks();
-					if (hooks && typeof hooks.onDevRevalidate === "function") {
-						hooks.onDevRevalidate();
-					} else if (snapshot) {
-						window.location.reload();
-					} else {
-						window.dispatchEvent(new Event(CFG.revalidateEvent));
-					}
-				}
-				break;
-			case CFG.kinds.reload: window.location.reload(); break;
-		}
-	}
-	// A restarted runner can choose a new loopback port. Only a new
-	// document can authorize that port under the development CSP.
-	events.onerror = async () => {
-		try {
-			const response = await fetch(CFG.readinessPath, {
-				cache: "no-store", redirect: "error", method: "HEAD",
-			});
-			const origin = response.headers.get(CFG.eventsOriginHeader);
-			if (response.ok && origin && origin !== new URL(CFG.eventsUrl).origin) {
-				events.close();
-				window.location.reload();
-			}
-		} catch {
-			// EventSource will retry while the application is unavailable.
-		}
-	};
-	events.addEventListener(CFG.snapshotEvent, event => applyUpdate(event, true));
-	events.onmessage = event => applyUpdate(event, false);
-})();
-"##;
+		const SOURCE: &str = include_str!("dev-client.js");
 		let config_id = serde_json::to_string(DEV_CONFIG_ELEMENT_ID)
 			.expect("dev config element ID serializes as a JSON string");
-		TEMPLATE.replace("__VORMA_DEV_CONFIG_ID__", &config_id)
+		format!("{SOURCE}\nstartDevClient({config_id});\n")
 	});
 	SCRIPT.as_str()
 }
@@ -290,7 +139,7 @@ pub fn dev_client_script() -> &'static str {
 pub fn dev_overlay_css() -> &'static str {
 	static CSS: LazyLock<String> = LazyLock::new(|| {
 		format!(
-			r##"#{DEV_OVERLAY_ELEMENT_ID}{{position:fixed;bottom:16px;right:16px;left:16px;max-width:min(720px,calc(100vw - 32px));max-height:min(60vh,calc(100vh - 32px));margin-left:auto;overflow:auto;z-index:2147483647;background:#222;color:#fff;padding:10px 16px;border-radius:4px;font:13px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap;overflow-wrap:anywhere;box-sizing:border-box}}#{DEV_OVERLAY_ELEMENT_ID}[role="status"]{{left:auto;font:14px system-ui;white-space:normal}}#{DEV_OVERLAY_ELEMENT_ID}[role="alert"]{{background:#700}}"##
+			r##"#{DEV_OVERLAY_ELEMENT_ID}{{position:fixed;bottom:16px;right:16px;left:16px;max-width:min(720px,calc(100vw - 32px));max-height:min(60vh,calc(100vh - 32px));margin-left:auto;overflow:auto;z-index:2147483647;background:#222;color:#fff;padding:10px 16px;border-radius:4px;font:13px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap;overflow-wrap:anywhere;box-sizing:border-box}}#{DEV_OVERLAY_ELEMENT_ID}[role="{DEV_OVERLAY_STATUS_ROLE}"]{{left:auto;font:14px system-ui;white-space:normal}}#{DEV_OVERLAY_ELEMENT_ID}[role="{DEV_OVERLAY_ALERT_ROLE}"]{{background:#700}}"##
 		)
 	});
 	CSS.as_str()

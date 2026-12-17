@@ -481,8 +481,8 @@ pub(crate) async fn lazy_migrate_raw_key(
 		owned_portable_query(sql)
 			.bind_validated(c::V1_NAMESPACE_RAW_KV)
 			.bind_validated(key)
-			.bind_validated(c::KV_DOMAIN_CORE_RAW)
-			.bind_validated(b"".as_slice()),
+			.bind_validated(c::KV_DOMAIN_RAW)
+			.bind_validated(c::CORE_RAW_NAMESPACE),
 	)
 	.await?;
 	Ok(())
@@ -523,8 +523,8 @@ pub(crate) async fn lazy_migrate_raw_keys(
 		c::DB_UPGRADE_BACKFILL_BATCH_LABEL,
 		owned_portable_query(sql)
 			.bind_validated(c::V1_NAMESPACE_RAW_KV)
-			.bind_validated(c::KV_DOMAIN_CORE_RAW)
-			.bind_validated(b"".as_slice())
+			.bind_validated(c::KV_DOMAIN_RAW)
+			.bind_validated(c::CORE_RAW_NAMESPACE)
 			.bind_validated(
 				keys.iter()
 					.map(|key| key.as_bytes().to_vec())
@@ -533,4 +533,10 @@ pub(crate) async fn lazy_migrate_raw_keys(
 	)
 	.await?;
 	Ok(())
+}
+
+/// V1 exposes a single raw collection. No typed or encrypted domain may
+/// use its storage during coexistence or import from it during backfill.
+pub(crate) fn has_v1_raw_records(domain: crate::kv::entries::KvDomain, namespace: &[u8]) -> bool {
+	domain == crate::kv::entries::KvDomain::Raw && namespace == c::CORE_RAW_NAMESPACE
 }

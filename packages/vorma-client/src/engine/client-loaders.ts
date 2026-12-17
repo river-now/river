@@ -27,9 +27,12 @@ import type {
 	RouteRecordField,
 } from "../protocol/wire.ts";
 import { createClientCache } from "./client-cache.ts";
+import type { ClientCtx } from "./ctx.ts";
+import { reportFailure } from "./events.ts";
 import type { RuntimeApp } from "./generated-types.ts";
 import type { LayerResources } from "./layer-resources.ts";
 import { createLayerResources } from "./layer-resources.ts";
+import type { PreparedPage } from "./prepare.ts";
 import type { ClientGeneration } from "./resources.ts";
 import type { ClientRuntime } from "./runtime.ts";
 import { addSyncFinalizer, checkScopeClosed, closeScope } from "./runtime.ts";
@@ -99,6 +102,8 @@ export type ClientLoaderRegistry = {
 	}) => void;
 	/** Discards exact paths after session or client-data invalidation. */
 	readonly clearConfirmedPaths: () => void;
+	/** Both exact paths and learned pattern prefixes refer to a particular deployment's views. */
+	readonly clearDeployment: () => void;
 	/** The proven chain prefix for `url`, with each position's search input parsed but not validated. */
 	readonly findEligibleMatches: (url: URL) => ReadonlyArray<EligibleMatch>;
 };
@@ -250,6 +255,10 @@ export function createClientLoaderRegistry(
 			});
 		},
 		clearConfirmedPaths: confirmedPaths.clear,
+		clearDeployment: () => {
+			confirmedPaths.clear();
+			learned.clear();
+		},
 		findEligibleMatches: (url) => {
 			const path = canonicalizeRequestPath(url.pathname);
 			if (Result.isFailure(path)) {
@@ -276,7 +285,25 @@ export function createClientLoaderRegistry(
 	};
 }
 
+/** Learn only server-confirmed pages whose views are valid for the active deployment. */
+export function recordPreparedChain(
+	registry: ClientLoaderRegistry,
+	page: PreparedPage,
+): void {
+	if (page.error !== undefined || page.guaranteedPrefixLength === undefined) {
+		return;
+	}
+	registry.recordConfirmedChain({
+		url: new URL(page.clientLoaderLocation.href),
+		guaranteedPrefixLength: page.guaranteedPrefixLength,
+		positions: page.records.map((record, index) => {
+			return { record, view: page.entries[index]?.view };
+		}),
+	});
+}
+
 type Resolution = {
+	readonly assetBuildId: string;
 	readonly records: ReadonlyArray<RouteRecord>;
 	readonly route: PreparedRoute;
 };
@@ -287,6 +314,7 @@ export type Confirmation = {
 	readonly records: Effect.Effect<ReadonlyArray<RouteRecord>>;
 	readonly preparedRoute: Effect.Effect<PreparedRoute>;
 	readonly confirm: (input: {
+		readonly assetBuildId: string;
 		readonly records: ReadonlyArray<RouteRecord>;
 		readonly matches: ReadonlyArray<PatternMatchSummary>;
 		readonly failure: PageServerFailure | undefined;
@@ -304,12 +332,15 @@ export function createConfirmation(): Confirmation {
 		},
 		records: Effect.map(resolution, (value) => value.records),
 		preparedRoute: Effect.map(resolution, (value) => value.route),
-		confirm: ({ records, matches, failure }) => {
+		confirm: ({ assetBuildId, records, matches, failure }) => {
 			const route: PreparedRoute =
 				failure === undefined
 					? { kind: "complete", matches }
 					: { kind: "failed", prefix: matches };
-			Deferred.doneUnsafe(result, Effect.succeed({ records, route }));
+			Deferred.doneUnsafe(
+				result,
+				Effect.succeed({ assetBuildId, records, route }),
+			);
 		},
 	};
 }
@@ -332,9 +363,27 @@ export function summarizeMatches(
 	});
 }
 
+type ClientLoaderFailure = {
+	readonly kind: "failure";
+	readonly cause: unknown;
+	diagnostic: "pending" | "reported";
+};
+
+// A speculative loader may fail before an immediate navigation takes its
+// result. Reporting belongs to that execution, even if the cause is reused.
+export function reportClientLoaderFailure(
+	ctx: ClientCtx,
+	failure: ClientLoaderFailure,
+): void {
+	if (failure.diagnostic === "pending") {
+		failure.diagnostic = "reported";
+		reportFailure(ctx, "client-loader", failure.cause);
+	}
+}
+
 export type ClientLoaderOutcome =
 	| { readonly kind: "success"; readonly value: unknown }
-	| { readonly kind: "failure"; readonly cause: unknown }
+	| ClientLoaderFailure
 	/** Vorma cancelled this client loader before it produced an answer. */
 	| { readonly kind: "no-result" };
 
@@ -343,6 +392,7 @@ export type RunningClientLoader = {
 	readonly pattern: string;
 	readonly scope: Scope.Closeable;
 	readonly outcome: Effect.Effect<ClientLoaderOutcome>;
+	readonly transferable: boolean;
 	readonly layerResources: LayerResources;
 };
 
@@ -416,14 +466,15 @@ export function startClientLoader(input: {
 	} as ClientLoaderCtx<RuntimeApp>;
 	const { clientLoader } = input.view;
 	const settled = Deferred.makeUnsafe<ClientLoaderOutcome>();
-	let settledWithExplicitOutcome = false;
+	let settlement: ClientLoaderOutcome["kind"] | "pending" = "pending";
 	addSyncFinalizer(scope, () => {
-		if (!settledWithExplicitOutcome) {
+		if (settlement === "pending") {
+			settlement = "no-result";
 			Deferred.doneUnsafe(settled, Effect.succeed({ kind: "no-result" }));
 		}
 	});
 	if (clientLoader === undefined) {
-		settledWithExplicitOutcome = true;
+		settlement = "no-result";
 		Deferred.doneUnsafe(settled, Effect.succeed({ kind: "no-result" }));
 	} else {
 		input.runtime.forkInScope(
@@ -436,7 +487,7 @@ export function startClientLoader(input: {
 			{
 				onExit: (exit) => {
 					if (Exit.isSuccess(exit)) {
-						settledWithExplicitOutcome = true;
+						settlement = "success";
 						Deferred.doneUnsafe(
 							settled,
 							Effect.succeed({
@@ -452,7 +503,7 @@ export function startClientLoader(input: {
 					if (checkScopeClosed(scope)) {
 						return;
 					}
-					settledWithExplicitOutcome = true;
+					settlement = "failure";
 					closeScope(scope, input.onCleanupErrorFn);
 					input.onFailureFn?.();
 					Deferred.doneUnsafe(
@@ -460,6 +511,7 @@ export function startClientLoader(input: {
 						Effect.succeed({
 							kind: "failure",
 							cause: Cause.squash(exit.cause),
+							diagnostic: "pending",
 						}),
 					);
 				},
@@ -471,6 +523,14 @@ export function startClientLoader(input: {
 		pattern: match.pattern,
 		scope,
 		outcome: Deferred.await(settled),
+		get transferable() {
+			// A failure releases its resources immediately but still owns a
+			// result. A cancelled loader has no usable result to transfer.
+			return (
+				settlement === "failure" ||
+				(settlement !== "no-result" && !checkScopeClosed(scope))
+			);
+		},
 		layerResources,
 	};
 }

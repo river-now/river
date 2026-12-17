@@ -13,12 +13,11 @@ use crate::db::audited_sql::PgStatementMicrosSql;
 use crate::db::bytea::Bytea;
 use crate::db::{AccessMode, DatabaseError, Tx, owned_portable_query};
 use crate::installation::layout::V1LegacyLayout;
-use crate::installation::mode::RuntimeMode;
 pub(crate) use crate::installation::mode::{
 	RetiredV10Source, V1AppScopeDescriptor, V1AppScopeKind, V1CachePayloadPolicy,
 	V1PayloadRepresentation,
 };
-use crate::installation::{QueueDeadLetterPolicy, QueueRecoveryPolicy};
+use crate::queue::{QueueDeadLetterPolicy, V1QueueRecovery};
 use crate::upgrade::from_v1::V1BridgeError;
 use crate::upgrade::from_v1::codec::{
 	decode_doc, decode_participant_expires_at, parse_i64_decimal, parse_u64_decimal,
@@ -56,16 +55,6 @@ pub(crate) use crate::installation::mode::V1ControlSnapshot;
 pub(crate) enum V1ControlParseOutcome {
 	Active(V1ControlSnapshot),
 	FencedForV2,
-}
-
-/// Operations without a V1 representation may start after Paranoid fences V1 writers.
-pub(crate) fn require_v2_storage(tx: &Tx<'_, impl AccessMode>) -> Result<(), V1BridgeError> {
-	if tx.storage_mode() == RuntimeMode::V1Coexisting {
-		return Err(V1BridgeError::precondition_failed(
-			"this operation requires V2 storage cutover",
-		));
-	}
-	Ok(())
 }
 
 /// Reads and parses the full `paranoid_control` snapshot in `tx`.
@@ -534,7 +523,7 @@ fn parse_retired_v10_origin(
 
 fn extract_queue_component_info(
 	policies: &[ComponentPolicyWire],
-) -> Result<(QueueRecoveryPolicy, u32), V1DetectError> {
+) -> Result<(V1QueueRecovery, u32), V1DetectError> {
 	let queue_policy = policies
 		.iter()
 		.find(|policy| policy.component == c::V1_COMPONENT_QUEUE_JOB)
@@ -574,7 +563,7 @@ fn extract_queue_component_info(
 		QueueDeadLetterPolicyWire::KeepFailed => QueueDeadLetterPolicy::KeepFailed,
 		QueueDeadLetterPolicyWire::MoveToDeadLetters => QueueDeadLetterPolicy::MoveToDeadLetters,
 	};
-	let queue_recovery = QueueRecoveryPolicy::from_positive_micros(stale_micros, dead_letters)
+	let queue_recovery = V1QueueRecovery::from_positive_micros(stale_micros, dead_letters)
 		.map_err(|error| {
 			V1DetectError::InvalidControl(format!("invalid v1 queue recovery policy: {error}"))
 		})?;

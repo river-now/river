@@ -15,7 +15,15 @@ export function writeCoreState(ctx: ClientCtx, next: CoreState): void {
 	if (ctx.coreState === next || ctx.coreState.lifecycle === "disposed") {
 		return;
 	}
+	const previous = ctx.coreState;
 	ctx.coreState = next;
+	if (
+		previous.frame !== next.frame ||
+		next.lifecycle === "disposed" ||
+		previous.revalidation.phase !== next.revalidation.phase
+	) {
+		ctx.syncLiveInvalidation();
+	}
 	const notified = Result.try(() => {
 		ctx.registry.set(coreStateAtom, next);
 	});

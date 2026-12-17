@@ -1,16 +1,13 @@
 use crate::InvalidInputError;
 use crate::contract::constants::{
-	PG_URL_QUERY_DBNAME, PG_URL_QUERY_HOST, PG_URL_QUERY_HOSTADDR, PG_URL_QUERY_PASSWORD,
-	PG_URL_QUERY_PORT, PG_URL_QUERY_USER, PG_URL_SCHEME_POSTGRES, PG_URL_SCHEME_POSTGRESQL,
-	PGHOSTADDR_ENV_VAR, PGOPTIONS_ENV_VAR, PGPASSWORD_ENV_VAR, PGSSLCERT_ENV_VAR, PGSSLKEY_ENV_VAR,
-	PGSSLROOTCERT_ENV_VAR,
+	PG_TCP_PORT, PG_URL_QUERY_DBNAME, PG_URL_QUERY_HOST, PG_URL_QUERY_HOSTADDR,
+	PG_URL_QUERY_PASSWORD, PG_URL_QUERY_PORT, PG_URL_QUERY_USER, PG_URL_SCHEME_POSTGRES,
+	PG_URL_SCHEME_POSTGRESQL,
 };
+use crate::db::wire::{ConnectOptions, TransportSecurity};
 use secrecy::{ExposeSecret, SecretString};
-use sqlx::ConnectOptions;
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
 use std::time::Duration;
 
-const POOLER_SAFE_STATEMENT_CACHE_CAPACITY: usize = 0;
 const MAX_CLIENT_CONNECTION_CHECK_INTERVAL_MILLIS: u32 = i32::MAX as u32;
 
 /// Pool configuration for Paranoid-owned Postgres connections.
@@ -24,19 +21,11 @@ const MAX_CLIENT_CONNECTION_CHECK_INTERVAL_MILLIS: u32 = i32::MAX as u32;
 /// `sslrootcert`, `application_name`, `connect_timeout`, or `options`, is rejected with
 /// [`InvalidInputError`]. The rejection never shows the URL.
 ///
-/// The driver also reads connection settings from `PG*` environment variables. Paranoid
-/// replaces each of them with the value of the URL or of the configuration, except
-/// `PGOPTIONS`, `PGSSLCERT`, `PGSSLKEY`, `PGSSLROOTCERT`, `PGPASSWORD` when the URL has no
-/// password, and `PGHOSTADDR` when the URL has no `hostaddr` parameter, which the driver offers
-/// no way to replace. The application must leave these variables unset: validation fails with
-/// [`InvalidInputError`] when the process environment sets one of them.
-///
-/// The driver's statement logging is off for every connection of the pool, also for the
-/// application's own SQL on it. SQLx otherwise logs every statement at the debug level and
-/// every statement that takes one second or longer at the warning level, with the statement's
-/// text, and the text of a portable query holds its bound values as literals. An application
-/// observes Paranoid's operations with a
-/// [`DatabaseOperationObserver`](crate::db::DatabaseOperationObserver).
+/// The URL and this configuration are authoritative. Paranoid reads no
+/// environment or password files and logs neither credentials nor statements.
+/// Password authentication uses SCRAM-SHA-256 with channel binding when offered
+/// over TLS. A plain password request is honored only over verified TLS. The
+/// driver rejects MD5 and never downgrades transport security.
 #[derive(Clone, Debug)]
 pub struct PoolConfig {
 	/// Postgres connection URL: identity and credentials only.
@@ -54,7 +43,7 @@ pub struct PoolConfig {
 	/// that work while its transactions hold theirs. When no connection is free, the work waits
 	/// for `acquire_timeout` and then fails.
 	pub max_connections: u32,
-	/// Minimum number of idle pool connections to maintain.
+	/// Minimum total number of open pool connections to maintain.
 	pub min_connections: u32,
 	/// Maximum time to wait when acquiring or opening a connection.
 	pub acquire_timeout: Duration,
@@ -104,11 +93,8 @@ fn invalid_database_url() -> InvalidInputError {
 /// How a Paranoid-owned Postgres connection uses TLS.
 ///
 /// The TLS-enabled variants require encryption and never retry without it.
-/// `Disabled` explicitly selects plaintext. Both verifying variants trust the
-/// public root certificates that `sqlx` includes, and
-/// [`VerifyFull`](Self::VerifyFull) also trusts the root certificates that the
-/// application supplies as PEM bytes. Neither reads a file named in the URL, and both check
-/// the server's host name.
+/// Both verifying variants check the server name. Select exactly one trust store.
+/// Neither variant reads a file named in the URL or adds system roots.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DatabaseTls {
 	/// Plaintext. Use it only where the transport is otherwise protected, such as a local
@@ -118,90 +104,36 @@ pub enum DatabaseTls {
 	/// can intercept the connection can impersonate the server, so this variant protects
 	/// against passive observers only.
 	DangerousSkipServerVerification,
-	/// TLS that verifies that the server's certificate chains to one of the supplied root
-	/// certificates or to one of the public root certificates that `sqlx` includes, and that
-	/// the certificate matches the host name of the URL.
+	/// Verifies the server name and requires a certificate chain to one
+	/// of the supplied roots.
 	VerifyFull {
-		/// The trusted root certificates, as PEM bytes. They are trusted in addition to the
-		/// public root certificates that `sqlx` includes.
+		/// One or more PEM-encoded X.509 certificates. Only these roots are trusted.
 		root_certificates: Vec<u8>,
 	},
 	/// TLS that verifies that the server's certificate chains to one of the public root
-	/// certificates that `sqlx` includes, and that the certificate matches the host name of
+	/// certificates from WebPKI, and that the certificate matches the host name of
 	/// the URL. Use it for a server with a certificate from a public certificate authority.
 	VerifyFullWithPublicRoots,
 }
 
-impl DatabaseTls {
-	fn configure(&self, options: PgConnectOptions) -> PgConnectOptions {
-		match self {
-			Self::Disabled => options.ssl_mode(PgSslMode::Disable),
-			Self::DangerousSkipServerVerification => options.ssl_mode(PgSslMode::Require),
-			Self::VerifyFull { root_certificates } => options
-				.ssl_mode(PgSslMode::VerifyFull)
-				.ssl_root_cert_from_pem(root_certificates.clone()),
-			Self::VerifyFullWithPublicRoots => options.ssl_mode(PgSslMode::VerifyFull),
-		}
-	}
-}
-
 pub(super) fn validate_and_build_connect_options(
 	config: &PoolConfig,
-) -> Result<PgConnectOptions, InvalidInputError> {
+) -> Result<ConnectOptions, InvalidInputError> {
 	validate_pg_pool_fields(config)?;
-
-	let url = parse_database_url_identity(config.database_url.expose_secret())?;
-	// A statement's text can contain values, and a portable query's text always contains its bound
-	// values as literals. The driver would log every statement at the debug level and every
-	// statement that takes one second or longer at the warning level, with that text.
-	// A pooler can reject a startup parameter that it does not recognize: PgBouncer rejects
-	// `extra_float_digits` unless its `ignore_startup_parameters` setting names it.
-	let options = connect_options_from_identity_url(&url, &config.tls)?
-		.statement_cache_capacity(POOLER_SAFE_STATEMENT_CACHE_CAPACITY)
-		.application_name(&config.application_name)
-		.extra_float_digits(None)
-		.disable_statement_logging();
-
-	Ok(config.tls.configure(options))
+	connection_options(&config.database_url, &config.application_name, &config.tls)
 }
 
-/// Environment variables that `sqlx` reads when it creates connect options and that it offers
-/// no way to clear. Setting any of them would add a second source for a setting that the
-/// URL or [`PoolConfig`] owns.
-const UNCLEARABLE_CONNECTION_ENVIRONMENT_VARIABLES: [(&str, &str); 4] = [
-	(
-		PGOPTIONS_ENV_VAR,
-		"the PGOPTIONS environment variable is set; sqlx would send it as startup options, so unset it",
-	),
-	(
-		PGSSLCERT_ENV_VAR,
-		"the PGSSLCERT environment variable is set; sqlx would use it as the client certificate, so unset it",
-	),
-	(
-		PGSSLKEY_ENV_VAR,
-		"the PGSSLKEY environment variable is set; sqlx would use it as the client key, so unset it",
-	),
-	(
-		PGSSLROOTCERT_ENV_VAR,
-		"the PGSSLROOTCERT environment variable is set; sqlx would trust its certificates as root certificates, so unset it",
-	),
-];
-
-const PGPASSWORD_WITHOUT_URL_PASSWORD_REASON: &str = "the PGPASSWORD environment variable is set and database_url has no password; sqlx would use the variable as the password, so unset it or put the password in database_url";
-
-const PGHOSTADDR_WITHOUT_URL_HOSTADDR_REASON: &str = "the PGHOSTADDR environment variable is set and database_url has no hostaddr parameter; sqlx would connect to PGHOSTADDR, so unset it or pass hostaddr in database_url";
-
-/// Builds `sqlx` connect options from the identity that the URL names, without the `PG*`
-/// environment variables and without the `.pgpass` file as sources of any setting.
-fn connect_options_from_identity_url(
-	url: &url::Url,
+pub(in crate::db) fn connection_options(
+	database_url: &SecretString,
+	application_name: &str,
 	tls: &DatabaseTls,
-) -> Result<PgConnectOptions, InvalidInputError> {
-	for (variable, reason) in UNCLEARABLE_CONNECTION_ENVIRONMENT_VARIABLES {
-		if std::env::var_os(variable).is_some() {
-			return Err(invalid_pool_config(reason));
-		}
+) -> Result<ConnectOptions, InvalidInputError> {
+	if application_name.trim().is_empty() || application_name.as_bytes().contains(&0) {
+		return Err(invalid_pool_config(
+			"application_name must contain a visible character and must not contain null bytes",
+		));
 	}
+	let (url, authority_password) = parse_database_url_identity(database_url.expose_secret())?;
 	// Resolve each field once, so no endpoint, username or credential can
 	// silently override another. The URL parser preserves escaped authority fields.
 	let mut host = url.host_str().map(percent_decode_utf8).transpose()?;
@@ -210,7 +142,7 @@ fn connect_options_from_identity_url(
 	let mut user = (!url.username().is_empty())
 		.then(|| percent_decode_utf8(url.username()))
 		.transpose()?;
-	let mut password = url.password().map(percent_decode_utf8).transpose()?;
+	let mut password = authority_password.map(percent_decode_utf8).transpose()?;
 	let mut database = url
 		.path()
 		.strip_prefix('/')
@@ -250,13 +182,6 @@ fn connect_options_from_identity_url(
 		}
 	}
 
-	if password.is_none() && std::env::var_os(PGPASSWORD_ENV_VAR).is_some() {
-		return Err(invalid_pool_config(PGPASSWORD_WITHOUT_URL_PASSWORD_REASON));
-	}
-	if hostaddr.is_none() && std::env::var_os(PGHOSTADDR_ENV_VAR).is_some() {
-		return Err(invalid_pool_config(PGHOSTADDR_WITHOUT_URL_HOSTADDR_REASON));
-	}
-
 	let user = user
 		.filter(|s| !s.is_empty())
 		.ok_or_else(|| invalid_pool_config("database_url must name the user"))?;
@@ -266,30 +191,21 @@ fn connect_options_from_identity_url(
 	if port == Some(0) {
 		return Err(invalid_pool_config("database_url port must be nonzero"));
 	}
-	let mut options = PgConnectOptions::new_without_pgpass()
-		.host("")
-		.port(port.unwrap_or(5432))
-		.username(&user)
-		.database(&database);
-	if let Some(password) = password {
-		options = options.password(&password);
-	}
-	match host.as_deref() {
+	let host = match host.as_deref() {
 		Some("") => return Err(invalid_pool_config("database_url host must not be empty")),
 		Some(name) if name.starts_with('/') => {
-			if hostaddr.is_some() {
+			if !cfg!(unix) || hostaddr.is_some() || !matches!(tls, DatabaseTls::Disabled) {
 				return Err(invalid_pool_config(
-					"database_url cannot combine a Unix socket and hostaddr",
+					"a Unix socket requires a Unix platform, no hostaddr, and TLS disabled",
 				));
 			}
-			if !matches!(tls, DatabaseTls::Disabled) {
-				return Err(invalid_pool_config(
-					"a Unix socket has no TLS server name. Use an explicit TCP host for TLS",
-				));
-			}
-			options = options.socket(name);
+			name.to_owned()
 		}
-		Some(name) => options = options.host(name),
+		Some(name) => name
+			.strip_prefix('[')
+			.and_then(|part| part.strip_suffix(']'))
+			.unwrap_or(name)
+			.to_owned(),
 		None => {
 			let ip =
 				hostaddr.ok_or_else(|| invalid_pool_config("database_url must name the host"))?;
@@ -298,31 +214,33 @@ fn connect_options_from_identity_url(
 				DatabaseTls::VerifyFull { .. } | DatabaseTls::VerifyFullWithPublicRoots
 			) {
 				return Err(invalid_pool_config(
-					"database_url with hostaddr and VerifyFull TLS must also name a host for certificate verification",
+					"verified TLS requires a host for certificate verification",
 				));
 			}
-			options = options.host(&ip.to_string());
+			ip.to_string()
 		}
+	};
+	if !matches!(tls, DatabaseTls::Disabled)
+		&& rustls_pki_types::ServerName::try_from(host.as_str()).is_err()
+	{
+		return Err(invalid_pool_config("invalid TLS server name"));
 	}
-	if let Some(ip) = hostaddr {
-		options = options.hostaddr(ip);
-	}
-	Ok(options)
+	Ok(ConnectOptions {
+		host,
+		hostaddr,
+		port: port.unwrap_or(PG_TCP_PORT),
+		user: user.into_owned(),
+		database: database.into_owned(),
+		password: password.map(|password| SecretString::from(password.into_owned())),
+		application_name: application_name.to_owned(),
+		tls: TransportSecurity::try_from(tls)?,
+	})
 }
 
 fn percent_decode_utf8(text: &str) -> Result<std::borrow::Cow<'_, str>, InvalidInputError> {
 	percent_encoding::percent_decode_str(text)
 		.decode_utf8()
 		.map_err(|_| invalid_database_url())
-}
-
-pub(super) fn pg_pool_options_from_validated(config: &PoolConfig) -> PgPoolOptions {
-	PgPoolOptions::new()
-		.max_connections(config.max_connections)
-		.min_connections(config.min_connections)
-		.acquire_timeout(config.acquire_timeout)
-		.idle_timeout(config.idle_timeout)
-		.max_lifetime(config.max_lifetime)
 }
 
 /// The validated interval in milliseconds, which PostgreSQL's setting takes.
@@ -339,6 +257,11 @@ fn validate_pg_pool_fields(config: &PoolConfig) -> Result<(), InvalidInputError>
 	{
 		return Err(invalid_pool_config(
 			"client_connection_check_interval must be a whole number of milliseconds from 1 to 2147483647",
+		));
+	}
+	if config.max_connections as usize > tokio::sync::Semaphore::MAX_PERMITS {
+		return Err(invalid_pool_config(
+			"max_connections exceeds the platform limit",
 		));
 	}
 	if config.max_connections == 0 {
@@ -366,55 +289,72 @@ fn validate_pg_pool_fields(config: &PoolConfig) -> Result<(), InvalidInputError>
 	if config.database_url.expose_secret().trim().is_empty() {
 		return Err(invalid_pool_config("database_url must not be empty"));
 	}
-	if config.application_name.trim().is_empty() || config.application_name.as_bytes().contains(&0)
-	{
-		return Err(invalid_pool_config(
-			"application_name must contain a visible character and must not contain null bytes",
-		));
-	}
-	if let DatabaseTls::VerifyFull { root_certificates } = &config.tls {
-		validate_root_certificates_pem(root_certificates)?;
-	}
-
 	Ok(())
 }
 
-fn validate_root_certificates_pem(root_certificates: &[u8]) -> Result<(), InvalidInputError> {
-	use rustls_pki_types::pem::{PemObject, SectionKind};
-
-	if root_certificates.is_empty() {
-		return Err(invalid_pool_config("root_certificates must not be empty"));
-	}
-	let mut store = rustls::RootCertStore::empty();
-	let mut count = 0usize;
-	for section in <(SectionKind, Vec<u8>)>::pem_slice_iter(root_certificates) {
-		let (kind, der) = section.map_err(|_| {
-			invalid_pool_config(
-				"root_certificates must contain valid PEM-encoded X.509 certificates",
-			)
-		})?;
-		if kind != SectionKind::Certificate {
-			return Err(invalid_pool_config(
-				"root_certificates must contain only PEM CERTIFICATE blocks",
-			));
+impl TryFrom<&DatabaseTls> for TransportSecurity {
+	type Error = InvalidInputError;
+	fn try_from(mode: &DatabaseTls) -> Result<Self, Self::Error> {
+		match mode {
+			DatabaseTls::Disabled => Ok(Self::Plaintext),
+			DatabaseTls::DangerousSkipServerVerification => Ok(Self::Unverified),
+			DatabaseTls::VerifyFullWithPublicRoots => Ok(Self::Verified(std::sync::Arc::new(
+				rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
+			))),
+			DatabaseTls::VerifyFull { root_certificates } => trusted_roots(root_certificates)
+				.map(|roots| Self::Verified(std::sync::Arc::new(roots))),
 		}
-		store
-			.add(rustls_pki_types::CertificateDer::from(der))
-			.map_err(|_| {
-				invalid_pool_config("root_certificates must contain valid X.509 certificates")
-			})?;
-		count += 1;
 	}
-	if count == 0 {
+}
+
+fn trusted_roots(root_certificates: &[u8]) -> Result<rustls::RootCertStore, InvalidInputError> {
+	use crate::contract::constants::{PG_TLS_CERTIFICATE_BEGIN, PG_TLS_CERTIFICATE_END};
+	use rustls_pki_types::{CertificateDer, pem::PemObject};
+	let mut store = rustls::RootCertStore::empty();
+	// A PEM iterator silently skips unrelated sections and arbitrary text.
+	// A trust bundle must account for every non-whitespace byte supplied.
+	let invalid = || {
+		invalid_pool_config("root_certificates must contain only PEM-encoded X.509 certificates")
+	};
+	let mut remaining = root_certificates.trim_ascii();
+	while !remaining.is_empty() {
+		let mut lines = remaining.split_inclusive(|byte| *byte == b'\n');
+		let header = lines.next().ok_or_else(invalid)?;
+		if header.trim_ascii_end() != PG_TLS_CERTIFICATE_BEGIN {
+			return Err(invalid());
+		}
+		let mut end = header.len();
+		loop {
+			let line = lines.next().ok_or_else(invalid)?;
+			end += line.len();
+			if line.trim_ascii_end() == PG_TLS_CERTIFICATE_END {
+				break;
+			}
+			if !line.iter().all(|byte| {
+				byte.is_ascii_alphanumeric()
+					|| byte.is_ascii_whitespace()
+					|| matches!(byte, b'+' | b'/' | b'=')
+			}) {
+				return Err(invalid());
+			}
+		}
+		let (block, rest) = remaining.split_at(end);
+		let certificate = CertificateDer::from_pem_slice(block).map_err(|_| invalid())?;
+		store.add(certificate).map_err(|_| invalid())?;
+		remaining = rest.trim_ascii_start();
+	}
+	if store.is_empty() {
 		return Err(invalid_pool_config(
 			"root_certificates must contain at least one PEM-encoded X.509 certificate",
 		));
 	}
-	Ok(())
+	Ok(store)
 }
 
 /// Parse without including any URL component in diagnostics.
-fn parse_database_url_identity(database_url: &str) -> Result<url::Url, InvalidInputError> {
+fn parse_database_url_identity(
+	database_url: &str,
+) -> Result<(url::Url, Option<&str>), InvalidInputError> {
 	// Reject inputs that URL normalization or lossy form decoding would change.
 	// In particular, a path like /tenant/../other must never select "other".
 	if database_url.trim() != database_url || database_url.bytes().any(|b| b.is_ascii_control()) {
@@ -432,8 +372,18 @@ fn parse_database_url_identity(database_url: &str) -> Result<url::Url, InvalidIn
 	if percent_decode_utf8(database_url)?.contains('\0') {
 		return Err(invalid_database_url());
 	}
-	let (_, identity) = database_url
-		.split_once("://")
+	let (scheme, after_scheme) = database_url
+		.split_once(':')
+		.ok_or_else(invalid_database_url)?;
+	if !scheme.eq_ignore_ascii_case(PG_URL_SCHEME_POSTGRES)
+		&& !scheme.eq_ignore_ascii_case(PG_URL_SCHEME_POSTGRESQL)
+	{
+		return Err(invalid_pool_config(
+			"database_url must use the postgres or postgresql scheme",
+		));
+	}
+	let identity = after_scheme
+		.strip_prefix("//")
 		.ok_or_else(invalid_database_url)?;
 	let endpoint = identity.split('?').next().expect("one segment");
 	if let Some((_, path)) = endpoint.split_once('/')
@@ -444,18 +394,17 @@ fn parse_database_url_identity(database_url: &str) -> Result<url::Url, InvalidIn
 		));
 	}
 	let url = url::Url::parse(database_url).map_err(|_| invalid_database_url())?;
-	if !matches!(
-		url.scheme(),
-		PG_URL_SCHEME_POSTGRES | PG_URL_SCHEME_POSTGRESQL
-	) {
-		return Err(invalid_pool_config(
-			"database_url must use the postgres or postgresql scheme",
-		));
-	}
 	if url.fragment().is_some() {
 		return Err(invalid_pool_config(
 			"database_url must not contain a fragment",
 		));
 	}
-	Ok(url)
+	// Parsing the URL normalizes an explicit empty password to omission.
+	// Decode the original field so it still counts in duplicate checks.
+	let authority = endpoint.split('/').next().expect("one segment");
+	let password = authority
+		.rsplit_once('@')
+		.and_then(|(userinfo, _)| userinfo.split_once(':'))
+		.map(|(_, password)| password);
+	Ok((url, password))
 }

@@ -75,35 +75,11 @@ pub(crate) struct StatementInterruptionGuard {
 
 enum StatementInterruptionGuardState {
 	Armed(StatementInterruptionMarker),
-	Completed(StatementInterruptionMarker),
-	Interrupted,
+	Completed,
 }
-
 impl StatementInterruptionGuard {
 	pub(crate) fn complete(&mut self) {
-		match std::mem::replace(
-			&mut self.state,
-			StatementInterruptionGuardState::Interrupted,
-		) {
-			StatementInterruptionGuardState::Armed(marker)
-			| StatementInterruptionGuardState::Completed(marker) => {
-				self.state = StatementInterruptionGuardState::Completed(marker);
-			}
-			StatementInterruptionGuardState::Interrupted => {}
-		}
-	}
-
-	pub(crate) fn mark_interrupted(&mut self) {
-		match std::mem::replace(
-			&mut self.state,
-			StatementInterruptionGuardState::Interrupted,
-		) {
-			StatementInterruptionGuardState::Armed(marker)
-			| StatementInterruptionGuardState::Completed(marker) => {
-				marker.mark_interrupted();
-			}
-			StatementInterruptionGuardState::Interrupted => {}
-		}
+		self.state = StatementInterruptionGuardState::Completed;
 	}
 }
 
@@ -114,9 +90,3 @@ impl Drop for StatementInterruptionGuard {
 		}
 	}
 }
-
-#[derive(Debug, thiserror::Error)]
-#[error(
-	"transaction connection was discarded after an interrupted statement; server rollback is unconfirmed"
-)]
-pub(super) struct InterruptedStatementDiscardError;

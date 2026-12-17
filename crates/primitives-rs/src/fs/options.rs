@@ -173,7 +173,7 @@ pub enum WriteError {
 	IoControl(crate::io::cooperative::IoControlError),
 	/// This operation published no file at the destination.
 	BeforePublication(std::io::Error),
-	/// The new file is visible, but synchronizing a containing dir failed.
+	/// Publication occurred, but subsequent synchronization failed.
 	PublishedButNotDurable(std::io::Error),
 }
 
@@ -186,7 +186,7 @@ impl std::fmt::Display for WriteError {
 			}
 			Self::PublishedButNotDurable(error) => write!(
 				f,
-				"file publication succeeded but dir synchronization failed: {error}"
+				"file publication succeeded but synchronization failed: {error}"
 			),
 		}
 	}

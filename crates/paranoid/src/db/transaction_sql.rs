@@ -9,6 +9,8 @@ use super::sql_lexer::{
 /// These errors contain no SQL text, bound values, or database credentials.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub(super) enum TransactionSqlError {
+	#[error("application SQL must contain at least one statement")]
+	Empty,
 	#[error(
 		"application SQL cannot start or end a transaction; use the lifecycle methods of a Paranoid transaction"
 	)]
@@ -37,6 +39,15 @@ enum InterpretationError {
 	SyntaxImpossible,
 }
 
+/// A batch containing application work remains interruptible even if
+/// some statements also control savepoints.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Batch {
+	Savepoints,
+	Work,
+}
+type Layout = (LockEffect, Vec<std::ops::Range<usize>>, Batch);
+
 /// Checks the exact materialized SQL before any part of its request is sent.
 /// An impossible literal interpretation cannot execute the batch, so it does not invalidate
 /// another valid interpretation. A possible lifetime transition or version-dependent lexing
@@ -45,7 +56,7 @@ enum InterpretationError {
 /// The second scan under `standard_conforming_strings = off` runs only when the first scan
 /// observed a backslash inside an ordinary single-quoted string literal, because all other
 /// tokens lex identically under both interpretations.
-pub(super) fn check_transaction_lifetime(sql: &str) -> Result<LockEffect, TransactionSqlError> {
+pub(super) fn inspect(sql: &str) -> Result<Layout, TransactionSqlError> {
 	let (standard, saw_ordinary_string_backslash) = check_interpretation(sql, false);
 	match standard {
 		Err(InterpretationError::Terminal(error)) => Err(error),
@@ -57,12 +68,14 @@ pub(super) fn check_transaction_lifetime(sql: &str) -> Result<LockEffect, Transa
 			let (escaped, _) = check_interpretation(sql, true);
 			match (standard, escaped) {
 				(_, Err(InterpretationError::Terminal(error))) => Err(error),
-				(Ok(LockEffect::MayRelease), _) | (_, Ok(LockEffect::MayRelease)) => {
-					Ok(LockEffect::MayRelease)
+				(Ok((_, ref left, kind)), Ok((_, ref right, other)))
+					if left != right || kind != other =>
+				{
+					Err(TransactionSqlError::UnresolvedBoundary)
 				}
-				(Ok(LockEffect::Preserved), _) | (_, Ok(LockEffect::Preserved)) => {
-					Ok(LockEffect::Preserved)
-				}
+				(Ok((LockEffect::MayRelease, ranges, kind)), _)
+				| (_, Ok((LockEffect::MayRelease, ranges, kind))) => Ok((LockEffect::MayRelease, ranges, kind)),
+				(Ok(layout), _) | (_, Ok(layout)) => Ok(layout),
 				(Err(_), Err(_)) => Err(TransactionSqlError::UnresolvedBoundary),
 			}
 		}
@@ -72,8 +85,10 @@ pub(super) fn check_transaction_lifetime(sql: &str) -> Result<LockEffect, Transa
 fn check_interpretation(
 	sql: &str,
 	ordinary_backslash_escapes: bool,
-) -> (Result<LockEffect, InterpretationError>, bool) {
+) -> (Result<Layout, InterpretationError>, bool) {
 	let mut boundary = StatementBoundary::new();
+	let mut ranges = Vec::new();
+	let mut begin = 0;
 	let mut lexer = PgLexer::new(
 		sql,
 		PgLiteralMode::Execution {
@@ -104,9 +119,18 @@ fn check_interpretation(
 							code_result = Err(InterpretationError::Terminal(error));
 							break;
 						}
-					} else if !is_pg_ascii_whitespace(byte)
-						&& let Err(error) = boundary.accept_symbol(byte)
-					{
+					} else if !is_pg_ascii_whitespace(byte) {
+						if byte == b';' && boundary.parentheses == 0 && boundary.atomic_bodies == 0
+						{
+							let end = code.as_ptr() as usize - sql.as_ptr() as usize + start;
+							if !matches!(boundary.head, StatementHead::Empty) {
+								ranges.push(begin..end);
+							}
+							begin = end + 1;
+						}
+						let Err(error) = boundary.accept_symbol(byte) else {
+							continue;
+						};
 						code_result = Err(match error {
 							TransactionSqlError::UnresolvedBoundary => {
 								InterpretationError::SyntaxImpossible
@@ -127,6 +151,9 @@ fn check_interpretation(
 			return (Err(error), lexer.saw_ordinary_string_backslash());
 		}
 	}
+	if begin != 0 && !matches!(boundary.head, StatementHead::Empty) {
+		ranges.push(begin..sql.len());
+	}
 	let result = boundary
 		.finish_statement()
 		.map_err(InterpretationError::Terminal)
@@ -138,7 +165,10 @@ fn check_interpretation(
 			},
 		);
 	(
-		result.map(|()| boundary.effect),
+		result.and(match boundary.batch {
+			Some(batch) => Ok((boundary.effect, ranges, batch)),
+			None => Err(InterpretationError::Terminal(TransactionSqlError::Empty)),
+		}),
 		lexer.saw_ordinary_string_backslash(),
 	)
 }
@@ -159,6 +189,7 @@ enum StatementHead {
 }
 
 struct StatementBoundary {
+	batch: Option<Batch>,
 	effect: LockEffect,
 	head: StatementHead,
 	parentheses: usize,
@@ -168,6 +199,7 @@ struct StatementBoundary {
 impl StatementBoundary {
 	fn new() -> Self {
 		Self {
+			batch: None,
 			effect: LockEffect::Preserved,
 			head: StatementHead::Empty,
 			parentheses: 0,
@@ -190,6 +222,14 @@ impl StatementBoundary {
 		}
 		self.head = match self.head {
 			StatementHead::Empty => {
+				if ["SAVEPOINT", "RELEASE", "ROLLBACK"]
+					.iter()
+					.any(|name| word.eq_ignore_ascii_case(name))
+				{
+					self.batch.get_or_insert(Batch::Savepoints);
+				} else {
+					self.batch = Some(Batch::Work);
+				}
 				if word.eq_ignore_ascii_case("CREATE") {
 					StatementHead::Create
 				} else if self.atomic_bodies == 0 {
@@ -275,6 +315,9 @@ impl StatementBoundary {
 	}
 
 	fn accept_other_token(&mut self) -> Result<(), TransactionSqlError> {
+		if matches!(self.head, StatementHead::Empty) {
+			self.batch = Some(Batch::Work);
+		}
 		self.finish_statement()?;
 		self.head = match self.head {
 			StatementHead::RoutineDef | StatementHead::RoutineBegin => StatementHead::RoutineDef,

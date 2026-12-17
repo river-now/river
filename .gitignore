@@ -12,5 +12,4 @@ node_modules/
 .pnpm-store/
 dist/
 *.tsbuildinfo
-vorma.gen.ts
-vorma.gen.assets.ts
+vorma.gen.*.ts

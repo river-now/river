@@ -31,8 +31,10 @@ pub const CLEANUP_THREAD_NAME: &str = "paranoid-testing-cleanup";
 
 /// Default application database created by the harness.
 pub const DATABASE_NAME: &str = "test";
-/// PgBouncer admin console database name.
-pub const PGBOUNCER_ADMIN_DATABASE_NAME: &str = "pgbouncer";
+pub use paranoid::__internal::contract::{
+	PGBOUNCER_ADMIN_DATABASE_NAME, PGBOUNCER_SHOW_VERSION_COLUMN_VERSION,
+	PGBOUNCER_SHOW_VERSION_SQL,
+};
 /// Cluster bootstrap superuser role name.
 pub const SUPERUSER_ROLE_NAME: &str = "paranoid_superuser";
 /// Default writer role name.
@@ -115,7 +117,7 @@ pub const PGBOUNCER_CONFIG_KEY_UNIX_SOCKET_DIR: &str = "unix_socket_dir";
 /// PgBouncer configuration key for the authentication type.
 pub const PGBOUNCER_CONFIG_KEY_AUTH_TYPE: &str = "auth_type";
 /// PgBouncer `auth_type` value for plaintext userlist passwords.
-pub const PGBOUNCER_AUTH_TYPE_PLAIN: &str = "plain";
+pub const PGBOUNCER_AUTH_TYPE_SCRAM: &str = "scram-sha-256";
 /// PgBouncer configuration key for the userlist path.
 pub const PGBOUNCER_CONFIG_KEY_AUTH_FILE: &str = "auth_file";
 /// PgBouncer configuration key for admin console roles.
@@ -128,17 +130,6 @@ pub const PGBOUNCER_CONFIG_KEY_MAX_CLIENT_CONN: &str = "max_client_conn";
 pub const PGBOUNCER_CONFIG_KEY_DEFAULT_POOL_SIZE: &str = "default_pool_size";
 /// PgBouncer `SHOW CONFIG` key for `max_prepared_statements`.
 pub const PGBOUNCER_CONFIG_KEY_MAX_PREPARED_STATEMENTS: &str = "max_prepared_statements";
-/// PgBouncer admin SQL statement returning the running server version.
-pub const PGBOUNCER_SHOW_VERSION_SQL: &str = "SHOW VERSION";
-/// PgBouncer admin SQL statement returning the active configuration table.
-pub const PGBOUNCER_SHOW_CONFIG_SQL: &str = "SHOW CONFIG";
-/// Column name in `SHOW CONFIG` holding the setting key.
-pub const PGBOUNCER_SHOW_CONFIG_COLUMN_KEY: &str = "key";
-/// Column name in `SHOW CONFIG` holding the setting value.
-pub const PGBOUNCER_SHOW_CONFIG_COLUMN_VALUE: &str = "value";
-/// Column name in `SHOW VERSION` holding the version banner.
-pub const PGBOUNCER_SHOW_VERSION_COLUMN_VERSION: &str = "version";
-
 /// System Docker daemon Unix socket path.
 pub const DOCKER_SYSTEM_SOCKET_PATH: &str = "/var/run/docker.sock";
 /// Rootless Docker Unix socket filename inside `$XDG_RUNTIME_DIR`.
@@ -199,9 +190,6 @@ pub const ASSOCIATED_RESERVATION_PREFIX: &str = "reserved-with:";
 /// processes even when they use separate temporary directories.
 pub const HOST_PORT_CLAIM_PREFIX: &str = "paranoid-testing-loopback-port-";
 
-/// Reason reported when `PGOPTIONS` is set in the process environment.
-pub const PGOPTIONS_REJECTION: &str =
-	"the PGOPTIONS environment variable is set; sqlx would send it as startup options, so unset it";
 /// Reason reported when `DOCKER_TLS_VERIFY` is set in the process environment.
 pub const DOCKER_TLS_VERIFY_REJECTION: &str = "the DOCKER_TLS_VERIFY environment variable is set; the harness connects to the container runtime without TLS, so unset it";
 

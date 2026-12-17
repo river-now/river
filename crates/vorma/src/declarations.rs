@@ -15,6 +15,7 @@ use primitives_rs::async_work::memoized_tasks::TaskCtx;
 use primitives_rs::tsgen::{self as tsgen, TsGen, TypePhase, TypeRef, TypeRegistry};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use vorma_contract::contract::{MiddlewareContract, MiddlewarePath};
 
 use crate::ctx::{
 	ApiEndpointCtx, HandlerFacts, RequestFacts, ServerNotFoundLoaderCtx, ServerViewLoaderCtx,
@@ -22,9 +23,9 @@ use crate::ctx::{
 };
 use crate::form::{FormBody, FormInput};
 use crate::outcome::{
-	ApiEndpointTypes, HandlerLabel, Outcome, RedirectingApiEndpoint, from_api_endpoint_result,
-	from_server_view_loader_result, from_task_middleware_result, invalid_input_outcome,
-	invalid_server_result_outcome,
+	ApiEndpointTypes, EndpointSuccess, HandlerLabel, Outcome, RedirectingApiEndpoint,
+	from_api_endpoint_result, from_server_view_loader_result, from_task_middleware_result,
+	invalid_input_outcome, invalid_server_result_outcome,
 };
 use crate::pattern::{
 	ApiPatternParams, DecodedMatch, ParamDecodeError, ViewPatternParams, ViewPatternSearch,
@@ -43,11 +44,11 @@ use vorma_contract::contract::TransitionMode;
 fn map_param_decode_error<Params>(
 	result: Result<Params, ParamDecodeError>,
 	label: &HandlerLabel,
-	on_invalid: impl FnOnce() -> Outcome,
+	on_invalid_fn: impl FnOnce() -> Outcome,
 ) -> Result<Params, Box<Outcome>> {
 	match result {
 		Ok(params) => Ok(params),
-		Err(ParamDecodeError::Invalid { .. }) => Err(Box::new(on_invalid())),
+		Err(ParamDecodeError::Invalid { .. }) => Err(Box::new(on_invalid_fn())),
 		Err(error) => Err(Box::new(invalid_server_result_outcome(
 			label,
 			&error.to_string(),
@@ -166,6 +167,17 @@ impl<State> ApiEndpoint<State> {
 }
 
 impl<State> TaskMiddleware<State> {
+	pub(crate) fn filter_contract(&self) -> MiddlewareContract {
+		MiddlewareContract {
+			methods: self
+				.methods
+				.as_ref()
+				.map(|methods| methods.iter().map(ToString::to_string).collect()),
+			paths: self.patterns.clone(),
+			allow_unused: self.allow_unused,
+		}
+	}
+
 	/// How messages identify the middleware: its location and list.
 	pub(crate) fn describe(&self) -> String {
 		format!("{} task_middlewares", self.location)
@@ -174,6 +186,8 @@ impl<State> TaskMiddleware<State> {
 
 /// A server view loader's compiled metadata and handler invoker.
 pub(crate) struct ServerViewLoader<State> {
+	#[cfg(feature = "coherence")]
+	pub(crate) reusable: bool,
 	pub(crate) derive_search_shape_fn: fn() -> Result<Option<SearchShape>, SearchShapeError>,
 	/// Whether a search value's fields decode as this loader's input.
 	pub(crate) is_search_input_valid_fn: fn(serde_json::Value) -> bool,
@@ -184,6 +198,8 @@ pub(crate) struct ServerViewLoader<State> {
 impl<State> Clone for ServerViewLoader<State> {
 	fn clone(&self) -> Self {
 		Self {
+			#[cfg(feature = "coherence")]
+			reusable: self.reusable,
 			derive_search_shape_fn: self.derive_search_shape_fn,
 			is_search_input_valid_fn: self.is_search_input_valid_fn,
 			collect_types_fn: self.collect_types_fn,
@@ -224,76 +240,50 @@ pub struct ImmediatePackId<'a>(pub &'a str);
 
 /// Explicit declaration of a layout-scoped immediate transition pack.
 ///
-/// See [`crate::AppBuilder::immediate_pack`] for disclosure and matching rules.
+/// On coherent pages the server verifies data-bearing shells even for
+/// client-only destinations. A changed shell replaces its server and client
+/// outputs together. See [`crate::AppBuilder::immediate_pack`] for disclosure
+/// and matching rules.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImmediatePackDeclaration {
-	/// Unique pack identifier used to name the pack module.
-	pub id: String,
-	/// Registered shell layout pattern that must match, succeed, and commit
-	/// before the server attaches this pack to a response.
-	pub shell_pattern: String,
-	/// Registered immediate route patterns bundled into this pack.
-	pub route_patterns: Vec<String>,
-	/// Members for which the server selects the destination.
-	pub server_resolved_members: Vec<String>,
-	/// Outside view patterns that the pack must resolve on the server.
-	pub server_views: Vec<String>,
-	/// Competing GET endpoint patterns that the pack must resolve on the server.
-	pub server_get_endpoints: Vec<String>,
+	pub(crate) id: String,
+	pub(crate) shell_pattern: &'static str,
+	pub(crate) members: Vec<ImmediatePackMember>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ImmediatePackMember {
+	Local(&'static str),
+	Server(&'static str),
 }
 
 impl ImmediatePackDeclaration {
-	/// Groups immediate views under one layout. Each member defaults to local
-	/// resolution. Declare any competing outside routes or explicitly delegate
-	/// the member to the server.
-	pub fn new(
-		id: ImmediatePackId<'_>,
-		shell_pattern: impl Into<String>,
-		route_patterns: impl IntoIterator<Item = impl Into<String>>,
-	) -> Self {
+	/// The unique identifier shared with build metadata.
+	pub fn id(&self) -> &str {
+		&self.id
+	}
+	/// Select the layout that must be mounted before this pack can be used.
+	pub fn new<Shell: ViewPatternParams>(id: ImmediatePackId<'_>) -> Self {
 		Self {
 			id: id.0.to_owned(),
-			shell_pattern: shell_pattern.into(),
-			route_patterns: route_patterns.into_iter().map(Into::into).collect(),
-			server_resolved_members: Vec::new(),
-			server_views: Vec::new(),
-			server_get_endpoints: Vec::new(),
+			shell_pattern: Shell::PATTERN,
+			members: Vec::new(),
 		}
 	}
-
-	/// Let the server choose the destination whenever one of these pack
-	/// members wins the pack match. Each pattern must name a member listed
-	/// in [`Self::new`]. Its view stays in the pack so that it can still
-	/// render as a layout for locally resolved children.
-	///
-	/// Use this for a broad pattern when the browser should not receive
-	/// matching rules for all of its competitors.
-	pub fn resolve_on_server(
-		mut self,
-		patterns: impl IntoIterator<Item = impl Into<String>>,
-	) -> Self {
-		self.server_resolved_members
-			.extend(patterns.into_iter().map(Into::into));
+	/// Include an immediate view. Vorma derives routing conflicts, search policy,
+	/// and required server checks from the application. The server resolves
+	/// possible conflicts. Public routing hints can reveal parts of competing paths.
+	pub fn member<Params: ViewPatternParams>(mut self) -> Self {
+		self.members
+			.push(ImmediatePackMember::Local(Params::PATTERN));
 		self
 	}
-
-	/// Include matching rules for outside views that can outrank a locally
-	/// resolved member. The pack omits their modules, styles, and server
-	/// loader metadata.
-	pub fn server_views(mut self, patterns: impl IntoIterator<Item = impl Into<String>>) -> Self {
-		self.server_views
-			.extend(patterns.into_iter().map(Into::into));
-		self
-	}
-
-	/// Include matching rules for GET endpoints that can outrank a member.
-	/// The browser checks endpoint precedence before it starts local work.
-	pub fn server_get_endpoints(
-		mut self,
-		patterns: impl IntoIterator<Item = impl Into<String>>,
-	) -> Self {
-		self.server_get_endpoints
-			.extend(patterns.into_iter().map(Into::into));
+	/// Include a view as a layout for local descendants, but always let the
+	/// server resolve it as a destination. Use this when a competing route
+	/// cannot be safely separated by a bounded path test.
+	pub fn server_member<Params: ViewPatternParams>(mut self) -> Self {
+		self.members
+			.push(ImmediatePackMember::Server(Params::PATTERN));
 		self
 	}
 }
@@ -482,6 +472,8 @@ impl<State: Send + Sync + 'static> View<State> {
 			kind: ViewDeclarationKind::ServerLoader {
 				client_view_file: None,
 				server: ServerViewLoader {
+					#[cfg(feature = "coherence")]
+					reusable: false,
 					derive_search_shape_fn: derive_view_search_shape::<Input>,
 					is_search_input_valid_fn: is_search_input_valid::<Input>,
 					collect_types_fn: collect_types::<Input, Output, DeclaredError>,
@@ -489,6 +481,50 @@ impl<State: Send + Sync + 'static> View<State> {
 				},
 			},
 		}
+	}
+
+	/// Declare a data-only loader eligible for verified conditional reuse.
+	/// Middleware still runs on every request and must authorize access.
+	/// Record every mutable input through `ctx.task_ctx.reads()`, including
+	/// absences and conditions leading to a redirect or failure. Mark the
+	/// collector unprovable when reading untracked state. Vorma can skip
+	/// the loader when reusing a successful result, so keep request effects
+	/// in middleware or an ordinary view. Client loaders run normally.
+	#[cfg(feature = "coherence")]
+	#[track_caller]
+	pub fn reusable<Params, Input, Output, DeclaredError, HandlerFn, Fut>(
+		handler: HandlerFn,
+	) -> Self
+	where
+		Params: ViewPatternParams,
+		Input: DeserializeOwned + TsGen,
+		Output: Serialize + TsGen,
+		DeclaredError: Serialize + TsGen,
+		HandlerFn: Fn(crate::coherence::DataLoaderCtx<State, Params, Input>) -> Fut
+			+ Send
+			+ Sync
+			+ 'static,
+		Fut: Future<Output = Result<Output, TerminalOutcome<DeclaredError>>> + Send + 'static,
+	{
+		let mut view = Self::new(move |ctx: ServerViewLoaderCtx<State, Params, Input>| {
+			let data = crate::coherence::DataLoaderCtx {
+				binding: ctx
+					.middleware_extensions
+					.get::<crate::coherence::Binding>()
+					.cloned(),
+				state: ctx.state,
+				params: ctx.params,
+				input: ctx.input,
+				task_ctx: ctx.task_ctx,
+			};
+			let result = handler(data);
+			async move { result.await.map(Render::new) }
+		});
+		let ViewDeclarationKind::ServerLoader { server, .. } = &mut view.kind else {
+			unreachable!("new always creates a server loader")
+		};
+		server.reusable = true;
+		view
 	}
 
 	/// Declares a server view loader with a search input type fixed at compile time to
@@ -911,18 +947,11 @@ pub(crate) fn input_failure_outcome(label: &HandlerLabel, error: InputError) -> 
 			status: http::StatusCode::UNSUPPORTED_MEDIA_TYPE,
 			public_error: None,
 		},
-		InputError::BodyRead(error) => {
-			let status = if is_length_limit_error(&*error) {
-				http::StatusCode::PAYLOAD_TOO_LARGE
-			} else {
-				http::StatusCode::BAD_REQUEST
-			};
-			Outcome::Failure {
-				contribution: crate::outcome::Contribution::default(),
-				status,
-				public_error: None,
-			}
-		}
+		InputError::BodyRead(error) => Outcome::Failure {
+			contribution: crate::outcome::Contribution::default(),
+			status: body_read_failure_status(&*error),
+			public_error: None,
+		},
 		InputError::Storage(error) => {
 			tracing::error!(
 				handler = label.span_name(),
@@ -935,19 +964,18 @@ pub(crate) fn input_failure_outcome(label: &HandlerLabel, error: InputError) -> 
 	}
 }
 
-/// Whether a body limit caused `error`. The limit's error can be the outermost
-/// error, as with Vorma's own limit, or it can sit anywhere in the source chain
-/// of a host server's body error: axum wraps every body error in its own error
-/// type.
-fn is_length_limit_error(error: &(dyn std::error::Error + 'static)) -> bool {
+/// A host such as axum can wrap a body limit error in its own error type.
+pub(crate) fn body_read_failure_status(
+	error: &(dyn std::error::Error + 'static),
+) -> http::StatusCode {
 	let mut current = Some(error);
 	while let Some(error) = current {
 		if error.is::<http_body_util::LengthLimitError>() {
-			return true;
+			return http::StatusCode::PAYLOAD_TOO_LARGE;
 		}
 		current = error.source();
 	}
-	false
+	http::StatusCode::BAD_REQUEST
 }
 
 /// An API endpoint's input type: `()` for none, [`FormInput`] for a form body,
@@ -1002,10 +1030,8 @@ impl<Input: DeserializeOwned + TsGen + Send + 'static> ApiEndpointInput for Inpu
 	fn __input_kind(method: &Method) -> Result<ApiEndpointInputKind, &'static str> {
 		Ok(if is_unit::<Input>() {
 			ApiEndpointInputKind::None
-		} else if method == Method::GET {
-			ApiEndpointInputKind::Search
 		} else {
-			ApiEndpointInputKind::Json
+			vorma_contract::endpoint_value_input(method.as_str())
 		})
 	}
 
@@ -1035,10 +1061,7 @@ impl<Input: DeserializeOwned + TsGen + Send + 'static> ApiEndpointInput for Inpu
 
 impl<Form: DeserializeOwned + TsGen> ApiEndpointInput for FormInput<Form> {
 	fn __input_kind(method: &Method) -> Result<ApiEndpointInputKind, &'static str> {
-		if method == Method::GET {
-			return Err("a GET endpoint reads search parameters, so it cannot take form input");
-		}
-		Ok(ApiEndpointInputKind::FormData)
+		vorma_contract::endpoint_form_input(method.as_str())
 	}
 
 	fn __decode(source: ApiEndpointInputSource) -> BoxFuture<'static, Result<Self, InputError>> {
@@ -1073,6 +1096,8 @@ impl<Form: DeserializeOwned + TsGen> ApiEndpointInput for FormInput<Form> {
 /// computes travel in the request's extensions, which the context's `request_parts`
 /// holds.
 pub struct ApiEndpoint<State> {
+	#[cfg(feature = "coherence")]
+	pub(crate) tracked: bool,
 	/// Where the application declared the endpoint.
 	pub(crate) location: &'static Location<'static>,
 	pub(crate) kind: ApiEndpointKind,
@@ -1100,6 +1125,8 @@ impl<State> Clone for ApiEndpoint<State> {
 		Self {
 			location: self.location,
 			kind: self.kind,
+			#[cfg(feature = "coherence")]
+			tracked: self.tracked,
 			method: self.method.clone(),
 			pattern: self.pattern,
 			determine_input_kind_fn: self.determine_input_kind_fn,
@@ -1164,9 +1191,54 @@ impl<State: Send + Sync + 'static> ApiEndpoint<State> {
 			+ Send
 			+ 'static,
 	{
+		Self::declare(kind, method, handler)
+	}
+
+	/// Declares a typed server-sent event endpoint. Queries and mutations have
+	/// the same input, middleware, and cross-origin rules as [`Self::new`].
+	/// Complete authorization before returning the stream. A producer can send
+	/// declared failures after headers, but cannot redirect or change status.
+	#[track_caller]
+	pub fn event_stream<Params, Input, Event, DeclaredError, HandlerFn, Fut>(
+		kind: ApiEndpointKind,
+		method: Method,
+		handler: HandlerFn,
+	) -> Self
+	where
+		Params: ApiPatternParams,
+		Input: ApiEndpointInput,
+		Event: Serialize + TsGen + 'static,
+		DeclaredError: Serialize + TsGen + Send + 'static,
+		HandlerFn: Fn(ApiEndpointCtx<State, Params, Input>) -> Fut + Send + Sync + 'static,
+		Fut: Future<
+				Output = Result<
+					crate::EventStream<Event, DeclaredError>,
+					TerminalOutcome<DeclaredError>,
+				>,
+			> + Send
+			+ 'static,
+	{
+		Self::declare(kind, method, handler)
+	}
+
+	#[track_caller]
+	fn declare<Params, Input, Success, DeclaredError, HandlerFn, Fut>(
+		kind: ApiEndpointKind,
+		method: Method,
+		handler: HandlerFn,
+	) -> Self
+	where
+		Params: ApiPatternParams,
+		Input: ApiEndpointInput,
+		Success: EndpointSuccess + 'static,
+		DeclaredError: Serialize + TsGen + 'static,
+		HandlerFn: Fn(ApiEndpointCtx<State, Params, Input>) -> Fut + Send + Sync + 'static,
+		Fut: Future<Output = Result<Success, TerminalOutcome<DeclaredError>>> + Send + 'static,
+	{
 		let types = ApiEndpointTypes {
+			response_kind: Success::RESPONSE_KIND,
 			input: TypeId::of::<Input>(),
-			output: TypeId::of::<Output>(),
+			output: TypeId::of::<Success::Output>(),
 			declared_error: TypeId::of::<DeclaredError>(),
 		};
 		let redirecting = Arc::new(RedirectingApiEndpoint {
@@ -1234,7 +1306,6 @@ impl<State: Send + Sync + 'static> ApiEndpoint<State> {
 					&redirecting,
 					handler(ctx).await,
 					&*invocation.facts.target_resolver,
-					invocation.facts.response_target(),
 				)
 			}
 			.boxed()
@@ -1250,11 +1321,31 @@ impl<State: Send + Sync + 'static> ApiEndpoint<State> {
 			max_request_body_size: None,
 			form_input_limits: None,
 			dangerous_allow_cross_origin: false,
+			#[cfg(feature = "coherence")]
+			tracked: false,
 			reject_unknown_search_params: false,
 			types,
-			collect_types_fn: collect_types::<Input, Output, DeclaredError>,
+			collect_types_fn: |registry| {
+				let mut types = collect_types::<Input, Success::Output, DeclaredError>(registry)?;
+				if Success::RESPONSE_KIND == crate::ApiEndpointResponseKind::EventStream {
+					types.output = Some(Success::Output::type_ref_for(TypePhase::Serialize));
+				}
+				Ok(types)
+			},
 			invoke_handler_fn: Arc::new(invoke_handler),
 		}
+	}
+
+	/// Participate in selective invalidation for JSON endpoints. Queries must
+	/// return an output other than `()` and record all dependencies through
+	/// their task context. Mutations may omit their output.
+	/// Mutations must capture every transaction's outcome in its write
+	/// collector and invalidate the same source on commit. An unknown or
+	/// unconfirmed outcome requires the browser to revalidate everything.
+	#[cfg(feature = "coherence")]
+	pub fn track_dependencies(mut self) -> Self {
+		self.tracked = true;
+		self
 	}
 
 	/// Declares a `GET` query API endpoint. Rejects [`FormInput`] at compile
@@ -1341,7 +1432,7 @@ impl<State: Send + Sync + 'static> ApiEndpoint<State> {
 	}
 
 	/// Declares a mutation API endpoint with [`FormInput`] input and its
-	/// required [`FormInputLimits`] so form limits cannot be omitted.
+	/// required [`FormInputLimits`] so that form limits cannot be omitted.
 	#[track_caller]
 	pub fn form_mutation<Params, Form, Output, DeclaredError, HandlerFn, Fut>(
 		method: Method,
@@ -1420,25 +1511,6 @@ pub(crate) fn endpoint_requires_cross_origin_protection(
 		|| !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
 }
 
-/// A path filter registered on a [`TaskMiddleware`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum MiddlewarePatternFilter {
-	/// Matches one flat route pattern exactly as written.
-	Exact(String),
-	/// Matches both the prefix itself (for example `/admin`) and all descendants
-	/// below it (`/admin/*`).
-	Subtree(String),
-}
-
-impl MiddlewarePatternFilter {
-	pub(crate) fn label(&self) -> String {
-		match self {
-			Self::Exact(pattern) => pattern.clone(),
-			Self::Subtree(prefix) => format!("subtree({prefix})"),
-		}
-	}
-}
-
 /// Task middleware: request work that runs before the request's server view loaders
 /// or API endpoint.
 ///
@@ -1460,7 +1532,7 @@ pub struct TaskMiddleware<State> {
 	pub(crate) location: &'static Location<'static>,
 	/// `None` until [`Self::set_patterns`] or [`Self::set_subtrees`] sets them:
 	/// the middleware runs for every path.
-	pub(crate) patterns: Option<Vec<MiddlewarePatternFilter>>,
+	pub(crate) patterns: Option<Vec<MiddlewarePath>>,
 	/// `None` until [`Self::set_methods`] sets them: the middleware runs for
 	/// every method.
 	pub(crate) methods: Option<Vec<Method>>,
@@ -1561,7 +1633,7 @@ impl<State: Send + Sync + 'static> TaskMiddleware<State> {
 		self.patterns = Some(
 			patterns
 				.into_iter()
-				.map(|pattern| MiddlewarePatternFilter::Exact(pattern.into()))
+				.map(|pattern| MiddlewarePath::Exact(pattern.into()))
 				.collect(),
 		);
 		self
@@ -1582,7 +1654,7 @@ impl<State: Send + Sync + 'static> TaskMiddleware<State> {
 		self.patterns = Some(
 			prefixes
 				.into_iter()
-				.map(|prefix| MiddlewarePatternFilter::Subtree(prefix.into()))
+				.map(|prefix| MiddlewarePath::Subtree(prefix.into()))
 				.collect(),
 		);
 		self

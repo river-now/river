@@ -4,7 +4,7 @@ use crate::contract::constants as c;
 use crate::db::audited_sql::{PgClockMicrosSql, PgStatementMicrosSql};
 use crate::db::bytea::Bytea;
 use crate::db::{AuditedSqlBuilder, Database, Read, Tx, Write, owned_portable_query};
-use crate::error::{ParanoidError, TaskError};
+use crate::error::ParanoidError;
 use crate::installation::format_fence::{check_row_format_version, write_format_version};
 use crate::installation::mode::RuntimeMode;
 use crate::kv::KeyLifetime;
@@ -13,13 +13,24 @@ use crate::kv::entries::{
 	Entries, LockedEntry, LockedWrite, MetadataOp, MissingKeyPolicy, StoredEntry,
 };
 use crate::kv::mutation::record_v2_absent_lock;
-use crate::kv::raw::model::types::{ConditionalRawWriteResult, RawWriteResult, compute_lifetime};
+use crate::kv::raw::model::types::{
+	ConditionalRecordWriteResult, RecordWriteResult, compute_lifetime,
+};
 use crate::records::{RecordHeaderObservation, RecordKey, RecordMetadata, StateTimestampMicros};
 use crate::upgrade::from_v1::kv::{
 	V1LockPolicy, delete_locked_v1_row, delete_v1_row, lock_v1_row, read_v1_header_observation,
 	read_v1_row_observation, update_locked_v1_row, write_v1_row,
 };
 
+type SetResultRow = (Option<i16>, i64, Option<i64>, Option<i64>, bool);
+type ConditionalSetRow = (
+	Option<i16>,
+	Option<i64>,
+	i64,
+	Option<i64>,
+	Option<i64>,
+	bool,
+);
 type EntryGetRow = (i16, Option<i32>, Bytea, Option<i64>, i64, i64, i64);
 type EntryObservationRow = (
 	Option<i16>,
@@ -136,11 +147,15 @@ impl Entries {
 		database: impl Database<Read>,
 		key: &RecordKey,
 	) -> Result<Option<StoredEntry>, ParanoidError> {
+		self.record_read(&database, Some(key));
 		let _work = self
 			.ctx
 			.lifecycle
 			.enter_work()
 			.ok_or_else(ParanoidError::runtime_stopped)?;
+		if let Some(pool) = self.ctx.native_pool(&database) {
+			return Ok(self.observe_native_point(pool, key).await?.0);
+		}
 		self.ctx
 			.read(database, self.labels.get, async |tx| {
 				match self.try_read_legacy_row(tx, key, self.labels.get).await? {
@@ -158,11 +173,15 @@ impl Entries {
 		database: impl Database<Read>,
 		key: &RecordKey,
 	) -> Result<(Option<StoredEntry>, StateTimestampMicros), ParanoidError> {
+		self.record_read(&database, Some(key));
 		let _work = self
 			.ctx
 			.lifecycle
 			.enter_work()
 			.ok_or_else(ParanoidError::runtime_stopped)?;
+		if let Some(pool) = self.ctx.native_pool(&database) {
+			return self.observe_native_point(pool, key).await;
+		}
 		self.ctx
 			.read(database, self.labels.get, async |tx| {
 				match self.try_read_legacy_row(tx, key, self.labels.get).await? {
@@ -178,6 +197,9 @@ impl Entries {
 		tx: &mut Tx<'_, Write>,
 		key: &RecordKey,
 	) -> Result<(Option<StoredEntry>, StateTimestampMicros), ParanoidError> {
+		if let Some(reads) = &self.reads {
+			reads.unprovable();
+		}
 		let _work = self
 			.ctx
 			.lifecycle
@@ -209,28 +231,12 @@ impl Entries {
 		database: impl Database<Read>,
 		key: &RecordKey,
 	) -> Result<bool, ParanoidError> {
-		let _work = self
-			.ctx
-			.lifecycle
-			.enter_work()
-			.ok_or_else(ParanoidError::runtime_stopped)?;
-		self.ctx
-			.read(database, self.labels.exists, async |tx| {
-				match self
-					.try_read_legacy_header(tx, key, self.labels.exists)
-					.await?
-				{
-					LegacyObservation::Value(observation) => {
-						Ok(observation.metadata().is_some_and(|meta| {
-							meta.expires_at.is_none_or(|expires_at_value| {
-								observation.observed_at() < expires_at_value
-							})
-						}))
-					}
-					LegacyObservation::Native => self.v2_exists(tx, key).await,
-				}
-			})
-			.await
+		let observation = self
+			.observe_header(database, key, self.labels.exists)
+			.await?;
+		Ok(observation
+			.metadata()
+			.is_some_and(|metadata| metadata.is_live_at(observation.observed_at())))
 	}
 
 	pub(crate) async fn get_header(
@@ -238,21 +244,7 @@ impl Entries {
 		database: impl Database<Read>,
 		key: &RecordKey,
 	) -> Result<RecordHeaderObservation, ParanoidError> {
-		let _work = self
-			.ctx
-			.lifecycle
-			.enter_work()
-			.ok_or_else(ParanoidError::runtime_stopped)?;
-		self.ctx
-			.read(database, self.labels.get_header, async |tx| {
-				match self
-					.try_read_legacy_header(tx, key, self.labels.get_header)
-					.await?
-				{
-					LegacyObservation::Value(observation) => Ok(observation),
-					LegacyObservation::Native => self.v2_get_header(tx, key).await,
-				}
-			})
+		self.observe_header(database, key, self.labels.get_header)
 			.await
 	}
 
@@ -261,21 +253,52 @@ impl Entries {
 		database: impl Database<Read>,
 		key: &RecordKey,
 	) -> Result<Option<KeyLifetime>, ParanoidError> {
+		if let Some(reads) = &self.reads {
+			reads.unprovable();
+		}
+		let observation = self
+			.observe_header(database, key, self.labels.lifetime)
+			.await?;
+		Ok(observation
+			.metadata()
+			.and_then(|metadata| compute_lifetime(metadata, observation.observed_at())))
+	}
+
+	async fn observe_header(
+		&self,
+		database: impl Database<Read>,
+		key: &RecordKey,
+		label: &'static str,
+	) -> Result<RecordHeaderObservation, ParanoidError> {
+		self.record_read(&database, Some(key));
 		let _work = self
 			.ctx
 			.lifecycle
 			.enter_work()
 			.ok_or_else(ParanoidError::runtime_stopped)?;
+		if let Some(pool) = self.ctx.native_pool(&database) {
+			let row = self
+				.ctx
+				.mode
+				.read_optional_native_point(
+					&self.ctx.layout,
+					pool,
+					label,
+					self.reads.as_ref(),
+					self.header_query(key),
+				)
+				.await?
+				.ok_or_else(|| ParanoidError::invalid_state("missing record observation"))?;
+			return self.decode_header(key, row);
+		}
 		self.ctx
-			.read(database, self.labels.lifetime, async |tx| {
-				match self
-					.try_read_legacy_header(tx, key, self.labels.lifetime)
-					.await?
-				{
-					LegacyObservation::Value(observation) => Ok(observation
-						.metadata()
-						.and_then(|meta| compute_lifetime(meta, observation.observed_at()))),
-					LegacyObservation::Native => self.v2_lifetime(tx, key).await,
+			.read(database, label, async |tx| {
+				match self.try_read_legacy_header(tx, key, label).await? {
+					LegacyObservation::Value(observation) => Ok(observation),
+					LegacyObservation::Native => {
+						let row = tx.fetch_one_as(label, self.header_query(key)).await?;
+						self.decode_header(key, row)
+					}
 				}
 			})
 			.await
@@ -288,14 +311,16 @@ impl Entries {
 		schema_version: Option<i32>,
 		body: &[u8],
 		ttl: Ttl,
-	) -> Result<RawWriteResult, ParanoidError> {
+	) -> Result<RecordWriteResult, ParanoidError> {
 		let _work = self
 			.ctx
 			.lifecycle
 			.enter_work()
 			.ok_or_else(ParanoidError::runtime_stopped)?;
-		self.ctx
-			.write(database, self.labels.set, async |tx| {
+		self.write_single(
+			database,
+			self.labels.set,
+			async |tx| {
 				if self.uses_v1(tx)? {
 					let (table, namespace) = self.v1_target();
 					let written = write_v1_row(
@@ -314,18 +339,21 @@ impl Entries {
 						));
 					};
 					let updated_at = StateTimestampMicros::new(updated_at);
-					return Ok(RawWriteResult::new(
+					return Ok(Some(RecordWriteResult::new(
 						updated_at,
 						RecordMetadata {
 							expires_at: expires_at.map(StateTimestampMicros::new),
 							updated_at,
 						},
-					));
+					)));
 				}
 				self.maybe_lazy_migrate_key(tx, key).await?;
-				self.v2_set(tx, key, schema_version, body, ttl).await
-			})
-			.await
+				Ok(None)
+			},
+			|| self.v2_set_query(key, schema_version, body, ttl),
+			async |tx, row| self.validate_set(tx, key, ttl, row).await,
+		)
+		.await
 	}
 
 	pub(crate) async fn set_if_absent(
@@ -335,14 +363,16 @@ impl Entries {
 		schema_version: Option<i32>,
 		body: &[u8],
 		ttl: Ttl,
-	) -> Result<ConditionalRawWriteResult, ParanoidError> {
+	) -> Result<ConditionalRecordWriteResult, ParanoidError> {
 		let _work = self
 			.ctx
 			.lifecycle
 			.enter_work()
 			.ok_or_else(ParanoidError::runtime_stopped)?;
-		self.ctx
-			.write(database, self.labels.set_if_absent, async |tx| {
+		self.write_single(
+			database,
+			self.labels.set_if_absent,
+			async |tx| {
 				if self.uses_v1(tx)? {
 					let (table, namespace) = self.v1_target();
 					let locked = lock_v1_row(
@@ -360,7 +390,7 @@ impl Entries {
 							.expires_at
 							.is_none_or(|expires_at_value| locked.observed_at < expires_at_value)
 					{
-						return Ok(ConditionalRawWriteResult::Existing { observed_at });
+						return Ok(Some(ConditionalRecordWriteResult::Existing { observed_at }));
 					}
 					let expires_at = ttl.expiration_at(observed_at).map_err(|_| {
 						ParanoidError::overflow("KV expiration exceeds the signed timestamp domain")
@@ -381,19 +411,26 @@ impl Entries {
 							"concurrent write conflicted with KV write",
 						));
 					}
-					return Ok(ConditionalRawWriteResult::Created(RawWriteResult::new(
-						observed_at,
-						RecordMetadata {
-							expires_at,
-							updated_at: observed_at,
-						},
+					return Ok(Some(ConditionalRecordWriteResult::Created(
+						RecordWriteResult::new(
+							observed_at,
+							RecordMetadata {
+								expires_at,
+								updated_at: observed_at,
+							},
+						),
 					)));
 				}
 				self.maybe_lazy_migrate_key(tx, key).await?;
-				self.v2_set_if_absent(tx, key, schema_version, body, ttl)
+				Ok(None)
+			},
+			|| self.conditional_set_query(key, schema_version, body, ttl),
+			async |tx, row| {
+				self.validate_conditional_set(tx, key, schema_version, body, ttl, row)
 					.await
-			})
-			.await
+			},
+		)
+		.await
 	}
 
 	pub(crate) async fn delete(
@@ -406,23 +443,24 @@ impl Entries {
 			.lifecycle
 			.enter_work()
 			.ok_or_else(ParanoidError::runtime_stopped)?;
-		self.ctx
-			.write(database, self.labels.delete, async |tx| {
+		self.write_single(
+			database,
+			self.labels.delete,
+			async |tx| {
 				if self.uses_v1(tx)? {
 					let (table, namespace) = self.v1_target();
-					return Ok(delete_v1_row(
-						tx,
-						table,
-						namespace,
-						key.as_bytes(),
-						self.labels.delete,
-					)
-					.await?);
+					return Ok(Some(
+						delete_v1_row(tx, table, namespace, key.as_bytes(), self.labels.delete)
+							.await?,
+					));
 				}
 				self.maybe_lazy_migrate_key(tx, key).await?;
-				self.v2_delete(tx, key).await
-			})
-			.await
+				Ok(None)
+			},
+			|| self.delete_query(key),
+			async |_, row| Self::validate_delete(row),
+		)
+		.await
 	}
 
 	pub(crate) async fn delete_live(
@@ -435,8 +473,10 @@ impl Entries {
 			.lifecycle
 			.enter_work()
 			.ok_or_else(ParanoidError::runtime_stopped)?;
-		self.ctx
-			.write(database, self.labels.delete_live, async |tx| {
+		self.write_single(
+			database,
+			self.labels.delete_live,
+			async |tx| {
 				if self.uses_v1(tx)? {
 					let (table, namespace) = self.v1_target();
 					let locked = lock_v1_row(
@@ -463,19 +503,21 @@ impl Entries {
 						self.labels.delete_live,
 					)
 					.await?;
-					return Ok(());
+					return Ok(Some(()));
 				}
 				self.maybe_lazy_migrate_key(tx, key).await?;
-				if self
-					.v2_delete_live(tx, key, None, self.labels.delete_live)
-					.await?
-				{
+				Ok(None)
+			},
+			|| self.delete_live_query(key, None),
+			async |_, row| {
+				if Self::validate_delete(row)? {
 					Ok(())
 				} else {
 					Err(ParanoidError::not_found("KV record is absent or expired"))
 				}
-			})
-			.await
+			},
+		)
+		.await
 	}
 
 	pub(crate) async fn update_metadata(
@@ -494,8 +536,10 @@ impl Entries {
 			MetadataOp::SetTtl(_) => self.labels.set_ttl,
 			MetadataOp::Expire => self.labels.expire,
 		};
-		self.ctx
-			.write(database, label, async |tx| {
+		self.write_single(
+			database,
+			label,
+			async |tx| {
 				if self.uses_v1(tx)? {
 					let (table, namespace) = self.v1_target();
 					let locked = lock_v1_row(
@@ -544,27 +588,34 @@ impl Entries {
 							"concurrent write conflicted with KV metadata update",
 						));
 					}
-					return Ok(RecordMetadata {
+					return Ok(Some(RecordMetadata {
 						expires_at,
 						updated_at: observed_at,
-					});
+					}));
 				}
 				self.maybe_lazy_migrate_key(tx, key).await?;
-				self.v2_update_live(tx, key, LiveUpdate::Metadata(op), label)
-					.await?
+				Ok(None)
+			},
+			|| self.update_query(key, LiveUpdate::Metadata(op)),
+			async |_, row| {
+				Self::validate_update(None, op, row)?
 					.map(|(metadata, _)| metadata)
 					.ok_or_else(|| ParanoidError::not_found("KV record is absent or expired"))
-			})
-			.await
+			},
+		)
+		.await
 	}
 
-	pub(crate) async fn run_mutation<E, Out>(
+	pub(crate) async fn run_mutation<
+		E: crate::db::TransactionFailure + From<ParanoidError>,
+		Out,
+	>(
 		&self,
 		database: impl Database<Write>,
 		key: &RecordKey,
 		missing: MissingKeyPolicy,
-		decide_fn: impl FnOnce(LockedEntry) -> Result<(LockedWrite, Out), TaskError<E>>,
-	) -> Result<Out, TaskError<E>> {
+		decide_fn: impl FnOnce(LockedEntry) -> Result<(LockedWrite, Out), E>,
+	) -> Result<Out, E> {
 		let _work = self
 			.ctx
 			.lifecycle
@@ -573,6 +624,7 @@ impl Entries {
 		let mut decide_fn = Some(decide_fn);
 		self.ctx
 			.write(database, self.labels.mutate, async |tx| {
+				self.track_writes(tx);
 				let (backend, slot) = self.lock_for_mutation(tx, key, missing).await?;
 				let had_stored_row = slot.has_stored_row();
 				let decide = decide_fn
@@ -595,6 +647,13 @@ impl Entries {
 		tx: &mut Tx<'_, Read>,
 		key: &RecordKey,
 	) -> Result<Option<(StoredEntry, i64)>, ParanoidError> {
+		let row = tx
+			.fetch_optional_as(self.labels.get, self.revision_query(key))
+			.await?;
+		self.decode_revision(row)
+	}
+
+	pub(super) fn revision_query(&self, key: &RecordKey) -> crate::db::PortableQuery {
 		let domain = self.domain().as_i16();
 		let sql = audited_sql!(
 			"SELECT format_version, schema_version, body, expires_at, updated_at, revision, {clock} \
@@ -605,15 +664,16 @@ impl Entries {
 			table = &self.ctx.layout.kv,
 			clock = &PgClockMicrosSql,
 		);
-		let row: Option<EntryGetRow> = tx
-			.fetch_optional_as(
-				self.labels.get,
-				owned_portable_query(sql)
-					.bind_validated(domain)
-					.bind_validated(self.namespace_bytes())
-					.bind_validated(key.as_bytes()),
-			)
-			.await?;
+		owned_portable_query(sql)
+			.bind_validated(domain)
+			.bind_validated(self.namespace_bytes())
+			.bind_validated(key.as_bytes())
+	}
+
+	pub(super) fn decode_revision(
+		&self,
+		row: Option<EntryGetRow>,
+	) -> Result<Option<(StoredEntry, i64)>, ParanoidError> {
 		let Some((
 			format_version,
 			schema_version,
@@ -627,6 +687,7 @@ impl Entries {
 			return Ok(None);
 		};
 		check_row_format_version(format_version)?;
+		self.record_expiry(expires_at, now_micros);
 		let metadata = RecordMetadata {
 			expires_at: expires_at.map(StateTimestampMicros::new),
 			updated_at: StateTimestampMicros::new(updated_at),
@@ -647,6 +708,13 @@ impl Entries {
 		tx: &mut Tx<'_, Read>,
 		key: &RecordKey,
 	) -> Result<(Option<StoredEntry>, StateTimestampMicros), ParanoidError> {
+		let row: EntryObservationRow = tx
+			.fetch_one_as(self.labels.get, self.observation_query(key))
+			.await?;
+		self.decode_observation_row(key, row)
+	}
+
+	fn observation_query(&self, key: &RecordKey) -> crate::db::PortableQuery {
 		let domain = self.domain().as_i16();
 		let sql = audited_sql!(
 			"WITH observation AS MATERIALIZED (SELECT {clock} AS now_micros) \
@@ -659,15 +727,44 @@ impl Entries {
 			table = &self.ctx.layout.kv,
 			clock = &PgClockMicrosSql,
 		);
-		let (format_version, schema_version, body, expires_at, updated_at, now_micros): EntryObservationRow = tx
-			.fetch_one_as(
+		owned_portable_query(sql)
+			.bind_validated(domain)
+			.bind_validated(self.namespace_bytes())
+			.bind_validated(key.as_bytes())
+	}
+
+	async fn observe_native_point(
+		&self,
+		pool: &crate::db::pool::PoolInner,
+		key: &RecordKey,
+	) -> Result<(Option<StoredEntry>, StateTimestampMicros), ParanoidError> {
+		use crate::db::FromRow;
+		let query = self.observation_query(key);
+		let template = query.statement_template().to_owned();
+		let row = self
+			.ctx
+			.mode
+			.read_native_point(
+				&self.ctx.layout,
+				pool,
 				self.labels.get,
-				owned_portable_query(sql)
-					.bind_validated(domain)
-					.bind_validated(self.namespace_bytes())
-					.bind_validated(key.as_bytes()),
+				self.reads.as_ref(),
+				query,
 			)
 			.await?;
+		let data = EntryObservationRow::from_row(&row).map_err(|error| {
+			crate::db::DatabaseError::for_statement(self.labels.get, &template, error)
+		})?;
+		self.decode_observation_row(key, data)
+	}
+
+	fn decode_observation_row(
+		&self,
+		key: &RecordKey,
+		row: EntryObservationRow,
+	) -> Result<(Option<StoredEntry>, StateTimestampMicros), ParanoidError> {
+		let (format_version, schema_version, body, expires_at, updated_at, now_micros) = row;
+		self.record_expiry(expires_at, now_micros);
 		self.decode_v2_observation(
 			key,
 			format_version,
@@ -720,42 +817,7 @@ impl Entries {
 		)
 	}
 
-	async fn v2_exists(
-		&self,
-		tx: &mut Tx<'_, Read>,
-		key: &RecordKey,
-	) -> Result<bool, ParanoidError> {
-		let domain = self.domain().as_i16();
-		let sql = audited_sql!(
-			"SELECT format_version, expires_at, {clock} \
-			 FROM {table} \
-			 WHERE domain OPERATOR(pg_catalog.=) $1 \
-			   AND namespace OPERATOR(pg_catalog.=) $2 \
-			   AND key OPERATOR(pg_catalog.=) $3",
-			table = &self.ctx.layout.kv,
-			clock = &PgClockMicrosSql,
-		);
-		let row: Option<(i16, Option<i64>, i64)> = tx
-			.fetch_optional_as(
-				self.labels.exists,
-				owned_portable_query(sql)
-					.bind_validated(domain)
-					.bind_validated(self.namespace_bytes())
-					.bind_validated(key.as_bytes()),
-			)
-			.await?;
-		let Some((format_version, expires_at, now_micros)) = row else {
-			return Ok(false);
-		};
-		check_row_format_version(format_version)?;
-		Ok(expires_at.is_none_or(|expires_at_value| now_micros < expires_at_value))
-	}
-
-	async fn v2_get_header(
-		&self,
-		tx: &mut Tx<'_, Read>,
-		key: &RecordKey,
-	) -> Result<RecordHeaderObservation, ParanoidError> {
+	fn header_query(&self, key: &RecordKey) -> crate::db::PortableQuery {
 		let domain = self.domain().as_i16();
 		let sql = audited_sql!(
 			"WITH observation AS MATERIALIZED (SELECT {clock} AS now_micros) \
@@ -768,20 +830,19 @@ impl Entries {
 			table = &self.ctx.layout.kv,
 			clock = &PgClockMicrosSql,
 		);
-		let (format_version, expires_at, updated_at, now_micros): (
-			Option<i16>,
-			Option<i64>,
-			Option<i64>,
-			i64,
-		) = tx
-			.fetch_one_as(
-				self.labels.get_header,
-				owned_portable_query(sql)
-					.bind_validated(domain)
-					.bind_validated(self.namespace_bytes())
-					.bind_validated(key.as_bytes()),
-			)
-			.await?;
+		owned_portable_query(sql)
+			.bind_validated(domain)
+			.bind_validated(self.namespace_bytes())
+			.bind_validated(key.as_bytes())
+	}
+
+	fn decode_header(
+		&self,
+		key: &RecordKey,
+		row: (Option<i16>, Option<i64>, Option<i64>, i64),
+	) -> Result<RecordHeaderObservation, ParanoidError> {
+		let (format_version, expires_at, updated_at, now_micros) = row;
+		self.record_expiry(expires_at, now_micros);
 		let observed_at = StateTimestampMicros::new(now_micros);
 		let Some(format_version) = format_version else {
 			return Ok(RecordHeaderObservation::new(None, observed_at));
@@ -802,69 +863,31 @@ impl Entries {
 		))
 	}
 
-	async fn v2_lifetime(
+	fn v2_set_query(
 		&self,
-		tx: &mut Tx<'_, Read>,
-		key: &RecordKey,
-	) -> Result<Option<KeyLifetime>, ParanoidError> {
-		let domain = self.domain().as_i16();
-		let sql = audited_sql!(
-			"SELECT format_version, expires_at, updated_at, {clock} \
-			 FROM {table} \
-			 WHERE domain OPERATOR(pg_catalog.=) $1 \
-			   AND namespace OPERATOR(pg_catalog.=) $2 \
-			   AND key OPERATOR(pg_catalog.=) $3",
-			table = &self.ctx.layout.kv,
-			clock = &PgClockMicrosSql,
-		);
-		let row: Option<(i16, Option<i64>, i64, i64)> = tx
-			.fetch_optional_as(
-				self.labels.lifetime,
-				owned_portable_query(sql)
-					.bind_validated(domain)
-					.bind_validated(self.namespace_bytes())
-					.bind_validated(key.as_bytes()),
-			)
-			.await?;
-		let Some((format_version, expires_at, updated_at, now_micros)) = row else {
-			return Ok(None);
-		};
-		check_row_format_version(format_version)?;
-		let metadata = RecordMetadata {
-			expires_at: expires_at.map(StateTimestampMicros::new),
-			updated_at: StateTimestampMicros::new(updated_at),
-		};
-		Ok(compute_lifetime(
-			metadata,
-			StateTimestampMicros::new(now_micros),
-		))
-	}
-
-	async fn v2_set(
-		&self,
-		tx: &mut Tx<'_, Write>,
 		key: &RecordKey,
 		schema_version: Option<i32>,
 		body: &[u8],
 		ttl: Ttl,
-	) -> Result<RawWriteResult, ParanoidError> {
+	) -> crate::db::PortableQuery {
 		let domain = self.domain().as_i16();
 		let namespace = self.namespace_bytes();
 		let write_format_version = write_format_version();
 		let max_format_version = c::MAX_SUPPORTED_FORMAT_VERSION;
 		let max_i64 = i64::MAX;
 		let sql = audited_sql!(
-			"WITH existing AS MATERIALIZED (\
+			"existing AS MATERIALIZED (\
 				SELECT format_version \
 				FROM {table} \
-				WHERE domain OPERATOR(pg_catalog.=) $1 \
+				WHERE EXISTS (SELECT 1 FROM eligible) \
+				  AND domain OPERATOR(pg_catalog.=) $1 \
 				  AND namespace OPERATOR(pg_catalog.=) $2 \
 				  AND key OPERATOR(pg_catalog.=) $3 \
 				FOR UPDATE\
 			 ), \
 			 observation AS MATERIALIZED (\
 				SELECT existing.format_version AS existing_format_version, {clock} AS now_micros \
-				FROM (SELECT 1) AS _probe \
+				FROM eligible \
 				LEFT JOIN existing ON TRUE\
 			 ), \
 			 upserted AS (\
@@ -894,8 +917,8 @@ impl Entries {
 				  AND target.format_version OPERATOR(pg_catalog.<=) {max_format_version} \
 				RETURNING expires_at, updated_at\
 			 ) \
-			 SELECT observation.existing_format_version, observation.now_micros, upserted.expires_at, upserted.updated_at, (upserted.updated_at IS NOT NULL) \
-			 FROM observation \
+			 SELECT observation.existing_format_version, observation.now_micros, upserted.expires_at, upserted.updated_at, (upserted.updated_at IS NOT NULL), admission.* \
+			 FROM admission LEFT JOIN observation ON TRUE \
 			 LEFT JOIN upserted ON TRUE",
 			table = &self.ctx.layout.kv,
 			clock = &PgClockMicrosSql,
@@ -903,24 +926,24 @@ impl Entries {
 			max_format_version = &max_format_version,
 			max_i64 = &max_i64,
 		);
-		let (existing_format_version, now_micros, stored_expires_at, stored_updated_at, did_write): (
-			Option<i16>,
-			i64,
-			Option<i64>,
-			Option<i64>,
-			bool,
-		) = tx
-			.fetch_one_as(
-				self.labels.set,
-				owned_portable_query(sql)
-					.bind_validated(domain)
-					.bind_validated(namespace)
-					.bind_validated(key.as_bytes())
-					.bind_validated(schema_version)
-					.bind_validated(body)
-					.bind_validated(ttl.positive_micros()),
-			)
-			.await?;
+		owned_portable_query(sql)
+			.bind_validated(domain)
+			.bind_validated(namespace)
+			.bind_validated(key.as_bytes())
+			.bind_validated(schema_version)
+			.bind_validated(body)
+			.bind_validated(ttl.positive_micros())
+	}
+
+	async fn validate_set(
+		&self,
+		tx: &mut Tx<'_, Write>,
+		key: &RecordKey,
+		ttl: Ttl,
+		result: SetResultRow,
+	) -> Result<RecordWriteResult, ParanoidError> {
+		let (existing_format_version, now_micros, stored_expires_at, stored_updated_at, did_write) =
+			result;
 		if let Some(format_version) = existing_format_version {
 			check_row_format_version(format_version)?;
 		}
@@ -929,7 +952,7 @@ impl Entries {
 			let updated_at = stored_updated_at
 				.map(StateTimestampMicros::new)
 				.unwrap_or(observed_at);
-			return Ok(RawWriteResult::new(
+			return Ok(RecordWriteResult::new(
 				observed_at,
 				RecordMetadata {
 					expires_at: stored_expires_at.map(StateTimestampMicros::new),
@@ -946,31 +969,30 @@ impl Entries {
 			.await
 	}
 
-	async fn v2_set_if_absent(
+	fn conditional_set_query(
 		&self,
-		tx: &mut Tx<'_, Write>,
 		key: &RecordKey,
 		schema_version: Option<i32>,
 		body: &[u8],
 		ttl: Ttl,
-	) -> Result<ConditionalRawWriteResult, ParanoidError> {
+	) -> crate::db::PortableQuery {
 		let domain = self.domain().as_i16();
 		let namespace = self.namespace_bytes();
 		let write_format_version = write_format_version();
 		let max_format_version = c::MAX_SUPPORTED_FORMAT_VERSION;
 		let max_i64 = i64::MAX;
 		let sql = audited_sql!(
-			"WITH existing AS MATERIALIZED (\
+			"existing AS MATERIALIZED (\
 				SELECT format_version, expires_at \
 				FROM {table} \
-				WHERE domain OPERATOR(pg_catalog.=) $1 \
+				WHERE EXISTS (SELECT 1 FROM eligible) AND domain OPERATOR(pg_catalog.=) $1 \
 				  AND namespace OPERATOR(pg_catalog.=) $2 \
 				  AND key OPERATOR(pg_catalog.=) $3 \
 				FOR UPDATE\
 			 ), \
 			 observation AS MATERIALIZED (\
 				SELECT existing.format_version AS existing_format_version, existing.expires_at AS existing_expires_at, {clock} AS now_micros \
-				FROM (SELECT 1) AS _probe \
+				FROM eligible \
 				LEFT JOIN existing ON TRUE\
 			 ), \
 			 upserted AS (\
@@ -1007,8 +1029,8 @@ impl Entries {
 				  AND target.expires_at OPERATOR(pg_catalog.<=) EXCLUDED.updated_at \
 				RETURNING expires_at, updated_at\
 			 ) \
-			 SELECT observation.existing_format_version, observation.existing_expires_at, observation.now_micros, upserted.expires_at, upserted.updated_at, (upserted.updated_at IS NOT NULL) \
-			 FROM observation \
+			 SELECT observation.existing_format_version, observation.existing_expires_at, observation.now_micros, upserted.expires_at, upserted.updated_at, (upserted.updated_at IS NOT NULL), admission.* \
+			 FROM admission LEFT JOIN observation ON TRUE \
 			 LEFT JOIN upserted ON TRUE",
 			table = &self.ctx.layout.kv,
 			clock = &PgClockMicrosSql,
@@ -1016,9 +1038,27 @@ impl Entries {
 			max_format_version = &max_format_version,
 			max_i64 = &max_i64,
 		);
-		// A concurrent insert can win after the statement snapshot. ON CONFLICT
-		// locks that row but must leave it unchanged until a new statement can
-		// evaluate its expiry and the requested TTL under the lock.
+		owned_portable_query(sql)
+			.bind_validated(domain)
+			.bind_validated(namespace)
+			.bind_validated(key.as_bytes())
+			.bind_validated(schema_version)
+			.bind_validated(body)
+			.bind_validated(ttl.positive_micros())
+	}
+
+	async fn validate_conditional_set(
+		&self,
+		tx: &mut Tx<'_, Write>,
+		key: &RecordKey,
+		schema_version: Option<i32>,
+		body: &[u8],
+		ttl: Ttl,
+		first: ConditionalSetRow,
+	) -> Result<ConditionalRecordWriteResult, ParanoidError> {
+		// A concurrent insert can win after the snapshot. ON CONFLICT
+		// locks it but must not mutate it until a fresh observation.
+		let mut observed = Some(first);
 		for _ in 0..2 {
 			let (
 				existing_format_version,
@@ -1027,25 +1067,17 @@ impl Entries {
 				stored_expires_at,
 				stored_updated_at,
 				did_write,
-			): (
-				Option<i16>,
-				Option<i64>,
-				i64,
-				Option<i64>,
-				Option<i64>,
-				bool,
-			) = tx
-				.fetch_one_as(
-					self.labels.set_if_absent,
-					owned_portable_query(&sql)
-						.bind_validated(domain)
-						.bind_validated(namespace)
-						.bind_validated(key.as_bytes())
-						.bind_validated(schema_version)
-						.bind_validated(body)
-						.bind_validated(ttl.positive_micros()),
-				)
-				.await?;
+			) = match observed.take() {
+				Some(values) => values,
+				None => {
+					crate::installation::context::RuntimeContext::write_admitted_point(
+						tx,
+						self.labels.set_if_absent,
+						self.conditional_set_query(key, schema_version, body, ttl),
+					)
+					.await?
+				}
+			};
 			if let Some(format_version) = existing_format_version {
 				check_row_format_version(format_version)?;
 			}
@@ -1054,18 +1086,20 @@ impl Entries {
 				let updated_at = stored_updated_at
 					.map(StateTimestampMicros::new)
 					.unwrap_or(observed_at);
-				return Ok(ConditionalRawWriteResult::Created(RawWriteResult::new(
-					observed_at,
-					RecordMetadata {
-						expires_at: stored_expires_at.map(StateTimestampMicros::new),
-						updated_at,
-					},
-				)));
+				return Ok(ConditionalRecordWriteResult::Created(
+					RecordWriteResult::new(
+						observed_at,
+						RecordMetadata {
+							expires_at: stored_expires_at.map(StateTimestampMicros::new),
+							updated_at,
+						},
+					),
+				));
 			}
 			if existing_format_version.is_some()
 				&& existing_expires_at.is_none_or(|expires_at_value| now_micros < expires_at_value)
 			{
-				return Ok(ConditionalRawWriteResult::Existing { observed_at });
+				return Ok(ConditionalRecordWriteResult::Existing { observed_at });
 			}
 			if ttl.expiration_at(observed_at).is_err() {
 				return Err(ParanoidError::overflow(
@@ -1078,18 +1112,14 @@ impl Entries {
 		))
 	}
 
-	async fn v2_delete(
-		&self,
-		tx: &mut Tx<'_, Write>,
-		key: &RecordKey,
-	) -> Result<bool, ParanoidError> {
+	fn delete_query(&self, key: &RecordKey) -> crate::db::PortableQuery {
 		let domain = self.domain().as_i16();
 		let max_format_version = c::MAX_SUPPORTED_FORMAT_VERSION;
 		let sql = audited_sql!(
-			"WITH existing AS MATERIALIZED (\
+			"existing AS MATERIALIZED (\
 				SELECT format_version \
 				FROM {table} \
-				WHERE domain OPERATOR(pg_catalog.=) $1 \
+				WHERE EXISTS (SELECT 1 FROM eligible) AND domain OPERATOR(pg_catalog.=) $1 \
 				  AND namespace OPERATOR(pg_catalog.=) $2 \
 				  AND key OPERATOR(pg_catalog.=) $3 \
 				  AND (expires_at IS NULL OR expires_at OPERATOR(pg_catalog.<>) $4) \
@@ -1108,47 +1138,45 @@ impl Entries {
 			 ) \
 			 SELECT \
 				(SELECT format_version FROM existing), \
-				EXISTS (SELECT 1 FROM deleted)",
+				EXISTS (SELECT 1 FROM deleted), admission.* FROM admission",
 			table = &self.ctx.layout.kv,
 			max_format_version = &max_format_version,
 		);
-		let (existing_format_version, did_delete): (Option<i16>, bool) = tx
-			.fetch_one_as(
-				self.labels.delete,
-				owned_portable_query(sql)
-					.bind_validated(domain)
-					.bind_validated(self.namespace_bytes())
-					.bind_validated(key.as_bytes())
-					.bind_validated(c::ABSENT_LOCK_PLACEHOLDER_EXPIRES_AT),
-			)
-			.await?;
+		owned_portable_query(sql)
+			.bind_validated(domain)
+			.bind_validated(self.namespace_bytes())
+			.bind_validated(key.as_bytes())
+			.bind_validated(c::ABSENT_LOCK_PLACEHOLDER_EXPIRES_AT)
+	}
+
+	pub(super) fn validate_delete(
+		(existing_format_version, did_delete): (Option<i16>, bool),
+	) -> Result<bool, ParanoidError> {
 		if let Some(format_version) = existing_format_version {
 			check_row_format_version(format_version)?;
 		}
 		Ok(did_delete)
 	}
 
-	pub(super) async fn v2_delete_live(
+	pub(super) fn delete_live_query(
 		&self,
-		tx: &mut Tx<'_, Write>,
 		key: &RecordKey,
 		expected: Option<i64>,
-		label: &'static str,
-	) -> Result<bool, ParanoidError> {
+	) -> crate::db::PortableQuery {
 		let domain = self.domain().as_i16();
 		let max_format_version = c::MAX_SUPPORTED_FORMAT_VERSION;
 		let sql = audited_sql!(
-			"WITH existing AS MATERIALIZED (\
+			"existing AS MATERIALIZED (\
 				SELECT format_version, revision, expires_at \
 				FROM {table} \
-				WHERE domain OPERATOR(pg_catalog.=) $1 \
+				WHERE EXISTS (SELECT 1 FROM eligible) AND domain OPERATOR(pg_catalog.=) $1 \
 				  AND namespace OPERATOR(pg_catalog.=) $2 \
 				  AND key OPERATOR(pg_catalog.=) $3 \
 				FOR UPDATE\
 			 ), \
 			 observation AS MATERIALIZED (\
 				SELECT existing.revision, existing.format_version AS existing_format_version, existing.expires_at AS existing_expires_at, {clock} AS now_micros \
-				FROM (SELECT 1) AS _probe \
+				FROM eligible \
 				LEFT JOIN existing ON TRUE\
 			 ), \
 			 deleted AS (\
@@ -1163,35 +1191,24 @@ impl Entries {
 				  AND (observation.existing_expires_at IS NULL OR observation.existing_expires_at OPERATOR(pg_catalog.>) observation.now_micros) \
 				RETURNING 1\
 			 ) \
-			 SELECT observation.existing_format_version, EXISTS (SELECT 1 FROM deleted) \
-			 FROM observation",
+			 SELECT observation.existing_format_version, EXISTS (SELECT 1 FROM deleted), admission.* \
+			 FROM admission LEFT JOIN observation ON TRUE",
 			table = &self.ctx.layout.kv,
 			clock = &PgClockMicrosSql,
 			max_format_version = &max_format_version,
 		);
-		let (existing_format_version, did_delete): (Option<i16>, bool) = tx
-			.fetch_one_as(
-				label,
-				owned_portable_query(sql)
-					.bind_validated(domain)
-					.bind_validated(self.namespace_bytes())
-					.bind_validated(key.as_bytes())
-					.bind_validated(expected),
-			)
-			.await?;
-		if let Some(format_version) = existing_format_version {
-			check_row_format_version(format_version)?;
-		}
-		Ok(did_delete)
+		owned_portable_query(sql)
+			.bind_validated(domain)
+			.bind_validated(self.namespace_bytes())
+			.bind_validated(key.as_bytes())
+			.bind_validated(expected)
 	}
 
-	pub(super) async fn v2_update_live(
+	pub(super) fn update_query(
 		&self,
-		tx: &mut Tx<'_, Write>,
 		key: &RecordKey,
 		update: LiveUpdate<'_>,
-		label: &'static str,
-	) -> Result<Option<(RecordMetadata, i64)>, ParanoidError> {
+	) -> crate::db::PortableQuery {
 		let domain = self.domain().as_i16();
 		let namespace = self.namespace_bytes();
 		let write_format_version = write_format_version();
@@ -1215,11 +1232,11 @@ impl Entries {
 		// leave the stored representation out of the statement entirely.
 		let mut sql = AuditedSqlBuilder::new();
 		sql.push_text(
-			"WITH existing AS MATERIALIZED (SELECT format_version, revision, expires_at FROM ",
+			"existing AS MATERIALIZED (SELECT format_version, revision, expires_at FROM ",
 		);
 		sql.push_argument(&self.ctx.layout.kv);
 		sql.push_text(
-			" WHERE domain OPERATOR(pg_catalog.=) $1 \
+			" WHERE EXISTS (SELECT 1 FROM eligible) AND domain OPERATOR(pg_catalog.=) $1 \
 				  AND namespace OPERATOR(pg_catalog.=) $2 \
 				  AND key OPERATOR(pg_catalog.=) $3 \
 				FOR UPDATE\
@@ -1228,7 +1245,7 @@ impl Entries {
 		);
 		sql.push_argument(&PgClockMicrosSql);
 		sql.push_text(
-			" AS now_micros FROM (SELECT 1) AS _probe LEFT JOIN existing ON TRUE\
+			" AS now_micros FROM eligible LEFT JOIN existing ON TRUE\
 			 ), updated AS (UPDATE ",
 		);
 		sql.push_argument(&self.ctx.layout.kv);
@@ -1262,8 +1279,8 @@ impl Entries {
 		sql.push_text(" OPERATOR(pg_catalog.-) $4::pg_catalog.int8)) \
 				RETURNING r.expires_at, r.updated_at, r.revision\
 			 ) \
-			 SELECT observation.format_version, observation.revision, observation.expires_at, observation.now_micros, updated.expires_at, updated.updated_at, updated.revision \
-			 FROM observation LEFT JOIN updated ON TRUE");
+			 SELECT observation.format_version, observation.revision, observation.expires_at, observation.now_micros, updated.expires_at, updated.updated_at, updated.revision, admission.* \
+			 FROM admission LEFT JOIN observation ON TRUE LEFT JOIN updated ON TRUE");
 		let mut query = owned_portable_query(sql.finish())
 			.bind_validated(domain)
 			.bind_validated(namespace)
@@ -1278,6 +1295,14 @@ impl Entries {
 		{
 			query = query.bind_validated(schema_version).bind_validated(body);
 		}
+		query
+	}
+
+	pub(super) fn validate_update(
+		expected: Option<i64>,
+		op: MetadataOp,
+		row: LiveUpdateRow,
+	) -> Result<Option<(RecordMetadata, i64)>, ParanoidError> {
 		let (
 			existing_format_version,
 			revision,
@@ -1286,7 +1311,7 @@ impl Entries {
 			stored_expires_at,
 			stored_updated_at,
 			stored_id,
-		): LiveUpdateRow = tx.fetch_one_as(label, query).await?;
+		) = row;
 		let Some(format_version) = existing_format_version else {
 			return Ok(None);
 		};

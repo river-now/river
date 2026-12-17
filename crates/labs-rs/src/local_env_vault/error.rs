@@ -40,7 +40,7 @@ pub enum VaultError {
 	Crypto,
 	/// A filesystem or terminal operation failed.
 	Io(io::Error),
-	/// Acquiring the writer lock failed.
+	/// Acquiring or validating the writer lock failed.
 	Lock(LockError),
 	/// Atomic replacement failed, possibly after publication; inspect the inner variant.
 	Write(WriteError),

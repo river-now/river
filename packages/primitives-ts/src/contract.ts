@@ -55,6 +55,17 @@ export const COOKIE_SAME_SITE_LAX = "Lax";
 export const COOKIE_SAME_SITE_STRICT = "Strict";
 
 export const HTTP_METHOD_GET = "GET";
+export const HTTP_METHOD_HEAD = "HEAD";
+
+/** Request modes supporting protocol headers and a readable response. */
+export const READABLE_FETCH_MODES = {
+	cors: "cors",
+	sameOrigin: "same-origin",
+} as const;
+
+/** Fetch modes usable by a protocol that reads the response. */
+export type ReadableFetchMode =
+	(typeof READABLE_FETCH_MODES)[keyof typeof READABLE_FETCH_MODES];
 
 export const FETCH_MODE_NO_CORS = "no-cors";
 export const FETCH_CACHE_NO_STORE = "no-store";

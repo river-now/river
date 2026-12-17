@@ -2,12 +2,14 @@
  * `@vorma/client/browser` provides the browser DOM `NavigationHost`
  * (`createBrowserHost`) backed by `window`, `document`, `history`,
  * `sessionStorage`, managed `<head>` and stylesheet reconciliation, and
- * `globalThis[Symbol.for("@vorma/client/hostHooks")]` runtime hooks.
+ * runtime hooks under `HOST_HOOKS_SYMBOL` on `globalThis` and `document`.
  * Applications importing this entry must declare `effect` 4.2.1 or later.
  */
 
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Result from "effect/Result";
+import * as Scope from "effect/Scope";
 import { onWindowFocus } from "primitives-ts/browser/focus";
 import { onDocumentVisibilityChange } from "primitives-ts/browser/visibility";
 import {
@@ -31,16 +33,19 @@ import { applyScroll, readScrollPosition } from "../dom/scroll.ts";
 import type { PageStylesheets } from "../dom/stylesheets.ts";
 import {
 	applyStylesheetsPlan,
+	followImportRetries,
 	listStylesheetBundles,
 	loadStyledModule,
 	planStylesheets,
 	preloadStylesheets,
 	prepareStylesheets,
 	readDocumentStylesheets,
-	replaceDevStylesheet,
+	takeBootstrapStylesheets,
+	updateDevStylesheets,
 } from "../dom/stylesheets.ts";
 import { installDocumentTheme } from "../dom/theme.ts";
 import type {
+	BrowserNavigationHost,
 	HostDocumentPlan,
 	HostHistoryEntry,
 	HostResidentImmediatePack,
@@ -48,12 +53,22 @@ import type {
 	NavigationHost,
 } from "../engine/host.ts";
 import { importDynamicModule } from "../engine/modules.ts";
+import { checkScopeClosed } from "../engine/runtime.ts";
 import { THEME_ENABLED } from "../engine/theme.ts";
 import type { RendererNeutralViewDef } from "../engine/views.ts";
 import {
+	ASSET_REQUEST_PRIORITY,
+	DEV_CSS_HANDOFF_SYMBOL,
 	DOCUMENT_PROTOCOL,
+	DOM_EVENT_PAGEHIDE,
+	DOM_EVENT_PAGESHOW,
+	DOM_EVENT_POPSTATE,
+	SCROLL_EVENT,
 	HOST_HOOKS_SYMBOL,
+	LINK_INTERACTION_EVENTS,
+	POINTER_TYPES,
 	THEME_CONFIG_ATTR,
+	THEME_SCRIPT_SELECTOR,
 } from "../protocol/contract.ts";
 import { createRandomId } from "../random-id.ts";
 import {
@@ -72,25 +87,40 @@ export {
 	type BrowserHostNavState,
 };
 
-/** Global hooks registered by an active browser `NavigationHost` under `HOST_HOOKS_SYMBOL`. */
+type DevCssCallbacks = {
+	readonly handoff: object;
+	readonly onFailureFn?: () => void;
+	/** Publish accepted bundle identities before a synchronous swap transfers them. */
+	readonly onAcceptedFn: () => void;
+};
+
+/** Browser hosts publish these hooks on `globalThis`. The development runtime
+ * also registers them on `document` so that a loader change preserves live handles. */
 export type BrowserHostRuntimeHooks = {
 	/** Loads a lazy CSS-bearing view module and coordinates its stylesheet links with Vorma's stylesheet manager. */
 	readonly loadStyledModule: typeof loadStyledModule;
 	/** Triggers in-place page revalidation from the development live-reload script. */
-	readonly onDevRevalidate?: () => void;
-	/** Retains layout styles when the development script replaces a loaded link. */
-	readonly onDevStylesheetReplaced?: typeof replaceDevStylesheet;
-	/** Retires stale cached page outputs after the development script swaps plain CSS links. */
-	readonly onDevCssLinks?: (
-		replacements?: ReadonlyArray<readonly [string, string]>,
-	) => void;
+	readonly onDevRevalidate?: (() => void) | undefined;
+	/** Follow retry links created by a dynamic import, including a fallback loader. */
+	readonly onDevCssImport?: (() => void) | undefined;
+	/** The development script supplies its document handoff and reloads if
+	 * the host declines the swap. An uncoordinated edit reloads directly. */
+	readonly onDevCssLinks?:
+		| ((
+				replacements?: ReadonlyArray<readonly [string, string]>,
+				callbacks?: DevCssCallbacks,
+		  ) => boolean)
+		| undefined;
 };
 
 // Client scopes can overlap and close in either order. When a newer
 // override remains, it must restore the nearest *live* predecessor.
-function browserOverride<T>(readFn: () => T, writeFn: (value: T) => void) {
+function createBrowserOverride<T>(
+	readFn: () => T,
+	writeFn: (value: T) => void,
+) {
 	const owners: Array<{ previous: T; value: T }> = [];
-	return (value: T) => {
+	function install(value: T) {
 		const owner = { previous: readFn(), value };
 		writeFn(value);
 		owners.push(owner);
@@ -109,11 +139,17 @@ function browserOverride<T>(readFn: () => T, writeFn: (value: T) => void) {
 				writeFn(owner.previous);
 			}
 		};
+	}
+	return {
+		install,
+		get ownerCount() {
+			return owners.length;
+		},
 	};
 }
 
 const missingHooks = Symbol();
-const installHooks = browserOverride<unknown>(
+const browserHooks = createBrowserOverride<unknown>(
 	() => {
 		return Reflect.has(globalThis, HOST_HOOKS_SYMBOL)
 			? Reflect.get(globalThis, HOST_HOOKS_SYMBOL)
@@ -124,17 +160,175 @@ const installHooks = browserOverride<unknown>(
 			value === missingHooks
 				? Reflect.deleteProperty(globalThis, HOST_HOOKS_SYMBOL)
 				: Reflect.set(globalThis, HOST_HOOKS_SYMBOL, value);
-		if (!applied) {
+		if (
+			!applied ||
+			(value === missingHooks
+				? Reflect.has(globalThis, HOST_HOOKS_SYMBOL)
+				: Reflect.get(globalThis, HOST_HOOKS_SYMBOL) !== value)
+		) {
 			throw new Error("The browser cannot update Vorma's runtime hooks.");
 		}
 	},
 );
-const setScrollRestoration = browserOverride<ScrollRestoration>(
-	() => history.scrollRestoration,
-	(mode) => {
-		history.scrollRestoration = mode;
-	},
-);
+const { install: setScrollRestoration } =
+	createBrowserOverride<ScrollRestoration>(
+		() => history.scrollRestoration,
+		(mode) => {
+			history.scrollRestoration = mode;
+		},
+	);
+
+type RuntimeClient = Parameters<
+	BrowserNavigationHost<HTMLElement>["attachRuntimeHooks"]
+>[0];
+
+// Keep pending swaps active until the last development client detaches.
+function createDevRuntime() {
+	const clients = new Set<
+		Pick<RuntimeClient, "onDevRevalidate" | "planDevCssUpdate">
+	>();
+	const scope = Scope.makeUnsafe("sequential");
+	let requestedReload = false;
+	function onDevCssLinks(
+		pairs?: ReadonlyArray<readonly [string, string]>,
+		callbacks?: DevCssCallbacks,
+	): boolean {
+		if (!pairs?.some(([previous, next]) => previous !== next)) {
+			return true;
+		}
+		// Only the script owns the URL history. A direct host edit has no
+		// coordinator to request a fresh document when we decline the edit.
+		if (
+			!callbacks?.handoff ||
+			callbacks.handoff !==
+				Reflect.get(document, DEV_CSS_HANDOFF_SYMBOL) ||
+			typeof callbacks.onAcceptedFn !== "function"
+		) {
+			if (!requestedReload) {
+				requestedReload = true;
+				const reload = loadDocument({ kind: "reload" });
+				if (Result.isFailure(reload)) {
+					throw reload.failure;
+				}
+			}
+			return false;
+		}
+		const client = clients.values().next().value;
+		if (requestedReload || !client || browserHooks.ownerCount !== 1) {
+			return false;
+		}
+		const plan = client.planDevCssUpdate(pairs);
+		if (
+			plan.kind === "declined" ||
+			updateDevStylesheets({
+				scope,
+				pairs,
+				onFailureFn: callbacks.onFailureFn,
+				onAcceptedFn: callbacks.onAcceptedFn,
+			}) === "reload"
+		) {
+			return false;
+		}
+		plan.commitFn();
+		return true;
+	}
+	function onDevRevalidate() {
+		for (const client of clients) {
+			client.onDevRevalidate();
+		}
+	}
+	return { clients, scope, onDevCssLinks, onDevRevalidate };
+}
+
+type DevRegistration = {
+	runtime: ReturnType<typeof createDevRuntime> | undefined;
+	readonly hooks: BrowserHostRuntimeHooks;
+};
+
+const devRegistrations = new WeakMap<Document, DevRegistration>();
+
+function createRuntimeHooks(
+	owner: Document,
+	scope?: Scope.Scope,
+): BrowserHostRuntimeHooks {
+	// The loader can change independently of the document's live clients.
+	function readRuntime() {
+		return scope !== undefined && checkScopeClosed(scope)
+			? undefined
+			: devRegistrations.get(owner)?.runtime;
+	}
+	return {
+		loadStyledModule,
+		get onDevRevalidate() {
+			return readRuntime()?.onDevRevalidate;
+		},
+		get onDevCssLinks() {
+			return readRuntime()?.onDevCssLinks;
+		},
+		get onDevCssImport() {
+			return readRuntime() === undefined
+				? undefined
+				: followImportRetries;
+		},
+	};
+}
+
+function registerRuntimeHooks(scope: Scope.Scope, input: RuntimeClient) {
+	const owner = document;
+	const release = browserHooks.install(createRuntimeHooks(owner, scope));
+	Effect.runSync(Scope.addFinalizer(scope, Effect.sync(release)));
+	if (!input.devMode) {
+		return undefined;
+	}
+	const registration = devRegistrations.get(owner) ?? {
+		hooks: createRuntimeHooks(owner),
+		runtime: undefined,
+	};
+	const { hooks } = registration;
+	const previous = Reflect.get(owner, HOST_HOOKS_SYMBOL);
+	if (previous !== hooks) {
+		if (
+			previous !== undefined ||
+			!Reflect.set(owner, HOST_HOOKS_SYMBOL, hooks) ||
+			Reflect.get(owner, HOST_HOOKS_SYMBOL) !== hooks
+		) {
+			release();
+			throw new Error(
+				"The document cannot register Vorma's development hooks.",
+			);
+		}
+	}
+	const runtime = registration.runtime ?? createDevRuntime();
+	registration.runtime = runtime;
+	devRegistrations.set(owner, registration);
+	const client = {
+		onDevRevalidate: input.onDevRevalidate,
+		planDevCssUpdate: input.planDevCssUpdate,
+	};
+	runtime.clients.add(client);
+	Effect.runSync(
+		Scope.addFinalizer(
+			scope,
+			Effect.suspend(() => {
+				runtime.clients.delete(client);
+				if (runtime.clients.size > 0) {
+					return Effect.void;
+				}
+				// Retire the scope even if a replacement owns the property or
+				// the browser keeps it. A retained getter consults the next runtime.
+				registration.runtime = undefined;
+				if (
+					Reflect.get(owner, HOST_HOOKS_SYMBOL) !== hooks ||
+					Reflect.deleteProperty(owner, HOST_HOOKS_SYMBOL)
+				) {
+					devRegistrations.delete(owner);
+				}
+				return Scope.close(runtime.scope, Exit.void);
+			}),
+		),
+	);
+	return runtime;
+}
 
 /** Options accepted by `createBrowserHost`. */
 export type BrowserHostOptions = {
@@ -163,6 +357,19 @@ export type BrowserHostOptions = {
 };
 
 const ELEMENT_IDS = DOCUMENT_PROTOCOL.elementIds;
+
+function* collectReferencedStylesheets(
+	bootstrapStylesheets: ReadonlyArray<string> = [],
+	packs: ReadonlyArray<HostResidentImmediatePack> = [],
+) {
+	yield* bootstrapStylesheets;
+	for (const pack of packs) {
+		for (const route of pack.routes) {
+			yield* route.cssBundles ?? [];
+			yield* route.errorView?.cssBundles ?? [];
+		}
+	}
+}
 
 const browserStylesheetsByHandle = new WeakMap<
 	HostStylesheetSet[number],
@@ -233,7 +440,7 @@ function writeHistoryEntry({
  */
 export function createBrowserHost(
 	options?: BrowserHostOptions,
-): NavigationHost<HTMLElement> {
+): BrowserNavigationHost<HTMLElement> {
 	let navState: BrowserHostNavState = { kind: "idle" };
 	let scrollRestoration: ScrollRestorationState = { kind: "idle" };
 	function stopScrollRestoration(): void {
@@ -387,7 +594,7 @@ export function createBrowserHost(
 		},
 
 		preloadAssets: (assets) => {
-			preloadModules(assets.moduleUrls, "low");
+			preloadModules(assets.moduleUrls, ASSET_REQUEST_PRIORITY.low);
 			preloadStylesheets(assets.cssBundles);
 		},
 		// A new task after the frame lets page effects and animation frame
@@ -408,7 +615,7 @@ export function createBrowserHost(
 					: undefined;
 			preloadModules(
 				entry === undefined ? urls : [entry, ...urls],
-				background?.priority ?? "auto",
+				background?.priority ?? ASSET_REQUEST_PRIORITY.auto,
 			);
 		},
 
@@ -520,7 +727,7 @@ export function createBrowserHost(
 			? {
 					installTheme: (input) => {
 						const config = document.head
-							.querySelector(`script[${THEME_CONFIG_ATTR}]`)
+							.querySelector(THEME_SCRIPT_SELECTOR)
 							?.getAttribute(THEME_CONFIG_ATTR);
 						return config === undefined || config === null
 							? Effect.void
@@ -529,24 +736,34 @@ export function createBrowserHost(
 				}
 			: {}),
 
-		attachRuntimeHooks: ({ devMode, onDevRevalidate, onDevCssLinks }) => {
-			return Effect.acquireRelease(
-				Effect.sync(() => {
-					const hooks: BrowserHostRuntimeHooks = {
-						loadStyledModule,
-						...(devMode
-							? {
-									onDevRevalidate,
-									onDevCssLinks,
-									onDevStylesheetReplaced:
-										replaceDevStylesheet,
-								}
-							: {}),
-					};
-					return installHooks(hooks);
-				}),
-				(release) => Effect.sync(release),
-			).pipe(Effect.asVoid);
+		attachRuntimeHooks: (input) => {
+			return Effect.gen(function* () {
+				const scope = yield* Effect.scope;
+				if (checkScopeClosed(scope)) {
+					return undefined;
+				}
+				// Keep publication, registration, and bootstrap transfer in one
+				// task so that each pending link has exactly one active listener.
+				const runtime = registerRuntimeHooks(scope, input);
+				if (runtime === undefined) {
+					return undefined;
+				}
+				const handoff = takeBootstrapStylesheets({
+					scope: runtime.scope,
+					hasLiveHost: runtime.clients.size > 1,
+					referencedBundles: collectReferencedStylesheets(
+						input.bootstrapStylesheets,
+						options?.residentImmediatePacks,
+					),
+				});
+				if (handoff === undefined) {
+					return undefined;
+				}
+				return {
+					...handoff,
+					stylesheets: wrapBrowserStylesheets(handoff.stylesheets),
+				};
+			});
 		},
 
 		attachListeners: ({ handlers, enableFocusRevalidation }) => {
@@ -590,25 +807,45 @@ export function createBrowserHost(
 						handlers.onPointerModalityChange("touch");
 					}
 					function handlePointerInput(event: PointerEvent): void {
-						if (event.pointerType === "touch") {
+						if (event.pointerType === POINTER_TYPES.touch) {
 							handlers.onPointerModalityChange("touch");
 						} else if (
-							event.pointerType === "mouse" ||
-							event.pointerType === "pen"
+							event.pointerType === POINTER_TYPES.mouse ||
+							event.pointerType === POINTER_TYPES.pen
 						) {
 							handlers.onPointerModalityChange("other");
 						}
 					}
-					const restoreScrollRestoration =
-						setScrollRestoration("manual");
-					window.addEventListener("popstate", handleBrowserPopstate);
-					window.addEventListener("pageshow", handleBrowserPageshow);
-					window.addEventListener("pagehide", handleBrowserPagehide);
-					window.addEventListener("touchstart", handleTouchStart, {
-						passive: true,
-					});
-					window.addEventListener("pointerdown", handlePointerInput);
-					window.addEventListener("pointermove", handlePointerInput);
+					const restoreScrollRestoration = setScrollRestoration(
+						DOCUMENT_PROTOCOL.manualScrollRestoration,
+					);
+					window.addEventListener(
+						DOM_EVENT_POPSTATE,
+						handleBrowserPopstate,
+					);
+					window.addEventListener(
+						DOM_EVENT_PAGESHOW,
+						handleBrowserPageshow,
+					);
+					window.addEventListener(
+						DOM_EVENT_PAGEHIDE,
+						handleBrowserPagehide,
+					);
+					window.addEventListener(
+						LINK_INTERACTION_EVENTS.touchStart,
+						handleTouchStart,
+						{
+							passive: true,
+						},
+					);
+					window.addEventListener(
+						LINK_INTERACTION_EVENTS.pointerDown,
+						handlePointerInput,
+					);
+					window.addEventListener(
+						LINK_INTERACTION_EVENTS.pointerMove,
+						handlePointerInput,
+					);
 					return {
 						handleBrowserPopstate,
 						handleBrowserPageshow,
@@ -628,27 +865,27 @@ export function createBrowserHost(
 				}) => {
 					return Effect.sync(() => {
 						window.removeEventListener(
-							"popstate",
+							DOM_EVENT_POPSTATE,
 							handleBrowserPopstate,
 						);
 						window.removeEventListener(
-							"pageshow",
+							DOM_EVENT_PAGESHOW,
 							handleBrowserPageshow,
 						);
 						window.removeEventListener(
-							"pagehide",
+							DOM_EVENT_PAGEHIDE,
 							handleBrowserPagehide,
 						);
 						window.removeEventListener(
-							"touchstart",
+							LINK_INTERACTION_EVENTS.touchStart,
 							handleTouchStart,
 						);
 						window.removeEventListener(
-							"pointerdown",
+							LINK_INTERACTION_EVENTS.pointerDown,
 							handlePointerInput,
 						);
 						window.removeEventListener(
-							"pointermove",
+							LINK_INTERACTION_EVENTS.pointerMove,
 							handlePointerInput,
 						);
 						restoreScrollRestoration();
@@ -672,7 +909,10 @@ export function createBrowserHost(
 				onDocumentVisibilityChange({
 					document,
 					onVisibilityChangeFn: (visibilityState) => {
-						if (visibilityState === "visible") {
+						if (
+							visibilityState ===
+							DOCUMENT_PROTOCOL.visibility.visible
+						) {
 							handlers.onFocusRevalidate();
 						}
 					},
@@ -682,22 +922,36 @@ export function createBrowserHost(
 		},
 
 		attachTouchCancelGuard: (onCancelFn) => {
-			window.addEventListener("scroll", onCancelFn, {
+			window.addEventListener(SCROLL_EVENT, onCancelFn, {
 				passive: true,
 				capture: true,
 			});
-			window.addEventListener("pointercancel", onCancelFn, {
-				passive: true,
-			});
-			window.addEventListener("touchcancel", onCancelFn, {
-				passive: true,
-			});
+			window.addEventListener(
+				LINK_INTERACTION_EVENTS.pointerCancel,
+				onCancelFn,
+				{
+					passive: true,
+				},
+			);
+			window.addEventListener(
+				LINK_INTERACTION_EVENTS.touchCancel,
+				onCancelFn,
+				{
+					passive: true,
+				},
+			);
 			return () => {
-				window.removeEventListener("scroll", onCancelFn, {
+				window.removeEventListener(SCROLL_EVENT, onCancelFn, {
 					capture: true,
 				});
-				window.removeEventListener("pointercancel", onCancelFn);
-				window.removeEventListener("touchcancel", onCancelFn);
+				window.removeEventListener(
+					LINK_INTERACTION_EVENTS.pointerCancel,
+					onCancelFn,
+				);
+				window.removeEventListener(
+					LINK_INTERACTION_EVENTS.touchCancel,
+					onCancelFn,
+				);
 			};
 		},
 	};

@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use http::HeaderValue;
 use primitives_rs::html::escaping::escape_style_text_content;
@@ -20,16 +20,14 @@ use primitives_rs::serialization::json::{JsonError, JsonLimits, deserialize_slic
 use serde::Deserialize;
 use tokio::sync::Mutex;
 use vorma_contract::contract::{
-	BUILD_METADATA_FILE_NAME, BUILD_METADATA_FORMAT_VERSION, BUILD_PUBLIC_DIR_NAME,
+	AssetBase, BUILD_METADATA_FILE_NAME, BUILD_METADATA_FORMAT_VERSION, BUILD_PUBLIC_DIR_NAME,
 	BuildMetadataDocument, CSP_SOURCE_SELF, DEFAULT_ASSET_URL_PREFIX, DeclarationContractBody,
 	ImmediatePackMetadata, UNNAMED_BUILD_QUERY_VALUE, VIEW_PAYLOAD_QUERY_KEY,
-	is_valid_asset_path_prefix, is_valid_immediate_pack_id, is_valid_published_file_name,
+	is_canonical_browser_origin, is_valid_immediate_pack_id, is_valid_published_file_name,
 };
-pub(crate) use vorma_contract::contract::{
-	ClientModuleMetadata as ClientModule, DevCspMetadata as DevCsp, RuntimeMode,
-};
+pub(crate) use vorma_contract::contract::{ClientModuleMetadata as ClientModule, RuntimeMode};
 
-use crate::csp::{CspPolicy, CspPolicyError};
+use crate::csp::{CspPolicy, CspPolicyError, DefaultCsp};
 
 /// Whether `text` is one or more visible ASCII characters, `!` through `~`.
 pub(crate) fn is_visible_ascii(text: &str) -> bool {
@@ -53,7 +51,7 @@ const BUILD_METADATA_JSON_LIMITS: JsonLimits = JsonLimits {
 /// header's text with its own ID, and a header carries these characters
 /// unchanged.
 ///
-/// The ID cannot be `_`, because a page read with the query parameter
+/// The ID cannot be `_` because a page read with the query parameter
 /// `vorma-json=_` names no build.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ClientBuildId {
@@ -65,7 +63,7 @@ impl ClientBuildId {
 	pub(crate) fn parse(text: String) -> Result<Self, String> {
 		if text == UNNAMED_BUILD_QUERY_VALUE {
 			return Err(format!(
-				"the client build ID cannot be {text:?}, because a page read with `{VIEW_PAYLOAD_QUERY_KEY}={text}` names no build"
+				"the client build ID cannot be {text:?} because a page read with `{VIEW_PAYLOAD_QUERY_KEY}={text}` names no build"
 			));
 		}
 		match HeaderValue::from_str(&text) {
@@ -85,31 +83,25 @@ impl ClientBuildId {
 	}
 }
 
-/// A declarations hash as Vorma sends it in `x-vorma-contract-version`: one or
-/// more visible ASCII characters, `!` through `~`, so it has no whitespace and
-/// is always a valid HTTP header value.
+/// Build-directory integrity, including the complete declaration document.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DeclarationsHash {
 	text: String,
-	header_value: HeaderValue,
 }
 
 impl DeclarationsHash {
 	pub(crate) fn parse(text: String) -> Result<Self, String> {
-		match HeaderValue::from_str(&text) {
-			Ok(header_value) if is_visible_ascii(&text) => Ok(Self { text, header_value }),
-			_ => Err(format!(
+		if is_visible_ascii(&text) {
+			Ok(Self { text })
+		} else {
+			Err(format!(
 				"the declarations hash {text:?} is not one or more visible ASCII characters"
-			)),
+			))
 		}
 	}
 
 	pub(crate) fn as_str(&self) -> &str {
 		&self.text
-	}
-
-	pub(crate) fn header_value(&self) -> &HeaderValue {
-		&self.header_value
 	}
 }
 
@@ -119,10 +111,11 @@ pub(crate) struct BrowserBuildAssets {
 	pub(crate) runtime_mode: RuntimeMode,
 	/// The URL path under which the server serves the files of the build
 	/// directory's `public` directory, such as `/` or `/static/`.
-	pub(crate) static_public_assets_serve_url_path_prefix: String,
+	pub(crate) asset_path_prefix: String,
+	pub(crate) external_asset_origin: bool,
 	/// The names of the files in the build directory's `public` directory
 	/// that the static public assets layer serves under
-	/// `static_public_assets_serve_url_path_prefix`, each with the immutable
+	/// `asset_base_url`, each with the immutable
 	/// cache policy.
 	pub(crate) static_public_asset_file_names: HashSet<String>,
 	/// The critical CSS. [`BuildSnapshot::new`] escapes it for a `<style>`
@@ -132,9 +125,8 @@ pub(crate) struct BrowserBuildAssets {
 	pub(crate) dev_head_html: Option<String>,
 	/// Development HTML injected at the end of `<body>`; absent from production metadata.
 	pub(crate) dev_body_html: Option<String>,
-	/// What the Content-Security-Policy needs from `vorma dev`; absent from
-	/// production metadata.
-	pub(crate) dev_csp: Option<DevCsp>,
+	/// Canonical origin shared by the readiness header and the page CSP.
+	pub(crate) dev_events_origin: Option<HeaderValue>,
 	pub(crate) client_entry: ClientModule,
 	/// Each view's module, by the pattern that the view states.
 	pub(crate) client_views: BTreeMap<String, ClientModule>,
@@ -188,16 +180,82 @@ impl BuildMetadata {
 	}
 }
 
+/// A Rust reference declared with [`crate::public_assets!`]. The server
+/// contains only the name and digest. The published bytes stay in the browser
+/// build.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PublicAsset {
+	name: &'static str,
+	pub(crate) digest: &'static str,
+}
+
+impl PublicAsset {
+	/// Exact source path relative to the declared public directory.
+	pub const fn name(self) -> &'static str {
+		self.name
+	}
+}
+
+#[doc(hidden)]
+pub struct PublicAssetDigest(pub &'static str);
+
+#[doc(hidden)]
+pub const fn checked_public_asset(
+	name: &'static str,
+	PublicAssetDigest(digest): PublicAssetDigest,
+) -> PublicAsset {
+	PublicAsset { name, digest }
+}
+
+/// A reference does not belong to the application's verified public assets.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MissingPublicAsset(pub PublicAsset);
+
+impl std::fmt::Display for MissingPublicAsset {
+	fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		write!(
+			formatter,
+			"public asset {:?} is missing or differs from its registered contents",
+			self.0.name
+		)
+	}
+}
+impl std::error::Error for MissingPublicAsset {}
+
 /// Each static public asset's published URL by its source file name.
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
-#[serde(transparent)]
-pub struct StaticPublicAssets(BTreeMap<String, String>);
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StaticPublicAssets {
+	urls: BTreeMap<String, String>,
+	registration: AssetRegistration,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum AssetRegistration {
+	#[default]
+	Test,
+	Verified(BTreeMap<String, String>),
+}
 
 impl StaticPublicAssets {
-	/// Returns the published URL of a file in the static public asset source
-	/// directory, such as `"favicon.svg"`.
-	pub fn get(&self, src_file_name: &str) -> Option<&str> {
-		self.0.get(src_file_name).map(String::as_str)
+	pub(crate) fn agrees_with(&self, required: &BTreeMap<String, String>) -> bool {
+		matches!(&self.registration, AssetRegistration::Verified(digests) if digests==required)
+	}
+
+	/// Resolves a compiler-checked reference registered on this application.
+	/// Using another application's reference without registering it is an error.
+	pub fn url(&self, asset: PublicAsset) -> Result<&str, MissingPublicAsset> {
+		if let AssetRegistration::Verified(digests) = &self.registration
+			&& digests.get(asset.name).map(String::as_str) != Some(asset.digest)
+		{
+			return Err(MissingPublicAsset(asset));
+		}
+		self.lookup(asset.name).ok_or(MissingPublicAsset(asset))
+	}
+
+	/// Looks up a dynamic or optional name, such as a theme-dependent icon.
+	/// Use [`Self::url`] for required assets.
+	pub fn lookup(&self, src_file_name: &str) -> Option<&str> {
+		self.urls.get(src_file_name).map(String::as_str)
 	}
 }
 
@@ -213,12 +271,13 @@ impl<Name: Into<String>, Url: Into<String>, const COUNT: usize> From<[(Name, Url
 
 impl<Name: Into<String>, Url: Into<String>> FromIterator<(Name, Url)> for StaticPublicAssets {
 	fn from_iter<Pairs: IntoIterator<Item = (Name, Url)>>(pairs: Pairs) -> Self {
-		Self(
-			pairs
+		Self {
+			urls: pairs
 				.into_iter()
 				.map(|(name, url)| (name.into(), url.into()))
 				.collect(),
-		)
+			registration: AssetRegistration::Test,
+		}
 	}
 }
 
@@ -278,6 +337,7 @@ impl TestBuild {
 			packs.insert(
 				pack.id.clone(),
 				ImmediatePackMetadata {
+					styles: Vec::new(),
 					import_url: format!("{DEFAULT_ASSET_URL_PREFIX}vorma-test-pack-{}.js", pack.id),
 					dep_urls: Vec::new(),
 					css_bundle_urls: Vec::new(),
@@ -304,12 +364,13 @@ impl TestBuild {
 			static_public_asset_urls: Arc::new(self.static_public_assets),
 			assets: BuildAssets::Browser(Box::new(BrowserBuildAssets {
 				runtime_mode: RuntimeMode::Prod,
-				static_public_assets_serve_url_path_prefix: DEFAULT_ASSET_URL_PREFIX.to_owned(),
+				asset_path_prefix: DEFAULT_ASSET_URL_PREFIX.to_owned(),
+				external_asset_origin: false,
 				static_public_asset_file_names: HashSet::new(),
 				critical_css: String::new(),
 				dev_head_html: None,
 				dev_body_html: None,
-				dev_csp: None,
+				dev_events_origin: None,
 				client_entry: test_module(format!(
 					"{DEFAULT_ASSET_URL_PREFIX}vorma-test-build-client-entry.js"
 				)),
@@ -391,6 +452,8 @@ pub struct CspSources {
 /// uses.
 #[derive(Debug)]
 pub(crate) struct BuildSnapshot {
+	/// Only browser builds publish an executable module graph.
+	pub(crate) runtime_version: Option<HeaderValue>,
 	pub(crate) theme: Option<Arc<crate::theme::ThemeScript>>,
 	pub(crate) metadata: BuildMetadata,
 	/// The sources that a page response needs for Vorma's own content.
@@ -398,6 +461,9 @@ pub(crate) struct BuildSnapshot {
 	/// Precomputed strict default `Content-Security-Policy` header value for
 	/// HTML document responses without extra structured `<style>` head elements.
 	pub(crate) default_strict_csp_header: Result<HeaderValue, CspPolicyError>,
+	/// Each snapshot belongs to one loaded app and shares its baseline check
+	/// across all requests. Document rendering still evaluates custom policies.
+	default_csp_check: OnceLock<Result<(), Arc<CspPolicyError>>>,
 }
 
 /// The quoted hash source of the content of an inline `<style>` or `<script>`
@@ -418,6 +484,9 @@ impl BuildSnapshot {
 		metadata: BuildMetadata,
 		theme: Option<Arc<crate::theme::ThemeScript>>,
 	) -> Self {
+		let runtime_version = metadata
+			.browser()
+			.map(|browser| browser_runtime_version(browser, &metadata.client_build_id));
 		let mut sources = read_csp_sources(&metadata);
 		if let Some(script) = &theme {
 			push_unique_csp_source(&mut sources.script_src, script.hash.clone());
@@ -427,12 +496,102 @@ impl BuildSnapshot {
 		let default_strict_csp_header =
 			HeaderValue::try_from(CspPolicy::strict_defaults(&page_csp_sources));
 		Self {
+			runtime_version,
 			theme,
 			page_csp_sources,
 			default_strict_csp_header,
+			default_csp_check: OnceLock::new(),
 			metadata,
 		}
 	}
+
+	pub(crate) fn validate_default_csp(
+		&self,
+		policy: &DefaultCsp,
+	) -> Result<(), Arc<CspPolicyError>> {
+		self.default_csp_check
+			.get_or_init(|| {
+				match policy {
+					DefaultCsp::Strict => self
+						.default_strict_csp_header
+						.as_ref()
+						.map(|_| ())
+						.map_err(Clone::clone),
+					DefaultCsp::Custom(policy_fn) => {
+						HeaderValue::try_from(policy_fn(&self.page_csp_sources)).map(|_| ())
+					}
+					DefaultCsp::DangerousDisabled => Ok(()),
+				}
+				.map_err(Arc::new)
+			})
+			.clone()
+	}
+}
+
+/// A running document can accept fresh leaves and styles. It cannot reuse an
+/// entry or an independently imported singleton (e.g. a React context) with
+/// different bytes. Include the shared static imports of views and immediate
+/// packs even when the entry does not import those dependencies.
+fn browser_runtime_version(browser: &BrowserBuildAssets, build_id: &ClientBuildId) -> HeaderValue {
+	let entry = &browser.client_entry;
+	if browser.runtime_mode == RuntimeMode::Dev {
+		// The dev publisher reuses an ID only for a verified live transition.
+		// These changes replace the entire affected view graph together. A
+		// critical style can also be replaced independently of the JS graph.
+		// Keep every potentially retained module in the identity.
+		let identity = serde_json::to_vec(&(
+			build_id.as_str(),
+			&entry.import_url,
+			&entry.dep_urls,
+			browser
+				.error_views
+				.iter()
+				.map(|(pattern, module)| (pattern, &module.import_url, &module.dep_urls))
+				.collect::<Vec<_>>(),
+			browser
+				.not_found_view
+				.as_ref()
+				.map(|view| (&view.import_url, &view.dep_urls)),
+			browser
+				.immediate_packs
+				.iter()
+				.map(|(id, module)| (id, &module.import_url, &module.dep_urls))
+				.collect::<Vec<_>>(),
+		))
+		.expect("development module identities serialize");
+		return HeaderValue::try_from(blake3::hash(&identity).to_hex().as_str())
+			.expect("hex runtime identity");
+	}
+	let mut shared = std::collections::BTreeSet::new();
+	let mut owners = std::collections::BTreeMap::new();
+	let views = browser
+		.client_views
+		.values()
+		.chain(browser.error_views.values())
+		.chain(&browser.not_found_view)
+		.map(|module| (&module.import_url, &module.dep_urls));
+	let packs = browser
+		.immediate_packs
+		.values()
+		.map(|pack| (&pack.import_url, &pack.dep_urls));
+	for (import_url, dep_urls) in views.chain(packs) {
+		for url in std::iter::once(import_url).chain(dep_urls) {
+			if let Some(owner) = owners.insert(url, import_url)
+				&& owner != import_url
+			{
+				shared.insert(url);
+			}
+		}
+	}
+	let identity = serde_json::to_vec(&(
+		&entry.import_url,
+		&entry.dep_urls,
+		&entry.css_bundle_urls,
+		&browser.critical_css,
+		shared,
+	))
+	.expect("browser module identities serialize");
+	HeaderValue::try_from(blake3::hash(&identity).to_hex().as_str()).expect("hex runtime identity")
 }
 
 fn read_csp_sources(metadata: &BuildMetadata) -> CspSources {
@@ -455,10 +614,10 @@ fn read_csp_sources(metadata: &BuildMetadata) -> CspSources {
 					&browser.critical_css,
 				)));
 		}
-		if let Some(dev_csp) = &browser.dev_csp
-			&& !dev_csp.events_origin.is_empty()
-		{
-			sources.connect_src.push(dev_csp.events_origin.clone());
+		if let Some(origin) = &browser.dev_events_origin {
+			sources
+				.connect_src
+				.push(origin.to_str().expect("ASCII event origin").to_owned());
 		}
 		for module in std::iter::once(&browser.client_entry)
 			.chain(browser.client_views.values())
@@ -489,7 +648,7 @@ fn read_csp_sources(metadata: &BuildMetadata) -> CspSources {
 			}
 		}
 	}
-	for asset_url in metadata.static_public_asset_urls.0.values() {
+	for asset_url in metadata.static_public_asset_urls.urls.values() {
 		record_static_public_asset_csp_source(&mut sources, asset_url);
 	}
 	sources
@@ -598,7 +757,7 @@ struct DevBuildReads {
 
 #[derive(Clone)]
 pub(crate) struct BuildRead {
-	sequence: u64,
+	pub(crate) sequence: u64,
 	pub(crate) result: Result<Arc<BuildSnapshot>, Arc<BuildOutputError>>,
 }
 
@@ -683,12 +842,16 @@ impl BuildOutput {
 		Ok((Self { source }, snapshot))
 	}
 
-	/// A production build that exists only in memory. It has no build
-	/// directory, so it has no file of a static public asset.
+	/// An API-only app or a production build for tests. Neither has a build
+	/// directory or files for static public assets.
 	pub(crate) fn from_snapshot(snapshot: Arc<BuildSnapshot>) -> Self {
 		Self {
 			source: BuildSource::InMemory { snapshot },
 		}
+	}
+
+	pub(crate) fn is_dev(&self) -> bool {
+		matches!(self.source, BuildSource::Dev { .. })
 	}
 
 	/// The directory that holds the published static public assets.
@@ -701,20 +864,14 @@ impl BuildOutput {
 		}
 	}
 
-	/// Uses a request’s previous read if it is still current. The check, any new
-	/// read, and the decision based on it run under the same development lock.
-	pub(crate) async fn read_snapshot_then<Decision>(
-		&self,
-		cached: Option<BuildRead>,
-		decide: impl FnOnce(BuildRead) -> Decision,
-	) -> Decision {
+	/// Reuse the request's previous read while it is current. A fresh read gets
+	/// its sequence under the same lock so that plan updates can follow read order.
+	pub(crate) async fn read_snapshot(&self, cached: Option<BuildRead>) -> BuildRead {
 		match &self.source {
-			BuildSource::Prod { snapshot, .. } | BuildSource::InMemory { snapshot } => {
-				decide(BuildRead {
-					sequence: 0,
-					result: Ok(Arc::clone(snapshot)),
-				})
-			}
+			BuildSource::Prod { snapshot, .. } | BuildSource::InMemory { snapshot } => BuildRead {
+				sequence: 0,
+				result: Ok(Arc::clone(snapshot)),
+			},
 			BuildSource::Dev {
 				metadata_path,
 				current,
@@ -724,14 +881,14 @@ impl BuildOutput {
 				if let Some(cached) = cached
 					&& cached.sequence == current.sequence
 				{
-					return decide(cached);
+					return cached;
 				}
 				let result = read_dev_snapshot(metadata_path, &mut current.build).await;
 				current.sequence += 1;
-				decide(BuildRead {
+				BuildRead {
 					sequence: current.sequence,
 					result,
-				})
+				}
 			}
 		}
 	}
@@ -791,7 +948,15 @@ async fn read_dev_snapshot(
 				source: None,
 			});
 		}
-		if metadata.declarations_hash != state.current().snapshot.metadata.declarations_hash {
+		if metadata.declarations_hash != state.current().snapshot.metadata.declarations_hash
+			|| metadata.static_public_asset_urls.registration
+				!= state
+					.current()
+					.snapshot
+					.metadata
+					.static_public_asset_urls
+					.registration
+		{
 			return Err(BuildOutputError {
 				message: format!(
 					"{} was built for different server declarations",
@@ -843,6 +1008,14 @@ struct MetadataFormat {
 	format_version: Option<u32>,
 }
 
+fn parse_dev_events_origin(value: &str) -> Option<HeaderValue> {
+	// The browser compares this header with URL.origin, which uses canonical spelling.
+	if !is_canonical_browser_origin(value) {
+		return None;
+	}
+	HeaderValue::from_str(value).ok()
+}
+
 fn parse_metadata(path: &Path, bytes: &[u8]) -> Result<BuildMetadata, BuildOutputError> {
 	let not_metadata = |error: JsonError| BuildOutputError {
 		message: format!("{} is not Vorma build metadata", path.display()),
@@ -884,15 +1057,26 @@ fn parse_metadata(path: &Path, bytes: &[u8]) -> Result<BuildMetadata, BuildOutpu
 			message: format!("{} is invalid: {problem}", path.display()),
 			source: None,
 		})?;
-	if !is_valid_asset_path_prefix(&doc.static_public_assets_serve_url_path_prefix) {
+	let Some(base) = AssetBase::parse(&doc.asset_base_url) else {
 		return Err(BuildOutputError {
-			message: format!(
-				"{} has an invalid local asset path prefix {:?}",
-				path.display(),
-				doc.static_public_assets_serve_url_path_prefix
-			),
+			message: format!("{} has an invalid asset base URL", path.display()),
 			source: None,
 		});
+	};
+	for required in doc.required_public_assets.keys() {
+		if doc
+			.static_public_asset_urls
+			.get(required)
+			.is_none_or(String::is_empty)
+		{
+			return Err(BuildOutputError {
+				message: format!(
+					"{} is missing the required public asset {required:?}",
+					path.display()
+				),
+				source: None,
+			});
+		}
 	}
 	for file_name in &doc.static_public_asset_file_names {
 		if !is_valid_published_file_name(file_name) {
@@ -916,6 +1100,15 @@ fn parse_metadata(path: &Path, bytes: &[u8]) -> Result<BuildMetadata, BuildOutpu
 			source: None,
 		});
 	}
+	let dev_events_origin = doc.dev_csp.map(|csp| {
+		parse_dev_events_origin(&csp.events_origin).ok_or_else(|| BuildOutputError {
+			message: format!(
+				"{} has an invalid development event origin. Expected a canonical HTTPS or loopback HTTP origin.",
+				path.display()
+			),
+			source: None,
+		})
+	}).transpose()?;
 	for id in doc.immediate_packs.keys() {
 		if !is_valid_immediate_pack_id(id) {
 			return Err(BuildOutputError {
@@ -930,11 +1123,14 @@ fn parse_metadata(path: &Path, bytes: &[u8]) -> Result<BuildMetadata, BuildOutpu
 	Ok(BuildMetadata {
 		client_build_id,
 		declarations_hash,
-		static_public_asset_urls: Arc::new(StaticPublicAssets(doc.static_public_asset_urls)),
+		static_public_asset_urls: Arc::new(StaticPublicAssets {
+			urls: doc.static_public_asset_urls,
+			registration: AssetRegistration::Verified(doc.required_public_assets),
+		}),
 		assets: BuildAssets::Browser(Box::new(BrowserBuildAssets {
 			runtime_mode: doc.runtime_mode,
-			static_public_assets_serve_url_path_prefix: doc
-				.static_public_assets_serve_url_path_prefix,
+			asset_path_prefix: base.path.to_owned(),
+			external_asset_origin: base.origin.is_some(),
 			static_public_asset_file_names: doc
 				.static_public_asset_file_names
 				.into_iter()
@@ -942,7 +1138,7 @@ fn parse_metadata(path: &Path, bytes: &[u8]) -> Result<BuildMetadata, BuildOutpu
 			critical_css: doc.critical_css,
 			dev_head_html: doc.dev_head_html,
 			dev_body_html: doc.dev_body_html,
-			dev_csp: doc.dev_csp,
+			dev_events_origin,
 			client_entry: doc.client_entry,
 			client_views: doc.client_views,
 			error_views: doc.error_views,

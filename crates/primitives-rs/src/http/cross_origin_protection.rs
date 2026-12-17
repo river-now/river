@@ -247,6 +247,11 @@ pub enum OriginSchemePolicy {
 }
 
 impl OriginSchemePolicy {
+	/// Returns whether an already parsed origin uses an allowed transport.
+	pub fn allows(self, origin: &TrustedOrigin) -> bool {
+		self.allows_scheme_for_host(origin.scheme, &origin.host)
+	}
+
 	fn allows_scheme_for_host(self, scheme: OriginScheme, host: &str) -> bool {
 		match self {
 			Self::Https => scheme == OriginScheme::Https,
@@ -516,10 +521,15 @@ fn parse_authority(raw: &str) -> Option<RequestAuthority> {
 		let ipv6 = ipv6_str.parse::<Ipv6Addr>().ok()?;
 		let remainder = &after_open[close + 1..];
 		let port = parse_optional_port(remainder)?;
-		return Some(RequestAuthority {
-			host: format!("[{ipv6}]"),
-			port,
-		});
+		// Browsers serialize mapped addresses in hexadecimal. Rust's
+		// Display implementation uses a dotted decimal IPv4 suffix.
+		let host = if ipv6.to_ipv4_mapped().is_some() {
+			let [.., high, low] = ipv6.segments();
+			format!("[::ffff:{high:x}:{low:x}]")
+		} else {
+			format!("[{ipv6}]")
+		};
+		return Some(RequestAuthority { host, port });
 	}
 	let (raw_host, port) = match raw.split_once(':') {
 		Some((host_part, port_part)) => {

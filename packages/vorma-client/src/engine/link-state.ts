@@ -1,5 +1,6 @@
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
+import { DEFAULT_BASE_HREF } from "../protocol/contract.ts";
 import { canonicalizeRequestPath } from "../protocol/path.ts";
 import type { RuntimeApp } from "./generated-types.ts";
 import type {
@@ -8,17 +9,17 @@ import type {
 	RawTarget,
 	ViewPattern,
 } from "./generated-types.ts";
-import { DEFAULT_BASE_HREF, resolveTargetHref } from "./targets.ts";
+import { resolveTargetHref } from "./targets.ts";
 import type { ClientState } from "./types.ts";
 
 /** Matching rules controlling how a link computes its active and pending states. */
 export type LinkStateRules = {
 	/** Reports neither active nor pending. */
-	readonly skipMatching?: boolean;
+	readonly skipMatching?: boolean | undefined;
 	/** When true, exact matching also requires identical URL search parameters. */
-	readonly includeSearch?: boolean;
+	readonly includeSearch?: boolean | undefined;
 	/** When true, exact matching also requires an identical URL hash fragment. */
-	readonly includeHash?: boolean;
+	readonly includeHash?: boolean | undefined;
 };
 
 /** Active and pending matching status for a navigation link. */

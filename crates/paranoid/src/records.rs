@@ -81,12 +81,12 @@ impl RecordHeaderObservation {
 
 /// Totals of committed batches during an expired-record cleanup run.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct RawExpiredCleanupCommitted {
+pub struct RecordExpiredCleanupCommitted {
 	deleted_count: u64,
 	batch_count: u64,
 }
 
-impl RawExpiredCleanupCommitted {
+impl RecordExpiredCleanupCommitted {
 	pub(crate) fn empty() -> Self {
 		Self {
 			deleted_count: 0,

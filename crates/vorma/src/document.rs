@@ -22,9 +22,9 @@ pub(crate) use primitives_rs::html::{Attrs as AttrSettings, PreparedElement};
 use std::collections::HashMap;
 use std::fmt;
 use vorma_contract::contract::{
-	HEAD_MARKER_NAME, HTML_CLASS_ATTR, RAW_HTML_MARKER_END, RAW_HTML_MARKER_START,
-	THEME_META_DARK_ATTR, THEME_META_LIGHT_ATTR, THEME_PREFERENCE_DARK, THEME_PREFERENCE_LIGHT,
-	THEME_PREFERENCE_SYSTEM,
+	HEAD_MARKER_NAME, HTML_CLASS_ATTR, LINK_ELEMENT, RAW_HTML_MARKER_END, RAW_HTML_MARKER_START,
+	REL_ATTR, THEME_META_DARK_ATTR, THEME_META_LIGHT_ATTR, THEME_PREFERENCE_DARK,
+	THEME_PREFERENCE_LIGHT, THEME_PREFERENCE_SYSTEM,
 };
 
 /// One contribution to the head, as a result's `head_items` method returns
@@ -296,15 +296,15 @@ fn validate_theme_meta(
 	rules: &DocumentRules,
 	path: &str,
 ) -> Result<(), DocumentError> {
-	let attr = |key: &str| {
+	let read_attr_fn = |key: &str| {
 		element
 			.attrs()
 			.iter()
 			.find(|(name, _)| name == key)
 			.map(|(_, value)| value.as_str())
 	};
-	let light = attr(THEME_META_LIGHT_ATTR);
-	let dark = attr(THEME_META_DARK_ATTR);
+	let light = read_attr_fn(THEME_META_LIGHT_ATTR);
+	let dark = read_attr_fn(THEME_META_DARK_ATTR);
 	if light.is_none() && dark.is_none() {
 		return Ok(());
 	}
@@ -317,10 +317,11 @@ fn validate_theme_meta(
 	if element.tag() != "meta"
 		|| light.is_none()
 		|| dark.is_none()
-		|| attr("name").is_none_or(|name| name.trim().is_empty() || name == HEAD_MARKER_NAME)
+		|| read_attr_fn("name")
+			.is_none_or(|name| name.trim().is_empty() || name == HEAD_MARKER_NAME)
 		|| ["http-equiv", "charset", "content", "itemprop"]
 			.iter()
-			.any(|key| attr(key).is_some())
+			.any(|key| read_attr_fn(key).is_some())
 	{
 		return Err(document_error(
 			path.to_owned(),
@@ -437,12 +438,12 @@ fn built_in_head_rules() -> Vec<HeadDedupeRule> {
 	);
 	rules.push(HeadDedupeRule::new("meta", LatestElement).set_attr("charset", AttrMatch::Wildcard));
 	rules.push(
-		HeadDedupeRule::new("link", LatestContribution)
-			.set_attr("rel", AttrMatch::Exact("icon".to_owned())),
+		HeadDedupeRule::new(LINK_ELEMENT, LatestContribution)
+			.set_attr(REL_ATTR, AttrMatch::Exact("icon".to_owned())),
 	);
 	rules.push(
-		HeadDedupeRule::new("link", LatestElement)
-			.set_attr("rel", AttrMatch::Exact("canonical".to_owned())),
+		HeadDedupeRule::new(LINK_ELEMENT, LatestElement)
+			.set_attr(REL_ATTR, AttrMatch::Exact("canonical".to_owned())),
 	);
 	for property in [
 		"og:title",

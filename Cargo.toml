@@ -10,7 +10,6 @@ members = [
 	"crates/vorma-build",
 	"crates/vorma-contract",
 	"crates/vorma-macros",
-	"examples/vorma/build",
 	"examples/vorma/server",
 ]
 resolver = "3"

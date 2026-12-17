@@ -1,9 +1,5 @@
-//! Authenticated encryption and domain-bound associated data for Raw KV values.
-//!
-//! Associated data encodes the domain header (`paranoid.kv.raw.v1\0`), a scope tag distinguishing
-//! core Raw from named application Raw namespaces, the length-prefixed application storage
-//! identity and namespace bytes for named namespaces, and the length-prefixed bytes of any
-//! [`RecordKey`], including non-UTF-8 sequences and empty keys.
+//! Record encryption binds the installation, storage domain, namespace, and key.
+//! Document encryption also binds the schema identifier and representation version.
 
 use std::fmt;
 
@@ -18,65 +14,10 @@ use primitives_rs::secret_bytes::SecretBytes;
 
 use crate::ParanoidError;
 use crate::contract::constants as c;
+use crate::kv::entries::KvDomain;
 use crate::kv::{AtomicMutationOutcome, RawLiveOrInitValue, StateTimestampMicros, Ttl};
 use crate::records::{RecordKey, RecordMetadata, RecordNamespace};
-
-/// Logical namespace addressed by a [`PgRaw`](crate::kv::PgRaw) or
-/// [`PgEncryptedRaw`](crate::kv::PgEncryptedRaw) handle.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum Namespace {
-	/// The installation's core Raw keyspace.
-	Core,
-	/// An application-named Raw keyspace isolated by its [`RecordNamespace`].
-	Named(RecordNamespace),
-}
-
-impl Namespace {
-	/// Returns whether this namespace is [`Namespace::Core`].
-	pub fn is_core(&self) -> bool {
-		matches!(self, Self::Core)
-	}
-
-	/// Returns the application namespace for [`Namespace::Named`], or `None` for
-	/// [`Namespace::Core`].
-	pub fn record_namespace(&self) -> Option<&RecordNamespace> {
-		match self {
-			Self::Core => None,
-			Self::Named(namespace) => Some(namespace),
-		}
-	}
-
-	/// Builds the byte-exact associated data binding `self` and `key`.
-	pub(crate) fn item_associated_data(&self, key: &RecordKey) -> Result<Vec<u8>, ParanoidError> {
-		let key_bytes = key.as_bytes();
-		let domain_len = match self {
-			Self::Core => 1,
-			Self::Named(namespace) => {
-				1 + 4 + c::APP_STORAGE_IDENTITY.len() + 4 + namespace.as_bytes().len()
-			}
-		};
-		let len = (c::RAW_KV_ITEM_ASSOCIATED_DATA_HEADER.len() + domain_len + 4)
-			.saturating_add(key_bytes.len());
-		if len > MAX_ASSOCIATED_DATA_LEN {
-			return Err(ParanoidError::invalid_input(
-				"record_identity",
-				"encrypted record identity exceeds the associated data limit",
-			));
-		}
-		let mut out = Vec::with_capacity(len);
-		out.extend_from_slice(c::RAW_KV_ITEM_ASSOCIATED_DATA_HEADER);
-		match self {
-			Self::Core => out.push(c::RAW_KV_CORE_SCOPE_TAG),
-			Self::Named(namespace) => {
-				out.push(c::RAW_KV_APP_SCOPE_TAG);
-				append_u32_length_prefixed(&mut out, c::APP_STORAGE_IDENTITY);
-				append_u32_length_prefixed(&mut out, namespace.as_bytes());
-			}
-		}
-		append_u32_length_prefixed(&mut out, key_bytes);
-		Ok(out)
-	}
-}
+use primitives_rs::id::time_sortable::SortableId;
 
 fn append_u32_length_prefixed(out: &mut Vec<u8>, bytes: &[u8]) {
 	let len = u32::try_from(bytes.len()).expect("associated data field length fits in u32");
@@ -84,21 +25,80 @@ fn append_u32_length_prefixed(out: &mut Vec<u8>, bytes: &[u8]) {
 	out.extend_from_slice(bytes);
 }
 
-/// Encryptor and decryptor bound to one Raw namespace and one key.
-pub(crate) struct PublishedItemEncryption<'a> {
+/// Encrypts and decrypts values for one record and representation.
+pub(crate) struct RecordEncryption<'a> {
 	keyset: &'a Keyset,
 	associated_data: Vec<u8>,
 }
 
-impl<'a> PublishedItemEncryption<'a> {
-	pub(crate) fn new(
+impl<'a> RecordEncryption<'a> {
+	pub(crate) fn raw(
 		keyset: &'a Keyset,
-		namespace: &Namespace,
+		installation: SortableId,
+		namespace: &RecordNamespace,
 		key: &RecordKey,
 	) -> Result<Self, ParanoidError> {
+		Self::new(
+			keyset,
+			installation,
+			KvDomain::EncryptedRaw,
+			namespace.as_bytes(),
+			key,
+			None,
+		)
+	}
+
+	pub(crate) fn document(
+		keyset: &'a Keyset,
+		installation: SortableId,
+		namespace: &RecordNamespace,
+		key: &RecordKey,
+		header: &[u8],
+		version: i32,
+	) -> Result<Self, ParanoidError> {
+		Self::new(
+			keyset,
+			installation,
+			KvDomain::EncryptedDocument,
+			namespace.as_bytes(),
+			key,
+			Some((header, version)),
+		)
+	}
+
+	fn new(
+		keyset: &'a Keyset,
+		installation: SortableId,
+		domain: KvDomain,
+		namespace: &[u8],
+		key: &RecordKey,
+		schema: Option<(&[u8], i32)>,
+	) -> Result<Self, ParanoidError> {
+		let fixed =
+			c::RECORD_ASSOCIATED_DATA_HEADER.len() + installation.as_bytes().len() + 2 + 4 + 4;
+		let len = fixed
+			.saturating_add(namespace.len())
+			.saturating_add(key.as_bytes().len())
+			.saturating_add(schema.map_or(0, |(header, _)| 8 + header.len()));
+		if len > MAX_ASSOCIATED_DATA_LEN {
+			return Err(ParanoidError::invalid_input(
+				"record_identity",
+				"encrypted record identity exceeds the associated data limit",
+			));
+		}
+		let mut associated_data = Vec::with_capacity(len);
+		associated_data.extend_from_slice(c::RECORD_ASSOCIATED_DATA_HEADER);
+		associated_data.extend_from_slice(installation.as_bytes());
+		associated_data.extend_from_slice(&domain.as_i16().to_be_bytes());
+		append_u32_length_prefixed(&mut associated_data, namespace);
+		append_u32_length_prefixed(&mut associated_data, key.as_bytes());
+		if let Some((header, version)) = schema {
+			append_u32_length_prefixed(&mut associated_data, header);
+			associated_data.extend_from_slice(&version.to_be_bytes());
+		}
 		Ok(Self {
 			keyset,
-			associated_data: namespace.item_associated_data(key)?,
+			associated_data,
 		})
 	}
 
@@ -110,6 +110,24 @@ impl<'a> PublishedItemEncryption<'a> {
 				associated_data: &self.associated_data,
 			},
 		)
+	}
+
+	pub(crate) fn reencrypt(
+		&self,
+		envelope: &[u8],
+	) -> Result<primitives_rs::crypto::encryption::ReencryptResult, ParanoidError> {
+		use primitives_rs::crypto::encryption::{ReencryptError, reencrypt};
+		reencrypt(
+			self.keyset,
+			DecryptInput {
+				envelope,
+				associated_data: &self.associated_data,
+			},
+		)
+		.map_err(|error| match error {
+			ReencryptError::Decryption(error) => error.into(),
+			ReencryptError::Encryption(error) => error.into(),
+		})
 	}
 
 	pub(crate) fn decrypt(&self, envelope: &[u8]) -> Result<SecretBytes, DecryptError> {
@@ -160,42 +178,6 @@ impl fmt::Debug for DecryptedRawValue {
 	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
 		formatter
 			.debug_struct("DecryptedRawValue")
-			.finish_non_exhaustive()
-	}
-}
-
-/// Result of an encrypted Raw read: its decrypted live value, if any, and the database time of
-/// the read.
-pub struct DecryptedRawObservation {
-	value: Option<DecryptedRawValue>,
-	observed_at: StateTimestampMicros,
-}
-
-impl DecryptedRawObservation {
-	pub(crate) fn new(value: Option<DecryptedRawValue>, observed_at: StateTimestampMicros) -> Self {
-		Self { value, observed_at }
-	}
-
-	/// Returns the decrypted live value, or `None` when the record is absent or expired.
-	pub fn value(&self) -> Option<&DecryptedRawValue> {
-		self.value.as_ref()
-	}
-
-	/// Returns the database time of the read.
-	pub fn observed_at(&self) -> StateTimestampMicros {
-		self.observed_at
-	}
-
-	/// Consumes this observation into its optional value and database timestamp.
-	pub fn into_parts(self) -> (Option<DecryptedRawValue>, StateTimestampMicros) {
-		(self.value, self.observed_at)
-	}
-}
-
-impl fmt::Debug for DecryptedRawObservation {
-	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-		formatter
-			.debug_struct("DecryptedRawObservation")
 			.finish_non_exhaustive()
 	}
 }

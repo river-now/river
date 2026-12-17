@@ -1,5 +1,4 @@
 import * as Cause from "effect/Cause";
-import * as Data from "effect/Data";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -7,20 +6,24 @@ import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Scope from "effect/Scope";
-import {
-	FETCH_MODE_NO_CORS,
-	withRequestFields,
-} from "primitives-ts/__internal";
+import * as Stream from "effect/Stream";
 import { getErrorMsg } from "primitives-ts/error-msgs";
-import type { FormFields } from "primitives-ts/http/form-data";
-import { createFormData } from "primitives-ts/http/form-data";
 import type { RedirectStatus } from "../protocol/contract.ts";
 import { HTTP_PROTOCOL } from "../protocol/contract.ts";
-import type { HrefSearch } from "../protocol/href.ts";
-import { buildHref } from "../protocol/href.ts";
-import { checkWellFormedUnicode } from "../protocol/path.ts";
-import { checkPlainObject } from "../protocol/search.ts";
-import { readEndpointFailureEnvelope } from "../protocol/wire.ts";
+import {
+	activeTokens,
+	encodeTokenHeader,
+	invalidateMountedRecords,
+	readUnaffectedTokens,
+} from "./coherence.ts";
+import { streamEndpoint } from "./endpoint-stream.ts";
+import type {
+	ApiEndpointEvent,
+	ApiEndpointStreamError,
+	ApiEndpointStreamOptions,
+} from "./endpoint-stream.ts";
+import type { BuiltRequest } from "./endpoint-transport.ts";
+export type { BuiltRequest } from "./endpoint-transport.ts";
 import { createRandomId } from "../random-id.ts";
 import {
 	awaitBootMetadata,
@@ -28,63 +31,52 @@ import {
 	getBootMetadata,
 } from "./boot-metadata.ts";
 import type { ClientCtx, EndpointInterruption, EndpointRun } from "./ctx.ts";
+import {
+	decodeEndpointResponse,
+	encodeEndpointRequest,
+} from "./endpoint-transport.ts";
 import type {
 	ApiEndpointError,
 	NavError,
 	RevalidationError,
 } from "./errors.ts";
 import {
-	BuildSkewError,
-	DeclaredEndpointError,
-	EndpointRejectedError,
 	EndpointSupersededError,
 	EndpointTransportError,
 	InvalidEndpointInputError,
 	QueryRedirectedError,
-	UndeclaredEndpointError,
 } from "./errors.ts";
 import { publishEvent } from "./events.ts";
 import type { RuntimeApp } from "./generated-types.ts";
 import type { RawApiEndpointCall } from "./generated-types.ts";
-import {
-	readClientRedirect,
-	readResponseText,
-	responseMediaType,
-	sendPreparedRequest,
-} from "./http-transport.ts";
+import { sendPreparedRequest } from "./http-transport.ts";
 import { evictQueryCache } from "./queries.ts";
-import { registerRevalidationDemand } from "./revalidation.ts";
+import { registerWriteRevalidation } from "./revalidation.ts";
 import { retireAllRouteCache } from "./route-cache.ts";
 import { checkScopeClosed, closeScope } from "./runtime.ts";
-import { getCoreState, reportBuildSkew, updateState } from "./state.ts";
-import {
-	checkNavigableOrigin,
-	readDestination,
-	resolveHttpRedirectUrl,
-} from "./targets.ts";
+import { getCoreState, updateState } from "./state.ts";
+import { checkNavigableOrigin } from "./targets.ts";
 import type {
 	ApiEndpointCallId,
 	ApiEndpointSettlement,
 	ApiEndpointSuccess,
-	BuildSkew,
 	NavResult,
 	RevalidationResult,
 } from "./types.ts";
 
 /*
 The generated types restrict endpoint calls to declared combinations of kind,
-method, and pattern. A successful mutation started after the first
-commit schedules revalidation unless the application sets `skipAutoRevalidate`.
-This applies across builds. If the server refuses the
-call for build skew, the mutation fails.
+method, and pattern. Mutations that start after the first commit schedule
+revalidation on success. With coherence enabled, Vorma also revalidates if
+a mutation fails or is cancelled after dispatch because it may have committed.
+The application can opt out for a call with `skipAutoRevalidate`.
+Calls require a matching protocol and endpoint contract across builds.
 
 An initial client loader can await an endpoint call, so calls can start as
 soon as boot reads the document's build ID. Before the first commit, there is
-no page to revalidate. An in-app redirect waits until that commit.
+no page to revalidate. Mutations that start during boot only evict cached
+results after dispatch. An in-app redirect waits until the first commit.
 */
-
-const REQUEST_HEADERS = HTTP_PROTOCOL.requestHeaders;
-const RESPONSE_HEADERS = HTTP_PROTOCOL.responseHeaders;
 
 type MutationRefresh =
 	| { readonly kind: "none" }
@@ -99,6 +91,11 @@ type EndpointExit = Exit.Exit<
 	ApiEndpointError<RuntimeApp>
 >;
 type RevalidationEffect = Effect.Effect<RevalidationResult, RevalidationError>;
+
+function retirePageData(ctx: ClientCtx): void {
+	invalidateMountedRecords(ctx);
+	retireAllRouteCache(ctx);
+}
 
 function describeSettlement(exit: EndpointExit): ApiEndpointSettlement {
 	if (Exit.isSuccess(exit)) {
@@ -124,215 +121,14 @@ function describeSettlement(exit: EndpointExit): ApiEndpointSettlement {
 	};
 }
 
-/**
- * Writes a form's string entries directly as query pairs for a `GET` or `HEAD`
- * call. A file entry is an error because a URL query cannot carry binary files.
- */
-function writeFormQuery(input: {
-	readonly form: FormData;
-	readonly method: string;
-}): Result.Result<string, string> {
-	const params = new URLSearchParams();
-	for (const [name, value] of input.form.entries()) {
-		if (typeof value !== "string") {
-			return Result.fail(
-				`The form field ${JSON.stringify(name)} holds a file, which a ${input.method} request cannot carry.`,
-			);
-		}
-		params.append(name, value);
-	}
-	return Result.succeed(params.toString());
-}
-
-export type BuiltRequest = {
-	readonly request: Request;
-	readonly options: Readonly<Record<string, unknown>>;
-	readonly href: string;
-	/** A text that identifies the request's body, for sharing; undefined when the body cannot be compared. */
-	readonly bodyKey: string | undefined;
-};
-
-// Preserve JSON.stringify's property order and explicit toJSON conversions.
-// A missing optional property may be omitted. Silently sending null for a
-// malformed number or array item could change what a mutation writes.
-class InvalidJsonField extends TypeError {}
-
-function validateJsonField(
-	this: unknown,
-	key: string,
-	value: unknown,
-): unknown {
-	if (
-		Result.isFailure(checkWellFormedUnicode(key)) ||
-		(typeof value === "string" &&
-			Result.isFailure(checkWellFormedUnicode(value))) ||
-		(typeof value === "number" && !Number.isFinite(value)) ||
-		(value === undefined && Array.isArray(this)) ||
-		typeof value === "function" ||
-		typeof value === "symbol" ||
-		typeof value === "bigint" ||
-		(typeof value === "object" &&
-			value !== null &&
-			!Array.isArray(value) &&
-			!checkPlainObject(value) &&
-			!(value instanceof Data.Class))
-	) {
-		throw new InvalidJsonField(
-			key === ""
-				? "Invalid JSON value at the input root."
-				: `Invalid JSON value for field ${JSON.stringify(key)}.`,
-		);
-	}
-	return value;
-}
-
-/** Builds the request for a call, or says why its input cannot be sent. */
 export function buildEndpointRequest(
 	ctx: ClientCtx,
 	call: RawApiEndpointCall,
 ): Result.Result<BuiltRequest, string> {
-	const metadata = getBootMetadata(ctx);
-	const method = call.method.toUpperCase();
-	const shouldCarryInputInSearch = method === "GET" || method === "HEAD";
-	let search: HrefSearch = { kind: "none" };
-	let body: BodyInit | undefined;
-	let bodyKey: string | undefined;
-	let jsonBody = false;
-	const { formInput, input: explicitInput } = call;
-	if (explicitInput !== undefined && formInput !== undefined) {
-		return Result.fail("Supply either input or formInput, never both.");
-	}
-	if (
-		formInput !== undefined &&
-		(typeof formInput !== "object" || formInput === null)
-	) {
-		return Result.fail(
-			"The form input must be an object of the form's fields or a FormData.",
-		);
-	}
-	let input = formInput === undefined ? explicitInput : formInput;
-	if (formInput !== undefined && !(formInput instanceof FormData)) {
-		const converted = createFormData(formInput as FormFields);
-		if (Result.isFailure(converted)) {
-			return Result.fail(
-				"The form input contains a value that cannot be sent as a form field.",
-			);
-		}
-		input = converted.success;
-	}
-	if (input instanceof FormData) {
-		if (shouldCarryInputInSearch) {
-			const query = writeFormQuery({ form: input, method });
-			if (Result.isFailure(query)) {
-				return Result.fail(query.failure);
-			}
-			search = { kind: "query-text", text: query.success };
-		} else {
-			body = input;
-		}
-	} else if (shouldCarryInputInSearch) {
-		search = { kind: "input", input };
-	} else if (input !== undefined) {
-		const generic = "The input cannot be written as JSON.";
-		const text = Result.try({
-			try: () => JSON.stringify(input, validateJsonField),
-			catch: (error) =>
-				error instanceof InvalidJsonField ? error.message : generic,
-		});
-		if (Result.isFailure(text)) {
-			return Result.fail(text.failure);
-		}
-		if (typeof text.success !== "string") {
-			return Result.fail(generic);
-		}
-		body = text.success;
-		bodyKey = text.success;
-		jsonBody = true;
-	}
-	const href = buildHref({
-		kind: "endpoint",
-		pattern: call.pattern,
-		params: call.params,
-		splatValues: call.splatValues,
-		search,
-	});
-	if (Result.isFailure(href)) {
-		return Result.fail(href.failure.msg);
-	}
-	const url = new URL(href.success, ctx.host.getCurrentHref());
-	const parsed = Result.try(() => {
-		const options: RequestInit | undefined = call.requestOptions;
-		if (
-			options !== undefined &&
-			(options.method !== undefined ||
-				options.body !== undefined ||
-				options.signal !== undefined)
-		) {
-			throw new TypeError(
-				"Endpoint requestOptions must omit method, body, and signal.",
-			);
-		}
-		return { options, headers: new Headers(options?.headers) };
-	});
-	if (Result.isFailure(parsed)) {
-		return Result.fail(
-			getErrorMsg(parsed.failure) ??
-				"The request options cannot be read.",
-		);
-	}
-	const { headers, options } = parsed.success;
-	if (body instanceof FormData && headers.has(REQUEST_HEADERS.contentType)) {
-		return Result.fail(
-			"A call with form input must not set the content-type header because the browser writes that header with the boundary of the form's parts.",
-		);
-	}
-	headers.set(REQUEST_HEADERS.accept, HTTP_PROTOCOL.mediaTypes.json);
-	headers.set(REQUEST_HEADERS.clientBuildId, metadata.clientBuildId);
-	headers.set(
-		REQUEST_HEADERS.clientAcceptsRedirect,
-		HTTP_PROTOCOL.headerFlagValue,
+	return encodeEndpointRequest(
+		{ ...getBootMetadata(ctx), baseHref: ctx.host.getCurrentHref() },
+		call,
 	);
-	if (jsonBody && !headers.has(REQUEST_HEADERS.contentType)) {
-		headers.set(REQUEST_HEADERS.contentType, HTTP_PROTOCOL.mediaTypes.json);
-	}
-	// Cache the same option values that Fetch receives, even for inherited
-	// getters. Reading them again can produce a different request identity.
-	const observed: Record<string, unknown> = Object.create(null);
-	const built = Result.try(() => {
-		return new Request(
-			url,
-			withRequestFields({
-				options,
-				fields: {
-					method,
-					headers,
-					body: body ?? null,
-					signal: null,
-				},
-				onOptionReadFn(key, value) {
-					if (typeof key === "string" && value !== undefined) {
-						observed[key] = value;
-					}
-				},
-			}),
-		);
-	});
-	if (Result.isFailure(built)) {
-		return Result.fail(
-			getErrorMsg(built.failure) ?? "The request cannot be built.",
-		);
-	}
-	if (built.success.mode === FETCH_MODE_NO_CORS) {
-		return Result.fail(
-			"The endpoint request mode prevents Fetch from sending Vorma headers.",
-		);
-	}
-	return Result.succeed({
-		request: built.success,
-		options: observed,
-		href: url.href,
-		bodyKey,
-	});
 }
 
 export function setCallState(
@@ -409,6 +205,8 @@ export function callApiEndpointEffect(
 					readonly exit: EndpointExit;
 			  };
 		let callState: CallState = { kind: "preparing" };
+		let submitted: ReadonlyArray<string> | undefined;
+		let unaffectedTokens: ReadonlySet<string> | undefined;
 
 		function getInterruptedExit(): EndpointExit | undefined {
 			if (callState.kind !== "interrupted") {
@@ -531,8 +329,15 @@ export function callApiEndpointEffect(
 			>();
 			const effect = Deferred.await(completion);
 			revalidationState = { kind: "registered", effect };
-			registerRevalidationDemand(ctx, {
-				immediate: true,
+			registerWriteRevalidation(ctx, {
+				...(unaffectedTokens === undefined
+					? {}
+					: {
+							invalidation: {
+								source: "mutation",
+								unaffected: unaffectedTokens,
+							},
+						}),
 				skipWorkIndicator: call.skipWorkIndicator === true,
 				waiter: (exit) => {
 					Deferred.doneUnsafe(completion, exit);
@@ -560,6 +365,27 @@ export function callApiEndpointEffect(
 			}
 			let settled = exit;
 			if (
+				Exit.isFailure(exit) &&
+				wasDispatched &&
+				refresh.kind !== "none" &&
+				(refresh.kind === "evict" ||
+					getCoreState(ctx).frame?.coherence !== undefined ||
+					submitted !== undefined)
+			) {
+				// Losing the response (including local cancellation) does not
+				// establish rollback. Never apply a partial invalidation here.
+				unaffectedTokens = undefined;
+				if (
+					refresh.kind === "revalidate" &&
+					getCoreState(ctx).lifecycle === "ready"
+				) {
+					refresh.register();
+				} else {
+					evictQueryCache(ctx);
+					retirePageData(ctx);
+				}
+			}
+			if (
 				Exit.isSuccess(exit) &&
 				wasDispatched &&
 				refresh.kind !== "none"
@@ -579,7 +405,7 @@ export function callApiEndpointEffect(
 						exit.value.kind !== "redirect" ||
 						isLeavingApplication
 					) {
-						retireAllRouteCache(ctx);
+						retirePageData(ctx);
 					}
 				} else if (getCoreState(ctx).lifecycle === "ready") {
 					const revalidationEffect = isLeavingApplication
@@ -643,8 +469,26 @@ export function callApiEndpointEffect(
 					);
 				}
 				setCallState(ctx, callId, { href: built.success.href });
+				const request = built.success.request;
+				if (
+					refresh.kind === "revalidate" &&
+					getCoreState(ctx).frame?.coherence !== undefined
+				) {
+					const tokens = activeTokens(ctx);
+					const header = encodeTokenHeader(tokens);
+					if (header !== undefined) {
+						submitted = tokens;
+						request.headers.set(
+							HTTP_PROTOCOL.requestHeaders.coherence,
+							header,
+						);
+					}
+				}
 				const sent = yield* sendPreparedRequest(ctx, {
-					request: built.success.request,
+					request,
+					...(submitted === undefined
+						? {}
+						: { redirect: HTTP_PROTOCOL.fetch.redirect.error }),
 					requestKind: call.kind,
 					callId,
 					onBeforeFetch: () => {
@@ -662,16 +506,33 @@ export function callApiEndpointEffect(
 						toTransportFailureExit(sent.cause)
 					);
 				}
-				return yield* classifyResponse(ctx, {
+				const classified = yield* classifyResponse(ctx, {
 					response: sent.response,
 					call,
 					callId,
-					requestHref: built.success.href,
+
 					sentRequestUrl: sent.request.url,
 					scope,
 					getInterruptedExitFn: getInterruptedExit,
 					refresh,
 				});
+				if (
+					submitted !== undefined &&
+					Exit.isSuccess(classified) &&
+					classified.value.kind === "success" &&
+					!sent.response.redirected &&
+					sent.response.headers.get(
+						HTTP_PROTOCOL.responseHeaders.clientBuildId,
+					) === getBootMetadata(ctx).clientBuildId
+				) {
+					unaffectedTokens = readUnaffectedTokens(
+						submitted,
+						sent.response.headers.get(
+							HTTP_PROTOCOL.responseHeaders.invalidated,
+						),
+					);
+				}
+				return classified;
 			}),
 		);
 
@@ -741,7 +602,7 @@ function classifyResponse(
 		readonly response: Response;
 		readonly call: RawApiEndpointCall;
 		readonly callId: ApiEndpointCallId;
-		readonly requestHref: string;
+
 		readonly sentRequestUrl: string;
 		readonly scope: Scope.Closeable;
 		readonly getInterruptedExitFn: () => EndpointExit | undefined;
@@ -750,208 +611,29 @@ function classifyResponse(
 ): Effect.Effect<EndpointExit> {
 	return Effect.gen(function* () {
 		const { response, call, callId } = input;
-		const responseUrl =
-			response.url === "" ? input.requestHref : response.url;
 		if (checkScopeClosed(input.scope)) {
 			return input.getInterruptedExitFn() ?? Exit.interrupt();
 		}
-		const serverBuildId = response.headers.get(
-			RESPONSE_HEADERS.clientBuildId,
-		);
-		const responseMeta = {
-			status: response.status,
-			headers: response.headers,
-		};
-		if (response.status === 304) {
-			return Exit.fail(
-				new EndpointTransportError({
-					phase: "sent",
-					callId,
-					msg: "The endpoint answered 304 Not Modified to a conditional request header, such as If-None-Match, that application code set. Endpoint calls do not support conditional request headers.",
-					cause: new Error("The endpoint answered 304 Not Modified."),
-				}),
-			);
+		const decoded = yield* decodeEndpointResponse({
+			response,
+			callId,
+			apiVersion: getBootMetadata(ctx).apiVersion,
+			sentRequestUrl: input.sentRequestUrl,
+		});
+		if (checkScopeClosed(input.scope)) {
+			return input.getInterruptedExitFn() ?? Exit.interrupt();
 		}
-		if (
-			response.redirected &&
-			(serverBuildId === null ||
-				responseMediaType(response.headers) ===
-					HTTP_PROTOCOL.mediaTypes.html)
-		) {
+		if (Exit.isFailure(decoded)) {
+			return Exit.failCause(decoded.cause);
+		}
+		if (decoded.value.kind === "redirect") {
 			return startRedirect(ctx, {
-				callId,
-				href: responseUrl,
-				redirectStatus: undefined,
+				...decoded.value,
 				call,
 				refresh: input.refresh,
 			});
 		}
-		if (response.headers.get(RESPONSE_HEADERS.buildSkew) !== null) {
-			const skew: BuildSkew = {
-				clientBuildId: getBootMetadata(ctx).clientBuildId,
-				serverBuildId: serverBuildId ?? undefined,
-				requestedHref: readDestination(new URL(input.requestHref)),
-				requestKind: call.kind,
-				status: response.status,
-			};
-			reportBuildSkew(ctx, skew);
-			return Exit.fail(
-				new BuildSkewError({
-					callId,
-					skew,
-				}),
-			);
-		}
-		if (serverBuildId === null) {
-			return Exit.fail(
-				new EndpointTransportError({
-					phase: "sent",
-					callId,
-					msg: "The response is not Vorma's.",
-					cause: new Error("The response names no Vorma build."),
-				}),
-			);
-		}
-		if (serverBuildId !== getBootMetadata(ctx).clientBuildId) {
-			reportBuildSkew(ctx, {
-				clientBuildId: getBootMetadata(ctx).clientBuildId,
-				serverBuildId,
-				requestedHref: readDestination(new URL(input.requestHref)),
-				requestKind: call.kind,
-				status: response.status,
-			});
-		}
-		const redirect = readClientRedirect(response.headers);
-		if (redirect.kind === "invalid") {
-			return Exit.fail(
-				new EndpointTransportError({
-					phase: "sent",
-					callId,
-					msg: "The redirect response is malformed.",
-					cause: redirect.error,
-				}),
-			);
-		}
-		if (redirect.kind === "redirect") {
-			const target = resolveHttpRedirectUrl({
-				location: redirect.location,
-				baseUrl: responseUrl,
-				fragmentSourceHref: input.sentRequestUrl,
-			});
-			if (Result.isFailure(target)) {
-				return Exit.fail(
-					new EndpointTransportError({
-						phase: "sent",
-						callId,
-						msg: "The redirect response is malformed.",
-						cause: target.failure,
-					}),
-				);
-			}
-			return startRedirect(ctx, {
-				callId,
-				href: target.success.href,
-				redirectStatus: redirect.status,
-				call,
-				refresh: input.refresh,
-			});
-		}
-		const body = yield* readResponseText(response);
-		if (body.kind !== "ok") {
-			return (
-				input.getInterruptedExitFn() ??
-				Exit.fail(
-					new EndpointTransportError({
-						phase: "sent",
-						callId,
-						msg: "The response body could not be read.",
-						cause: body.cause,
-					}),
-				)
-			);
-		}
-		if (response.status < 200 || response.status >= 300) {
-			const parsed = Result.try(() => JSON.parse(body.text) as unknown);
-			const envelope = Result.isSuccess(parsed)
-				? readEndpointFailureEnvelope(parsed.success)
-				: parsed;
-			if (
-				Result.isFailure(envelope) ||
-				envelope.success.status !== response.status
-			) {
-				return Exit.fail(
-					new EndpointTransportError({
-						phase: "sent",
-						callId,
-						msg: "The failure response does not match its status.",
-						cause: Result.isFailure(envelope)
-							? envelope.failure
-							: envelope.success,
-					}),
-				);
-			}
-			const failure = envelope.success;
-			switch (failure.kind) {
-				case "declared-error":
-					return Exit.fail(
-						new DeclaredEndpointError({
-							callId,
-							declaredError: failure.declaredError,
-							...responseMeta,
-						}),
-					);
-				case "rejection":
-					return Exit.fail(
-						new EndpointRejectedError({
-							callId,
-							clientMsg: failure.clientMsg,
-							...responseMeta,
-						}),
-					);
-				case "undeclared-failure":
-					return Exit.fail(
-						new UndeclaredEndpointError({
-							callId,
-							...responseMeta,
-						}),
-					);
-			}
-		}
-		if (response.headers.get(RESPONSE_HEADERS.noOutput) !== null) {
-			return body.text === ""
-				? createSuccessExit({
-						call,
-						callId,
-						output: undefined,
-						...responseMeta,
-					})
-				: Exit.fail(
-						new EndpointTransportError({
-							phase: "sent",
-							callId,
-							msg: "A response without output has a body.",
-							cause: new Error(
-								"The response has a body and the no-output header.",
-							),
-						}),
-					);
-		}
-		const output = Result.try(() => JSON.parse(body.text) as unknown);
-		return Result.isSuccess(output)
-			? createSuccessExit({
-					call,
-					callId,
-					output: output.success,
-					...responseMeta,
-				})
-			: Exit.fail(
-					new EndpointTransportError({
-						phase: "sent",
-						callId,
-						msg: "The response body is not JSON.",
-						cause: output.failure,
-					}),
-				);
+		return createSuccessExit({ ...decoded.value, call });
 	});
 }
 
@@ -975,7 +657,8 @@ function startRedirect(
 		read: needsFreshRead ? ("own" as const) : ("shared" as const),
 	};
 	if (needsFreshRead) {
-		retireAllRouteCache(ctx);
+		evictQueryCache(ctx);
+		retirePageData(ctx);
 	}
 	const lifecycle = getCoreState(ctx).lifecycle;
 	let nav: Effect.Effect<NavResult, NavError>;
@@ -1011,4 +694,110 @@ function startRedirect(
 		nav,
 		revalidation: Option.none(),
 	} as ApiEndpointSuccess<RuntimeApp>);
+}
+
+/** A long-lived feed belongs to its consuming scope and the mounted client.
+ * It survives unrelated navigations and does not keep the work indicator on. */
+export function streamApiEndpointOnCtx(
+	ctx: ClientCtx,
+	call: RawApiEndpointCall,
+	options?: ApiEndpointStreamOptions,
+): Stream.Stream<ApiEndpointEvent<unknown>, ApiEndpointStreamError<unknown>> {
+	return Stream.fromPull(
+		Effect.gen(function* () {
+			const startedReady = getCoreState(ctx).lifecycle === "ready";
+			if (!(yield* awaitBootMetadata(ctx))) {
+				return yield* Effect.interrupt;
+			}
+			// Both owners can retire the transport while a downstream consumer
+			// is paused. A background merge would read ahead of that consumer.
+			const scope = yield* Effect.acquireRelease(
+				Effect.sync(() => Scope.forkUnsafe(ctx.scope, "sequential")),
+				(lifetime, exit) => Scope.close(lifetime, exit),
+			);
+			const run: EndpointRun = {
+				endsWithGeneration: false,
+				interrupt: () => {
+					closeScope(scope);
+					return undefined;
+				},
+			};
+			yield* Scope.addFinalizer(
+				scope,
+				Effect.sync(() => {
+					ctx.endpointRuns.delete(run);
+				}),
+			);
+			if (getCoreState(ctx).lifecycle === "disposed") {
+				return yield* Effect.interrupt;
+			}
+			ctx.endpointRuns.add(run);
+			let dispatch: "preparing" | "sent" | "complete" = "preparing";
+			function refreshMutation(): void {
+				if (
+					call.kind !== "mutation" ||
+					call.skipAutoRevalidate ||
+					getCoreState(ctx).lifecycle === "disposed"
+				) {
+					return;
+				}
+				if (!startedReady) {
+					evictQueryCache(ctx);
+					retirePageData(ctx);
+				} else {
+					registerWriteRevalidation(ctx, {
+						skipWorkIndicator: false,
+						waiter: undefined,
+					});
+				}
+			}
+			yield* Scope.addFinalizer(
+				scope,
+				Effect.sync(() => {
+					if (
+						dispatch === "sent" &&
+						(!startedReady ||
+							getCoreState(ctx).frame?.coherence !== undefined)
+					) {
+						refreshMutation();
+					}
+				}),
+			);
+			const stream = streamEndpoint(
+				{
+					...getBootMetadata(ctx),
+					baseHref: ctx.host.getCurrentHref(),
+					sendFn: (input) => {
+						return sendPreparedRequest(ctx, {
+							...input,
+							onBeforeFetch: () => {
+								if (!input.onBeforeFetch()) {
+									return false;
+								}
+								dispatch = "sent";
+								return true;
+							},
+							requestKind: call.kind,
+						});
+					},
+					onCompleteFn: () => {
+						dispatch = "complete";
+						refreshMutation();
+					},
+				},
+				call,
+				options,
+			);
+			const pull = yield* Scope.provide(Stream.toPull(stream), scope);
+			return Effect.suspend(() => {
+				if (checkScopeClosed(scope)) {
+					return Effect.interrupt;
+				}
+				return Effect.flatMap(
+					Effect.forkIn(pull, scope, { startImmediately: true }),
+					Fiber.join,
+				);
+			});
+		}),
+	).pipe(Stream.scoped);
 }

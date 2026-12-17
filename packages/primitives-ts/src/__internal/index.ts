@@ -6,3 +6,6 @@ export * from "../contract.ts";
 export { installInChildScope } from "../async-work/installation.ts";
 export { createBoundedBroadcast } from "../async-work/broadcast.ts";
 export { withRequestFields } from "../http/request-init.ts";
+export type { FetchRequestOptions } from "../http/request-init.ts";
+
+export { createSseResumeRequest } from "../http/sse/client.ts";

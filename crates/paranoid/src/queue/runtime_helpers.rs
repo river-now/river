@@ -7,9 +7,10 @@ use primitives_rs::random::jitter::{JitterFraction, SymmetricJitter, jitter_dura
 use primitives_rs::time::duration_from_clamped_secs_f64;
 
 use crate::contract::constants as c;
-use crate::db::{run_bounded_write_transaction, run_bounded_write_transaction_or_stop};
+use crate::db::{Tx, Write, run_bounded_write_transaction, run_bounded_write_transaction_or_stop};
 use crate::error::ParanoidError;
 use crate::installation::context::RuntimeContext;
+use crate::installation::pending_grant::{PendingGrant, ReleaseOnAbandonment};
 use crate::invalid_input::InvalidInputError;
 
 use super::claim_token::WorkerClaimToken;
@@ -17,11 +18,10 @@ use super::constants::{
 	MAX_CLAIM_BATCH, MAX_RETRY_BACKOFF, MAX_WORKER_CONCURRENCY, MIN_RETRY_BACKOFF,
 };
 use super::job_model::{ClaimReceipt, ClaimedJob, DeadLetterId, DeadLetterReason, OwnedJobUpdate};
-use super::names::{TaskName, WorkerOwnerId};
 use super::storage::{RetryConsumption, ReturnPendingFilter};
 use super::validation::{is_error_msg_storable, validate_retry_schedule};
-use super::worker::job::UndeliveredClaimRelease;
 use super::worker::model::{JobFailure, RetryPolicy, RuntimeCancellationSignal};
+use super::{TaskClaim, WorkerOwnerId};
 
 pub(in crate::queue) struct OwnedRunningJobRetryPersistence<'a> {
 	pub(in crate::queue) claimed_job: &'a ClaimedJob,
@@ -37,19 +37,60 @@ pub(in crate::queue) struct OwnedRunningJobFailPersistence<'a> {
 	pub(in crate::queue) reason: DeadLetterReason,
 }
 
+/// Only a pooled claim can transfer undelivered receipts to the runtime.
+pub(in crate::queue) struct UndeliveredBatch {
+	ctx: Arc<RuntimeContext>,
+	receipts: Vec<ClaimReceipt>,
+	database_operation_timeout: Option<Duration>,
+}
+
+impl UndeliveredBatch {
+	pub(in crate::queue) fn arm(
+		tx: &mut Tx<'_, Write>,
+		ctx: &Arc<RuntimeContext>,
+		jobs: &[ClaimedJob],
+		database_operation_timeout: Option<Duration>,
+	) -> PendingGrant<Self> {
+		let work = ctx
+			.lifecycle
+			.enter_cleanup()
+			.expect("the claim transaction holds a runtime guard");
+		PendingGrant::arm(
+			tx,
+			work,
+			Self {
+				ctx: Arc::clone(ctx),
+				receipts: jobs.iter().map(|job| job.receipt().clone()).collect(),
+				database_operation_timeout,
+			},
+		)
+	}
+}
+
+impl ReleaseOnAbandonment for UndeliveredBatch {
+	async fn release_if_undelivered(&self) {
+		let _ = return_available_owned_jobs_to_pending_batch(
+			&self.ctx,
+			&self.receipts,
+			ReturnPendingFilter::Unstarted,
+			self.database_operation_timeout,
+		)
+		.await;
+	}
+}
+
 /// Batch-claims up to `claim_limit` due pending jobs in a single SQL statement and arms an
-/// [`UndeliveredClaimRelease`] guard in case `COMMIT` outcome is unknown or cancelled.
+/// [`UndeliveredBatch`] guard in case `COMMIT` outcome is unknown or cancelled.
 pub(in crate::queue) async fn claim_available_jobs_for_worker(
 	ctx: &Arc<RuntimeContext>,
-
-	registered_task_names: &[TaskName],
+	registered_tasks: &[TaskClaim],
 	claim_limit: u32,
 	worker_owner_id: &WorkerOwnerId,
 	timeout: Option<Duration>,
 	shutdown: &RuntimeCancellationSignal,
 ) -> Result<Vec<ClaimedJob>, ParanoidError> {
 	let effective_limit = claim_limit.min(MAX_CLAIM_BATCH);
-	if registered_task_names.is_empty() || effective_limit == 0 {
+	if registered_tasks.is_empty() || effective_limit == 0 {
 		return Ok(Vec::new());
 	}
 	let mut tokens = Vec::with_capacity(effective_limit as usize);
@@ -70,23 +111,32 @@ pub(in crate::queue) async fn claim_available_jobs_for_worker(
 			let jobs = super::storage::write::claim_due(
 				tx,
 				ctx,
-				registered_task_names,
+				registered_tasks,
 				worker_owner_id,
 				&tokens,
 			)
 			.await?;
 			if !jobs.is_empty() {
-				undelivered_claim = Some(UndeliveredClaimRelease::arm(tx, ctx, &jobs, timeout));
+				undelivered_claim = Some(UndeliveredBatch::arm(tx, ctx, &jobs, timeout));
 			}
 			Ok(jobs)
 		},
 	)
 	.await;
+	finish_claim_delivery(result, undelivered_claim)
+}
+
+/// There is no suspension between disarming and returning ownership. On an
+/// uncertain commit the guard must still attempt capability-checked cleanup.
+pub(in crate::queue) fn finish_claim_delivery(
+	result: Result<Vec<ClaimedJob>, ParanoidError>,
+	undelivered_claim: Option<PendingGrant<UndeliveredBatch>>,
+) -> Result<Vec<ClaimedJob>, ParanoidError> {
 	let commit_outcome_unknown = result
 		.as_ref()
 		.err()
 		.is_some_and(ParanoidError::commit_outcome_is_unknown);
-	if !commit_outcome_unknown && let Some(mut release) = undelivered_claim {
+	if !commit_outcome_unknown && let Some(release) = undelivered_claim {
 		release.disarm();
 	}
 	result
@@ -94,7 +144,6 @@ pub(in crate::queue) async fn claim_available_jobs_for_worker(
 
 pub(in crate::queue) async fn mark_owned_running_job_started(
 	ctx: &RuntimeContext,
-
 	claimed_job: &ClaimedJob,
 	timeout: Option<Duration>,
 ) -> Result<OwnedJobUpdate<()>, ParanoidError> {
@@ -112,7 +161,6 @@ pub(in crate::queue) async fn mark_owned_running_job_started(
 
 pub(in crate::queue) async fn touch_owned_running_job_execution_heartbeat(
 	ctx: &RuntimeContext,
-
 	claimed_job: &ClaimedJob,
 	timeout: Option<Duration>,
 ) -> Result<(), ParanoidError> {
@@ -135,7 +183,6 @@ pub(in crate::queue) async fn touch_owned_running_job_execution_heartbeat(
 
 pub(in crate::queue) async fn schedule_owned_running_job_retry(
 	ctx: &RuntimeContext,
-
 	retry: OwnedRunningJobRetryPersistence<'_>,
 	timeout: Option<Duration>,
 ) -> Result<OwnedJobUpdate<()>, ParanoidError> {
@@ -162,7 +209,6 @@ pub(in crate::queue) async fn schedule_owned_running_job_retry(
 
 pub(in crate::queue) async fn fail_or_dead_letter_owned_running_job(
 	ctx: &RuntimeContext,
-
 	persistence: OwnedRunningJobFailPersistence<'_>,
 	timeout: Option<Duration>,
 ) -> Result<OwnedJobUpdate<Option<DeadLetterId>>, ParanoidError> {
@@ -195,7 +241,6 @@ pub(in crate::queue) async fn fail_or_dead_letter_owned_running_job(
 
 pub(in crate::queue) async fn return_owned_started_running_job_to_pending(
 	ctx: &RuntimeContext,
-
 	claimed_job: &ClaimedJob,
 	timeout: Option<Duration>,
 ) -> Result<OwnedJobUpdate<()>, ParanoidError> {
@@ -219,7 +264,6 @@ pub(in crate::queue) async fn return_owned_started_running_job_to_pending(
 
 pub(in crate::queue) async fn return_available_owned_jobs_to_pending_batch(
 	ctx: &RuntimeContext,
-
 	claimed_jobs: &[ClaimReceipt],
 	filter: ReturnPendingFilter,
 	timeout: Option<Duration>,

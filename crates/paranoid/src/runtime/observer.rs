@@ -140,6 +140,7 @@ impl DetachedObserver {
 			&self.v1_layout,
 			&self.mode,
 			key,
+			None,
 		)
 		.await
 	}

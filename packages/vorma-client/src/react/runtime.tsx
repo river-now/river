@@ -13,10 +13,12 @@ import {
 } from "react";
 import type { ComponentProps, ComponentType, ReactNode } from "react";
 import { createBrowserHost } from "../browser/index.ts";
+import type { LinkBehaviorProps } from "../browser/link.ts";
 import { createStartupRenderer } from "../browser/startup.ts";
 import type { StartupFallbackOptions } from "../browser/startup.ts";
 import type { AppContract, RuntimeApp } from "../engine/generated-types.ts";
-import type { LinkBehaviorProps } from "../engine/ui-adapter-shared/link.ts";
+import type { DOCUMENT_PROTOCOL } from "../protocol/contract.ts";
+import type { ClientContract } from "../protocol/wire.ts";
 import {
 	committedFrameAtom,
 	createClientDefinitionWithUiAdapter,
@@ -36,9 +38,13 @@ import type {
 	VormaClientDefinition,
 } from "../ui-adapter/index.ts";
 
-/** Default props shared by every React `Link`; props on an individual `Link` take precedence. */
+/** Each React `Link` inherits these defaults for omitted and explicitly undefined props. */
 export type DefaultLinkProps = Partial<
-	LinkBehaviorProps & Omit<ComponentProps<"a">, "href" | "children">
+	LinkBehaviorProps &
+		Omit<
+			ComponentProps<typeof DOCUMENT_PROTOCOL.elements.a>,
+			typeof DOCUMENT_PROTOCOL.attrs.href | "children"
+		>
 >;
 
 export type ReactErrorComponent = ComponentType<{
@@ -67,7 +73,7 @@ export type VormaClientOptions<
 		}) => MountRootTeardown;
 		/** Handles page errors without a working route error component. */
 		readonly defaultErrorComponent: ComponentType<DefaultErrorProps<App>>;
-		/** Props that every `Link` starts from; a prop on the link wins. */
+		/** Defaults for omitted and explicitly undefined `Link` props. */
 		readonly defaultLinkProps?: DefaultLinkProps;
 	};
 
@@ -336,7 +342,9 @@ export function ViewOutlet(props: {
 
 /** Creates an inert Vorma React client definition (`{ layer, boot }`). */
 export function createVormaClient<Services = never, ServicesError = never>(
-	options: VormaClientOptions<RuntimeApp, Services, ServicesError>,
+	options: VormaClientOptions<RuntimeApp, Services, ServicesError> & {
+		readonly clientContract: ClientContract;
+	},
 ): VormaClientDefinition<RuntimeApp, Services, ServicesError> {
 	const {
 		renderFn,
@@ -357,6 +365,7 @@ export function createVormaClient<Services = never, ServicesError = never>(
 		});
 	const resolvedMountTarget = mountTarget ?? rootElement;
 	return createClientDefinitionWithUiAdapter({
+		clientContract: options.clientContract,
 		options: {
 			...coreOptions,
 			host: navigationHost,

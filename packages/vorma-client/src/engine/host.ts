@@ -1,7 +1,10 @@
-import type * as Effect from "effect/Effect";
+import * as Effect from "effect/Effect";
 import type * as Result from "effect/Result";
 import type * as Scope from "effect/Scope";
-import type { CompiledFlatPattern } from "primitives-ts/path-matcher";
+import type {
+	AssetRequestPriority,
+	ASSET_REQUEST_PRIORITY,
+} from "../protocol/contract.ts";
 import type {
 	AssetPreloadPayload,
 	BootstrapPayload,
@@ -196,11 +199,8 @@ export type HostEventHandlers = {
  *
  * Installed clients (such as Electron, Expo, or GPUI hosts) can supply resident
  * packs through `NavigationHost.residentImmediatePacks` to avoid downloading a
- * browser bundle before the first visit. Include all competing outside views
- * as `server` routes and all competing GET endpoints in `getEndpoints`, or
- * set the affected member's `resolution` to `server` to delegate the whole
- * pattern. For local resolution, use `strictSearch` if the route or any
- * ancestor rejects unknown query keys and `local` otherwise.
+ * browser bundle before the first visit. Supply the compiler's route guards, search
+ * policy and middleware checks for the selected members.
  */
 export type HostResidentImmediatePack = {
 	/** Unique pack identifier. */
@@ -209,8 +209,6 @@ export type HostResidentImmediatePack = {
 	readonly shellPattern: string;
 	/** Immediate routes served by this resident pack. */
 	readonly routes: ReadonlyArray<ImmediatePackRoute>;
-	/** GET endpoints that can take precedence over these routes. */
-	readonly getEndpoints?: ReadonlyArray<CompiledFlatPattern>;
 	/** Pattern-keyed resident view definitions bundled with the host. */
 	readonly views: Readonly<Record<string, RendererNeutralViewDef>>;
 };
@@ -224,7 +222,21 @@ export type HostResidentImmediatePack = {
  * all history, HTTP transport, module loading, `<head>`/stylesheet updates,
  * scroll/focus management, and lifecycle signals flow through this contract.
  */
-export type NavigationHost<MountTarget = unknown> = {
+export type NavigationHost<MountTarget = unknown> =
+	NavigationServices<MountTarget> &
+		(
+			| BrowserDelivery
+			| {
+					/** All rendering code is local. Server assets and document metadata are never applied. */
+					readonly moduleDelivery: "bundled";
+					/** Resolve an independent error component locally by its disclosed route pattern. */
+					readonly resolveResidentErrorView?: (
+						pattern: string,
+					) => unknown;
+			  }
+		);
+
+type NavigationServices<MountTarget> = {
 	/** Resolves the mount target used by `UiAdapter.mountRoot`. */
 	readonly resolveMountTarget: (
 		override?: MountTarget,
@@ -270,8 +282,6 @@ export type NavigationHost<MountTarget = unknown> = {
 
 	/** Executes an HTTP request on behalf of Vorma page and endpoint transport. */
 	readonly fetch: (request: Request) => Promise<Response>;
-	/** Loads a view module by URL. */
-	readonly loadModule: (url: string) => Promise<unknown>;
 	/** Optional resident/bundled view lookup consulted before dynamic module loading. */
 	readonly resolveResidentView?: (input: {
 		readonly pattern: string;
@@ -280,6 +290,46 @@ export type NavigationHost<MountTarget = unknown> = {
 	/** Optional host-supplied resident immediate packs for bundled native, desktop, or in-memory clients. */
 	readonly residentImmediatePacks?: ReadonlyArray<HostResidentImmediatePack>;
 
+	/** Reads the current viewport scroll position. */
+	readonly readScrollPosition: () => HostScrollPosition;
+	/** Saves the scroll position associated with a history entry key. */
+	readonly rememberScroll: (
+		key: string,
+		position: HostScrollPosition,
+	) => void;
+	/** Recalls the saved scroll position for a history entry key, if any. */
+	readonly recallScroll: (key: string) => HostScrollPosition | undefined;
+	/** Applies post-commit scroll and optional accessible focus reset for a committed frame. */
+	readonly applyScrollAndFocus: (input: {
+		readonly target: HostScrollTarget;
+		readonly moveFocus: boolean;
+	}) => Result.Result<void, unknown>;
+	/** Installs document theme listeners when the server enabled theme management. */
+	readonly installTheme?: (input: {
+		readonly onChangeFn: (theme: ActiveTheme | undefined) => void;
+		readonly onStorageErrorFn: (error: ThemeStorageError) => void;
+	}) => Effect.Effect<void, unknown, Scope.Scope>;
+	/** Attaches scoped host navigation, lifecycle, focus/visibility, and pointer modality listeners. */
+	readonly attachListeners: (input: {
+		readonly handlers: HostEventHandlers;
+		readonly enableFocusRevalidation: boolean;
+	}) => Effect.Effect<void, never, Scope.Scope>;
+	/** Optional transient touch-scroll/cancel guard for link prefetch intent; returns a detach function. */
+	readonly attachTouchCancelGuard?: (onCancelFn: () => void) => () => void;
+};
+
+/** Pre-boot development CSS and the document handles captured at host attachment. */
+type DevStylesheetHandoff = {
+	readonly stylesheets: HostStylesheetSet;
+	readonly applied: ReadonlyMap<string, string>;
+	readonly latest: ReadonlyMap<string, string>;
+};
+
+type BrowserDelivery = {
+	/** Browser delivery is the default. The server supplies public module and stylesheet URLs. */
+	readonly moduleDelivery?: "browser";
+	/** Loads a view module by URL. */
+	readonly loadModule: (url: string) => Promise<unknown>;
 	/** Reads initial managed head items already present at boot. */
 	readonly readInitialHead: () => Result.Result<
 		ReadonlyArray<HeadItem>,
@@ -290,7 +340,7 @@ export type NavigationHost<MountTarget = unknown> = {
 	/** Prepares managed stylesheets inside a `Scope`; never fails navigation on stylesheet error. */
 	readonly prepareStylesheets: (
 		bundles: ReadonlyArray<string>,
-		priority?: "auto" | "low",
+		priority?: AssetRequestPriority,
 	) => Effect.Effect<
 		{
 			readonly stylesheets: HostStylesheetSet;
@@ -304,7 +354,10 @@ export type NavigationHost<MountTarget = unknown> = {
 	/** A background import can also hint its entry when the host controls the import. */
 	readonly preloadModules: (
 		urls: ReadonlyArray<string>,
-		background?: { readonly priority: "low"; readonly importUrl?: string },
+		background?: {
+			readonly priority: typeof ASSET_REQUEST_PRIORITY.low;
+			readonly importUrl?: string;
+		},
 	) => void;
 	/**
 	 * Starts low-priority downloads of a page's modules and stylesheets that a
@@ -326,39 +379,47 @@ export type NavigationHost<MountTarget = unknown> = {
 		plan: HostDocumentPlan,
 	) => Result.Result<void, unknown>;
 
-	/** Reads the current viewport scroll position. */
-	readonly readScrollPosition: () => HostScrollPosition;
-	/** Saves the scroll position associated with a history entry key. */
-	readonly rememberScroll: (
-		key: string,
-		position: HostScrollPosition,
-	) => void;
-	/** Recalls the saved scroll position for a history entry key, if any. */
-	readonly recallScroll: (key: string) => HostScrollPosition | undefined;
-	/** Applies post-commit scroll and optional accessible focus reset for a committed frame. */
-	readonly applyScrollAndFocus: (input: {
-		readonly target: HostScrollTarget;
-		readonly moveFocus: boolean;
-	}) => Result.Result<void, unknown>;
-
-	/** Installs document theme listeners when the server enabled theme management. */
-	readonly installTheme?: (input: {
-		readonly onChangeFn: (theme: ActiveTheme | undefined) => void;
-		readonly onStorageErrorFn: (error: ThemeStorageError) => void;
-	}) => Effect.Effect<void, unknown, Scope.Scope>;
-	/** Registers host-level runtime hooks (lazy stylesheet loading and optional dev hooks) for the client's `Scope`. */
+	/** Installs runtime hooks in the client scope. Documents with pre-boot CSS edits return their applied and latest bundle URLs. */
 	readonly attachRuntimeHooks: (input: {
 		readonly devMode: boolean;
+		/** Original URLs referenced by this boot, including packs and error views. */
+		readonly bootstrapStylesheets?: ReadonlyArray<string> | undefined;
 		readonly onDevRevalidate: () => void;
-		readonly onDevCssLinks: (
+		/** Check readiness before accepting a live edit. Reload if the edit
+		 * is declined. Otherwise start managed swaps and commit the new
+		 * references synchronously in the same task. */
+		readonly planDevCssUpdate: (
 			replacements?: ReadonlyArray<readonly [string, string]>,
-		) => void;
-	}) => Effect.Effect<void, never, Scope.Scope>;
-	/** Attaches scoped host navigation, lifecycle, focus/visibility, and pointer modality listeners. */
-	readonly attachListeners: (input: {
-		readonly handlers: HostEventHandlers;
-		readonly enableFocusRevalidation: boolean;
-	}) => Effect.Effect<void, never, Scope.Scope>;
-	/** Optional transient touch-scroll/cancel guard for link prefetch intent; returns a detach function. */
-	readonly attachTouchCancelGuard?: (onCancelFn: () => void) => () => void;
+		) =>
+			| { readonly kind: "declined" }
+			| { readonly kind: "ready"; readonly commitFn: () => void };
+	}) => Effect.Effect<void | DevStylesheetHandoff, never, Scope.Scope>;
 };
+
+/** A host that accepts the server's browser document and public assets. */
+export type BrowserNavigationHost<MountTarget> =
+	NavigationServices<MountTarget> & BrowserDelivery;
+
+export function preparePageAssets<MountTarget>(
+	host: NavigationHost<MountTarget>,
+	assets: {
+		readonly cssBundles: ReadonlyArray<string>;
+		readonly modulePreloadUrls?: ReadonlyArray<string>;
+	},
+) {
+	if (host.moduleDelivery === "bundled") {
+		return Effect.succeed({
+			stylesheets: EMPTY_HOST_STYLESHEETS,
+			ready: Effect.void,
+		});
+	}
+	return Effect.map(
+		host.prepareStylesheets(assets.cssBundles),
+		(prepared) => {
+			if (assets.modulePreloadUrls !== undefined) {
+				host.preloadModules(assets.modulePreloadUrls);
+			}
+			return prepared;
+		},
+	);
+}

@@ -12,20 +12,15 @@ import type {
 	ReactNode,
 	TouchEvent,
 } from "react";
-import type { AppContract, RuntimeApp } from "../engine/generated-types.ts";
-import type { RawTarget } from "../engine/generated-types.ts";
-import type { NavTarget } from "../engine/public-client.ts";
 import {
 	computeLinkStateAttrsFromSnapshot,
 	createLinkInteraction,
 	pickDefinedNavOptions,
-} from "../engine/ui-adapter-shared/link.ts";
-import type {
-	LinkBehavior,
-	LinkBehaviorProps,
-	LinkClickFacts,
-	LinkPointerDownFacts,
-} from "../engine/ui-adapter-shared/link.ts";
+	withLinkDefaults,
+} from "../browser/link.ts";
+import type { LinkBehavior, LinkBehaviorProps } from "../browser/link.ts";
+import type { AppContract, RuntimeApp } from "../engine/generated-types.ts";
+import type { NavTarget, PagePattern } from "../engine/public-client.ts";
 import { DOCUMENT_PROTOCOL } from "../protocol/contract.ts";
 import {
 	linkSnapshotAtomFamily,
@@ -34,15 +29,22 @@ import {
 import { useUiAdapterCtx } from "./runtime.tsx";
 
 type AnchorProps = LinkBehaviorProps &
-	Omit<ComponentProps<"a">, "href"> & {
+	Omit<
+		ComponentProps<typeof DOCUMENT_PROTOCOL.elements.a>,
+		typeof DOCUMENT_PROTOCOL.attrs.href
+	> & {
 		/** Link content rendered inside the `<a>` element. */
 		readonly children?: ReactNode;
 	};
 
 /** Props accepted by the React `Link` component. */
-export type LinkProps<App extends AppContract> = NavTarget<App> & AnchorProps;
-
-type RuntimeLinkProps = RawTarget & AnchorProps;
+export type LinkProps<
+	App extends AppContract,
+	Pattern extends PagePattern<App> = PagePattern<App>,
+> = AnchorProps & {
+	/** A typed page or a raw href. The target can be forwarded intact. */
+	readonly to: NavTarget<App, Pattern>;
+};
 
 /**
  * React navigation link backed by Vorma's client router and per-link
@@ -52,12 +54,7 @@ type RuntimeLinkProps = RawTarget & AnchorProps;
 export function Link(props: LinkProps<RuntimeApp>): ReactElement {
 	const { host, defaultLinkProps } = useUiAdapterCtx();
 	const {
-		href: targetHref,
-		pattern,
-		params,
-		splatValues,
-		input,
-		hash,
+		to,
 		prefetch,
 		prefetchDelayMillis,
 		navigateOnPointerDown,
@@ -82,16 +79,12 @@ export function Link(props: LinkProps<RuntimeApp>): ReactElement {
 		onTouchCancel,
 		[DOCUMENT_PROTOCOL.attrs.ariaCurrent]: ariaCurrent,
 		...restAnchorProps
-	} = { ...defaultLinkProps, ...props } as RuntimeLinkProps;
+	} = withLinkDefaults<LinkProps<RuntimeApp>>({
+		defaults: defaultLinkProps,
+		overrides: props,
+	});
 
-	const resolved = host.client.toHref({
-		href: targetHref,
-		pattern,
-		params,
-		splatValues,
-		input,
-		hash,
-	} as NavTarget<RuntimeApp>);
+	const resolved = host.client.toHref(to);
 	const href = Result.isSuccess(resolved) ? resolved.success : undefined;
 	const invalidMsg = Result.isFailure(resolved)
 		? resolved.failure.msg
@@ -99,7 +92,7 @@ export function Link(props: LinkProps<RuntimeApp>): ReactElement {
 
 	const linkKey = makeLinkAtomKey({
 		href,
-		targetPattern: pattern,
+		targetPattern: to.pattern,
 		rules: linkStateRules,
 	});
 	const snapshot = useAtomValue(linkSnapshotAtomFamily(linkKey));
@@ -158,19 +151,7 @@ export function Link(props: LinkProps<RuntimeApp>): ReactElement {
 
 	function handleClick(event: MouseEvent<HTMLAnchorElement>): void {
 		interaction.handleClick({
-			event: {
-				currentTarget: event.currentTarget,
-				get defaultPrevented() {
-					return event.defaultPrevented;
-				},
-				metaKey: event.metaKey,
-				altKey: event.altKey,
-				ctrlKey: event.ctrlKey,
-				shiftKey: event.shiftKey,
-				button: event.button,
-				detail: event.detail,
-				preventDefault: () => event.preventDefault(),
-			} satisfies LinkClickFacts,
+			event,
 			callApplicationHandlerFn: () => {
 				onClick?.(event);
 			},
@@ -179,20 +160,7 @@ export function Link(props: LinkProps<RuntimeApp>): ReactElement {
 
 	function handlePointerDown(event: PointerEvent<HTMLAnchorElement>): void {
 		interaction.handlePointerDown({
-			event: {
-				currentTarget: event.currentTarget,
-				get defaultPrevented() {
-					return event.defaultPrevented;
-				},
-				metaKey: event.metaKey,
-				altKey: event.altKey,
-				ctrlKey: event.ctrlKey,
-				shiftKey: event.shiftKey,
-				button: event.button,
-				detail: event.detail,
-				pointerType: event.pointerType,
-				preventDefault: () => event.preventDefault(),
-			} satisfies LinkPointerDownFacts,
+			event,
 			callApplicationHandlerFn: () => {
 				onPointerDown?.(event);
 			},

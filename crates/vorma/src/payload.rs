@@ -2,13 +2,13 @@
 //! wire payloads and rendering of the initial HTML document.
 
 use std::collections::HashSet;
-use vorma_contract::contract::JSON_MEDIA_TYPE;
 
 use primitives_rs::html::escaping::escape_json_text_for_html_script;
 use vorma_contract::contract::{
-	CRITICAL_CSS_ELEMENT_ID, CSS_BUNDLE_ATTR, CSS_PERSISTENT_ATTR, DATA_ELEMENT_ID,
-	HEAD_MARKER_NAME, HEAD_REGION_ASSETS, HEAD_REGION_ITEMS, ROOT_ELEMENT_ID,
-	THEME_META_LIGHT_ATTR,
+	ASSET_CROSS_ORIGIN_MODE, CRITICAL_CSS_ELEMENT_ID, CROSS_ORIGIN_ATTR, CSS_BUNDLE_ATTR,
+	CSS_PERSISTENT_ATTR, DATA_ELEMENT_ID, HEAD_MARKER_NAME, HEAD_REGION_ASSETS, HEAD_REGION_ITEMS,
+	HREF_ATTR, JSON_MEDIA_TYPE, LINK_ELEMENT, MODULE_PRELOAD_REL, REL_ATTR, ROOT_ELEMENT_ID,
+	STYLESHEET_REL, THEME_META_LIGHT_ATTR,
 };
 use vorma_contract::wire::{DocumentAttrsWire, HeadElementWire, HeadItemWire, OrderedObject};
 
@@ -161,7 +161,7 @@ fn element(tag: &str, attrs: &[(&str, &str)]) -> primitives_rs::html::Element {
 	for (name, value) in attrs {
 		// Build-generated asset URLs may use any application-configured scheme.
 		let value = match *name {
-			"href" | "src" => AttrValue::DangerousRawUrl((*value).to_owned()),
+			HREF_ATTR | "src" => AttrValue::DangerousRawUrl((*value).to_owned()),
 			_ => AttrValue::Text((*value).to_owned()),
 		};
 		element = element.set_attr(*name, value);
@@ -197,18 +197,22 @@ pub(crate) fn render_document(input: DocumentInput<'_>) -> String {
 	) {
 		if seen_css.insert(href) {
 			let mut attrs = vec![
-				("rel", "stylesheet"),
-				("href", href.as_str()),
+				(REL_ATTR, STYLESHEET_REL),
+				(HREF_ATTR, href.as_str()),
 				(CSS_BUNDLE_ATTR, href),
+				(CROSS_ORIGIN_ATTR, ASSET_CROSS_ORIGIN_MODE),
 			];
 			if entry {
 				attrs.push((CSS_PERSISTENT_ATTR, ""));
 			}
-			assets.push(element("link", &attrs));
+			assets.push(element(LINK_ELEMENT, &attrs));
 		}
 	}
 	for href in &input.module_preload_urls {
-		assets.push(element("link", &[("rel", "modulepreload"), ("href", href)]));
+		assets.push(element(
+			LINK_ELEMENT,
+			&[(REL_ATTR, MODULE_PRELOAD_REL), (HREF_ATTR, href)],
+		));
 	}
 	let join = |items: Vec<String>| items.join("\n");
 	let mut asset_html = assets

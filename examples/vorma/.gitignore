@@ -1,5 +1,4 @@
-vorma.gen.ts
-vorma.gen.assets.ts
+vorma.gen.*.ts
 dist/
 node_modules/
 target/

@@ -1,33 +1,30 @@
-//! Generation and atomic publication of `vorma.gen.ts`.
+//! Generation and atomic publication of `vorma.gen.app.ts`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{Program, Statement};
 use oxc_parser::Parser;
 use oxc_span::SourceType;
 use primitives_rs::fs::{Dir, Durability, Permissions, RelativePath, WriteMode, WriteOptions};
-use primitives_rs::path_matcher::NestedMatcher;
+use primitives_rs::path_matcher::{NestedMatcher, Segment};
 use primitives_rs::processes::local_locks::DirLock;
 use vorma_contract::compile_view_pattern;
-use vorma_contract::search::{
-	ChainSearchOwner, SearchOwnerKind, SearchShape, find_chain_search_collisions,
-};
+use vorma_contract::search::SearchShape;
 
 use crate::contract::{
-	ASSET_MODULE_FILE_NAME, ApiEndpointInputKind, CLIENT_DEFINITION_SERVICES_PROP_NAME,
-	CLIENT_DEFINITION_TYPE_NAME, CLIENT_FACTORY_EXPORT_NAME, CLIENT_MODULE_FILE_NAME,
-	CORE_BINDINGS, CORE_OPERATIONS, CUSTOM_BINDINGS, DEFAULT_EXPORT_NAME, EFFECT_UI_BINDINGS,
-	EFFECT_UI_OPERATIONS, GENERATED_ASSET_PREFIX, GENERATED_SOURCE_HEADER,
-	GENERATED_TYPES_MODULE_SPECIFIER, NOT_FOUND_VIEW_PATTERN, REACT_BINDINGS, REACT_OPERATIONS,
-	TRANSITION_MODE_BLOCKING, TRANSITION_MODE_IMMEDIATE, TransitionMode,
-	VIEW_CLIENT_LOADER_PROP_NAME, VIEW_PATTERN_PROP_NAME,
+	ASSET_MODULE_FILE_NAME, ApiEndpointInputKind, CHECK_MODULE_FILE_NAME,
+	CLIENT_DEFINITION_SERVICES_PROP_NAME, CLIENT_DEFINITION_TYPE_NAME, CLIENT_FACTORY_EXPORT_NAME,
+	CLIENT_INTERNAL_MODULE_SPECIFIER, CLIENT_MODULE_FILE_NAME, CORE_BINDINGS, CORE_OPERATIONS,
+	CUSTOM_BINDINGS, DEFAULT_EXPORT_NAME, EFFECT_UI_BINDINGS, EFFECT_UI_OPERATIONS,
+	GENERATED_ASSET_PREFIX, GENERATED_SOURCE_HEADER, GENERATED_TYPES_MODULE_SPECIFIER,
+	NOT_FOUND_VIEW_PATTERN, REACT_BINDINGS, REACT_OPERATIONS, TRANSITION_MODE_BLOCKING,
+	TRANSITION_MODE_IMMEDIATE, TransitionMode, VIEW_CLIENT_LOADER_PROP_NAME,
 };
 use crate::declaration_contract::{
-	ClientViewContract, DeclarationContractFile, ServerViewLoaderContract, TypeDeclaration,
-	TypeText,
+	ClientViewContract, DeclarationContractFile, ServerViewLoaderContract, TypeExpressionContract,
 };
 use crate::error::BuildError;
 use crate::public_assets::StaticPublicAssetProjection;
@@ -37,55 +34,166 @@ const GEN_CLIENT_DEFINITION: &str = "$VormaClientDefinition";
 const GEN_CLIENT_ENTRY: &str = "$ClientEntry";
 const GEN_CLIENT_SERVICES: &str = "$ClientServices";
 const GEN_CLIENT_LOADER: &str = "$ClientLoader";
-const GEN_EXTRACT: &str = "$Extract";
-const GEN_SELECT_VIEW: &str = "$SelectView";
-const GEN_ONE_MATCH: &str = "$OneMatch";
-const GEN_MATCHES: &str = "$Matches";
 const GEN_CHECK_VIEW: &str = "$CheckView";
 const GEN_EXPECTED_ASSETS: &str = "$ExpectedAssets";
 const GEN_CHECK_ASSETS: &str = "$CheckAssets";
 const GEN_VIEWS: &str = "$Views";
+const GEN_PAGES: &str = "$Pages";
 const GEN_NOT_FOUND_VIEW: &str = "$NotFoundView";
 const GEN_API_ENDPOINTS: &str = "$ApiEndpoints";
 const GEN_ASSETS: &str = "$Assets";
 const GEN_CLIENT_VIEW_MODULE_PREFIX: &str = "$ClientViewModule";
 
 const RESERVED_GENERATED_IDENTIFIERS: &[&str] = &[
-	"$App",
-	GEN_CLIENT_DEFINITION,
-	GEN_CLIENT_ENTRY,
-	GEN_CLIENT_SERVICES,
-	GEN_CLIENT_LOADER,
-	GEN_EXTRACT,
-	GEN_SELECT_VIEW,
-	GEN_ONE_MATCH,
-	GEN_MATCHES,
-	GEN_CHECK_VIEW,
-	GEN_EXPECTED_ASSETS,
-	GEN_CHECK_ASSETS,
 	GEN_VIEWS,
+	GEN_PAGES,
+	"$Checked",
 	GEN_NOT_FOUND_VIEW,
 	GEN_API_ENDPOINTS,
 	GEN_ASSETS,
 ];
 
-/// Renders `vorma.gen.ts` from the server declaration contract, optional client
-/// entry module, resolved client view paths and optional not-found view path.
-pub(crate) fn render_generated_types(
-	error_view_files: &BTreeMap<String, PathBuf>,
-	contract: &DeclarationContractFile,
-	client_entry_file: Option<&Path>,
-	view_files_by_pattern: &BTreeMap<String, PathBuf>,
-	not_found_view_file: Option<&Path>,
-	client_module_out_file: &Path,
-	ui_adapter: crate::UiAdapter,
+#[derive(Debug)]
+pub(crate) struct GeneratedTypes {
+	client: String,
+	checks: String,
+}
+
+fn declaration_sources(
+	definitions: &[&crate::contract::TypeDeclarationContract],
+) -> Result<Vec<String>, BuildError> {
+	let definitions = definitions
+		.iter()
+		.map(|def| def.with_public_name_keys())
+		.collect::<Vec<_>>();
+	primitives_rs::__internal::tsgen::render_resolved_module(&definitions)
+		.map_err(|error| BuildError::TsGen(error.to_string()))
+}
+
+fn render_field(
+	expression: Option<&TypeExpressionContract>,
+	missing: &str,
 ) -> Result<String, BuildError> {
+	let Some(expression) = expression else {
+		return Ok(missing.to_owned());
+	};
+	let source = primitives_rs::tsgen::render::render_type_ref(expression)
+		.map_err(|error| BuildError::TsGen(error.to_string()))?;
+	Ok(indent_multiline(&source, 2))
+}
+
+fn render_inputs<'a>(
+	items: impl Iterator<Item = &'a TypeExpressionContract>,
+) -> Result<String, BuildError> {
+	let mut inputs = items.peekable();
+	let Some(first) = inputs.next() else {
+		return Ok("undefined".to_owned());
+	};
+	if inputs.peek().is_none() {
+		return render_field(Some(first), "undefined");
+	}
+	let intersection = TypeExpressionContract::Intersection(
+		std::iter::once(first).chain(inputs).cloned().collect(),
+	);
+	render_field(Some(&intersection), "undefined")
+}
+
+fn append_api_endpoints(
+	lines: &mut Vec<String>,
+	body: &crate::contract::DeclarationContractBody,
+) -> Result<(), BuildError> {
+	lines.push(format!("type {GEN_API_ENDPOINTS} = {{"));
+	for endpoint in &body.api_endpoints {
+		let key = serde_json::to_string(&format!("{} {}", endpoint.method, endpoint.pattern))
+			.expect("endpoint key serializes");
+		let kind_lit = serde_json::to_string(&endpoint.api_endpoint_kind).expect("kind serializes");
+		let response_lit = serde_json::to_string(&endpoint.api_endpoint_response_kind)
+			.expect("response kind serializes");
+		let input_prop = if endpoint.api_endpoint_input_kind == ApiEndpointInputKind::FormData {
+			"formInput"
+		} else {
+			"input"
+		};
+		let input_type = render_field(endpoint.types.input.as_ref(), "undefined")?;
+		let output_type = render_field(endpoint.types.output.as_ref(), "undefined")?;
+		let error_type = render_field(endpoint.types.error.as_ref(), "never")?;
+
+		lines.push(format!("\treadonly {key}: {{"));
+		lines.push(format!("\t\treadonly kind: {kind_lit};"));
+		lines.push(format!("\t\treadonly responseKind: {response_lit};"));
+		lines.push(format!("\t\treadonly {input_prop}: {input_type};"));
+		lines.push(format!("\t\treadonly output: {output_type};"));
+		lines.push(format!("\t\treadonly error: {error_type};"));
+		lines.push("\t};".to_owned());
+	}
+	lines.push("};".to_owned());
+	lines.push(String::new());
+	Ok(())
+}
+
+pub(crate) fn render_api_typescript(
+	body: &crate::contract::DeclarationContractBody,
+	api_version: &str,
+) -> Result<String, BuildError> {
+	let mut lines = vec![
+		GENERATED_SOURCE_HEADER.to_owned(),
+		"export declare namespace ServerTypes {".to_owned(),
+	];
+	let declarations = body.reachable_type_declarations(&body.api_type_roots());
+	for declaration in &declarations {
+		if declaration.name() == GEN_API_ENDPOINTS {
+			return Err(BuildError::TsGen(format!(
+				"{} conflicts with the API endpoint contract",
+				declaration.name()
+			)));
+		}
+	}
+	lines.extend(declaration_sources(&declarations)?);
+	append_api_endpoints(&mut lines, body)?;
+	for line in &mut lines[2..] {
+		if !line.is_empty() {
+			*line = format!("\t{}", indent_multiline(line, 1));
+		}
+	}
+	lines.push("}".to_owned());
+	lines.push(format!(
+		"export const apiVersion = {};",
+		serde_json::to_string(api_version).expect("version serializes")
+	));
+	lines.push(crate::contract::API_BINDINGS.to_owned());
+	Ok(lines.join("\n"))
+}
+
+pub(crate) struct GeneratedTypesInput<'a> {
+	pub(crate) contract: &'a DeclarationContractFile,
+	pub(crate) client_entry_file: Option<&'a Path>,
+	pub(crate) view_files_by_pattern: &'a BTreeMap<String, PathBuf>,
+	pub(crate) error_view_files: &'a BTreeMap<String, PathBuf>,
+	pub(crate) not_found_view_file: Option<&'a Path>,
+	pub(crate) client_module_out_file: &'a Path,
+	pub(crate) ui_adapter: crate::UiAdapter,
+}
+
+/// Generate the browser bindings and type checks from the server declarations
+/// and the resolved client modules.
+pub(crate) fn render_generated_types(
+	input: GeneratedTypesInput<'_>,
+) -> Result<GeneratedTypes, BuildError> {
+	let GeneratedTypesInput {
+		contract,
+		client_entry_file,
+		view_files_by_pattern,
+		error_view_files,
+		not_found_view_file,
+		client_module_out_file,
+		ui_adapter,
+	} = input;
 	let body = &contract.contract;
 	for decl in &body.type_declarations {
-		if is_reserved_generated_identifier(&decl.name) {
+		if is_reserved_generated_identifier(decl.name()) {
 			return Err(BuildError::TsGen(format!(
 				"the server's TypeScript declaration {} conflicts with an internal identifier in {CLIENT_MODULE_FILE_NAME}; rename the Rust type",
-				decl.name
+				decl.name()
 			)));
 		}
 	}
@@ -116,11 +224,12 @@ pub(crate) fn render_generated_types(
 	}
 
 	struct LinkedView<'a> {
+		segments: Vec<Segment>,
 		pattern: String,
 		server_loader: Option<&'a ServerViewLoaderContract>,
 		transition_mode: TransitionMode,
 		client_only_search_shape: Option<&'a SearchShape>,
-		client_only_search_type: Option<&'a TypeText>,
+		client_only_search_type: Option<&'a TypeExpressionContract>,
 		client_view_file: Option<&'a Path>,
 	}
 
@@ -142,6 +251,7 @@ pub(crate) fn render_generated_types(
 			.and_then(|l| l.client_only_search_type.as_ref())
 			.or_else(|| client_view.and_then(|v| v.client_only_search_type.as_ref()));
 		views.push(LinkedView {
+			segments: compiled.as_pattern().segments().to_vec(),
 			server_loader,
 			transition_mode,
 			client_only_search_shape,
@@ -155,42 +265,6 @@ pub(crate) fn render_generated_types(
 	let chains = NestedMatcher::new(registrations)
 		.map_err(|error| BuildError::TsGen(error.to_string()))?
 		.registration_chains();
-	let chain_owners = views.iter().zip(&chains).map(|(view, chain)| {
-		let mut owners = Vec::new();
-		for &index in chain {
-			let ancestor = &views[index];
-			if let Some(server_loader) = ancestor.server_loader
-				&& let Some(shape) = server_loader.search_shape.as_ref()
-			{
-				owners.push(ChainSearchOwner {
-					pattern: server_loader.pattern.as_str(),
-					location: server_loader.location.as_deref(),
-					kind: SearchOwnerKind::Server,
-					shape,
-				});
-			}
-			if let Some(shape) = ancestor.client_only_search_shape {
-				owners.push(ChainSearchOwner {
-					pattern: ancestor.pattern.as_str(),
-					location: None,
-					kind: SearchOwnerKind::ClientOnly,
-					shape,
-				});
-			}
-		}
-		(view.pattern.as_str(), owners)
-	});
-	let collisions = find_chain_search_collisions(chain_owners);
-	if !collisions.is_empty() {
-		let details = collisions
-			.into_iter()
-			.map(|collision| collision.to_string())
-			.collect::<Vec<_>>()
-			.join("\n- ");
-		return Err(BuildError::TsGen(format!(
-			"search parameter key collision across route chain:\n- {details}"
-		)));
-	}
 	// Collect unique view module paths in deterministic sorted order.
 	let mut unique_modules: BTreeSet<&Path> = BTreeSet::new();
 	for view in &views {
@@ -209,46 +283,9 @@ pub(crate) fn render_generated_types(
 		.collect();
 
 	// Collect root type references that appear in rendered contracts.
-	let mut root_refs: BTreeSet<String> = BTreeSet::new();
-	for server_loader in &body.server_view_loaders {
-		for text in [
-			&server_loader.types.input,
-			&server_loader.types.output,
-			&server_loader.types.error,
-			&server_loader.client_only_search_type,
-		]
-		.into_iter()
-		.flatten()
-		{
-			root_refs.extend(text.references.iter().cloned());
-		}
-	}
-	for client_view in &body.client_views {
-		if let Some(text) = &client_view.client_only_search_type {
-			root_refs.extend(text.references.iter().cloned());
-		}
-	}
-	if let Some(not_found_view) = &body.not_found_view
-		&& let Some(types) = &not_found_view.types
-	{
-		for text in [&types.output, &types.error].into_iter().flatten() {
-			root_refs.extend(text.references.iter().cloned());
-		}
-	}
-	for endpoint in &body.api_endpoints {
-		for text in [
-			&endpoint.types.input,
-			&endpoint.types.output,
-			&endpoint.types.error,
-		]
-		.into_iter()
-		.flatten()
-		{
-			root_refs.extend(text.references.iter().cloned());
-		}
-	}
-	let selected_declarations =
-		select_reachable_type_declarations(&body.type_declarations, &root_refs);
+	let mut root_refs = body.api_type_roots();
+	root_refs.extend(body.page_type_roots());
+	let selected_declarations = body.reachable_type_declarations(&root_refs);
 
 	if let Some(entry_path) = client_entry_file {
 		validate_client_entry_default_export(entry_path, ui_adapter)?;
@@ -262,86 +299,103 @@ pub(crate) fn render_generated_types(
 
 	lines.push(String::new());
 
+	let mut checks = vec![GENERATED_SOURCE_HEADER.to_owned()];
 	if client_entry_file.is_some() {
-		lines.push(format!(
+		checks.push(format!(
+			r#"import type {{ VormaApp as $App }} from "./{CLIENT_MODULE_FILE_NAME}";"#
+		));
+	}
+	if !module_ids.is_empty() {
+		checks.push(format!(
+			r#"import type * as $CoreRuntime from "{CLIENT_INTERNAL_MODULE_SPECIFIER}";"#
+		));
+	}
+	if client_entry_file.is_some() {
+		checks.push(format!(
 			"import type {{ {CLIENT_DEFINITION_TYPE_NAME} as {GEN_CLIENT_DEFINITION} }} from {};",
 			serde_json::to_string(GENERATED_TYPES_MODULE_SPECIFIER).expect("specifier serializes")
 		));
 	}
 	if let Some(entry_path) = client_entry_file {
-		let specifier = relative_module_specifier(client_module_out_file, entry_path);
-		lines.push(format!(
+		let specifier = ModuleImport {
+			importer: client_module_out_file,
+			target: entry_path,
+		}
+		.relative_specifier()?;
+		checks.push(format!(
 			"import type * as {GEN_CLIENT_ENTRY} from {};",
 			serde_json::to_string(&specifier).expect("specifier serializes")
 		));
 	}
 	for (path, ident) in &module_ids {
-		let specifier = relative_module_specifier(client_module_out_file, path);
-		lines.push(format!(
-			"import type * as {ident} from {};",
+		let specifier = ModuleImport {
+			importer: client_module_out_file,
+			target: path,
+		}
+		.relative_specifier()?;
+		checks.push(format!(
+			"import type {ident} from {};",
 			serde_json::to_string(&specifier).expect("specifier serializes")
 		));
 	}
-	lines.push("export {};".to_owned());
+	checks.push("export {};".to_owned());
 
 	if client_entry_file.is_some() {
 		let default_lit =
 			serde_json::to_string(DEFAULT_EXPORT_NAME).expect("default literal serializes");
 		let services_lit = serde_json::to_string(CLIENT_DEFINITION_SERVICES_PROP_NAME)
 			.expect("services property literal serializes");
-		lines.push(String::new());
-		lines.push(format!("type {GEN_CLIENT_SERVICES}<"));
-		lines.push("\tEntry extends {".to_owned());
-		lines.push(format!(
+		checks.push(String::new());
+		checks.push(format!("type {GEN_CLIENT_SERVICES}<"));
+		checks.push("\tEntry extends {".to_owned());
+		checks.push(format!(
 			"\t\treadonly {DEFAULT_EXPORT_NAME}: globalThis.Omit<{GEN_CLIENT_DEFINITION}<$App, never, unknown>, {services_lit}> & {{"
 		));
-		lines.push(format!(
+		checks.push(format!(
 			"\t\t\treadonly {CLIENT_DEFINITION_SERVICES_PROP_NAME}?: () => unknown;"
 		));
-		lines.push("\t\t};".to_owned());
-		lines.push("\t},".to_owned());
-		lines.push(format!(
+		checks.push("\t\t};".to_owned());
+		checks.push("\t},".to_owned());
+		checks.push(format!(
 			"> = {services_lit} extends keyof Entry[{default_lit}]"
 		));
-		lines.push(format!(
+		checks.push(format!(
 			"\t? Entry[{default_lit}] extends {{ readonly {CLIENT_DEFINITION_SERVICES_PROP_NAME}?: () => infer Services }}"
 		));
-		lines.push("\t\t? Services".to_owned());
-		lines.push("\t\t: never".to_owned());
-		lines.push("\t: never;".to_owned());
+		checks.push("\t\t? Services".to_owned());
+		checks.push("\t\t: never".to_owned());
+		checks.push("\t: never;".to_owned());
 	}
 
 	let has_client_loader_modules = views.iter().any(|v| v.client_view_file.is_some())
 		|| (body.not_found_view.is_some() && not_found_view_file.is_some());
-	if !module_ids.is_empty() {
-		lines.push(String::new());
-		lines.push(format!(
-			"type {GEN_EXTRACT}<T, U> = T extends U ? T : never;"
-		));
-		if has_client_loader_modules {
-			lines.push(format!(
-				"type {GEN_SELECT_VIEW}<Exported, Pattern extends string> = Exported extends readonly (infer Item)[] ? {GEN_EXTRACT}<Item, $CoreRuntime.BrandedView & {{ readonly {VIEW_PATTERN_PROP_NAME}: Pattern }}> : Exported;"
-			));
-			lines.push(String::new());
-			let client_loader_property_literal =
-				serde_json::to_string(VIEW_CLIENT_LOADER_PROP_NAME)
-					.expect("client loader property serializes");
-			lines.push(format!(
+	if has_client_loader_modules {
+		let client_loader_property_literal = serde_json::to_string(VIEW_CLIENT_LOADER_PROP_NAME)
+			.expect("client loader property serializes");
+		checks.push(format!(
 				"type {GEN_CLIENT_LOADER}<View> = {client_loader_property_literal} extends keyof View ? View[{client_loader_property_literal}] : undefined;"
 			));
-		}
 	}
-	let client_loader_type = |path: Option<&Path>, pattern: &str| {
+
+	checks.push("type $ClientDefinitions = {".to_owned());
+	if client_entry_file.is_some() {
+		checks.push(format!(
+			"\treadonly services: {GEN_CLIENT_SERVICES}<typeof {GEN_CLIENT_ENTRY}>;"
+		));
+	} else {
+		checks.push("\treadonly services: never;".to_owned());
+	}
+	checks.push("\treadonly loaders: {".to_owned());
+	let mut client_loader_type = |path: Option<&Path>, pattern: &str| {
 		let Some(path) = path else {
 			return "undefined".to_owned();
 		};
 		let ident = &module_ids[path];
 		let pat_lit = serde_json::to_string(pattern).expect("pattern serializes");
-		let default_lit =
-			serde_json::to_string(DEFAULT_EXPORT_NAME).expect("default literal serializes");
-		format!(
-			"{GEN_CLIENT_LOADER}<{GEN_SELECT_VIEW}<(typeof {ident})[{default_lit}], {pat_lit}>>"
-		)
+		checks.push(format!(
+			"\t\treadonly {pat_lit}: {GEN_CLIENT_LOADER}<$CoreRuntime.SelectViewExport<typeof {ident}, {pat_lit}, $CoreRuntime.BrandedView>>;"
+		));
+		format!(r#"$Checked["loaders"][{pat_lit}]"#)
 	};
 
 	lines.push(String::new());
@@ -349,55 +403,37 @@ pub(crate) fn render_generated_types(
 	lines.push("export declare namespace ServerTypes {".into());
 	let server_start = lines.len();
 	if !selected_declarations.is_empty() {
-		for decl in selected_declarations {
-			lines.push(decl.declaration.clone());
-		}
+		lines.extend(declaration_sources(&selected_declarations)?);
 		lines.push(String::new());
 	}
 
 	lines.push(format!("type {GEN_VIEWS} = {{"));
 	for (index, view) in views.iter().enumerate() {
-		let own_inputs: Vec<&str> = [
+		fn own_inputs<'a>(view: &LinkedView<'a>) -> [Option<&'a TypeExpressionContract>; 2] {
+			[
+				view.server_loader
+					.and_then(|loader| loader.types.input.as_ref()),
+				view.client_only_search_type,
+			]
+		}
+		let input_type = render_inputs(own_inputs(view).into_iter().flatten())?;
+		let output_type = render_field(
 			view.server_loader
-				.and_then(|server_loader| server_loader.types.input.as_ref()),
-			view.client_only_search_type,
-		]
-		.into_iter()
-		.flatten()
-		.map(|t| t.text.as_str())
-		.collect();
-		let input_type = if own_inputs.is_empty() {
-			"undefined".to_owned()
-		} else {
-			own_inputs.join(" &\n\t\t\t")
-		};
-		let output_type = view
-			.server_loader
-			.and_then(|server_loader| server_loader.types.output.as_ref())
-			.map_or("undefined", |t| t.text.as_str());
-		let chain_inputs: Vec<&str> = chains[index]
-			.iter()
-			.flat_map(|&ancestor_index| {
-				[
-					views[ancestor_index]
-						.server_loader
-						.and_then(|server_loader| server_loader.types.input.as_ref()),
-					views[ancestor_index].client_only_search_type,
-				]
-			})
-			.flatten()
-			.map(|t| t.text.as_str())
-			.collect();
-		let search_type = if chain_inputs.is_empty() {
-			"undefined".to_owned()
-		} else {
-			chain_inputs.join(" &\n\t\t\t")
-		};
+				.and_then(|loader| loader.types.output.as_ref()),
+			"undefined",
+		)?;
+		let search_type = render_inputs(
+			chains[index]
+				.iter()
+				.flat_map(|&ancestor_index| own_inputs(&views[ancestor_index]))
+				.flatten(),
+		)?;
 		let client_loader_type = client_loader_type(view.client_view_file, &view.pattern);
-		let error_type = render_error_type(
+		let error_type = render_field(
 			view.server_loader
-				.and_then(|server_loader| server_loader.types.error.as_ref()),
-		);
+				.and_then(|loader| loader.types.error.as_ref()),
+			"never",
+		)?;
 		let transition_mode_lit = match view.transition_mode {
 			TransitionMode::Blocking => {
 				serde_json::to_string(TRANSITION_MODE_BLOCKING).expect("transition mode serializes")
@@ -428,13 +464,17 @@ pub(crate) fn render_generated_types(
 	lines.push(String::new());
 
 	if let Some(not_found_view) = &body.not_found_view {
-		let output_type = not_found_view
-			.types
-			.as_ref()
-			.and_then(|t| t.output.as_ref())
-			.map_or("undefined", |t| t.text.as_str());
-		let error_type =
-			render_error_type(not_found_view.types.as_ref().and_then(|t| t.error.as_ref()));
+		let output_type = render_field(
+			not_found_view
+				.types
+				.as_ref()
+				.and_then(|t| t.output.as_ref()),
+			"undefined",
+		)?;
+		let error_type = render_field(
+			not_found_view.types.as_ref().and_then(|t| t.error.as_ref()),
+			"never",
+		)?;
 		let client_loader_type = client_loader_type(not_found_view_file, NOT_FOUND_VIEW_PATTERN);
 		lines.push(format!("type {GEN_NOT_FOUND_VIEW} = {{"));
 		lines.push(format!("\treadonly output: {output_type};"));
@@ -446,38 +486,83 @@ pub(crate) fn render_generated_types(
 		lines.push(String::new());
 	}
 
-	lines.push(format!("type {GEN_API_ENDPOINTS} = {{"));
-	for endpoint in &body.api_endpoints {
-		let key = serde_json::to_string(&format!("{} {}", endpoint.method, endpoint.pattern))
-			.expect("endpoint key serializes");
-		let kind_lit = serde_json::to_string(&endpoint.api_endpoint_kind).expect("kind serializes");
-		let input_prop = if endpoint.api_endpoint_input_kind == ApiEndpointInputKind::FormData {
-			"formInput"
+	checks.push("\t};\n};".to_owned());
+	// An explicit index and its layout spell the same URL. Either spelling
+	// must carry the whole index chain's search input.
+	let mut pages: BTreeMap<&str, usize> = views
+		.iter()
+		.enumerate()
+		.map(|(index, view)| (view.pattern.as_str(), index))
+		.collect();
+	for (index, view) in views.iter().enumerate() {
+		if matches!(view.segments.last(), Some(Segment::Index)) {
+			let (prefix, _) = view
+				.pattern
+				.rsplit_once('/')
+				.expect("absolute index pattern");
+			pages.insert(if prefix.is_empty() { "/" } else { prefix }, index);
+		}
+	}
+	lines.push(format!("type {GEN_PAGES} = {{"));
+	for (pattern, index) in pages {
+		let view = &views[index];
+		let key = serde_json::to_string(pattern).expect("pattern serializes");
+		let source = serde_json::to_string(&view.pattern).expect("pattern serializes");
+		let params: Vec<_> = view
+			.segments
+			.iter()
+			.filter_map(|segment| match segment {
+				Segment::Dynamic { param_name } => Some(format!(
+					"readonly {}: string;",
+					serde_json::to_string(param_name).expect("param serializes")
+				)),
+				_ => None,
+			})
+			.collect();
+		let params = if params.is_empty() {
+			"params?: never".to_owned()
 		} else {
-			"input"
+			format!("params: {{ {} }}", params.join(" "))
 		};
-		let input_type = endpoint
-			.types
-			.input
-			.as_ref()
-			.map_or("undefined", |t| t.text.as_str());
-		let output_type = endpoint
-			.types
-			.output
-			.as_ref()
-			.map_or("undefined", |t| t.text.as_str());
-		let error_type = render_error_type(endpoint.types.error.as_ref());
-
-		lines.push(format!("\treadonly {key}: {{"));
-		lines.push(format!("\t\treadonly kind: {kind_lit};"));
-		lines.push(format!("\t\treadonly {input_prop}: {input_type};"));
-		lines.push(format!("\t\treadonly output: {output_type};"));
-		lines.push(format!("\t\treadonly error: {error_type};"));
-		lines.push("\t};".to_owned());
+		let splat = if matches!(view.segments.last(), Some(Segment::Splat)) {
+			"splatValues: readonly string[]"
+		} else {
+			"splatValues?: never"
+		};
+		let mut has_input = false;
+		let mut required = false;
+		for &ancestor_index in &chains[index] {
+			let ancestor = &views[ancestor_index];
+			has_input |= ancestor
+				.server_loader
+				.is_some_and(|loader| loader.types.input.is_some())
+				|| ancestor.client_only_search_type.is_some();
+			for shape in [
+				ancestor
+					.server_loader
+					.and_then(|loader| loader.search_shape.as_ref()),
+				ancestor.client_only_search_shape,
+			]
+			.into_iter()
+			.flatten()
+			{
+				required |= matches!(shape,SearchShape::Object{fields} if fields.values().any(|field| !field.optional));
+			}
+		}
+		let input = if has_input {
+			format!(
+				r#"input{}: {GEN_VIEWS}[{source}]["search"]"#,
+				if required { "" } else { "?" }
+			)
+		} else {
+			"input?: never".to_owned()
+		};
+		lines.push(format!("\treadonly {key}: {{ readonly href?: never; readonly hash?: string; readonly {params}; readonly {splat}; readonly {input}; }};"));
 	}
 	lines.push("};".to_owned());
 	lines.push(String::new());
 
+	append_api_endpoints(&mut lines, body)?;
 	lines.push(format!(
 		r#"type {GEN_ASSETS} = keyof typeof import("./{ASSET_MODULE_FILE_NAME}");"#
 	));
@@ -490,14 +575,9 @@ pub(crate) fn render_generated_types(
 	// Declare the contract directly. Aliasing the whole namespace contract makes
 	// TypeScript resolve a view's own client loader while inferring its props.
 	lines.push("type $App = {".to_owned());
-	if client_entry_file.is_some() {
-		lines.push(format!(
-			"\treadonly services: {GEN_CLIENT_SERVICES}<typeof {GEN_CLIENT_ENTRY}>;"
-		));
-	} else {
-		lines.push("\treadonly services: never;".into());
-	}
+	lines.push(r#"	readonly services: $Checked["services"];"#.to_owned());
 	lines.push(format!("\treadonly views: ServerTypes.{GEN_VIEWS};"));
+	lines.push(format!("\treadonly pages: ServerTypes.{GEN_PAGES};"));
 	if body.not_found_view.is_some() {
 		lines.push(format!(
 			"\treadonly notFoundView: ServerTypes.{GEN_NOT_FOUND_VIEW};"
@@ -511,6 +591,10 @@ pub(crate) fn render_generated_types(
 
 	lines.push("export type { $App as VormaApp };".into());
 	lines.push(CORE_BINDINGS.to_owned());
+	lines.push(render_client_contract(body)?);
+	if ui_adapter != crate::UiAdapter::Custom {
+		lines.push(crate::contract::GENERATED_CLIENT_FACTORY.to_owned());
+	}
 	append_operations(&mut lines, "Core", CORE_OPERATIONS);
 	match ui_adapter {
 		crate::UiAdapter::React => {
@@ -527,22 +611,9 @@ pub(crate) fn render_generated_types(
 	// without polluting the module's public exports. TypeScript widens ordinary
 	// arrays to a union, so only tuples retain multiplicity.
 	if !module_ids.is_empty() {
-		let default_lit =
-			serde_json::to_string(DEFAULT_EXPORT_NAME).expect("default literal serializes");
-		lines.push(format!(
-			r#"type {GEN_ONE_MATCH}<Items extends readonly unknown[], Pattern, Brand, Found extends boolean = false> =
-	Items extends readonly [infer First, ...infer Rest]
-		? First extends Brand & {{ readonly {VIEW_PATTERN_PROP_NAME}: Pattern }}
-			? Found extends true ? false : {GEN_ONE_MATCH}<Rest, Pattern, Brand, true>
-			: {GEN_ONE_MATCH}<Rest, Pattern, Brand, Found>
-		: Found;
-type {GEN_MATCHES}<Definition, Pattern, Brand> = Definition extends readonly unknown[]
-	? number extends Definition["length"]
-		? [{GEN_EXTRACT}<Definition[number], Brand & {{ readonly {VIEW_PATTERN_PROP_NAME}: Pattern }}>] extends [never] ? false : true
-		: {GEN_ONE_MATCH}<Definition, Pattern, Brand>
-	: Definition extends Brand & {{ readonly {VIEW_PATTERN_PROP_NAME}: Pattern }} ? true : false;
-type {GEN_CHECK_VIEW}<Match extends true> = Match;
-void (0 as unknown as (..._checks: ["#
+		checks.push(format!(
+			r#"type {GEN_CHECK_VIEW}<Match extends true> = Match;
+export type $CheckedExports = ["#
 		));
 		for (pattern, path) in view_files_by_pattern
 			.iter()
@@ -550,36 +621,80 @@ void (0 as unknown as (..._checks: ["#
 			.chain(not_found_view_file.map(|path| (NOT_FOUND_VIEW_PATTERN, path)))
 		{
 			let expected = serde_json::to_string(pattern).expect("pattern serializes");
-			let specifier = relative_module_specifier(client_module_out_file, path);
+			let specifier = ModuleImport {
+				importer: client_module_out_file,
+				target: path,
+			}
+			.relative_specifier()?;
 			let message = serde_json::to_string(&format!(
-				"Expected exactly one view for {pattern} in {specifier}"
+				"Expected exactly one view for {pattern} in {specifier}. Use as const on arrays to preserve each export."
 			))
 			.expect("diagnostic serializes");
 			let module = &module_ids[path];
-			lines.push(format!(
-				"\t{GEN_CHECK_VIEW}<{GEN_MATCHES}<(typeof {module})[{default_lit}], {expected}, $CoreRuntime.BrandedView> extends true ? true : {message}>,"
+			checks.push(format!(
+				"\t{GEN_CHECK_VIEW}<[$CoreRuntime.SelectViewExport<typeof {module}, {expected}, $CoreRuntime.BrandedView>] extends [never] ? {message} : true>,"
 			));
 		}
 		for (pattern, path) in error_view_files {
 			let expected = serde_json::to_string(pattern).expect("pattern serializes");
-			let specifier = relative_module_specifier(client_module_out_file, path);
+			let specifier = ModuleImport {
+				importer: client_module_out_file,
+				target: path,
+			}
+			.relative_specifier()?;
 			let message = serde_json::to_string(&format!(
-				"Expected exactly one error view for {pattern} in {specifier}"
+				"Expected exactly one error view for {pattern} in {specifier}. Use as const on arrays to preserve each export."
 			))
 			.expect("diagnostic serializes");
 			let module = &module_ids[path.as_path()];
-			lines.push(format!(
-				"\t{GEN_CHECK_VIEW}<{GEN_MATCHES}<(typeof {module})[{default_lit}], {expected}, $CoreRuntime.BrandedErrorView> extends true ? true : {message}>,"
+			checks.push(format!(
+				"\t{GEN_CHECK_VIEW}<[$CoreRuntime.SelectViewExport<typeof {module}, {expected}, $CoreRuntime.BrandedErrorView>] extends [never] ? {message} : true>,"
 			));
 		}
-		lines.push("]) => void);".to_owned());
+		checks.push("];".to_owned());
 	}
-	lines.push(String::new());
-	Ok(lines.join("\n"))
+	// The type checker loads checks as a project root. Module augmentation
+	// shares only the services and loader signatures with this specific client.
+	// A missing, excluded, or stale check file cannot silently skip validation.
+	let checks = checks.join("\n");
+	let marker = blake3::hash(checks.as_bytes()).to_hex();
+	let checks = format!(
+		r#"{checks}
+declare module "./{CLIENT_MODULE_FILE_NAME}" {{
+	interface $CheckedClientModules {{
+		readonly "{marker}": $ClientDefinitions;
+	}}
+}}
+"#
+	);
+	lines.push(format!(
+		r#"// Include {CHECK_MODULE_FILE_NAME} in this TypeScript project.
+export interface $CheckedClientModules {{}}
+type $Checked = $CheckedClientModules["{marker}"];
+"#
+	));
+	Ok(GeneratedTypes {
+		client: lines.join("\n"),
+		checks,
+	})
+}
+
+/// The generated module and the tree-shaken facade bind the same immutable
+/// protocol and server types. No pattern table enters the browser.
+pub(crate) fn render_client_contract(
+	body: &crate::contract::DeclarationContractBody,
+) -> Result<String, BuildError> {
+	let client_contract = body
+		.client_contract()
+		.map_err(|error| BuildError::Contract(error.to_string()))?;
+	let contract = serde_json::to_string(&client_contract).expect("client contract serializes");
+	Ok(format!(
+		"export const clientContract = /* @__PURE__ */ Object.freeze({contract});"
+	))
 }
 
 // All applications share the runtime. Specialize its types at the module boundary
-// and keep each reference static so Rolldown can remove unused operations.
+// and keep each reference static so that Rolldown can remove unused operations.
 fn append_operations(lines: &mut Vec<String>, source: &str, operations: &[&str]) {
 	for name in operations {
 		lines.push(format!(
@@ -592,12 +707,15 @@ pub(crate) fn asset_module_path(client_module_out_file: &Path) -> PathBuf {
 	client_module_out_file.with_file_name(ASSET_MODULE_FILE_NAME)
 }
 
-/// Each file imports the other for type checking. The asset keys are the only
-/// application-specific input to the asset module. Check them in both directions
-/// so that a process interruption cannot silently add or drop an asset.
+pub(crate) fn check_module_path(client_module_out_file: &Path) -> PathBuf {
+	client_module_out_file.with_file_name(CHECK_MODULE_FILE_NAME)
+}
+
+/// Check asset keys in both directions so that a process interruption
+/// cannot silently add or drop an asset.
 pub(crate) fn write_generated_modules(
 	client_path: &Path,
-	mut client: String,
+	GeneratedTypes { mut client, checks }: GeneratedTypes,
 	public_assets: &StaticPublicAssetProjection,
 ) -> Result<PathBuf, BuildError> {
 	let asset_path = asset_module_path(client_path);
@@ -614,7 +732,11 @@ pub(crate) fn write_generated_modules(
 	client.push_str(&format!(
 		";\ntype {GEN_CHECK_ASSETS}<Match extends true> = Match;\nvoid (0 as unknown as (_check: {GEN_CHECK_ASSETS}<[ServerTypes.{GEN_ASSETS}, {GEN_EXPECTED_ASSETS}] extends [{GEN_EXPECTED_ASSETS}, ServerTypes.{GEN_ASSETS}] ? true : {asset_mismatch_message}>) => void);\n"
 	));
-	write_generated_types_atomically(&[(&asset_path, &assets), (client_path, &client)])?;
+	write_generated_types_atomically(&[
+		(&asset_path, &assets),
+		(&check_module_path(client_path), &checks),
+		(client_path, &client),
+	])?;
 	Ok(asset_path)
 }
 
@@ -624,7 +746,6 @@ pub(crate) fn render_asset_module(public_assets: &StaticPublicAssetProjection) -
 	let mut lines = vec![
 		GENERATED_SOURCE_HEADER.to_owned(),
 		format!(r#"/// <reference types="{GENERATED_TYPES_MODULE_SPECIFIER}/ambient" />"#),
-		format!(r#"import type {{}} from "./{CLIENT_MODULE_FILE_NAME}";"#),
 		"export {};".to_owned(),
 	];
 	for asset in &public_assets.assets {
@@ -680,13 +801,12 @@ pub(crate) fn write_generated_types_atomically(files: &[(&Path, &str)]) -> Resul
 	let lock = DirLock::try_acquire(dir).map_err(|err| {
 		BuildError::Publication(format!("could not lock {}: {err}", dir.display()))
 	})?;
-	lock.validate_at(dir).map_err(|err| {
+	let output = lock.validate_at(dir).map_err(|err| {
 		BuildError::Publication(format!(
 			"could not validate lock for {}: {err}",
 			dir.display()
 		))
 	})?;
-	let output = lock.dir();
 	let mut pending = Vec::new();
 	for &(file_path, source) in files {
 		let relative = file_path
@@ -719,13 +839,6 @@ pub(crate) fn write_generated_types_atomically(files: &[(&Path, &str)]) -> Resul
 	Ok(())
 }
 
-fn render_error_type(error: Option<&TypeText>) -> String {
-	let Some(error) = error else {
-		return "never".to_owned();
-	};
-	indent_multiline(&error.text, 2)
-}
-
 fn indent_multiline(text: &str, tabs: usize) -> String {
 	let prefix = "\t".repeat(tabs);
 	let mut out = String::new();
@@ -740,66 +853,88 @@ fn indent_multiline(text: &str, tabs: usize) -> String {
 }
 
 fn is_reserved_generated_identifier(name: &str) -> bool {
-	if RESERVED_GENERATED_IDENTIFIERS.contains(&name) {
-		return true;
-	}
-	name.strip_prefix(GEN_CLIENT_VIEW_MODULE_PREFIX)
-		.is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+	RESERVED_GENERATED_IDENTIFIERS.contains(&name)
 }
 
-fn select_reachable_type_declarations<'a>(
-	all: &'a [TypeDeclaration],
-	roots: &BTreeSet<String>,
-) -> Vec<&'a TypeDeclaration> {
-	let by_name: HashMap<&str, &TypeDeclaration> =
-		all.iter().map(|decl| (decl.name.as_str(), decl)).collect();
-	let mut seen = BTreeSet::new();
-	let mut queue = VecDeque::new();
-	for root in roots {
-		if seen.insert(root.as_str()) {
-			queue.push_back(root.as_str());
-		}
+pub(crate) struct ModuleImport<'a> {
+	pub(crate) importer: &'a Path,
+	pub(crate) target: &'a Path,
+}
+
+// Windows canonicalization adds a verbatim prefix that an absolute override
+// may omit. Compare the drive or share without reinterpreting the path body.
+fn module_import_prefix(prefix: Prefix<'_>) -> Prefix<'_> {
+	match prefix {
+		Prefix::VerbatimDisk(drive) => Prefix::Disk(drive),
+		Prefix::VerbatimUNC(server, share) => Prefix::UNC(server, share),
+		other => other,
 	}
-	while let Some(name) = queue.pop_front() {
-		if let Some(decl) = by_name.get(name) {
-			for dep in &decl.references {
-				if seen.insert(dep.as_str()) {
-					queue.push_back(dep.as_str());
+}
+
+impl ModuleImport<'_> {
+	pub(crate) fn relative_specifier(self) -> Result<String, BuildError> {
+		let Self {
+			importer: from_file,
+			target: to_file,
+		} = self;
+		let from_dir = from_file.parent().unwrap_or_else(|| Path::new("."));
+		let normalized_source_dir = crate::config::normalize_lexical_path(from_dir);
+		let normalized_target_file = crate::config::normalize_lexical_path(to_file);
+
+		let from_parts: Vec<Component<'_>> = normalized_source_dir.components().collect();
+		let to_parts: Vec<Component<'_>> = normalized_target_file.components().collect();
+		let common = from_parts
+			.iter()
+			.zip(&to_parts)
+			.take_while(|(source, target)| match (source, target) {
+				(Component::Prefix(source), Component::Prefix(target)) => {
+					module_import_prefix(source.kind()) == module_import_prefix(target.kind())
 				}
-			}
+				_ => source == target,
+			})
+			.count();
+		let source_tail = &from_parts[common..];
+		let target_tail = &to_parts[common..];
+		// A relative import cannot change roots or recover the name of a
+		// directory that the importer reached through an unmatched "..".
+		if from_file.file_name().is_none()
+			|| to_file.file_name().is_none()
+			|| source_tail
+				.iter()
+				.any(|part| !matches!(part, Component::Normal(_)))
+			|| target_tail
+				.iter()
+				.any(|part| matches!(part, Component::Prefix(_) | Component::RootDir))
+			|| !matches!(target_tail.last(), Some(Component::Normal(_)))
+		{
+			return Err(BuildError::TsGen(format!(
+				"Cannot express the import from {from_file:?} to {to_file:?} as a relative module path"
+			)));
 		}
-	}
-	all.iter()
-		.filter(|decl| seen.contains(decl.name.as_str()))
-		.collect()
-}
-
-pub(crate) fn relative_module_specifier(from_file: &Path, to_file: &Path) -> String {
-	let from_dir = from_file.parent().unwrap_or_else(|| Path::new("."));
-	let normalized_source_dir = crate::config::normalize_lexical_path(from_dir);
-	let normalized_target_file = crate::config::normalize_lexical_path(to_file);
-
-	let from_parts: Vec<Component<'_>> = normalized_source_dir.components().collect();
-	let to_parts: Vec<Component<'_>> = normalized_target_file.components().collect();
-	let mut common = 0;
-	while common < from_parts.len()
-		&& common < to_parts.len()
-		&& from_parts[common] == to_parts[common]
-	{
-		common += 1;
-	}
-	let mut relative_path_parts = Vec::new();
-	for _ in common..from_parts.len() {
-		relative_path_parts.push("..".to_owned());
-	}
-	for path_component in &to_parts[common..] {
-		relative_path_parts.push(path_component.as_os_str().to_string_lossy().into_owned());
-	}
-	let joined = relative_path_parts.join("/");
-	if joined.starts_with("./") || joined.starts_with("../") {
-		joined
-	} else {
-		format!("./{joined}")
+		let mut relative_path_parts = Vec::new();
+		for _ in source_tail {
+			relative_path_parts.push("..".to_owned());
+		}
+		for path_component in target_tail {
+			let component = path_component.as_os_str().to_str().ok_or_else(|| {
+				BuildError::TsGen(format!(
+					"The relative import from {from_file:?} to {to_file:?} must be UTF-8"
+				))
+			})?;
+			// TypeScript treats a backslash as a separator even in a Unix filename.
+			if matches!(path_component, Component::Normal(_)) && component.contains('\\') {
+				return Err(BuildError::TsGen(format!(
+					"The relative import from {from_file:?} to {to_file:?} contains a literal backslash in a filename"
+				)));
+			}
+			relative_path_parts.push(component.to_owned());
+		}
+		let joined = relative_path_parts.join("/");
+		Ok(if joined.starts_with("./") || joined.starts_with("../") {
+			joined
+		} else {
+			format!("./{joined}")
+		})
 	}
 }
 

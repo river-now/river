@@ -1,7 +1,8 @@
 //! Route and endpoint declarations shared by the React and Effect UI
-//! Vorma examples and linked directly into `vorma-renderer-example-build`.
+//! Vorma examples.
 
-mod contract;
+pub mod contract;
+
 use serde::{Deserialize, Serialize};
 use vorma::{
 	ApiEndpoint, ApiEndpointCtx, ApiEndpointResult, App, HeadElement, NoDeclaredError, Render,
@@ -58,18 +59,20 @@ async fn load_root(
 	ctx: ServerViewLoaderCtx<(), RootParams, ()>,
 ) -> Result<Render<RootOutput>, TerminalOutcome<NoDeclaredError>> {
 	let mut render = Render::new(RootOutput {
-		title: "Vorma renderer example".to_owned(),
+		title: contract::SITE_TITLE.to_owned(),
 	})
-	.set_html_attr("lang", "en")
-	.add_head_element(HeadElement::title("Vorma renderer example"));
-	if let Some(favicon_url) = ctx.static_public_assets.get("favicon.svg") {
-		render = render.add_head_element(
-			HeadElement::new("link")
-				.set_attr("rel", "icon")
-				.set_attr("type", "image/svg+xml")
-				.set_attr("href", favicon_url),
-		);
-	}
+	.set_html_attr(contract::LANG, contract::ENGLISH)
+	.add_head_element(HeadElement::title(contract::SITE_TITLE));
+	let favicon_url = ctx
+		.static_public_assets
+		.url(contract::Assets::FAVICON)
+		.map_err(TerminalOutcome::internal)?;
+	render = render.add_head_element(
+		HeadElement::new(contract::LINK)
+			.set_attr(contract::REL, contract::ICON)
+			.set_attr(contract::TYPE, contract::SVG)
+			.set_attr(contract::HREF, favicon_url),
+	);
 	Ok(render)
 }
 
@@ -85,9 +88,13 @@ async fn load_workspace(
 	_ctx: ServerViewLoaderCtx<(), WorkspaceParams, ()>,
 ) -> Result<Render<WorkspaceShellOutput>, TerminalOutcome<NoDeclaredError>> {
 	Ok(Render::new(WorkspaceShellOutput {
-		workspace_name: "Workspace".to_owned(),
+		workspace_name: contract::WORKSPACE_NAME.to_owned(),
 	})
-	.add_head_element(HeadElement::title("Workspace — Vorma renderer example")))
+	.add_head_element(HeadElement::title(format!(
+		"{} — {}",
+		contract::WORKSPACE_NAME,
+		contract::SITE_TITLE
+	))))
 }
 
 async fn load_workspace_section(
@@ -100,7 +107,9 @@ async fn load_workspace_section(
 		summary,
 	})
 	.add_head_element(HeadElement::title(format!(
-		"{section} — Workspace — Vorma renderer example"
+		"{section} — {} — {}",
+		contract::WORKSPACE_NAME,
+		contract::SITE_TITLE
 	))))
 }
 
@@ -108,7 +117,7 @@ async fn handle_ping(
 	_ctx: ApiEndpointCtx<(), PingParams, ()>,
 ) -> Result<ApiEndpointResult<PingOutput>, TerminalOutcome<NoDeclaredError>> {
 	Ok(Respond::new(PingOutput {
-		status: "ok".to_owned(),
+		status: contract::OK_STATUS.to_owned(),
 	})
 	.into())
 }
@@ -124,7 +133,8 @@ async fn handle_note(
 
 /// Declares the example Vorma application without starting any I/O.
 pub fn declare_app() -> App<()> {
-	App::builder("dist")
+	App::builder(vorma::DEFAULT_DIST_DIR)
+		.public_assets(contract::Assets)
 		.max_request_body_size(64 * 1024)
 		.middleware(vorma::TaskMiddleware::new(
 			|_: vorma::TaskMiddlewareCtx<()>| async {
@@ -138,23 +148,21 @@ pub fn declare_app() -> App<()> {
 		.endpoint(ApiEndpoint::get_query(handle_ping))
 		.endpoint(ApiEndpoint::post_mutation(handle_note))
 		.views([
-			View::new(load_root).set_client_view("client/views/root.tsx"),
-			View::new(load_home).set_client_view("client/views/home.tsx"),
-			View::client_only::<AboutParams>("client/views/about.tsx"),
-			View::new(load_workspace).set_client_view("client/views/workspace.tsx"),
+			View::new(load_root).set_client_view(contract::ROOT_VIEW),
+			View::new(load_home).set_client_view(contract::HOME_VIEW),
+			View::client_only::<AboutParams>(contract::ABOUT_VIEW),
+			View::new(load_workspace).set_client_view(contract::WORKSPACE_VIEW),
 			View::new(load_workspace_section)
 				.immediate()
-				.set_client_view("client/views/workspace-section.tsx"),
-			View::client_only::<WorkspaceNotesParams>("client/views/workspace-notes.tsx")
-				.immediate(),
+				.set_client_view(contract::WORKSPACE_SECTION_VIEW),
+			View::client_only::<WorkspaceNotesParams>(contract::WORKSPACE_NOTES_VIEW).immediate(),
 		])
-		.immediate_pack(vorma::ImmediatePackDeclaration::new(
-			vorma::ImmediatePackId("workspace"),
-			WorkspaceParams::PATTERN,
-			[
-				WorkspaceSectionParams::PATTERN,
-				WorkspaceNotesParams::PATTERN,
-			],
-		))
+		.immediate_pack(
+			vorma::ImmediatePackDeclaration::new::<WorkspaceParams>(vorma::ImmediatePackId(
+				contract::WORKSPACE_PACK_ID,
+			))
+			.member::<WorkspaceSectionParams>()
+			.member::<WorkspaceNotesParams>(),
+		)
 		.build()
 }

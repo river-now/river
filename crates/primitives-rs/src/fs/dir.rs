@@ -31,9 +31,28 @@ pub struct DirIdentity {
 }
 
 impl DirIdentity {
+	fn from_metadata(metadata: &impl cap_fs_ext::MetadataExt) -> Self {
+		Self {
+			device: metadata.dev(),
+			inode: metadata.ino(),
+		}
+	}
+
 	/// Follows the directory path and reads its identity. A filesystem may
 	/// reuse the identifier after the last open handle closes.
 	pub fn read(path: &Path) -> io::Result<Self> {
+		// A lookup needs search access to the parent. Reopening the directory
+		// could also require read access to a replacement.
+		#[cfg(unix)]
+		{
+			let metadata = std::fs::metadata(path)?;
+			if !metadata.is_dir() {
+				return Err(io::ErrorKind::NotADirectory.into());
+			}
+			Ok(Self::from_metadata(&metadata))
+		}
+		// Windows provides the volume and file index through a handle.
+		#[cfg(not(unix))]
 		Dir::open(path)?.identity()
 	}
 
@@ -44,14 +63,26 @@ impl DirIdentity {
 }
 
 impl Dir {
+	/// Checks whether `path` under `root` names this open directory without
+	/// following links. Returns `false` for missing components, non-directories,
+	/// and symbolic links. Propagates other lookup errors. A successful check
+	/// cannot prevent a later rename.
+	pub fn matches_at(&self, root: &Dir, path: &RelativePath) -> io::Result<bool> {
+		let entry = root
+			.open_parent_dir(path)
+			.and_then(|(parent, name)| parent.symlink_metadata(name));
+		match entry {
+			Ok(current) => {
+				Ok(current.is_dir() && DirIdentity::from_metadata(&current) == self.identity()?)
+			}
+			Err(error) if super::path_does_not_resolve(&error) => Ok(false),
+			Err(error) => Err(error),
+		}
+	}
+
 	/// Reads the identity of this open directory, even after a rename.
 	pub fn identity(&self) -> io::Result<DirIdentity> {
-		use cap_fs_ext::MetadataExt;
-		let metadata = self.inner.dir_metadata()?;
-		Ok(DirIdentity {
-			device: metadata.dev(),
-			inode: metadata.ino(),
-		})
+		Ok(DirIdentity::from_metadata(&self.inner.dir_metadata()?))
 	}
 }
 
@@ -307,8 +338,8 @@ impl Dir {
 	}
 
 	/// Reads a regular file with an explicit byte limit. A read failure returns no
-	/// partial result; use [`Self::open_file`] and [`primitives_rs::io::bounded_reads::read_to_end`] when
-	/// the application needs access to partial data.
+	/// partial result. Use [`Self::open_file`] and [`crate::io::bounded_reads::read_to_end`]
+	/// when the application needs access to partial data.
 	pub fn read_file(
 		&self,
 		path: &RelativePath,

@@ -1,7 +1,7 @@
 import * as Schema from "effect/Schema";
 import * as Html from "effect/ui/html/Html";
 import * as UiSchema from "effect/ui/UiSchema";
-import { createView, viewPropsSchema } from "../vorma.gen.ts";
+import { createView, viewPropsSchema } from "../vorma.gen.app.ts";
 
 const SectionMsg = UiSchema.TaggedEnum({
 	Retry: {},

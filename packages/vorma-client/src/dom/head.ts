@@ -3,6 +3,7 @@ import { getErrorMsg } from "primitives-ts/error-msgs";
 import { THEME_ENABLED } from "../engine/theme.ts";
 import {
 	DOCUMENT_PROTOCOL,
+	HEAD_MARKER_SELECTOR,
 	THEME_META_SELECTOR,
 } from "../protocol/contract.ts";
 import type { HeadElement, HeadItem, HeadRawHtml } from "../protocol/wire.ts";
@@ -46,7 +47,6 @@ export type HeadReconciliationError = {
 	readonly msg: string;
 };
 
-const MARKER_NAME = DOCUMENT_PROTOCOL.headMarkers.name;
 const REGIONS = DOCUMENT_PROTOCOL.headMarkers.regions;
 
 type Region = {
@@ -68,10 +68,8 @@ type Boundary = { readonly start: Element; readonly end: Element };
 function findBoundary(region: Region): Boundary | null {
 	let start: Element | undefined;
 	let end: Element | undefined;
-	for (const marker of document.head.querySelectorAll(
-		`meta[name="${MARKER_NAME}"]`,
-	)) {
-		const content = marker.getAttribute("content");
+	for (const marker of document.head.querySelectorAll(HEAD_MARKER_SELECTOR)) {
+		const content = marker.getAttribute(DOCUMENT_PROTOCOL.attrs.content);
 		if (content === region.start && start === undefined) {
 			start = marker;
 		} else if (content === region.end && end === undefined) {
@@ -351,7 +349,9 @@ function readRegionParts(boundary: Boundary): Array<RegionPart> {
 
 /** The raw HTML item of a unit in the document, with the markup of the nodes between its comments. */
 function readRawHtmlItem(unit: RawHtmlUnit): HeadRawHtml {
-	const template = document.createElement("template");
+	const template = document.createElement(
+		DOCUMENT_PROTOCOL.elements.template,
+	);
 	for (let index = 1; index < unit.nodes.length - 1; index++) {
 		template.content.appendChild(unit.nodes[index]!.cloneNode(true));
 	}

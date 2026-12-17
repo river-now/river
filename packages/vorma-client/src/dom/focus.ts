@@ -1,4 +1,5 @@
 import * as Result from "effect/Result";
+import { DOCUMENT_PROTOCOL } from "../protocol/contract.ts";
 import type { ScrollOutcome } from "./scroll.ts";
 
 /*
@@ -30,14 +31,17 @@ function focusWithoutScroll(element: HTMLElement | SVGElement): boolean {
  * focus for that.
  */
 function moveStartingPoint(element: HTMLElement | SVGElement): boolean {
-	if (element.hasAttribute("tabindex")) {
+	if (element.hasAttribute(DOCUMENT_PROTOCOL.attrs.tabIndex)) {
 		const focused = focusWithoutScroll(element);
 		element.blur();
 		return focused;
 	}
-	element.setAttribute("tabindex", "-1");
+	element.setAttribute(
+		DOCUMENT_PROTOCOL.attrs.tabIndex,
+		DOCUMENT_PROTOCOL.programmaticFocusIndex,
+	);
 	const focused = focusWithoutScroll(element);
-	element.removeAttribute("tabindex");
+	element.removeAttribute(DOCUMENT_PROTOCOL.attrs.tabIndex);
 	element.blur();
 	return focused;
 }

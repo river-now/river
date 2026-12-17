@@ -23,9 +23,9 @@ use crate::fleet::lease::{
 };
 use crate::fleet::namespace_keys::once_lease_key;
 use crate::fleet::supervisor::{
-	AcquireAttempt, ActiveClaimGuard, ClaimBackend, ClaimContext, ClaimFinalizeSettlement,
-	ClaimRenewalPolicy, CustomFinalizeAction, SingleAcquireOutcome, TaskSupervisor,
-	WaitingAcquireOutcome,
+	AcquireAttempt, ActiveClaimGuard, BackendAcquireResult, ClaimBackend, ClaimContext,
+	ClaimFinalizeSettlement, ClaimRegistration, ClaimRenewalPolicy, CustomFinalizeAction,
+	SingleAcquireOutcome, TaskSupervisor, WaitingAcquireOutcome,
 };
 use crate::installation::context::RuntimeContext;
 use crate::installation::format_fence::{check_row_format_version, write_format_version};
@@ -72,11 +72,62 @@ impl PgOnce {
 			.ok_or_else(ParanoidError::runtime_stopped)?;
 		let lease_key = &self.lease_key;
 		let ctx = &self.ctx;
+		if let Some(pool) = ctx.native_pool(&database) {
+			let row = ctx
+				.mode
+				.read_optional_native_point(
+					&ctx.layout,
+					pool,
+					c::ONCE_FETCH_COMPLETION_LABEL,
+					None,
+					completion_query(&ctx.layout, lease_key),
+				)
+				.await?;
+			return decode_completion_row(row);
+		}
 		ctx.read(database, c::ONCE_FETCH_COMPLETION_LABEL, async |tx| {
-			crate::upgrade::from_v1::detect::require_v2_storage(tx)?;
+			tx.storage_mode().require_v2_storage()?;
 			fetch_completion_v2(tx, &ctx.layout, lease_key).await
 		})
 		.await
+	}
+
+	// A completed Once is immutable. On a miss the lease statement always
+	// checks completion again under its own transaction before granting authority.
+	async fn completed(&self) -> Result<Option<PgOnceCompletion>, ParanoidError> {
+		if self.ctx.mode.load() != crate::installation::mode::RuntimeMode::V2Native {
+			return Ok(None);
+		}
+		self.fetch_completion(&self.ctx.app_pool).await
+	}
+
+	async fn acquire_once(&self) -> Result<SingleAcquireOutcome<OnceClaimBackend>, ParanoidError> {
+		if let Some(completion) = self.completed().await? {
+			return Ok(SingleAcquireOutcome::Rejected(completion));
+		}
+		self.supervisor().acquire_once().await
+	}
+
+	async fn acquire_until_stopped(
+		&self,
+		wait_options: PgLeaseAcquireWaitOptions,
+		stop_signal: impl Future<Output = ()>,
+	) -> Result<WaitingAcquireOutcome<OnceClaimBackend>, ParanoidError> {
+		tokio::pin!(stop_signal);
+		let mut shutdown = self.ctx.lifecycle.subscribe_shutdown();
+		tokio::select! {
+			biased;
+			_ = shutdown.wait_for(|stopped| *stopped) => return Err(ParanoidError::runtime_stopped()),
+			() = &mut stop_signal => return Ok(WaitingAcquireOutcome::Stopped),
+			completion = self.completed() => {
+				if let Some(completion) = completion? {
+					return Ok(WaitingAcquireOutcome::Rejected(completion));
+				}
+			}
+		}
+		self.supervisor()
+			.acquire_until_stopped(wait_options.wait_policy(), stop_signal)
+			.await
 	}
 
 	/// Attempts once to acquire the Once's lease, runs `task_fn`, and atomically records
@@ -98,8 +149,7 @@ impl PgOnce {
 	where
 		TaskFn: AsyncFnOnce(ClaimContext<PgLeaseHolder>) -> Result<T, E>,
 	{
-		let supervisor = self.supervisor();
-		match supervisor.acquire_once().await? {
+		match self.acquire_once().await? {
 			SingleAcquireOutcome::Acquired(guard) => Ok(PgOnceTryRunTaskResult::Ran(
 				run_acquired(guard, task_fn).await?,
 			)),
@@ -131,9 +181,8 @@ impl PgOnce {
 	where
 		TaskFn: AsyncFnOnce(ClaimContext<PgLeaseHolder>) -> Result<T, E>,
 	{
-		let supervisor = self.supervisor();
-		match supervisor
-			.acquire_waiting(wait_options.wait_policy())
+		match self
+			.acquire_until_stopped(wait_options, std::future::pending())
 			.await?
 		{
 			WaitingAcquireOutcome::Acquired(guard) => Ok(PgOnceRunTaskResult::Ran(
@@ -173,9 +222,8 @@ impl PgOnce {
 		StopSignal: Future<Output = ()>,
 		TaskFn: AsyncFnOnce(ClaimContext<PgLeaseHolder>) -> Result<T, E>,
 	{
-		let supervisor = self.supervisor();
-		match supervisor
-			.acquire_until_stopped(wait_options.wait_policy(), stop_signal)
+		match self
+			.acquire_until_stopped(wait_options, stop_signal)
 			.await?
 		{
 			WaitingAcquireOutcome::Acquired(guard) => Ok(PgOnceRunUntilStoppedResult::Ran(
@@ -211,8 +259,7 @@ impl PgOnce {
 	where
 		TaskFn: AsyncFnOnce(ClaimContext<PgLeaseHolder>, &mut Tx<'_, Write>) -> Result<T, E>,
 	{
-		let supervisor = self.supervisor();
-		let guard = match supervisor.acquire_once().await? {
+		let guard = match self.acquire_once().await? {
 			SingleAcquireOutcome::Acquired(guard) => guard,
 			SingleAcquireOutcome::Busy { .. } => return Ok(PgOnceTryRunTaskResult::AlreadyRunning),
 			SingleAcquireOutcome::Rejected(completion) => {
@@ -459,15 +506,10 @@ impl ClaimBackend for OnceClaimBackend {
 		self.options.renewal_policy()
 	}
 
-	fn acquisition(&self) -> (&crate::db::Pool<Write>, &'static str) {
-		(&self.ctx.app_pool, c::LEASE_ACQUIRE_LABEL)
-	}
-
 	async fn try_acquire(
 		&self,
-		tx: &mut Tx<'_, Write>,
-	) -> Result<AcquireAttempt<Self::Claim, Self::BusyDetail, Self::RejectReason>, ParanoidError>
-	{
+		registration: ClaimRegistration<Self>,
+	) -> BackendAcquireResult<Self> {
 		let holder_id =
 			crate::fleet::HolderPrefix::generate_holder_id_for_prefix(&self.ctx.holder_prefix)?;
 		let lease_token = Token::generate()?;
@@ -476,52 +518,62 @@ impl ClaimBackend for OnceClaimBackend {
 		let ctx = &self.ctx;
 		let lease_key = &self.lease_key;
 
-		let outcome = ctx
-			.write(tx, c::LEASE_ACQUIRE_LABEL, async |tx| {
-				crate::upgrade::from_v1::detect::require_v2_storage(tx)?;
-				check_once_and_acquire_lease_v2(
-					tx,
+		ctx.write_single_then(
+			&ctx.app_pool,
+			c::LEASE_ACQUIRE_LABEL,
+			async |tx| {
+				tx.storage_mode().require_v2_storage()?;
+				Ok(None)
+			},
+			|| {
+				once_grant_query(
 					&ctx.layout,
 					lease_key,
 					&holder_id,
 					lease_token.as_bytes(),
 					duration.positive_micros(),
 				)
-				.await
-			})
-			.await?;
-
-		Ok(match outcome {
-			OnceAcquireSqlOutcome::AlreadyDone(completion) => AcquireAttempt::Rejected(completion),
-			OnceAcquireSqlOutcome::Acquired {
-				fencing_token,
-				expires_at,
-			} => AcquireAttempt::Acquired(PgLeaseClaim::from_parts(
-				self.lease_key.clone(),
-				holder_id,
-				fencing_token,
-				lease_token,
-				expires_at,
-				usable_until,
-			)),
-			OnceAcquireSqlOutcome::Busy => AcquireAttempt::Busy {
-				retry_after_hint: None,
-				detail: (),
 			},
-		})
+			async |tx, row| validate_once_grant(tx, &ctx.layout, lease_key, row).await,
+			|tx, outcome| {
+				registration.register(
+					tx,
+					match outcome {
+						OnceAcquireSqlOutcome::AlreadyDone(completion) => {
+							AcquireAttempt::Rejected(completion)
+						}
+						OnceAcquireSqlOutcome::Acquired {
+							fencing_token,
+							expires_at,
+						} => AcquireAttempt::Acquired(PgLeaseClaim::from_parts(
+							self.lease_key.clone(),
+							holder_id.clone(),
+							fencing_token,
+							lease_token.clone(),
+							expires_at,
+							usable_until,
+						)),
+						OnceAcquireSqlOutcome::Busy => AcquireAttempt::Busy {
+							retry_after_hint: None,
+							detail: (),
+						},
+					},
+				)
+			},
+		)
+		.await
 	}
 
-	async fn try_renew(&self, claim: &Self::Claim) -> Result<Option<Self::Claim>, ParanoidError> {
+	async fn try_renew(
+		&self,
+		claim: &mut Self::Claim,
+	) -> Result<Option<Self::Claim>, ParanoidError> {
 		PgLease::new_with_domain(
 			Arc::clone(&self.ctx),
 			self.lease_key.clone(),
 			c::LEASE_DOMAIN_ONCE,
 		)
-		.try_renew(
-			&self.ctx.background_pool,
-			claim,
-			self.options.claim_duration(),
-		)
+		.renew_managed(claim, self.options.claim_duration())
 		.await
 	}
 
@@ -542,9 +594,13 @@ impl ClaimBackend for OnceClaimBackend {
 	) -> Result<Option<Self::FinalizeOutput>, ParanoidError> {
 		let ctx = &self.ctx;
 		let lease_key = &self.lease_key;
-		ctx.write(&ctx.background_pool, c::ONCE_COMPLETE_LABEL, async |tx| {
-			complete_and_release_in_tx(tx, &ctx.layout, lease_key, claim).await
-		})
+		ctx.write_single(
+			&ctx.background_pool,
+			c::ONCE_COMPLETE_LABEL,
+			async |_| Ok(None),
+			|| once_complete_query(&ctx.layout, lease_key, claim),
+			async |_, row| decode_once_completion_outcome(row),
+		)
 		.await
 	}
 }
@@ -563,6 +619,16 @@ async fn fetch_completion_v2(
 	layout: &PgLayout,
 	lease_key: &LeaseKey,
 ) -> Result<Option<PgOnceCompletion>, ParanoidError> {
+	decode_completion_row(
+		tx.fetch_optional_as(
+			c::ONCE_FETCH_COMPLETION_LABEL,
+			completion_query(layout, lease_key),
+		)
+		.await?,
+	)
+}
+
+fn completion_query(layout: &PgLayout, lease_key: &LeaseKey) -> crate::db::PortableQuery {
 	let domain = c::LEASE_DOMAIN_ONCE;
 	let sql = audited_sql!(
 		"SELECT format_version, completion_holder_id, completion_fencing_token, completed_at \
@@ -572,53 +638,41 @@ async fn fetch_completion_v2(
 		table = &layout.leases,
 		domain = &domain,
 	);
-	let Some((format_version, holder, fencing, at)) = tx
-		.fetch_optional_as::<(i16, Option<String>, Option<i64>, Option<i64>)>(
-			c::ONCE_FETCH_COMPLETION_LABEL,
-			owned_portable_query(sql).bind_validated(lease_key.as_str()),
-		)
-		.await?
-	else {
+	owned_portable_query(sql).bind_validated(lease_key.as_str())
+}
+
+type CompletionRow = (i16, Option<String>, Option<i64>, Option<i64>);
+
+fn decode_completion_row(
+	row: Option<CompletionRow>,
+) -> Result<Option<PgOnceCompletion>, ParanoidError> {
+	let Some((format_version, holder, fencing, at)) = row else {
 		return Ok(None);
 	};
 	check_row_format_version(format_version)?;
 	decode_optional_completion(holder, fencing, at)
 }
 
-async fn check_once_and_acquire_lease_v2(
-	tx: &mut Tx<'_, Write>,
+fn once_grant_query(
 	layout: &PgLayout,
 	lease_key: &LeaseKey,
 	holder_id: &HolderId,
 	lease_token: &[u8; 32],
 	duration_micros: i64,
-) -> Result<OnceAcquireSqlOutcome, ParanoidError> {
-	let format_version = write_format_version();
+) -> crate::db::PortableQuery {
 	let max_format_version = c::MAX_SUPPORTED_FORMAT_VERSION;
 	let domain = c::LEASE_DOMAIN_ONCE;
 	let token_hash = hash_lease_token(lease_token);
 	let sql = audited_sql!(
-		"WITH db_clock AS MATERIALIZED (SELECT {clock} AS now_micros), \
+		"db_clock AS MATERIALIZED (SELECT {clock} AS now_micros), \
 		 existing AS MATERIALIZED ( \
 			SELECT format_version, completion_holder_id, completion_fencing_token, completed_at, expires_at \
 			FROM {lease_t} \
 			WHERE domain OPERATOR(pg_catalog.=) {domain} \
 			  AND key COLLATE pg_catalog.\"C\" OPERATOR(pg_catalog.=) $1::pg_catalog.text COLLATE pg_catalog.\"C\" \
 		 ), \
-		 acquired AS ( \
-			INSERT INTO {lease_t} AS tbl ( \
-				domain, key, format_version, last_fencing_token, holder_id, token_hash, expires_at, updated_at \
-			) \
-			SELECT \
-				{domain}, \
-				$1::pg_catalog.text COLLATE pg_catalog.\"C\", \
-				{format_version}, \
-				1::pg_catalog.int8, \
-				$2::pg_catalog.text COLLATE pg_catalog.\"C\", \
-				$3, \
-				db_clock.now_micros OPERATOR(pg_catalog.+) $4, \
-				db_clock.now_micros \
-			FROM db_clock \
+		 grantable AS MATERIALIZED ( \
+			SELECT $1::pg_catalog.text AS requested_key FROM eligible, db_clock \
 			WHERE NOT EXISTS ( \
 				SELECT 1 FROM existing \
 				WHERE format_version OPERATOR(pg_catalog.<) 1 \
@@ -626,20 +680,14 @@ async fn check_once_and_acquire_lease_v2(
 				   OR completed_at IS NOT NULL \
 				   OR (expires_at IS NOT NULL AND expires_at OPERATOR(pg_catalog.>) db_clock.now_micros) \
 			) \
-			ON CONFLICT (domain, key) DO UPDATE SET \
-				format_version = EXCLUDED.format_version, \
-				last_fencing_token = tbl.last_fencing_token OPERATOR(pg_catalog.+) 1::pg_catalog.int8, \
-				holder_id = EXCLUDED.holder_id, \
-				token_hash = EXCLUDED.token_hash, \
-				(updated_at, expires_at) = ( \
-					SELECT now_micros, now_micros OPERATOR(pg_catalog.+) $4 \
-					FROM (SELECT {grant_clock} AS now_micros) AS granted \
-				) \
-			WHERE tbl.format_version OPERATOR(pg_catalog.>=) 1 \
-			  AND tbl.format_version OPERATOR(pg_catalog.<=) {max_format_version} \
-			  AND tbl.completed_at IS NULL \
-			  AND (tbl.expires_at IS NULL OR tbl.expires_at OPERATOR(pg_catalog.<=) {grant_clock}) \
-			RETURNING last_fencing_token, expires_at \
+		 ), \
+		 acquired AS MATERIALIZED ( \
+			SELECT granted.grant_token AS last_fencing_token, granted.grant_expires_at AS expires_at \
+			FROM grantable e CROSS JOIN LATERAL {schema} . {grant_lease}( \
+				{domain}, e.requested_key, $2::pg_catalog.text, $3::pg_catalog.bytea, $4::pg_catalog.int8, \
+				NULL::pg_catalog.bytea, NULL::pg_catalog.bytea, NULL::pg_catalog.int8, \
+				{write_format}, {max_format_version} \
+			) granted \
 		 ) \
 		 SELECT \
 			existing.format_version, \
@@ -647,42 +695,51 @@ async fn check_once_and_acquire_lease_v2(
 			existing.completion_fencing_token, \
 			existing.completed_at, \
 			acquired.last_fencing_token, \
-			acquired.expires_at \
-		 FROM (SELECT 1) AS _one \
+			acquired.expires_at, admission.* \
+		 FROM admission \
 		 LEFT JOIN existing ON TRUE \
 		 LEFT JOIN acquired ON TRUE",
 		lease_t = &layout.leases,
 		domain = &domain,
 		clock = &PgStatementMicrosSql,
-		grant_clock = &PgClockMicrosSql,
-		format_version = &format_version,
+		schema = layout.schema(),
+		grant_lease = &layout.grant_lease,
+		write_format = &write_format_version(),
 		max_format_version = &max_format_version,
 	);
-	let (format_version, holder, fencing, at, fencing_raw, expires_at) = tx
-		.fetch_one_as::<(
-			Option<i16>,
-			Option<String>,
-			Option<i64>,
-			Option<i64>,
-			Option<i64>,
-			Option<i64>,
-		)>(
-			c::LEASE_ACQUIRE_LABEL,
-			owned_portable_query(&sql)
-				.bind_validated(lease_key.as_str())
-				.bind_validated(holder_id.as_str())
-				.bind_validated(token_hash.as_slice())
-				.bind_validated(duration_micros),
-		)
-		.await?;
+	owned_portable_query(&sql)
+		.bind_validated(lease_key.as_str())
+		.bind_validated(holder_id.as_str())
+		.bind_validated(token_hash.as_slice())
+		.bind_validated(duration_micros)
+}
+
+type OnceGrantRow = (
+	Option<i16>,
+	Option<String>,
+	Option<i64>,
+	Option<i64>,
+	Option<i64>,
+	Option<i64>,
+);
+
+async fn validate_once_grant(
+	tx: &mut Tx<'_, Write>,
+	layout: &PgLayout,
+	lease_key: &LeaseKey,
+	(format_version, holder, fencing, at, fencing_raw, expires_at): OnceGrantRow,
+) -> Result<OnceAcquireSqlOutcome, ParanoidError> {
 	if let Some(found) = format_version {
 		check_row_format_version(found)?;
 	}
 	if let Some(completion) = decode_optional_completion(holder, fencing, at)? {
 		return Ok(OnceAcquireSqlOutcome::AlreadyDone(completion));
 	}
+	if fencing_raw.is_some() != expires_at.is_some() {
+		return Err(super::lease::incomplete_grant());
+	}
 	if let (Some(fencing_raw), Some(expires_at)) = (fencing_raw, expires_at) {
-		let fencing_token = FencingToken::from_i64(fencing_raw)?;
+		let fencing_token = FencingToken::from_native(fencing_raw)?;
 		return Ok(OnceAcquireSqlOutcome::Acquired {
 			fencing_token,
 			expires_at,
@@ -703,17 +760,31 @@ async fn complete_and_release_in_tx(
 	lease_key: &LeaseKey,
 	claim: &PgLeaseClaim,
 ) -> Result<Option<OnceFinalizeOutcome>, ParanoidError> {
+	let row = RuntimeContext::write_admitted_point(
+		tx,
+		c::ONCE_COMPLETE_LABEL,
+		once_complete_query(layout, lease_key, claim),
+	)
+	.await?;
+	decode_once_completion_outcome(row)
+}
+
+fn once_complete_query(
+	layout: &PgLayout,
+	lease_key: &LeaseKey,
+	claim: &PgLeaseClaim,
+) -> crate::db::PortableQuery {
 	let format_version = write_format_version();
 	let max_format_version = c::MAX_SUPPORTED_FORMAT_VERSION;
 	let domain = c::LEASE_DOMAIN_ONCE;
 	let token_hash = hash_lease_token(claim.token_bytes());
 	let sql = audited_sql!(
-		"WITH existing AS MATERIALIZED ( \
+		"existing AS MATERIALIZED ( \
 			SELECT format_version, completion_holder_id, completion_fencing_token, completed_at \
 			FROM {lease_t} \
 			WHERE domain OPERATOR(pg_catalog.=) {domain} \
 			  AND key COLLATE pg_catalog.\"C\" OPERATOR(pg_catalog.=) $1::pg_catalog.text COLLATE pg_catalog.\"C\" \
-			FOR UPDATE \
+			AND EXISTS (SELECT 1 FROM eligible) FOR UPDATE \
 		 ), \
 		 db_clock AS MATERIALIZED (SELECT {clock} AS now_micros FROM existing), \
 		 updated AS ( \
@@ -743,8 +814,8 @@ async fn complete_and_release_in_tx(
 			existing.completed_at, \
 			updated.completion_holder_id, \
 			updated.completion_fencing_token, \
-			updated.completed_at \
-		 FROM (SELECT 1) AS _one \
+			updated.completed_at, admission.* \
+		 FROM admission \
 		 LEFT JOIN existing ON TRUE \
 		 LEFT JOIN updated ON TRUE",
 		lease_t = &layout.leases,
@@ -753,23 +824,25 @@ async fn complete_and_release_in_tx(
 		format_version = &format_version,
 		max_format_version = &max_format_version,
 	);
-	let (format_version, old_holder, old_fencing, old_at, new_holder, new_fencing, new_at) = tx
-		.fetch_one_as::<(
-			Option<i16>,
-			Option<String>,
-			Option<i64>,
-			Option<i64>,
-			Option<String>,
-			Option<i64>,
-			Option<i64>,
-		)>(
-			c::ONCE_COMPLETE_LABEL,
-			owned_portable_query(&sql)
-				.bind_validated(lease_key.as_str())
-				.bind_validated(token_hash.as_slice())
-				.bind_validated(claim.holder_id().as_str()),
-		)
-		.await?;
+	owned_portable_query(&sql)
+		.bind_validated(lease_key.as_str())
+		.bind_validated(token_hash.as_slice())
+		.bind_validated(claim.holder_id().as_str())
+}
+
+type OnceCompletionRow = (
+	Option<i16>,
+	Option<String>,
+	Option<i64>,
+	Option<i64>,
+	Option<String>,
+	Option<i64>,
+	Option<i64>,
+);
+
+fn decode_once_completion_outcome(
+	(format_version, old_holder, old_fencing, old_at, new_holder, new_fencing, new_at): OnceCompletionRow,
+) -> Result<Option<OnceFinalizeOutcome>, ParanoidError> {
 	if let Some(found) = format_version {
 		check_row_format_version(found)?;
 	}
@@ -804,7 +877,7 @@ fn decode_completion(
 			"persisted Once holder identifier is invalid: {error}"
 		))
 	})?;
-	let fencing_token = FencingToken::from_i64(fencing_raw)?;
+	let fencing_token = FencingToken::from_native(fencing_raw)?;
 	Ok(PgOnceCompletion {
 		finished_at_unix_micros: completed_at,
 		holder_id,

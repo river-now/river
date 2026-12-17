@@ -1,26 +1,25 @@
 import * as Result from "effect/Result";
 import { resolveRedirectUrl } from "primitives-ts/http/redirects";
+import { DEFAULT_BASE_HREF, URL_SCHEMES } from "../protocol/contract.ts";
 import { buildHref } from "../protocol/href.ts";
 import { InvalidTargetError } from "./errors.ts";
 import type { RuntimeApp } from "./generated-types.ts";
 import type { NavTarget, RawTarget } from "./generated-types.ts";
 
-/** Default base URL used when validating relative hrefs outside an active host. */
-export const DEFAULT_BASE_HREF = "http://localhost/";
-
 /** Whether a link target URL uses an allowed scheme (`http:`, `https:`, `mailto:`, or `tel:`). */
 export function checkAllowedLinkProtocol(url: URL): boolean {
 	return (
-		url.protocol === "http:" ||
-		url.protocol === "https:" ||
-		url.protocol === "mailto:" ||
-		url.protocol === "tel:"
+		checkAllowedNavProtocol(url) ||
+		url.protocol === URL_SCHEMES.mailto ||
+		url.protocol === URL_SCHEMES.tel
 	);
 }
 
 /** Whether a navigation URL uses an allowed HTTP(S) scheme (`http:` or `https:`). */
 export function checkAllowedNavProtocol(url: URL): boolean {
-	return url.protocol === "http:" || url.protocol === "https:";
+	return (
+		url.protocol === URL_SCHEMES.http || url.protocol === URL_SCHEMES.https
+	);
 }
 
 /**
@@ -80,10 +79,7 @@ export function checkNavigableOrigin(
 	baseHref: string = DEFAULT_BASE_HREF,
 ): boolean {
 	const origin = new URL(baseHref).origin;
-	return (
-		(url.protocol === "http:" || url.protocol === "https:") &&
-		url.origin === origin
-	);
+	return checkAllowedNavProtocol(url) && url.origin === origin;
 }
 
 /** Whether the client, not an external load, navigates to `href` relative to `baseHref`. */
@@ -140,10 +136,7 @@ export function resolveHttpRedirectUrl(input: {
 	if (Result.isFailure(target)) {
 		return Result.fail(target.failure.cause);
 	}
-	if (
-		target.success.protocol !== "http:" &&
-		target.success.protocol !== "https:"
-	) {
+	if (!checkAllowedNavProtocol(target.success)) {
 		return Result.fail(
 			new Error(
 				`A redirect named a non-HTTP target: ${target.success.href}`,

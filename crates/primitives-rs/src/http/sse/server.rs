@@ -35,6 +35,29 @@ pub struct ServerOptions {
 /// Invalid channel capacity, keepalive duration, or keepalive frame size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ServerOptionsError;
+impl ServerOptions {
+	/// Check the response configuration without allocating a channel or starting
+	/// the producer. Useful for validating a HEAD request against the same options.
+	pub fn validate(&self) -> Result<(), ServerOptionsError> {
+		self.keepalive_deadline().map(|_| ())
+	}
+
+	fn keepalive_deadline(&self) -> Result<Option<(Duration, Instant)>, ServerOptionsError> {
+		if self.buffer_capacity.get() > tokio::sync::Semaphore::MAX_PERMITS {
+			return Err(ServerOptionsError);
+		}
+		let Some(interval) = self.keepalive_interval else {
+			return Ok(None);
+		};
+		if interval.is_zero() || self.max_frame_size.get() < SSE_KEEPALIVE_FRAME.len() {
+			return Err(ServerOptionsError);
+		}
+		let deadline = Instant::now()
+			.checked_add(interval)
+			.ok_or(ServerOptionsError)?;
+		Ok(Some((interval, deadline)))
+	}
+}
 impl fmt::Display for ServerOptionsError {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		f.write_str("SSE channel capacity or keepalive configuration is invalid")
@@ -243,20 +266,9 @@ where
 	Fut: Future<Output = Result<(), E>> + Send + 'static,
 	E: Send + 'static,
 {
-	if options.buffer_capacity.get() > tokio::sync::Semaphore::MAX_PERMITS {
-		return Err(ServerOptionsError);
-	}
-	let keepalive = if let Some(interval) = options.keepalive_interval {
-		if interval.is_zero() || options.max_frame_size.get() < SSE_KEEPALIVE_FRAME.len() {
-			return Err(ServerOptionsError);
-		}
-		let deadline = Instant::now()
-			.checked_add(interval)
-			.ok_or(ServerOptionsError)?;
-		Some((interval, Box::pin(tokio::time::sleep_until(deadline))))
-	} else {
-		None
-	};
+	let keepalive = options
+		.keepalive_deadline()?
+		.map(|(interval, deadline)| (interval, Box::pin(tokio::time::sleep_until(deadline))));
 	let delivery_cancel = options.cancellation_token.child_token();
 	let task_cancel = delivery_cancel.child_token();
 	let (sender, receiver) = mpsc::channel(options.buffer_capacity.get());

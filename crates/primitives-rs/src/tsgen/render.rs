@@ -7,35 +7,33 @@
 //! one property per line, indented with one tab per nesting level, and a
 //! documented property is preceded by its JSDoc comment.
 
-use crate::tsgen::declarations::{FieldDef, FieldPresence, RawTsPart, TypeDef, TypeRef};
-
-/// Name of the platform `FormData` type in generated TypeScript.
-///
-/// [`TypeRef::FormData`] renders as this name, which refers to the built-in
-/// `FormData` type. A declared type cannot use this name.
-pub const FORM_DATA_TYPE_NAME: &str = "FormData";
-/// Name of the platform `Blob` type in generated TypeScript.
-///
-/// [`TypeRef::Blob`] renders as this name, which refers to the built-in
-/// `Blob` type. A declared type cannot use this name.
-pub const BLOB_TYPE_NAME: &str = "Blob";
+use crate::contract::{TSGEN_ARRAY_TYPE_NAME, TSGEN_GLOBAL_THIS, TSGEN_RECORD_TYPE_NAME};
+pub use crate::contract::{
+	TSGEN_BLOB_TYPE_NAME as BLOB_TYPE_NAME, TSGEN_FORM_DATA_TYPE_NAME as FORM_DATA_TYPE_NAME,
+};
+use crate::tsgen::declarations::{
+	FieldPresence, ObjectField as FieldDef, RawTypeScriptPart as RawTsPart,
+	TypeDeclaration as TypeDef, TypeExpression as TypeRef,
+};
 
 /// Error from rendering TypeScript declarations.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TsContractError {
-	/// A type definition name was invalid.
+	/// Empty, noncanonical or unsafe integral bounds.
+	InvalidIntegerDomain,
+	/// The declared length cannot be represented by a JavaScript array.
+	InvalidArrayLength,
+	/// A declaration or type parameter has an invalid name.
 	///
-	/// A declared name must be a TypeScript identifier other than a reserved
-	/// word, `Array`, `Record`, `Blob`, or `FormData`. Rendered references use
-	/// those four names for the platform types, so a declaration with one of
-	/// them would change their meaning. The `TsGen` derive uses a type's Rust
-	/// identifier as its TypeScript name, so a derived Rust type with one of
-	/// these names must be renamed.
+	/// Type names must be TypeScript identifiers. They cannot use reserved
+	/// words, the global namespace `globalThis`, or the platform types `Array`,
+	/// `Record`, `Blob`, and `FormData`.
 	InvalidTypeName {
 		/// Rejected type name.
 		name: String,
 	},
-	/// A named type reference name was invalid.
+	/// A named type reference violates the same identifier rules as a
+	/// declaration or type parameter (see [`Self::InvalidTypeName`]).
 	InvalidTypeReferenceName {
 		/// Rejected type reference name.
 		name: String,
@@ -59,6 +57,12 @@ pub enum TsContractError {
 impl std::fmt::Display for TsContractError {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		match self {
+			Self::InvalidIntegerDomain => f.write_str(
+				"invalid integer domain or numeric bounds beyond JavaScript's safe range",
+			),
+			Self::InvalidArrayLength => {
+				f.write_str("a JavaScript array cannot exceed 4294967295 items")
+			}
 			Self::DuplicatePropertyName { name } => {
 				write!(f, "duplicate TypeScript property name {name:?}")
 			}
@@ -85,14 +89,67 @@ impl std::fmt::Display for TsContractError {
 
 impl std::error::Error for TsContractError {}
 
+/// Check the names, object fields and supported numeric range of an
+/// expression without emitting source. Raw expressions remain trusted.
+pub fn validate_type_ref<K>(reference: &TypeRef<K>) -> Result<(), TsContractError> {
+	let mut pending = vec![(reference, Vec::<&str>::new())];
+	while let Some((expr, path)) = pending.pop() {
+		match expr {
+			TypeRef::Named { name, .. } if !is_valid_type_name(name) => {
+				return Err(TsContractError::InvalidTypeReferenceName { name: name.clone() });
+			}
+			TypeRef::Parameter(name) => validate_type_name(name)?,
+			TypeRef::FixedArray { length, .. } if u32::try_from(*length).is_err() => {
+				return Err(TsContractError::InvalidArrayLength);
+			}
+			TypeRef::Integer(domain) if !domain.is_valid() => {
+				return Err(TsContractError::InvalidIntegerDomain);
+			}
+			TypeRef::IntegerString(domain) if !domain.is_valid() => {
+				return Err(TsContractError::InvalidIntegerDomain);
+			}
+			TypeRef::WideInteger { rust_type } => {
+				return Err(TsContractError::IntegerRangeExceedsJsPrecision {
+					rust_type: rust_type.clone(),
+					field: (!path.is_empty()).then(|| path.join(".")),
+				});
+			}
+			TypeRef::Object(fields) => {
+				let mut names = std::collections::HashSet::with_capacity(fields.len());
+				for field in fields {
+					if !names.insert(field.name()) {
+						return Err(TsContractError::DuplicatePropertyName {
+							name: field.name().to_owned(),
+						});
+					}
+					let mut nested = path.clone();
+					nested.push(field.name());
+					pending.push((field.type_ref(), nested));
+				}
+			}
+			_ => expr.visit_children(&mut |nested| pending.push((nested, path.clone()))),
+		}
+	}
+	Ok(())
+}
+
+/// Check a declaration without rendering a TypeScript string.
+pub fn validate_type_def<K>(def: &TypeDef<K>) -> Result<(), TsContractError> {
+	validate_type_name(def.name())?;
+	for parameter in def.type_params() {
+		validate_type_name(parameter)?;
+	}
+	validate_type_ref(def.type_ref())
+}
+
 /// Render one type definition as a module-local TypeScript declaration,
 /// `type {name} = ...;`, and append it to `source`.
 ///
 /// The output starts with a JSDoc comment when the definition has
 /// documentation text and always ends with one newline. On error, `source`
 /// can end with part of the declaration.
-pub fn render_local_type_def(
-	type_def: &TypeDef,
+pub fn render_local_type_def<K>(
+	type_def: &TypeDef<K>,
 	source: &mut String,
 ) -> Result<(), TsContractError> {
 	render_type_def(type_def, false, source)
@@ -101,30 +158,29 @@ pub fn render_local_type_def(
 /// Render one exported declaration, preserving its JSDoc and generic parameters.
 ///
 /// On error, `source` can end with part of the declaration.
-pub fn render_exported_type_def(
-	type_def: &TypeDef,
+pub fn render_exported_type_def<K>(
+	type_def: &TypeDef<K>,
 	source: &mut String,
 ) -> Result<(), TsContractError> {
 	render_type_def(type_def, true, source)
 }
 
-fn render_type_def(
-	type_def: &TypeDef,
+fn render_type_def<K>(
+	type_def: &TypeDef<K>,
 	exported: bool,
 	source: &mut String,
 ) -> Result<(), TsContractError> {
+	validate_type_def(type_def)?;
 	render_jsdoc(type_def.docs(), 0, source);
 	if exported {
 		source.push_str("export ");
 	}
 	let name = type_def.name();
-	validate_type_name(name)?;
 	source.push_str("type ");
 	source.push_str(name);
 	if !type_def.type_params().is_empty() {
 		source.push('<');
 		for (index, param) in type_def.type_params().iter().enumerate() {
-			validate_type_name(param)?;
 			if index > 0 {
 				source.push_str(", ");
 			}
@@ -133,45 +189,34 @@ fn render_type_def(
 		source.push('>');
 	}
 	source.push_str(" = ");
-	write_type_ref(type_def.type_ref(), 0, source)?;
+	write_type_ref(type_def.type_ref(), 0, source);
 	source.push_str(";\n");
 	Ok(())
 }
 
 /// Render a type reference as a TypeScript type expression.
-pub fn render_type_ref(type_ref: &TypeRef) -> Result<String, TsContractError> {
+pub fn render_type_ref<K>(type_ref: &TypeRef<K>) -> Result<String, TsContractError> {
+	validate_type_ref(type_ref)?;
 	let mut source = String::new();
-	write_type_ref(type_ref, 0, &mut source)?;
+	write_type_ref(type_ref, 0, &mut source);
 	Ok(source)
 }
 
 /// Appends `type_ref` to `source`. `depth` is the object nesting level of
 /// the position where the expression starts, which sets the indentation of
 /// an object's properties and closing brace.
-fn write_type_ref(
-	type_ref: &TypeRef,
-	depth: usize,
-	source: &mut String,
-) -> Result<(), TsContractError> {
+fn write_type_ref<K>(type_ref: &TypeRef<K>, depth: usize, source: &mut String) {
 	match transparent_inner(type_ref) {
 		TypeRef::Undefined => source.push_str("undefined"),
 		TypeRef::Null => source.push_str("null"),
 		TypeRef::Unknown => source.push_str("unknown"),
 		TypeRef::Bool => source.push_str("boolean"),
-		TypeRef::String => source.push_str("string"),
-		TypeRef::Number | TypeRef::Integer => source.push_str("number"),
-		TypeRef::WideInteger { rust_type } => {
-			return Err(TsContractError::IntegerRangeExceedsJsPrecision {
-				rust_type: rust_type.clone(),
-				field: None,
-			});
-		}
+		TypeRef::String | TypeRef::IntegerString(_) => source.push_str("string"),
+		TypeRef::Number | TypeRef::Float32 | TypeRef::Integer(_) => source.push_str("number"),
+		TypeRef::WideInteger { .. } => unreachable!("integer range checked before rendering"),
 		TypeRef::Named {
 			name, type_args, ..
 		} => {
-			if !is_valid_type_name(name) {
-				return Err(TsContractError::InvalidTypeReferenceName { name: name.clone() });
-			}
 			source.push_str(name);
 			if !type_args.is_empty() {
 				source.push('<');
@@ -179,40 +224,51 @@ fn write_type_ref(
 					if index > 0 {
 						source.push_str(", ");
 					}
-					write_type_ref(arg, depth, source)?;
+					write_type_ref(arg, depth, source);
 				}
 				source.push('>');
 			}
 		}
 		TypeRef::Parameter(name) => {
-			validate_type_name(name)?;
 			source.push_str(name);
 		}
 		TypeRef::Documented { docs, type_ref } => {
 			source.push_str("(\n");
 			render_jsdoc(Some(docs), depth + 1, source);
 			push_indent(depth + 1, source);
-			write_type_ref(type_ref, depth + 1, source)?;
+			write_type_ref(type_ref, depth + 1, source);
 			source.push('\n');
 			push_indent(depth, source);
 			source.push(')');
 		}
+		TypeRef::FixedArray { length, item } => {
+			source.push_str("(readonly (");
+			write_type_ref(item, depth, source);
+			source.push_str(")[] & { readonly length: ");
+			source.push_str(&length.to_string());
+			source.push_str(" })");
+		}
 		TypeRef::Array(element) => {
-			source.push_str("Array<");
-			write_type_ref(element, depth, source)?;
+			source.push_str(TSGEN_ARRAY_TYPE_NAME);
+			source.push('<');
+			write_type_ref(element, depth, source);
 			source.push('>');
 		}
 		TypeRef::Record(record) => {
-			source.push_str("Record<");
-			write_type_ref(&record.key, depth, source)?;
-			source.push_str(", ");
-			write_type_ref(&record.value, depth, source)?;
-			source.push('>');
+			// TypeScript rejects a recursive reference through the global
+			// Record alias (TS2456). A mapped type permits that recursion.
+			source.push_str("{ [");
+			source.push_str(&key_binding(&record.value));
+			source.push_str(" in ");
+			write_type_ref(&record.key, depth, source);
+			source.push_str("]: ");
+			write_type_ref(&record.value, depth, source);
+			source.push_str(" }");
 		}
 		TypeRef::FormData => source.push_str(FORM_DATA_TYPE_NAME),
 		TypeRef::Blob => source.push_str(BLOB_TYPE_NAME),
 		TypeRef::Nullable(inner) => {
-			write_operand(inner, Operator::Union, depth, source)?;
+			write_operand(inner, Operator::Union, depth, source);
 			source.push_str(" | null");
 		}
 		TypeRef::Union(members) => {
@@ -223,7 +279,7 @@ fn write_type_ref(
 				if index > 0 {
 					source.push_str(" | ");
 				}
-				write_operand(member, Operator::Union, depth, source)?;
+				write_operand(member, Operator::Union, depth, source);
 			}
 		}
 		TypeRef::Intersection(members) => {
@@ -234,17 +290,17 @@ fn write_type_ref(
 				if index > 0 {
 					source.push_str(" & ");
 				}
-				write_operand(member, Operator::Intersection, depth, source)?;
+				write_operand(member, Operator::Intersection, depth, source);
 			}
 		}
-		TypeRef::Object(fields) => write_object(fields, depth, source)?,
+		TypeRef::Object(fields) => write_object(fields, depth, source),
 		TypeRef::Tuple(items) => {
 			source.push('[');
 			for (index, item) in items.iter().enumerate() {
 				if index > 0 {
 					source.push_str(", ");
 				}
-				write_type_ref(item, depth, source)?;
+				write_type_ref(item, depth, source);
 			}
 			source.push(']');
 		}
@@ -253,16 +309,15 @@ fn write_type_ref(
 			for part in parts {
 				match part {
 					RawTsPart::Text(text) => source.push_str(text),
-					RawTsPart::TypeRef(type_ref) => write_type_ref(type_ref, depth, source)?,
+					RawTsPart::TypeRef(type_ref) => write_type_ref(type_ref, depth, source),
 				}
 			}
 		}
 	}
-	Ok(())
 }
 
 /// Only wrappers that emit syntax can affect the precedence of an expression.
-fn transparent_inner(mut expr: &TypeRef) -> &TypeRef {
+fn transparent_inner<K>(mut expr: &TypeRef<K>) -> &TypeRef<K> {
 	loop {
 		expr = match expr {
 			TypeRef::Union(parts) | TypeRef::Intersection(parts) if parts.len() == 1 => &parts[0],
@@ -278,12 +333,7 @@ enum Operator {
 }
 
 /// Groups expressions when an enclosing operator could change their meaning.
-fn write_operand(
-	type_ref: &TypeRef,
-	operator: Operator,
-	depth: usize,
-	source: &mut String,
-) -> Result<(), TsContractError> {
+fn write_operand<K>(type_ref: &TypeRef<K>, operator: Operator, depth: usize, source: &mut String) {
 	let type_ref = transparent_inner(type_ref);
 	// An intersection binds more tightly than a union. Raw text may contain
 	// even lower-precedence syntax such as a function return type.
@@ -296,30 +346,20 @@ fn write_operand(
 	if parenthesize {
 		source.push('(');
 	}
-	write_type_ref(type_ref, depth, source)?;
+	write_type_ref(type_ref, depth, source);
 	if parenthesize {
 		source.push(')');
 	}
-	Ok(())
 }
 
-fn write_object(
-	fields: &[FieldDef],
-	depth: usize,
-	source: &mut String,
-) -> Result<(), TsContractError> {
+fn write_object<K>(fields: &[FieldDef<K>], depth: usize, source: &mut String) {
 	if fields.is_empty() {
-		source.push_str("Record<never, never>");
-		return Ok(());
+		source.push_str(TSGEN_RECORD_TYPE_NAME);
+		source.push_str("<never, never>");
+		return;
 	}
 	source.push_str("{\n");
-	let mut names = std::collections::HashSet::with_capacity(fields.len());
 	for field in fields {
-		if !names.insert(field.name()) {
-			return Err(TsContractError::DuplicatePropertyName {
-				name: field.name().to_owned(),
-			});
-		}
 		render_jsdoc(field.docs(), depth + 1, source);
 		push_indent(depth + 1, source);
 		source.push_str(&render_property_name(field.name()));
@@ -327,24 +367,37 @@ fn write_object(
 			source.push('?');
 		}
 		source.push_str(": ");
-		write_type_ref(field.type_ref(), depth + 1, source).map_err(|error| match error {
-			TsContractError::IntegerRangeExceedsJsPrecision {
-				rust_type,
-				field: inner,
-			} => TsContractError::IntegerRangeExceedsJsPrecision {
-				rust_type,
-				field: Some(match inner {
-					Some(inner) => format!("{}.{inner}", field.name()),
-					None => field.name().to_owned(),
-				}),
-			},
-			other => other,
-		})?;
+		write_type_ref(field.type_ref(), depth + 1, source);
 		source.push_str(";\n");
 	}
 	push_indent(depth, source);
 	source.push('}');
-	Ok(())
+}
+
+// A mapped type binds its index name in the value. Avoid capturing
+// references to declarations or generic parameters with the same name.
+fn key_binding<K>(value: &TypeRef<K>) -> String {
+	let mut names = std::collections::BTreeSet::new();
+	let mut pending = vec![value];
+	while let Some(expr) = pending.pop() {
+		match expr {
+			TypeRef::Named { name, .. } | TypeRef::Parameter(name) => {
+				names.insert(name.as_str());
+			}
+			// Opaque source may reference any valid identifier. Use a
+			// contextual keyword that cannot stand alone as a type.
+			TypeRef::Raw(_) => return "keyof".to_owned(),
+			_ => {}
+		}
+		expr.visit_children(&mut |nested| pending.push(nested));
+	}
+	let mut name = "key".to_owned();
+	let mut suffix = 1;
+	while names.contains(name.as_str()) {
+		name = format!("key{suffix}");
+		suffix += 1;
+	}
+	name
 }
 
 fn push_indent(depth: usize, source: &mut String) {
@@ -410,14 +463,18 @@ fn validate_type_name(name: &str) -> Result<(), TsContractError> {
 	Ok(())
 }
 
-/// Reports whether a declared type name is usable without changing the
-/// meaning of a reserved word or of a global type that rendered references use.
+/// Checks identifiers for declarations, type parameters, and named references.
+/// Reserved words, `globalThis`, and platform type names used in generated code are unavailable.
 pub(crate) fn is_valid_type_name(name: &str) -> bool {
 	is_valid_type_identifier(name)
 		&& !super::is_ts_identifier_reserved(name)
 		&& !matches!(
 			name,
-			"Array" | "Record" | FORM_DATA_TYPE_NAME | BLOB_TYPE_NAME
+			TSGEN_GLOBAL_THIS
+				| TSGEN_ARRAY_TYPE_NAME
+				| TSGEN_RECORD_TYPE_NAME
+				| FORM_DATA_TYPE_NAME
+				| BLOB_TYPE_NAME
 		)
 }
 

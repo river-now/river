@@ -144,12 +144,6 @@ impl<'sql> PgLexer<'sql> {
 		Self::start(sql, LexerInput::Statement(literal_mode))
 	}
 
-	/// Scans one literal fragment of an audited template, starting in SQL code.
-	#[cfg(test)]
-	pub(crate) fn for_template_fragment(sql: &'sql str) -> Self {
-		Self::start(sql, LexerInput::TemplateFragment)
-	}
-
 	fn start(sql: &'sql str, input: LexerInput) -> Self {
 		Self {
 			sql,

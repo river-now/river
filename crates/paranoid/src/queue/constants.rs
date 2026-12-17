@@ -10,6 +10,9 @@ pub const JOB_ID_LEN: usize = id::SORTABLE_ID_LEN;
 /// Maximum task name length in bytes.
 pub const MAX_TASK_NAME_LEN: usize = 128;
 
+/// Maximum schema identifier length in bytes in the task-leading index.
+pub const MAX_SCHEMA_IDENTIFIER_LEN: usize = 512;
+
 /// Maximum active dedupe key length in bytes.
 pub const MAX_DEDUPE_KEY_LEN: usize = 512;
 
@@ -23,8 +26,8 @@ pub const MAX_QUEUE_WORKER_NAME_LEN: usize =
 pub(in crate::queue) use crate::contract::constants::QUEUE_WORKER_OWNER_ID_SEPARATOR;
 pub(in crate::queue) const QUEUE_WORKER_OWNER_ID_SUFFIX_LEN: usize = 1 + id::SORTABLE_ID_TEXT_LEN;
 
-/// Maximum configurable serialized JSON payload size per queued job.
-pub const MAX_PAYLOAD_JSON_SIZE_LIMIT: usize = 16 << 20;
+/// Maximum configurable serialized payload size per queued job.
+pub const MAX_PAYLOAD_SIZE_LIMIT: usize = 16 << 20;
 
 /// Maximum nested JSON array or object depth permitted along any path in a queued payload.
 pub const MAX_PAYLOAD_JSON_CONTAINER_DEPTH: usize = 100;

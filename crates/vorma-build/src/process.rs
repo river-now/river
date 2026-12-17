@@ -1,6 +1,7 @@
 //! Supervised process execution, Cargo builds, and Cargo `.d` depfile parsing.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -9,16 +10,47 @@ use std::time::Duration;
 
 use primitives_rs::processes::child_processes::{
 	ChildProcess, ChildProcessOptions, ChildProcessStdio, ProcessCmd, ProcessEnvironment,
-	TerminationOptions, TerminationScope,
+	ProcessError, TerminationOptions, TerminationScope,
 };
+use primitives_rs::processes::shutdown_signals::{ShutdownSignal, ShutdownSignalListener};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{CommandHook, resolve_path};
+use crate::config::{CommandHook, normalize_lexical_path};
 use crate::contract::{
 	CARGO_BUILD_DIR_ENV, CARGO_TARGET_DIR_ARG, CARGO_TARGET_DIR_ENV, DEV_SERVER_OUTPUT_PREFIX,
 };
 use crate::error::BuildError;
+
+#[cfg(unix)]
+const SHUTDOWN_SIGNALS: &[ShutdownSignal] = &[
+	ShutdownSignal::Interrupt,
+	ShutdownSignal::Terminate,
+	ShutdownSignal::Hangup,
+];
+#[cfg(not(unix))]
+const SHUTDOWN_SIGNALS: &[ShutdownSignal] = &[ShutdownSignal::Interrupt];
+
+/// Register before starting children. Always wait for their supervisor to
+/// finish, even if the signal channel fails or the command is interrupted.
+pub(crate) async fn with_shutdown_signals<T, F: Future<Output = Result<T, BuildError>>>(
+	run_fn: impl FnOnce(CancellationToken) -> F,
+) -> Result<T, BuildError> {
+	let mut signals = ShutdownSignalListener::new(SHUTDOWN_SIGNALS)?;
+	let cancel = CancellationToken::new();
+	let task = run_fn(cancel.clone());
+	tokio::pin!(task);
+	tokio::select! {
+		output = &mut task => output,
+		event = signals.recv(&cancel) => {
+			cancel.cancel();
+			match (task.await, event) {
+				(Ok(_) | Err(BuildError::Interrupted), Err(error)) => Err(BuildError::ShutdownChannel(error)),
+				(output, _) => output,
+			}
+		}
+	}
+}
 
 /// Grace period before escalating `SIGTERM` to `SIGKILL` for supervised process groups.
 const SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_secs(2);
@@ -33,73 +65,91 @@ pub(crate) enum CommandOutcome<T> {
 }
 
 /// Cancellation completes only when the supervisor confirms termination.
-pub(crate) async fn terminate_child(child: &ChildProcess) -> Result<(), BuildError> {
+pub(crate) async fn terminate_child(child: &ChildProcess) -> Result<(), ProcessError> {
 	child.terminate().await?;
-	#[cfg(test)]
-	tests::check_termination_result()?;
 	Ok(())
 }
 
 /// Which standard output streams [`spawn_in_process_group`] pipes to the parent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ProcessStreamCapture {
+	Discard,
 	InheritAll,
 	PipeStderr,
 	PipeStdoutAndStderr,
 }
 
-/// Replaces every argument equal to `placeholder` with `value`, or appends
-/// `value` as the final argument when `placeholder` does not appear in `cmd`.
-pub(crate) fn substitute_or_append_arg(
-	cmd: &[String],
+pub(crate) fn server_command(executable: &Path, args: &[String]) -> Vec<OsString> {
+	std::iter::once(executable.as_os_str().to_owned())
+		.chain(args.iter().map(OsString::from))
+		.collect()
+}
+
+/// Replace each placeholder argument with the path. Append the path if the command
+/// contains no placeholder.
+pub(crate) fn substitute_or_append_path(
+	cmd: &[impl AsRef<OsStr>],
 	placeholder: &str,
-	value: &str,
-) -> Vec<String> {
+	path: &Path,
+) -> Vec<OsString> {
 	let mut resolved = Vec::with_capacity(cmd.len() + 1);
 	let mut substituted = false;
 	for arg in cmd {
+		let arg = arg.as_ref();
 		if arg == placeholder {
-			resolved.push(value.to_owned());
+			resolved.push(path.as_os_str().to_owned());
 			substituted = true;
 		} else {
-			resolved.push(arg.clone());
+			resolved.push(arg.to_owned());
 		}
 	}
 	if !substituted {
-		resolved.push(value.to_owned());
+		resolved.push(path.as_os_str().to_owned());
 	}
 	resolved
+}
+
+fn command_description(cmd: &[impl AsRef<OsStr>]) -> String {
+	cmd.iter()
+		.map(|arg| {
+			let arg = arg.as_ref();
+			arg.to_str()
+				.map_or_else(|| format!("{arg:?}"), str::to_owned)
+		})
+		.collect::<Vec<_>>()
+		.join(" ")
 }
 
 /// Spawns a child process in its own Unix process group (when on Unix) so that
 /// terminating it also terminates all descendants.
 pub(crate) fn spawn_in_process_group(
-	cmd: &[String],
+	cmd: &[impl AsRef<OsStr>],
 	cwd: &Path,
-	env: &BTreeMap<String, String>,
+	env: &BTreeMap<String, impl AsRef<OsStr>>,
 	capture: ProcessStreamCapture,
 ) -> Result<ChildProcess, BuildError> {
-	if cmd.is_empty() || cmd[0].is_empty() {
+	if cmd.is_empty() || cmd[0].as_ref().is_empty() {
 		return Err(BuildError::Command {
 			command: String::new(),
 			message: "command executable must not be empty".to_owned(),
 		});
 	}
 	let (stdout, stderr) = match capture {
+		ProcessStreamCapture::Discard => (Stdio::null(), Stdio::null()),
 		ProcessStreamCapture::InheritAll => (Stdio::inherit(), Stdio::inherit()),
 		ProcessStreamCapture::PipeStderr => (Stdio::inherit(), Stdio::piped()),
 		ProcessStreamCapture::PipeStdoutAndStderr => (Stdio::piped(), Stdio::piped()),
 	};
 	ChildProcess::spawn(
 		&ProcessCmd {
-			program: (&cmd[0]).into(),
-			args: cmd[1..].iter().map(Into::into).collect(),
+			program: cmd[0].as_ref().to_owned(),
+			args: cmd[1..].iter().map(|arg| arg.as_ref().to_owned()).collect(),
 			current_dir: Some(cwd.to_owned()),
 			environment: ProcessEnvironment::Inherit {
 				remove: Vec::new(),
 				set: env
 					.iter()
-					.map(|(key, value)| (key.into(), value.into()))
+					.map(|(key, value)| (key.into(), value.as_ref().to_owned()))
 					.collect(),
 			},
 		},
@@ -117,9 +167,49 @@ pub(crate) fn spawn_in_process_group(
 		},
 	)
 	.map_err(|err| BuildError::Command {
-		command: cmd.join(" "),
+		command: command_description(cmd),
 		message: format!("failed to spawn process: {err}"),
 	})
+}
+
+/// The only machine output of this subprocess is its private result file.
+/// Arbitrary startup logging can contain application secrets.
+pub(crate) async fn run_private_operation(
+	executable: &Path,
+	args: &[&OsStr],
+	cancel: &CancellationToken,
+) -> Result<(), BuildError> {
+	let cwd = std::env::current_dir().map_err(|error| BuildError::io(".", error))?;
+	let absolute = executable
+		.canonicalize()
+		.map_err(|error| BuildError::io(executable, error))?;
+	let cmd = std::iter::once(absolute.as_os_str())
+		.chain(args.iter().copied())
+		.collect::<Vec<_>>();
+	if cancel.is_cancelled() {
+		return Err(BuildError::Interrupted);
+	}
+	let child = spawn_in_process_group(
+		&cmd,
+		&cwd,
+		&BTreeMap::<String, String>::new(),
+		ProcessStreamCapture::Discard,
+	)?;
+	let status = tokio::select! {
+		status=child.wait_for_completion()=>status?,
+		_=cancel.cancelled()=>{
+			terminate_child(&child).await?;
+			return Err(BuildError::Interrupted)
+		}
+	};
+	if status.success() {
+		Ok(())
+	} else {
+		Err(BuildError::Command {
+			command: absolute.display().to_string(),
+			message: format!("exited with status {status}. Application output was withheld"),
+		})
+	}
 }
 
 struct BoundedByteTail {
@@ -216,33 +306,34 @@ async fn tee_stderr_with_bounded_tail(
 
 /// Runs a command to completion inside a supervised process group and fails on non-zero exit.
 pub(crate) async fn run_supervised_command(
-	cmd: &[String],
+	cmd: &[impl AsRef<OsStr>],
 	cwd: &Path,
 	env: &BTreeMap<String, String>,
+	cancel: &CancellationToken,
 ) -> Result<(), BuildError> {
-	let never_cancelled = CancellationToken::new();
-	match run_supervised_command_until_cancelled(cmd, cwd, env, &never_cancelled).await? {
+	match run_supervised_command_until_cancelled(cmd, cwd, env, cancel, terminate_child).await? {
 		CommandOutcome::Completed(()) => Ok(()),
-		CommandOutcome::Cancelled => unreachable!("uncancelled token cannot cancel"),
+		CommandOutcome::Cancelled => Err(BuildError::Interrupted),
 	}
 }
 
 /// Runs a command inside a supervised process group, terminating and reaping its
 /// process group before returning if `cancel` is triggered.
 pub(crate) async fn run_supervised_command_until_cancelled(
-	cmd: &[String],
+	cmd: &[impl AsRef<OsStr>],
 	cwd: &Path,
 	env: &BTreeMap<String, String>,
 	cancel: &CancellationToken,
+	terminate_fn: impl AsyncFnOnce(&ChildProcess) -> Result<(), ProcessError>,
 ) -> Result<CommandOutcome<()>, BuildError> {
 	if cancel.is_cancelled() {
 		return Ok(CommandOutcome::Cancelled);
 	}
 	let mut child = spawn_in_process_group(cmd, cwd, env, ProcessStreamCapture::PipeStderr)?;
 	let Some(stderr) = child.take_stderr() else {
-		terminate_child(&child).await?;
+		terminate_fn(&child).await?;
 		return Err(BuildError::Command {
-			command: cmd.join(" "),
+			command: command_description(cmd),
 			message: "missing captured stderr from supervised command".to_owned(),
 		});
 	};
@@ -256,12 +347,12 @@ pub(crate) async fn run_supervised_command_until_cancelled(
 		} => Some(outcome),
 	};
 	let Some((stderr_result, status_result)) = finished else {
-		terminate_child(&child).await?;
+		terminate_fn(&child).await?;
 		return Ok(CommandOutcome::Cancelled);
 	};
 	let status = status_result?;
 	let captured_stderr = stderr_result.map_err(|err| BuildError::Command {
-		command: cmd.join(" "),
+		command: command_description(cmd),
 		message: format!("failed to read command stderr: {err}"),
 	})?;
 	if !status.success() {
@@ -271,7 +362,7 @@ pub(crate) async fn run_supervised_command_until_cancelled(
 			format!("exited with status {status}\n{captured_stderr}")
 		};
 		return Err(BuildError::Command {
-			command: cmd.join(" "),
+			command: command_description(cmd),
 			message,
 		});
 	}
@@ -282,11 +373,11 @@ pub(crate) async fn run_supervised_command_until_cancelled(
 pub(crate) async fn run_pre_build_hooks(
 	hooks: &[CommandHook],
 	root_dir: &Path,
+	cancel: &CancellationToken,
 ) -> Result<(), BuildError> {
-	let never_cancelled = CancellationToken::new();
-	match run_pre_build_hooks_until_cancelled(hooks, root_dir, &never_cancelled).await? {
+	match run_pre_build_hooks_until_cancelled(hooks, root_dir, cancel, terminate_child).await? {
 		CommandOutcome::Completed(()) => Ok(()),
-		CommandOutcome::Cancelled => unreachable!("uncancelled token cannot cancel"),
+		CommandOutcome::Cancelled => Err(BuildError::Interrupted),
 	}
 }
 
@@ -296,14 +387,22 @@ pub(crate) async fn run_pre_build_hooks_until_cancelled(
 	hooks: &[CommandHook],
 	root_dir: &Path,
 	cancel: &CancellationToken,
+	terminate_fn: impl AsyncFn(&ChildProcess) -> Result<(), ProcessError>,
 ) -> Result<CommandOutcome<()>, BuildError> {
 	for hook in hooks {
-		let cwd = hook
-			.cwd
-			.as_ref()
-			.map_or_else(|| root_dir.to_path_buf(), |dir| resolve_path(root_dir, dir));
+		let cwd = hook.cwd.as_ref().map_or_else(
+			|| root_dir.to_path_buf(),
+			|dir| normalize_lexical_path(&root_dir.join(dir)),
+		);
 		if matches!(
-			run_supervised_command_until_cancelled(&hook.cmd, &cwd, &hook.env, cancel).await?,
+			run_supervised_command_until_cancelled(
+				&hook.cmd,
+				&cwd,
+				&hook.env,
+				cancel,
+				&terminate_fn
+			)
+			.await?,
 			CommandOutcome::Cancelled
 		) {
 			return Ok(CommandOutcome::Cancelled);
@@ -324,26 +423,36 @@ struct CargoDirectories {
 	build_directory: PathBuf,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct CargoProject<'a> {
+	pub(crate) manifest_file: &'a Path,
+	pub(crate) cargo_args: &'a [String],
+	pub(crate) cwd: &'a Path,
+}
+
 /// Isolate the executable and depfile before Cargo starts. Copying the file
 /// after Cargo exits would race another build that uses the same output path.
 pub(crate) async fn cargo_build_binary(
-	manifest_file: &Path,
+	project: CargoProject<'_>,
 	cargo_bin: &str,
-	cargo_args: &[String],
-	cwd: &Path,
 	cancel: &CancellationToken,
 ) -> Result<CommandOutcome<ServerExecutable>, BuildError> {
+	let CargoProject {
+		manifest_file,
+		cargo_args,
+		cwd,
+	} = project;
 	if cancel.is_cancelled() {
 		return Ok(CommandOutcome::Cancelled);
 	}
-	let mut cmd = vec![
-		"cargo".to_owned(),
-		"build".to_owned(),
-		"--manifest-path".to_owned(),
-		manifest_file.to_string_lossy().into_owned(),
-		"--bin".to_owned(),
-		cargo_bin.to_owned(),
-		"--message-format=json-render-diagnostics".to_owned(),
+	let mut cmd: Vec<OsString> = vec![
+		"cargo".into(),
+		"build".into(),
+		"--manifest-path".into(),
+		manifest_file.as_os_str().to_owned(),
+		"--bin".into(),
+		cargo_bin.into(),
+		"--message-format=json-render-diagnostics".into(),
 	];
 	let mut target_dir = None;
 	let mut args = cargo_args.iter();
@@ -367,13 +476,11 @@ pub(crate) async fn cargo_build_binary(
 				)));
 			}
 		} else {
-			cmd.push(arg.clone());
+			cmd.push(arg.into());
 		}
 	}
 	let CommandOutcome::Completed(directories) = cargo_metadata::<CargoDirectories>(
-		manifest_file,
-		cargo_args,
-		cwd,
+		project,
 		cancel,
 		MetadataQuery::Directories { target_dir },
 	)
@@ -388,12 +495,12 @@ pub(crate) async fn cargo_build_binary(
 		.tempdir_in(parent)
 		.map_err(|err| BuildError::io(parent, err))?;
 	cmd.extend([
-		CARGO_TARGET_DIR_ARG.to_owned(),
-		output.path().to_string_lossy().into_owned(),
+		OsString::from(CARGO_TARGET_DIR_ARG),
+		output.path().as_os_str().to_owned(),
 	]);
 	let build_env = BTreeMap::from([(
 		CARGO_BUILD_DIR_ENV.to_owned(),
-		directories.build_directory.to_string_lossy().into_owned(),
+		directories.build_directory.into_os_string(),
 	)]);
 
 	let mut child = spawn_in_process_group(
@@ -405,7 +512,7 @@ pub(crate) async fn cargo_build_binary(
 	let (Some(stdout), Some(stderr)) = (child.take_stdout(), child.take_stderr()) else {
 		terminate_child(&child).await?;
 		return Err(BuildError::Command {
-			command: cmd.join(" "),
+			command: command_description(&cmd),
 			message: "missing captured output from cargo build".to_owned(),
 		});
 	};
@@ -474,11 +581,11 @@ pub(crate) async fn cargo_build_binary(
 	let status = status_result?;
 
 	let (executable, compiler_errors) = stdout_result.map_err(|err| BuildError::Command {
-		command: cmd.join(" "),
+		command: command_description(&cmd),
 		message: format!("failed to read cargo build output: {err}"),
 	})?;
 	let captured_stderr = stderr_result.map_err(|err| BuildError::Command {
-		command: cmd.join(" "),
+		command: command_description(&cmd),
 		message: format!("failed to read cargo build stderr: {err}"),
 	})?;
 
@@ -494,7 +601,7 @@ pub(crate) async fn cargo_build_binary(
 			format!("cargo build exited with status {status}\n{diagnostics}")
 		};
 		return Err(BuildError::Command {
-			command: cmd.join(" "),
+			command: command_description(&cmd),
 			message,
 		});
 	}
@@ -508,17 +615,18 @@ pub(crate) async fn cargo_build_binary(
 			})
 		})
 		.ok_or_else(|| BuildError::Command {
-			command: cmd.join(" "),
+			command: command_description(&cmd),
 			message: format!("cargo build did not produce an executable for bin {cargo_bin:?}"),
 		})
 }
 
 /// Reads Cargo's Makefile-syntax `.d` depfile beside `executable` plus the
-/// Cargo manifest and lockfile so `dev` rebuilds whenever any tracked Rust input changes.
+/// Cargo manifest and lockfile so that `dev` rebuilds whenever any tracked Rust input changes.
 pub(crate) fn read_server_source_files(
-	executable: &Path,
+	executable: &ServerExecutable,
 	manifest_file: &Path,
 ) -> Result<BTreeSet<PathBuf>, BuildError> {
+	let executable = &executable.path;
 	let stem = executable
 		.file_stem()
 		.and_then(|s| s.to_str())
@@ -574,15 +682,14 @@ fn collect_ancestor_cargo_manifests(manifest_file: &Path, out: &mut BTreeSet<Pat
 }
 
 /// Discovers local Cargo package directories (including path dependencies outside
-/// the application directory) and workspace manifests so `vorma dev` can watch
+/// the application directory) and workspace manifests so that `vorma dev` can watch
 /// server inputs and recover when the initial `cargo build` fails before a `.d`
 /// depfile exists.
 pub(crate) async fn discover_fallback_server_watch_roots(
-	manifest_file: &Path,
-	cargo_args: &[String],
-	cwd: &Path,
+	project: CargoProject<'_>,
 	cancel: &CancellationToken,
 ) -> Result<CommandOutcome<BTreeSet<PathBuf>>, BuildError> {
+	let manifest_file = project.manifest_file;
 	if cancel.is_cancelled() {
 		return Ok(CommandOutcome::Cancelled);
 	}
@@ -593,7 +700,7 @@ pub(crate) async fn discover_fallback_server_watch_roots(
 	roots.insert(manifest_file.to_path_buf());
 	collect_ancestor_cargo_manifests(manifest_file, &mut roots);
 
-	match read_cargo_metadata_local_roots(manifest_file, cargo_args, cwd, cancel).await? {
+	match read_cargo_metadata_local_roots(project, cancel).await? {
 		CommandOutcome::Cancelled => return Ok(CommandOutcome::Cancelled),
 		CommandOutcome::Completed(Some(discovered)) => roots.extend(discovered),
 		CommandOutcome::Completed(None) => {}
@@ -607,12 +714,15 @@ enum MetadataQuery<'a> {
 }
 
 async fn cargo_metadata<T: serde::de::DeserializeOwned>(
-	manifest_file: &Path,
-	cargo_args: &[String],
-	cwd: &Path,
+	project: CargoProject<'_>,
 	cancel: &CancellationToken,
 	query: MetadataQuery<'_>,
 ) -> Result<CommandOutcome<T>, BuildError> {
+	let CargoProject {
+		manifest_file,
+		cargo_args,
+		cwd,
+	} = project;
 	if cancel.is_cancelled() {
 		return Ok(CommandOutcome::Cancelled);
 	}
@@ -702,9 +812,7 @@ async fn cargo_metadata<T: serde::de::DeserializeOwned>(
 }
 
 async fn read_cargo_metadata_local_roots(
-	manifest_file: &Path,
-	cargo_args: &[String],
-	cwd: &Path,
+	project: CargoProject<'_>,
 	cancel: &CancellationToken,
 ) -> Result<CommandOutcome<Option<BTreeSet<PathBuf>>>, BuildError> {
 	#[derive(serde::Deserialize)]
@@ -745,14 +853,8 @@ async fn read_cargo_metadata_local_roots(
 		kind: Option<String>,
 	}
 
-	let doc = match cargo_metadata::<CargoMetadataDoc>(
-		manifest_file,
-		cargo_args,
-		cwd,
-		cancel,
-		MetadataQuery::WatchRoots,
-	)
-	.await
+	let doc = match cargo_metadata::<CargoMetadataDoc>(project, cancel, MetadataQuery::WatchRoots)
+		.await
 	{
 		Ok(CommandOutcome::Completed(doc)) => doc,
 		Ok(CommandOutcome::Cancelled) => return Ok(CommandOutcome::Cancelled),

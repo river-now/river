@@ -1,6 +1,5 @@
-//! Splits a `portable_query` SQL template at its `$1`, `$2`, ... bind placeholders, then
-//! rewrites the placeholders into pre-rendered literal fragments, so the finished statement
-//! carries no bind parameters at all and can be sent as a single simple-protocol `Query`.
+//! Splits SQL templates at their bind placeholders. Execution preserves binary
+//! placeholders unless explicit literal substitution or renumbering is needed.
 //!
 //! Both runtime parsing (`PortableQueryTemplate::parse`) and compile-time parsing
 //! (`sql_template!` and `audited_sql!`) share the same `const fn` scanner over
@@ -21,7 +20,7 @@ use super::sql_lexer::{
 };
 use crate::InvalidInputError;
 
-// A simple-protocol statement is a NUL-terminated PostgreSQL string. This applies
+// A PostgreSQL statement is a NUL-terminated PostgreSQL string. This applies
 // to every lexeme, including comments and quoted tokens.
 pub(super) const fn contains_nul(sql: &str) -> bool {
 	std::ffi::CStr::from_bytes_until_nul(sql.as_bytes()).is_ok()
@@ -238,7 +237,6 @@ impl PortableQueryTemplate {
 		}
 	}
 
-	#[cfg(test)]
 	pub(crate) fn segments_slice(&self, template_len: usize) -> Vec<TemplateSegment> {
 		match self {
 			Self::ZeroParams => {
@@ -257,7 +255,7 @@ impl PortableQueryTemplate {
 	}
 
 	/// Substitutes `fragments` (in the order of the `.bind()` calls) for the placeholders in
-	/// `template`, returning the finished, parameter-free SQL text. The fragment count must equal
+	/// `template`, returning the rewritten SQL text. The fragment count must equal
 	/// the parameter count.
 	pub(crate) fn render(
 		&self,

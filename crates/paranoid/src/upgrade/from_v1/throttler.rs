@@ -6,20 +6,22 @@ use std::time::Duration;
 
 use subtle::ConstantTimeEq;
 
+use crate::ParanoidError;
 use crate::contract::constants as c;
 use crate::db::{AccessMode, Tx, Write, owned_portable_query};
 use crate::fleet::acquisition_capability::AcquisitionCapability;
+use crate::fleet::acquisition_capability::RenewalTokens;
 use crate::fleet::gates::{
-	ThrottlerRateCharge, charge_throttler_token_bucket, credit_units_to_v1_throttler_tokens,
-	hash_gate_probe_token, refill_throttler_token_bucket, throttler_available_tokens,
-	throttler_full_refill_duration, v1_throttler_tokens_to_credit_units,
+	RateCharge, charge_token_bucket, credit_units_to_v1_throttler_tokens, hash_gate_probe_token,
+	refill_throttler_token_bucket, throttler_available_tokens, throttler_full_refill_duration,
+	v1_throttler_tokens_to_credit_units,
 };
 use crate::fleet::throttler::settings::{PersistedThrottlerSettings, ThrottlerSettings};
 use crate::fleet::throttler::{
 	CircuitGrant, CircuitState, ThrottlerFinalization, ThrottlerTaskOutcome,
 };
 use crate::installation::context::RuntimeContext;
-use crate::installation::format_fence::write_format_version;
+use crate::installation::format_fence::{check_row_format_version, write_format_version};
 use crate::installation::layout::V1LegacyLayout;
 use crate::upgrade::from_v1::V1BridgeError;
 use crate::upgrade::from_v1::codec::{
@@ -36,6 +38,21 @@ use crate::upgrade::from_v1::v1_table::{
 
 use c::V1_THROTTLER_MAX_SLOT_COUNT;
 const V1_MIN_THROTTLER_ACTIVITY_TTL: Duration = Duration::from_secs(1);
+
+pub(crate) fn validate_rate(
+	rate: primitives_rs::rate_limit::token_bucket::Config,
+) -> Result<(), V1BridgeError> {
+	if !rate.refill_period.subsec_nanos().is_multiple_of(1000)
+		|| rate.refill_period > crate::fleet::MAX_SETTINGS_DURATION
+		|| throttler_full_refill_duration(crate::fleet::rate::ResolvedRateLimit(rate))
+			> crate::fleet::MAX_SETTINGS_DURATION
+	{
+		return Err(V1BridgeError::precondition_failed(
+			"throttler interval and full refill must fit V1 microsecond settings during coexistence",
+		));
+	}
+	Ok(())
+}
 
 /// Status returned when reading a legacy `0.0.1-pre.14` Throttler.
 pub(crate) enum V1ThrottlerStatusOutcome {
@@ -382,8 +399,7 @@ pub(crate) async fn read_v1_throttler_status_for_migrating(
 	tx: &mut Tx<'_, impl AccessMode>,
 	ctx: &RuntimeContext,
 	key: &str,
-	settings: ThrottlerSettings,
-) -> Result<Option<V1ThrottlerStatusOutcome>, V1BridgeError> {
+) -> Result<Option<ImportedActivity>, V1BridgeError> {
 	if tx.storage_mode() != RuntimeMode::V2Migrating {
 		return Ok(None);
 	}
@@ -403,9 +419,9 @@ pub(crate) async fn read_v1_throttler_status_for_migrating(
 	};
 	let throttler = decode_throttler_body(key, &body, updated_at.unwrap_or(now_micros))
 		.map_err(V1BridgeError::Decode)?;
-	Ok(Some(compute_v1_throttler_status(
-		&throttler, settings, now_micros,
-	)?))
+	Ok(Some(
+		project_activity(&throttler, bridge.cutover_micros, now_micros)?.0,
+	))
 }
 
 /// Resets a throttler in legacy `paranoid_app` in `V1Coexisting`.
@@ -464,7 +480,7 @@ pub(crate) async fn set_throttler_circuit_manual_in_v1(
 		return Ok(None);
 	};
 	let namespace = namespace_for_kind(&snapshot.app_scopes, V1AppScopeKind::Throttler);
-	check_v1_throttler_concurrency_limit(settings)?;
+	validate_concurrency(settings.concurrency())?;
 	let legacy_key = throttler_key(key);
 	let (namespace, body, updated_at, now_micros) = lock_or_init_app_row(
 		tx,
@@ -542,7 +558,7 @@ pub(crate) async fn acquire_throttler_in_v1(
 		return Ok(None);
 	};
 	let namespace = namespace_for_kind(&snapshot.app_scopes, V1AppScopeKind::Throttler);
-	check_v1_throttler_concurrency_limit(settings)?;
+	validate_concurrency(settings.concurrency())?;
 	let legacy_key = throttler_key(key);
 	let (namespace, body, updated_at, now_micros) = lock_or_init_app_row(
 		tx,
@@ -601,17 +617,11 @@ pub(crate) async fn acquire_throttler_in_v1(
 			refilled_at: now_micros,
 		});
 		let credit_units = bucket_credit_units(rate.interval_micros(), bucket)?;
-		match charge_throttler_token_bucket(
-			rate,
-			credit_units,
-			bucket.refilled_at,
-			now_micros,
-			cost,
-		)
-		.ok_or_else(|| {
-			V1BridgeError::Decode("v1 throttler rate bucket state is out of range".to_owned())
-		})? {
-			ThrottlerRateCharge::Allowed {
+		match charge_token_bucket(rate, credit_units, bucket.refilled_at, now_micros, cost)
+			.ok_or_else(|| {
+				V1BridgeError::Decode("v1 throttler rate bucket state is out of range".to_owned())
+			})? {
+			RateCharge::Allowed {
 				credit_units,
 				refilled_at_micros,
 			} => {
@@ -628,7 +638,7 @@ pub(crate) async fn acquire_throttler_in_v1(
 					refilled_at: refilled_at_micros,
 				})
 			}
-			ThrottlerRateCharge::Denied { retry_after } => {
+			RateCharge::Denied { retry_after } => {
 				return Ok(Some(V1ThrottlerAcquireOutcome::Throttled {
 					retry_after: Some(retry_after),
 				}));
@@ -794,7 +804,7 @@ pub(crate) async fn finalize_throttler_in_v1(
 	key: &str,
 	settings: ThrottlerSettings,
 	slot: Option<(i32, &[u8; 32])>,
-	grant: CircuitGrant<&[u8; 32]>,
+	grant: CircuitGrant<RenewalTokens<&[u8; 32]>>,
 	outcome: ThrottlerTaskOutcome,
 ) -> Result<Option<ThrottlerFinalization>, V1BridgeError> {
 	let Some(snapshot) = tx.v1_control() else {
@@ -851,7 +861,7 @@ pub(crate) async fn finalize_throttler_in_v1(
 					opened_at,
 					circuit_epoch,
 					probe,
-				} if bool::from(probe.token.ct_eq(probe_token))
+				} if probe_token.matches(|token| probe.token.ct_eq(*token))
 					&& (!requires_live_probe || probe.expires_at > now_micros) =>
 				{
 					Some((*opened_at, *circuit_epoch))
@@ -930,13 +940,13 @@ pub(crate) async fn finalize_throttler_in_v1(
 	Ok(Some(owned))
 }
 
-/// Atomically moves one unmigrated Throttler from legacy `paranoid_app` into `paranoid_gates`
+/// Atomically moves one unmigrated Throttler from legacy `paranoid_app` into gate activity
 /// and `paranoid_gate_permits` when `ctx.mode == V2Migrating`.
 pub(crate) async fn lazy_migrate_throttler(
 	tx: &mut Tx<'_, Write>,
 	ctx: &RuntimeContext,
 	key: &str,
-) -> Result<(), V1BridgeError> {
+) -> Result<(), ParanoidError> {
 	if tx.storage_mode() != RuntimeMode::V2Migrating {
 		return Ok(());
 	}
@@ -949,25 +959,117 @@ pub(crate) async fn lazy_migrate_throttler(
 	else {
 		return Ok(());
 	};
-	let throttler = decode_throttler_body(key, &body, updated_at).map_err(V1BridgeError::Decode)?;
-	insert_migrated_throttler(tx, ctx, &throttler, now_micros).await?;
-	Ok(())
+	let throttler =
+		decode_throttler_body(key, &body, updated_at).map_err(ParanoidError::invalid_state)?;
+	insert_migrated_throttler(tx, ctx, &throttler, now_micros).await
 }
 
 /// Inserts one decoded v1 Throttler (and its live slots, hashing probe and permit capability
 /// tokens with the same derivation as native writes) into
-/// `paranoid_gates` and `paranoid_gate_permits`, resetting expired v1 activity
-/// (`activity_expires_at <= now_micros`) to fresh defaults.
+/// native gate activity and permits, resetting activity that expired before cutover.
 pub(crate) async fn insert_migrated_throttler(
 	tx: &mut Tx<'_, Write>,
 	ctx: &RuntimeContext,
 	throttler: &DecodedV1Throttler,
 	now_micros: i64,
-) -> Result<(), V1BridgeError> {
+) -> Result<(), ParanoidError> {
 	let format_version = write_format_version();
 	let gate_kind = c::GATE_KIND_THROTTLER;
+	let (projected, slots) =
+		project_activity(throttler, tx.migrating_bridge().cutover_micros, now_micros)?;
+	// A coexistence binding carries the exact generation that first
+	// governed this resource. No separate balance exists before this write.
+	let insert_throttler_sql = audited_sql!(
+		"INSERT INTO {table} AS target (kind, group_name, bucket_key, generation, format_version, imported_capacity, imported_refill, imported_interval_nanos, \
+         credit_units, refilled_at, expires_at, circuit_state, consecutive_failures, opened_at,probe_holder_id,probe_token_hash,probe_expires_at,circuit_epoch,imported_slots) \
+         VALUES ({gate_kind},$1,$2,0,{format_version},$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) \
+         ON CONFLICT(kind,bucket_key) WHERE kind OPERATOR(pg_catalog.<>) {limiter} DO UPDATE SET \
+          credit_units=EXCLUDED.credit_units,refilled_at=EXCLUDED.refilled_at, expires_at=EXCLUDED.expires_at, \
+          circuit_state=EXCLUDED.circuit_state,consecutive_failures=EXCLUDED.consecutive_failures,opened_at=EXCLUDED.opened_at, \
+          probe_holder_id=EXCLUDED.probe_holder_id,probe_token_hash=EXCLUDED.probe_token_hash,probe_expires_at=EXCLUDED.probe_expires_at, \
+          circuit_epoch=EXCLUDED.circuit_epoch,format_version=EXCLUDED.format_version \
+         WHERE target.expires_at IS NULL AND target.format_version OPERATOR(pg_catalog.>=) 1 AND target.format_version OPERATOR(pg_catalog.<=) {max_format}",
+		table = &ctx.layout.gate_activity,
+		gate_kind = &gate_kind,
+		format_version = &format_version,
+		max_format = &c::MAX_SUPPORTED_FORMAT_VERSION,
+		limiter = &c::GATE_KIND_RATE_LIMITER,
+	);
+	let updated = tx
+		.exec(
+			c::DB_UPGRADE_BACKFILL_BATCH_LABEL,
+			owned_portable_query(insert_throttler_sql)
+				.bind_validated(c::UNBOUND_GATE_POLICY)
+				.bind_validated(throttler.key.as_bytes())
+				.bind_validated(projected.capacity)
+				.bind_validated(projected.refill)
+				.bind_validated(projected.interval.as_ref().map(|bytes| bytes.as_slice()))
+				.bind_validated(projected.credit.as_ref().map(|bytes| bytes.as_slice()))
+				.bind_validated(projected.refilled)
+				.bind_validated(projected.expires)
+				.bind_validated(projected.state)
+				.bind_validated(projected.failures)
+				.bind_validated(projected.opened)
+				.bind_validated(projected.holder)
+				.bind_validated(projected.probe.as_ref().map(|bytes| bytes.as_slice()))
+				.bind_validated(projected.probe_expiry)
+				.bind_validated(projected.epoch.as_ref().map(|bytes| bytes.as_slice()))
+				.bind_validated(projected.slots),
+		)
+		.await?;
+	if updated.rows_affected() != 1 {
+		// The rejected ON CONFLICT update still holds the row lock. Use a
+		// fresh snapshot to cover a row committed while the insert waited.
+		let conflict = audited_sql!(
+			"SELECT format_version FROM {table} WHERE kind OPERATOR(pg_catalog.=) {gate_kind} \
+			 AND bucket_key OPERATOR(pg_catalog.=) $1",
+			table = &ctx.layout.gate_activity,
+			gate_kind = &gate_kind,
+		);
+		let version: i16 = tx
+			.fetch_one_scalar(
+				c::DB_UPGRADE_BACKFILL_BATCH_LABEL,
+				owned_portable_query(conflict).bind_validated(throttler.key.as_bytes()),
+			)
+			.await?;
+		check_row_format_version(version)?;
+		return Err(ParanoidError::invalid_state(
+			"unexpected activity at V1 gate identity",
+		));
+	}
+	insert_migrated_throttler_permits(tx, ctx, &throttler.key, slots, now_micros).await?;
+	Ok(())
+}
+
+/// One projection for read-only status, lazy migration and bounded backfill.
+pub(crate) struct ImportedActivity {
+	pub capacity: Option<i32>,
+	pub refill: Option<i32>,
+	pub interval: Option<[u8; 16]>,
+	pub credit: Option<[u8; 16]>,
+	pub refilled: Option<i64>,
+	pub expires: i64,
+	pub slots: Option<i32>,
+	pub live_slots: i64,
+	pub state: i16,
+	pub failures: i32,
+	pub opened: Option<i64>,
+	pub holder: Option<String>,
+	pub probe: Option<[u8; 32]>,
+	pub probe_expiry: Option<i64>,
+	pub epoch: Option<[u8; 32]>,
+}
+
+fn project_activity(
+	throttler: &DecodedV1Throttler,
+	cutover_micros: i64,
+	now_micros: i64,
+) -> Result<(ImportedActivity, &[DecodedV1Slot]), V1BridgeError> {
+	// A native policy change between cutover and migration can extend a
+	// bucket's life beyond its former expiration. The V1 clock stops at
+	// cutover. Native policy replay decides what happened afterwards.
 	let live_activity = match &throttler.activity {
-		V1ThrottlerActivity::Present(activity) if activity.expires_at > now_micros => {
+		V1ThrottlerActivity::Present(activity) if activity.expires_at > cutover_micros => {
 			Some(activity.as_ref())
 		}
 		_ => None,
@@ -1001,7 +1103,7 @@ pub(crate) async fn insert_migrated_throttler(
 					}
 					(Some(credit.to_be_bytes()), Some(bucket.refilled_at))
 				}
-				None => (Some(max_credit.to_be_bytes()), Some(now_micros)),
+				None => (Some(max_credit.to_be_bytes()), Some(cutover_micros)),
 			}
 		}
 		None => (None, None),
@@ -1022,7 +1124,7 @@ pub(crate) async fn insert_migrated_throttler(
 					let open_duration = throttler
 						.circuit
 						.map_or(0, |circuit| circuit.open_duration_micros);
-					now_micros.saturating_sub(open_duration)
+					cutover_micros.saturating_sub(open_duration)
 				})
 			};
 			let (code, opened_at, holder, hash, expires_at_value) = match &activity.circuit_state {
@@ -1076,50 +1178,69 @@ pub(crate) async fn insert_migrated_throttler(
 		_ if throttler.circuit.is_some() => Some(generate_epoch()?),
 		_ => None,
 	};
-	let insert_throttler_sql = audited_sql!(
-		"INSERT INTO {table} (\
-			kind, key, format_version, rate_capacity, rate_tokens_per_interval, rate_interval_micros, \
-			concurrency_capacity, concurrency_max_hold_micros, circuit_failure_threshold, \
-			circuit_open_duration_micros, circuit_probe_max_hold_micros, \
-			rate_credit_units, rate_refilled_at, \
-			circuit_state, consecutive_failures, opened_at, \
-			probe_holder_id, probe_token_hash, probe_expires_at, updated_at, circuit_epoch\
-		) VALUES (\
-			{gate_kind}, $1, {format_version}, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19\
-		)",
-		table = &ctx.layout.gates,
-		gate_kind = &gate_kind,
-		format_version = &format_version,
-	);
-	tx.exec(
-		c::DB_UPGRADE_BACKFILL_BATCH_LABEL,
-		owned_portable_query(insert_throttler_sql)
-			.bind_validated(throttler.key.as_str())
-			.bind_validated(throttler.rate.map(|r| r.capacity))
-			.bind_validated(throttler.rate.map(|r| r.tokens_per_interval))
-			.bind_validated(throttler.rate.map(|r| r.interval_micros))
-			.bind_validated(throttler.concurrency.map(|c| c.capacity))
-			.bind_validated(throttler.concurrency.map(|c| c.max_hold_micros))
-			.bind_validated(throttler.circuit.map(|c| c.failure_threshold))
-			.bind_validated(throttler.circuit.map(|c| c.open_duration_micros))
-			.bind_validated(throttler.circuit.map(|c| c.probe_max_hold_micros))
-			.bind_validated(rate_credit_units.as_ref().map(|b| b.as_slice()))
-			.bind_validated(rate_refilled_at)
-			.bind_validated(circuit_state)
-			.bind_validated(consecutive_failures)
-			.bind_validated(opened_at)
-			.bind_validated(probe_holder_id)
-			.bind_validated(probe_token_hash.as_ref().map(|h| h.as_slice()))
-			.bind_validated(probe_expires_at)
-			.bind_validated(updated_at)
-			.bind_validated(epoch.as_ref().map(|e| e.as_slice())),
-	)
-	.await?;
-	insert_migrated_throttler_permits(tx, ctx, &throttler.key, slots, now_micros).await
+	// The application alone knows which group owns an opaque V1 key. Keep its
+	// source units until first use, with a unique identity independent of group.
+	// An idle imported rate can disappear as soon as it would be full.
+	let interval = throttler
+		.rate
+		.map(|r| (r.interval_micros.cast_unsigned() as u128 * 1000).to_be_bytes());
+	let expires_at = if live_activity.is_none() {
+		cutover_micros
+	} else if let (Some(rate), Some(credit), Some(last)) =
+		(throttler.rate, rate_credit_units, rate_refilled_at)
+	{
+		use primitives_rs::rate_limit::token_bucket::{Snapshot, TokenBucket};
+		let invalid = || V1BridgeError::Decode("invalid V1 rate activity".to_owned());
+		let config = crate::fleet::RateLimit {
+			capacity: rate.capacity.try_into().map_err(|_| invalid())?,
+			tokens_per_interval: rate.tokens_per_interval.try_into().map_err(|_| invalid())?,
+			interval: Duration::from_micros(rate.interval_micros.cast_unsigned()),
+		}
+		.bucket()
+		.map_err(|_| invalid())?;
+		let bucket = TokenBucket::from_snapshot(
+			config,
+			Snapshot {
+				credit_units: u128::from_be_bytes(credit),
+				last_time: crate::fleet::gates::pg_micros_to_biased_duration(last),
+			},
+		)
+		.map_err(|_| invalid())?;
+		crate::fleet::rate::BucketWrite::from_bucket(&bucket, last)
+			.map_err(|_| invalid())?
+			.expires_at
+	} else {
+		updated_at
+	};
+	Ok((
+		ImportedActivity {
+			capacity: throttler.rate.map(|rate| rate.capacity),
+			refill: throttler.rate.map(|rate| rate.tokens_per_interval),
+			interval,
+			credit: rate_credit_units,
+			refilled: rate_refilled_at,
+			expires: expires_at,
+			slots: throttler.concurrency.map(|limit| limit.capacity),
+			live_slots: slots
+				.iter()
+				.filter(|slot| slot.expires_at > now_micros)
+				.count() as i64,
+			state: circuit_state,
+			failures: consecutive_failures,
+			opened: opened_at,
+			holder: probe_holder_id.map(str::to_owned),
+			probe: probe_token_hash,
+			probe_expiry: probe_expires_at,
+			epoch,
+		},
+		slots,
+	))
 }
 
-fn check_v1_throttler_concurrency_limit(settings: ThrottlerSettings) -> Result<(), V1BridgeError> {
-	if let Some(concurrency) = settings.concurrency()
+pub(crate) fn validate_concurrency(
+	limit: Option<crate::fleet::ConcurrencyLimit>,
+) -> Result<(), V1BridgeError> {
+	if let Some(concurrency) = limit
 		&& concurrency.capacity() > u32::from(V1_THROTTLER_MAX_SLOT_COUNT)
 	{
 		return Err(V1BridgeError::precondition_failed(format!(

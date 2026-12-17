@@ -58,7 +58,7 @@ pub(crate) mod lease;
 pub(crate) mod mutex;
 pub(crate) mod namespace_keys;
 pub(crate) mod once;
-mod rate;
+pub(crate) mod rate;
 pub(crate) mod rate_limiter;
 pub(crate) mod semaphore;
 pub(crate) mod supervisor;
@@ -76,6 +76,7 @@ pub use concurrency::ConcurrencyLimit;
 pub use constants::{MAX_SETTINGS_DURATION, MAX_SLOT_COUNT};
 pub use counter::{CappedIncrement, PgCounter};
 pub use cron::{PgCron, PgCronConfig, PgCronTaskErrorAction};
+pub use gates::policy::{MAX_GATE_GROUP_NAME_LEN, PgGateGroup, PgGatePolicy};
 pub use keys::{
 	CoalescingCacheKey, CounterKey, CronKey, MutexKey, OnceKey, SemaphoreKey, SubscriptionKey,
 	ThrottlerKey, TopicKey,
@@ -92,8 +93,7 @@ pub use once::{
 };
 pub use rate::RateLimit;
 pub use rate_limiter::{
-	MAX_RATE_LIMIT_GROUP_NAME_LEN, MAX_RATE_LIMIT_KEY_LEN, PgRateLimitCharge, PgRateLimitInput,
-	PgRateLimitResult, PgRateLimiter, PgRateLimiterConfig,
+	MAX_RATE_LIMIT_KEY_LEN, PgRateLimitCharge, PgRateLimitInput, PgRateLimitResult, PgRateLimiter,
 };
 pub use semaphore::{PgSemaphore, SemaphoreClaimSnapshot, SemaphoreStatus};
 pub use supervisor::{

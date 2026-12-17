@@ -23,16 +23,9 @@ pub enum DatabaseOperationKind {
 	FetchOne,
 	/// A query fetched at most one row.
 	FetchOptional,
-	/// Statements streamed their affected-row counts.
-	ExecuteMany,
+
 	/// A query streamed its rows.
 	Fetch,
-	/// Statements streamed their rows and affected-row counts.
-	FetchMany,
-	/// A statement was explicitly prepared with optional parameter type information.
-	Prepare,
-	/// A statement's parameter and result types were described.
-	Describe,
 }
 
 /// One observed database operation, as recorded by a [`DatabaseOperationObserver`].
@@ -80,13 +73,9 @@ type DatabaseOperationFaultHook =
 /// Application SQL uses labels such as `db.executor.fetch_all`, according to the
 /// executor method. Observation starts when the future or stream is first polled;
 /// dropping an unpolled operation records nothing. One executor call produces one
-/// record, including a call that submits multiple SQL statements. Internal SQLx
-/// protocol messages, such as implicit preparation, are not separate records.
-/// Explicit preparation and description calls each produce their own record.
-/// The kind identifies the executor method: SQLx typed queries can implement
-/// `fetch_all` by collecting `fetch`, which produces a `Fetch` record.
-/// Both SQLx query records and [`PortableQuery`](super::PortableQuery) records keep bound values
-/// redacted as `$n` template placeholders. Inline SQL literals are retained, and records
+/// record, including a call that submits multiple SQL statements. Individual
+/// protocol frames never produce separate records. The record retains SQL
+/// templates with bound values redacted as `$n` placeholders. Inline SQL literals are retained, and records
 /// accumulate until cleared. Use the observer on a bounded test workload.
 #[derive(Clone, Default)]
 pub struct DatabaseOperationObserver {
@@ -217,7 +206,7 @@ impl DatabaseOperationObserver {
 		kind: DatabaseOperationKind,
 		label: &'static str,
 		statement: Option<&str>,
-	) -> Result<(), sqlx::Error> {
+	) -> Result<(), crate::db::DriverError> {
 		match self.observe(kind, label, statement) {
 			Some(fault) => Err(fault.into_driver_error()),
 			None => Ok(()),
@@ -243,7 +232,7 @@ impl DatabaseOperationObserver {
 
 /// The failure of an operation that an observer's fault hook failed.
 ///
-/// It travels as the source of an `sqlx::Error`, in the place where the driver's error of the
+/// It travels as the source of an `crate::db::DriverError`, in the place where the driver's error of the
 /// operation would be, which means that the failure takes the path of a failure in the database.
 /// [`DatabaseError`](super::DatabaseError) recognizes it there.
 #[derive(Debug)]
@@ -259,34 +248,38 @@ impl OperationFaultError {
 		self
 	}
 
-	fn in_driver_error(driver_error: &sqlx::Error) -> Option<&Self> {
+	fn in_driver_error(driver_error: &crate::db::DriverError) -> Option<&Self> {
 		match driver_error {
-			sqlx::Error::Configuration(source) => source.downcast_ref::<Self>(),
+			crate::db::DriverError::Configuration(source) => source.downcast_ref::<Self>(),
 			_ => None,
 		}
 	}
 
 	pub(super) fn abort_statement_error_in_driver_error(
-		driver_error: &sqlx::Error,
+		driver_error: &crate::db::DriverError,
 	) -> Option<&DatabaseError> {
 		Self::in_driver_error(driver_error)?
 			.abort_statement_error
 			.as_ref()
 	}
 
-	pub(super) fn into_driver_error(self) -> sqlx::Error {
-		sqlx::Error::Configuration(Box::new(self))
+	pub(super) fn into_driver_error(self) -> crate::db::DriverError {
+		crate::db::DriverError::Configuration(Box::new(self))
 	}
 
 	/// The label of the operation that a fault hook failed, when `driver_error` is such a
 	/// failure.
-	pub(super) fn label_in_driver_error(driver_error: &sqlx::Error) -> Option<&'static str> {
+	pub(super) fn label_in_driver_error(
+		driver_error: &crate::db::DriverError,
+	) -> Option<&'static str> {
 		Self::in_driver_error(driver_error).map(|fault| fault.label)
 	}
 
 	/// The retry classification that the fault hook chose, when `driver_error` is a failure
 	/// that a fault hook injected.
-	pub(super) fn retry_in_driver_error(driver_error: &sqlx::Error) -> Option<RetryClassification> {
+	pub(super) fn retry_in_driver_error(
+		driver_error: &crate::db::DriverError,
+	) -> Option<RetryClassification> {
 		Self::in_driver_error(driver_error).map(|fault| fault.retry)
 	}
 }

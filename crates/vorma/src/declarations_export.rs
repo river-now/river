@@ -10,13 +10,11 @@
 use std::fmt;
 use std::path::Path;
 
-use primitives_rs::tsgen::declarations::SharedTypeNameConflict;
-use primitives_rs::tsgen::render::{render_exported_type_def, render_type_ref};
-use primitives_rs::tsgen::{ModuleError, PhaseNaming, TypeModule, TypeRef, TypeRegistry};
+use primitives_rs::tsgen::{PhaseNaming, TypeDef, TypeModule, TypeRef, TypeRegistry};
 use vorma_contract::contract::{
 	ApiEndpointContract, CONTRACT_FORMAT_VERSION, ClientViewContract, DeclarationContract,
 	DeclarationContractBody, DeclarationContractFile, NotFoundViewContract,
-	ServerViewLoaderContract, TransitionMode, TypeDeclarationContract, TypeTextContract,
+	ServerViewLoaderContract, TransitionMode, TypeDeclarationContract, TypeExpressionContract,
 	TypesContract,
 };
 
@@ -31,6 +29,7 @@ use crate::search::SearchShape;
 pub(crate) struct DeclarationDescription {
 	/// Typed contract document carrying the computed declarations hash.
 	pub(crate) contract_file: DeclarationContractFile,
+	pub(crate) client_contract: vorma_contract::contract::ClientContract,
 }
 
 impl DeclarationDescription {
@@ -51,34 +50,26 @@ impl DeclarationDescription {
 	}
 }
 
-/// The hash of the contract's canonical form: its JSON without the
-/// `location` fields, which hold source locations, and with all object keys
-/// sorted lexicographically regardless of whether `serde_json/preserve_order`
-/// is unified elsewhere in the workspace.
-fn compute_declarations_hash(contract: &DeclarationContractBody) -> String {
-	let mut canonical = serde_json::to_value(contract.without_locations())
-		.expect("the declaration contract serializes");
-	canonical.sort_all_objects();
-	let text = serde_json::to_vec(&canonical).expect("the canonical contract serializes");
-	blake3::hash(&text).to_hex().to_string()
-}
-
 /// The declarations cannot form a contract.
 #[derive(Debug)]
-pub(crate) struct ContractError {
-	problems: Vec<String>,
+pub(crate) enum ContractError {
+	Declarations(Vec<String>),
+	Transport(String),
 }
 
 impl ContractError {
 	pub(crate) fn problems(&self) -> &[String] {
-		&self.problems
+		match self {
+			Self::Declarations(problems) => problems,
+			Self::Transport(problem) => std::slice::from_ref(problem),
+		}
 	}
 }
 
 impl fmt::Display for ContractError {
 	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
 		formatter.write_str("the Vorma app's declarations cannot be described to the build:")?;
-		for problem in &self.problems {
+		for problem in self.problems() {
 			write!(formatter, "\n- {problem}")?;
 		}
 		Ok(())
@@ -149,57 +140,30 @@ impl TypeCollector {
 		(shape, type_ref)
 	}
 
-	/// Builds the disambiguated `TypeModule`, renders every declaration, and
-	/// provides the resolved module for rendering handler type references.
+	/// Preserve exact input and output definitions, including field presence.
 	fn into_module_and_declarations(
 		mut self,
 	) -> Result<(TypeModule, Vec<TypeDeclarationContract>), ContractError> {
-		let module = match TypeModule::new(self.registry, PhaseNaming::SharedDisambiguated) {
-			Ok(module) => module,
-			Err(ModuleError::SharedName { name, keys, reason }) => {
-				self.problems.push(describe_conflict(&name, &keys, reason));
-				return Err(ContractError {
-					problems: self.problems,
-				});
-			}
-			Err(error) => {
+		let module =
+			TypeModule::new(self.registry, PhaseNaming::ExactDisambiguated).map_err(|error| {
 				self.problems.push(error.to_string());
-				return Err(ContractError {
-					problems: self.problems,
-				});
-			}
-		};
-		let mut declarations = Vec::new();
-		for def in module.type_defs() {
-			let mut declaration = String::new();
-			match render_exported_type_def(def, &mut declaration) {
-				Ok(()) => declarations.push(TypeDeclarationContract {
-					name: def.name().to_owned(),
-					references: def.type_ref().referenced_names(),
-					declaration,
-				}),
-				Err(error) => self
-					.problems
-					.push(format!("the type {}: {error}", def.name())),
-			}
+				ContractError::Declarations(std::mem::take(&mut self.problems))
+			})?;
+		if !self.problems.is_empty() {
+			return Err(ContractError::Declarations(self.problems));
 		}
-		if self.problems.is_empty() {
-			Ok((module, declarations))
-		} else {
-			Err(ContractError {
-				problems: self.problems,
-			})
-		}
+		let declarations = module.type_defs().iter().map(TypeDef::exported).collect();
+		Ok((module, declarations))
 	}
 }
 
-fn render_optional_type(
+fn resolve_optional_type(
 	module: &TypeModule,
 	location: &str,
 	type_ref: Option<TypeRef>,
 	role: &str,
 	problems: &mut Vec<String>,
-) -> Option<TypeTextContract> {
+) -> Option<TypeExpressionContract> {
 	let type_ref = type_ref?;
 	let resolved = match module.resolve_type_ref(&type_ref) {
 		Ok(resolved) => resolved,
@@ -208,52 +172,19 @@ fn render_optional_type(
 			return None;
 		}
 	};
-	match render_type_ref(&resolved) {
-		Ok(text) => {
-			let references = resolved.referenced_names();
-			Some(TypeTextContract { text, references })
-		}
-		Err(error) => {
-			problems.push(format!("{location}: its {role} type {error}"));
-			None
-		}
-	}
+	Some(resolved.exported())
 }
 
-fn render_pending_types(
+fn resolve_pending_types(
 	module: &TypeModule,
 	location: &str,
 	pending: PendingTypeRefs,
 	problems: &mut Vec<String>,
 ) -> TypesContract {
 	TypesContract {
-		input: render_optional_type(module, location, pending.input, "input", problems),
-		output: render_optional_type(module, location, pending.output, "output", problems),
-		error: render_optional_type(module, location, pending.error, "declared error", problems),
-	}
-}
-
-/// The problem, with its fix, of the definitions that export `name`. `keys`
-/// are the definitions' keys. A derived type's key is its module path, its
-/// name, and its phase, so the keys name the types' modules.
-fn describe_conflict(name: &str, keys: &[String], conflict: SharedTypeNameConflict) -> String {
-	let keys = keys.join(", ");
-	match conflict {
-		SharedTypeNameConflict::UnrelatedTypes => format!(
-			"more than one Rust type in the contract is named {name} (definition keys {keys}); rename one of them"
-		),
-		SharedTypeNameConflict::FieldOptionalOnlyInSerializePhase { field_name } => format!(
-			"the Rust type {name} (definition keys {keys}) can omit its field {field_name} as output but requires it as input; add #[serde(default)] to the field"
-		),
-		SharedTypeNameConflict::DivergentPhaseShape { member_name } => {
-			let location = match member_name {
-				Some(member_name) => format!(" at its field {member_name}"),
-				None => String::new(),
-			};
-			format!(
-				"the Rust type {name} (definition keys {keys}) has a different shape as input than as output{location}; declare separate input and output types"
-			)
-		}
+		input: resolve_optional_type(module, location, pending.input, "input", problems),
+		output: resolve_optional_type(module, location, pending.output, "output", problems),
+		error: resolve_optional_type(module, location, pending.error, "declared error", problems),
 	}
 }
 
@@ -267,20 +198,67 @@ pub(crate) fn describe<State>(
 	endpoints: &[ApiEndpoint<State>],
 	immediate_packs: &[ImmediatePackDeclaration],
 	theme_enabled: bool,
+	public_assets: &[crate::PublicAsset],
+	task_middlewares: &[crate::TaskMiddleware<State>],
 ) -> Result<DeclarationDescription, ContractError> {
 	let mut collector = TypeCollector {
 		registry: TypeRegistry::default(),
 		problems: Vec::new(),
 	};
+	let mut required_public_assets = std::collections::BTreeMap::new();
+	for asset in public_assets {
+		if let Some(other) =
+			required_public_assets.insert(asset.name().to_owned(), asset.digest.to_owned())
+			&& other != asset.digest
+		{
+			collector.problems.push(format!(
+				"Rust public asset {:?} has conflicting contents across declarations",
+				asset.name()
+			));
+		}
+	}
+	let middleware = if task_middlewares.is_empty() {
+		Vec::new()
+	} else {
+		let registered_views = views
+			.iter()
+			.filter_map(|view| vorma_contract::compile_view_pattern(view.pattern).ok())
+			.collect::<Vec<_>>();
+		let registered_endpoints = endpoints
+			.iter()
+			.filter_map(|endpoint| {
+				vorma_contract::compile_api_pattern(endpoint.pattern)
+					.ok()
+					.map(|pattern| (endpoint.method.as_str(), pattern))
+			})
+			.collect::<Vec<_>>();
+		crate::plan::compile_middlewares(
+			task_middlewares,
+			&vorma_contract::middleware::MiddlewareTargets {
+				views: registered_views
+					.iter()
+					.map(|pattern| pattern.as_pattern())
+					.collect(),
+				endpoints: registered_endpoints
+					.iter()
+					.map(|(method, pattern)| (*method, pattern.as_pattern()))
+					.collect(),
+				has_not_found_view: not_found_view.is_some(),
+			},
+			&mut collector.problems,
+		)
+	};
 	let packs = validate_packs(
 		views,
 		endpoints,
 		immediate_packs,
+		&middleware,
 		None,
 		None,
 		&mut collector.problems,
 	);
 	struct PendingServerViewLoader {
+		reject_unknown_search_params: bool,
 		location: String,
 		pattern: &'static str,
 		client_view_file: Option<String>,
@@ -291,6 +269,7 @@ pub(crate) fn describe<State>(
 		types: PendingTypeRefs,
 	}
 	struct PendingClientView {
+		reject_unknown_search_params: bool,
 		location: String,
 		pattern: &'static str,
 		client_view_file: String,
@@ -304,8 +283,10 @@ pub(crate) fn describe<State>(
 		types: Option<PendingTypeRefs>,
 	}
 	struct PendingApiEndpoint {
+		reject_unknown_search_params: bool,
 		location: String,
 		api_endpoint_kind: ApiEndpointKind,
+		api_endpoint_response_kind: vorma_contract::contract::ApiEndpointResponseKind,
 		method: String,
 		pattern: &'static str,
 		api_endpoint_input_kind: ApiEndpointInputKind,
@@ -373,6 +354,7 @@ pub(crate) fn describe<State>(
 				});
 				let types = collector.collect(&location, server.collect_types_fn);
 				pending_server_loaders.push(PendingServerViewLoader {
+					reject_unknown_search_params: view.reject_unknown_search_params,
 					location,
 					pattern: view.pattern,
 					client_view_file,
@@ -394,6 +376,7 @@ pub(crate) fn describe<State>(
 					continue;
 				}
 				pending_client_views.push(PendingClientView {
+					reject_unknown_search_params: view.reject_unknown_search_params,
 					location,
 					pattern: view.pattern,
 					client_view_file,
@@ -469,8 +452,10 @@ pub(crate) fn describe<State>(
 		};
 		let types = collector.collect(&location, endpoint.collect_types_fn);
 		pending_endpoints.push(PendingApiEndpoint {
+			reject_unknown_search_params: endpoint.reject_unknown_search_params,
 			location,
 			api_endpoint_kind: endpoint.kind,
+			api_endpoint_response_kind: endpoint.types.response_kind,
 			method: endpoint.method.as_str().to_owned(),
 			pattern: endpoint.pattern,
 			api_endpoint_input_kind: input_kind,
@@ -479,24 +464,25 @@ pub(crate) fn describe<State>(
 		});
 	}
 	let (module, type_declarations) = collector.into_module_and_declarations()?;
-	let mut render_problems = Vec::new();
+	let mut resolution_problems = Vec::new();
 	let mut server_view_loaders: Vec<ServerViewLoaderContract> = pending_server_loaders
 		.into_iter()
 		.map(|pending| {
-			let types = render_pending_types(
+			let types = resolve_pending_types(
 				&module,
 				&pending.location,
 				pending.types,
-				&mut render_problems,
+				&mut resolution_problems,
 			);
-			let client_only_search_type = render_optional_type(
+			let client_only_search_type = resolve_optional_type(
 				&module,
 				&pending.location,
 				pending.client_only_search_type,
 				"client-only search",
-				&mut render_problems,
+				&mut resolution_problems,
 			);
 			ServerViewLoaderContract {
+				reject_unknown_search_params: pending.reject_unknown_search_params,
 				location: Some(pending.location),
 				pattern: pending.pattern.to_owned(),
 				client_view_file: pending.client_view_file,
@@ -511,14 +497,15 @@ pub(crate) fn describe<State>(
 	let mut client_views: Vec<ClientViewContract> = pending_client_views
 		.into_iter()
 		.map(|pending| {
-			let client_only_search_type = render_optional_type(
+			let client_only_search_type = resolve_optional_type(
 				&module,
 				&pending.location,
 				pending.client_only_search_type,
 				"client-only search",
-				&mut render_problems,
+				&mut resolution_problems,
 			);
 			ClientViewContract {
+				reject_unknown_search_params: pending.reject_unknown_search_params,
 				location: Some(pending.location),
 				pattern: pending.pattern.to_owned(),
 				client_view_file: pending.client_view_file,
@@ -530,7 +517,7 @@ pub(crate) fn describe<State>(
 		.collect();
 	let not_found_view = pending_not_found_view.map(|pending| {
 		let types = pending.types.map(|types| {
-			render_pending_types(&module, &pending.location, types, &mut render_problems)
+			resolve_pending_types(&module, &pending.location, types, &mut resolution_problems)
 		});
 		Box::new(NotFoundViewContract {
 			location: Some(pending.location),
@@ -541,15 +528,17 @@ pub(crate) fn describe<State>(
 	let mut api_endpoints: Vec<ApiEndpointContract> = pending_endpoints
 		.into_iter()
 		.map(|pending| {
-			let types = render_pending_types(
+			let types = resolve_pending_types(
 				&module,
 				&pending.location,
 				pending.types,
-				&mut render_problems,
+				&mut resolution_problems,
 			);
 			ApiEndpointContract {
+				reject_unknown_search_params: pending.reject_unknown_search_params,
 				location: Some(pending.location),
 				api_endpoint_kind: pending.api_endpoint_kind,
+				api_endpoint_response_kind: pending.api_endpoint_response_kind,
 				method: pending.method,
 				pattern: pending.pattern.to_owned(),
 				api_endpoint_input_kind: pending.api_endpoint_input_kind,
@@ -558,10 +547,8 @@ pub(crate) fn describe<State>(
 			}
 		})
 		.collect();
-	if !render_problems.is_empty() {
-		return Err(ContractError {
-			problems: render_problems,
-		});
+	if !resolution_problems.is_empty() {
+		return Err(ContractError::Declarations(resolution_problems));
 	}
 	server_view_loaders.sort_by(|left, right| left.pattern.cmp(&right.pattern));
 	client_views.sort_by(|left, right| left.pattern.cmp(&right.pattern));
@@ -570,6 +557,7 @@ pub(crate) fn describe<State>(
 			.cmp(&(right.method.as_str(), right.pattern.as_str()))
 	});
 	let contract = DeclarationContractBody {
+		required_public_assets,
 		theme_enabled,
 		format_version: CONTRACT_FORMAT_VERSION,
 		type_declarations,
@@ -580,9 +568,23 @@ pub(crate) fn describe<State>(
 		immediate_packs: packs,
 		api_endpoints,
 	};
-	let declarations_hash = compute_declarations_hash(&contract);
+	let client_contract = contract.client_contract().map_err(|error| match error {
+		vorma_contract::ClientContractError::Transport(message) => {
+			ContractError::Transport(message)
+		}
+		vorma_contract::ClientContractError::Type(message) => {
+			ContractError::Declarations(vec![message])
+		}
+	})?;
+	let declarations_hash = contract.declarations_hash();
+	let middleware = task_middlewares
+		.iter()
+		.map(crate::TaskMiddleware::filter_contract)
+		.collect();
 	Ok(DeclarationDescription {
+		client_contract,
 		contract_file: DeclarationContractFile {
+			middleware,
 			declarations_hash,
 			contract,
 		},

@@ -16,6 +16,7 @@ import {
 	makeLinkAtomKey,
 } from "./atoms.ts";
 import type { LinkAtomKey, LinkAtomSnapshot } from "./atoms.ts";
+import { admitBootstrap } from "./boot.ts";
 import { createClientCtx, createManagedClientFromCtx } from "./client.ts";
 import {
 	commitRenderFailure,
@@ -35,7 +36,7 @@ import type {
 	MountRootTeardown,
 	RendererBinding,
 } from "./ctx.ts";
-import { prepareErrorView } from "./error-view.ts";
+import { prepareErrorView, resolveBundledErrorView } from "./error-view.ts";
 import { ClientBootError } from "./errors.ts";
 import { reportFailure, reportUnhandledNavError } from "./events.ts";
 import type { AppContract, RuntimeApp } from "./generated-types.ts";
@@ -44,7 +45,7 @@ import { createLinkIntent as createInternalLinkIntent } from "./link-intent.ts";
 import type { LinkIntent } from "./link-intent.ts";
 import { toBrowserPageError } from "./page-error.ts";
 import type { RetainResourceFn } from "./resources.ts";
-import { checkScopeClosed } from "./runtime.ts";
+import { addSyncFinalizer, checkScopeClosed, closeScope } from "./runtime.ts";
 import { getCoreState, updateState } from "./state.ts";
 import { checkNavigableHref, resolveTargetHref } from "./targets.ts";
 import type {
@@ -199,7 +200,7 @@ export type VormaUiAdapterHost = {
 	>;
 	/** Returns the active host base URL used to resolve relative link hrefs. */
 	readonly getBaseHref: () => string;
-	/** Returns the latest projected committed `UiAdapterFrame`, or `undefined` before first commit. */
+	/** Returns the latest projected committed frame, or `undefined` before first commit or after disposal. */
 	readonly getFrame: () => UiAdapterFrame | undefined;
 	/** Subscribes to projected committed `UiAdapterFrame` updates and returns an unsubscribe function. */
 	readonly subscribeToFrame: (
@@ -296,7 +297,7 @@ function reportRenderFailureOnCtx(
 	}
 	// Keep the UI adapter's mounted fallback and the original page error when
 	// the error component fails. Only the successful layouts still own CSS.
-	const failure: FrameError = handlingError
+	const reported: FrameError = handlingError
 		? {
 				...existing,
 				presentation: {
@@ -313,6 +314,11 @@ function reportRenderFailureOnCtx(
 					cause: input.cause,
 				}),
 			};
+	// A local boundary is immediately available. Publish only the final
+	// presentation, so a fallback never mounts for an intermediate frame.
+	const failure = handlingError
+		? reported
+		: resolveBundledErrorView(ctx, reported);
 	const assets = frame.records[input.positionIndex]?.errorView;
 	const failedRevision = frame.revision;
 	function present(error: FrameError) {
@@ -323,19 +329,22 @@ function reportRenderFailureOnCtx(
 		) {
 			return;
 		}
+		const { host } = ctx;
 		const applied = Result.flatMap(
 			selectStylesheets(current, error),
 			(stylesheets) => {
 				if (
-					stylesheets.length === current.stylesheets.length &&
-					stylesheets.every(
-						(sheet, index) => sheet === current.stylesheets[index],
-					)
+					host.moduleDelivery === "bundled" ||
+					(stylesheets.length === current.stylesheets.length &&
+						stylesheets.every(
+							(sheet, index) =>
+								sheet === current.stylesheets[index],
+						))
 				) {
 					return Result.succeed(current.stylesheets);
 				}
 				return Result.flatMap(
-					ctx.host.planDocumentUpdate({
+					host.planDocumentUpdate({
 						head: current.head,
 						previousDocumentAttrs: current.documentAttrs,
 						nextDocumentAttrs: current.documentAttrs,
@@ -344,7 +353,7 @@ function reportRenderFailureOnCtx(
 					}),
 					(plan) => {
 						return Result.map(
-							ctx.host.applyDocumentUpdate(plan),
+							host.applyDocumentUpdate(plan),
 							() => stylesheets,
 						);
 					},
@@ -389,6 +398,7 @@ function reportRenderFailureOnCtx(
 	if (
 		!handlingError &&
 		assets !== undefined &&
+		ctx.host.moduleDelivery !== "bundled" &&
 		getCoreState(ctx).frame?.error === failure
 	) {
 		// The failed layer can already be closed, or retained by a cache.
@@ -435,9 +445,22 @@ export function createUiAdapterHost(
 		registry: ctx.registry,
 		getServices,
 		getBaseHref: () => ctx.host.getCurrentHref(),
-		getFrame: () => ctx.registry.get(committedFrameAtom),
+		getFrame: () => {
+			const core = getCoreState(ctx);
+			return core.lifecycle === "disposed"
+				? undefined
+				: projectUiAdapterFrame(core.frame);
+		},
 		subscribeToFrame: (listener) => {
-			return ctx.registry.subscribe(committedFrameAtom, listener);
+			if (getCoreState(ctx).lifecycle === "disposed") {
+				return () => undefined;
+			}
+			const subscription = Scope.forkUnsafe(ctx.scope, "sequential");
+			addSyncFinalizer(
+				subscription,
+				ctx.registry.subscribe(committedFrameAtom, listener),
+			);
+			return () => closeScope(subscription);
 		},
 		confirmFrameCommit: (revision) =>
 			confirmRenderedFrameCommit(ctx, revision),
@@ -489,7 +512,7 @@ export function createClientDefinitionWithUiAdapter<
 		Services,
 		ServicesError,
 		MountTarget
-	>,
+	> & { readonly clientContract: ClientCtx["clientContract"] },
 ): VormaClientDefinition<RuntimeApp, Services, ServicesError> {
 	const assembleContext: Effect.Effect<
 		Context.Context<VormaClient | AtomRegistry.AtomRegistry | Services>,
@@ -555,6 +578,7 @@ export function createClientDefinitionWithUiAdapter<
 		};
 
 		const activeCtx = createClientCtx({
+			clientContract: input.clientContract,
 			host: navigationHost,
 			registry,
 			getServices: () => effectiveServices,
@@ -584,6 +608,7 @@ export function createClientDefinitionWithUiAdapter<
 		// shutdown. Client outputs and the renderer must close before services.
 		const serviceScope = yield* Scope.fork(outerScope, "sequential");
 		yield* Effect.addFinalizer(managed.disposeEffect);
+		const admitted = yield* admitBootstrap(activeCtx);
 
 		const appServicesContext: Context.Context<Services> =
 			input.options.services === undefined
@@ -625,7 +650,7 @@ export function createClientDefinitionWithUiAdapter<
 		});
 		registry.set(applicationContextsAtom, Option.some(effectiveServices));
 
-		yield* managed.boot();
+		yield* managed.boot(admitted);
 
 		const assembledContext = effectiveServices as Context.Context<
 			VormaClient | AtomRegistry.AtomRegistry | Services
@@ -689,10 +714,7 @@ export function createClientDefinitionWithUiAdapter<
 					}
 				});
 				if (Result.isFailure(rendered)) {
-					console.error(
-						"The startup fallback failed.",
-						rendered.failure,
-					);
+					console.error("The startup fallback failed.");
 				}
 			});
 		}),

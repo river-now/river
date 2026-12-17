@@ -211,3 +211,4 @@ pub use harness::{
 	PgTestHarness, PgTestHarnessEndpoint, PgTestHarnessPoolSettings, PgTestHarnessPooler,
 	PgTestHarnessRole,
 };
+pub use paranoid::__internal::{PgBouncerAdmin, PgSession};

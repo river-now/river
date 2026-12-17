@@ -48,7 +48,7 @@ export const EFFECT_UI_CONTRACT = {
 		outlet: "outlet",
 	},
 	mountNames: {
-		commitRevision: "VormaCommitRevision",
+		cssomStyle: "VormaCssomStyle",
 		linkInteraction: "VormaLinkInteraction",
 	},
 	commandNames: {
@@ -65,15 +65,14 @@ export const EFFECT_UI_CONTRACT = {
 		positionErrorPrefix: "vorma-error:",
 	},
 	attrs: {
-		outlet: "data-vorma-outlet",
-		href: "href",
-		target: "target",
-		rel: "rel",
+		style: DOCUMENT_PROTOCOL.attrs.style,
+		href: DOCUMENT_PROTOCOL.attrs.href,
+		target: DOCUMENT_PROTOCOL.attrs.target,
+		rel: DOCUMENT_PROTOCOL.attrs.rel,
 		ariaCurrent: DOCUMENT_PROTOCOL.attrs.ariaCurrent,
 	},
 	css: {
-		displayProperty: "display",
-		displayContentsValue: "contents",
+		initial: "initial",
 		importantPriority: "important",
 	},
 } as const;

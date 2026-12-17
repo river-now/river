@@ -12,6 +12,7 @@ import type {
 	DocumentAttrs,
 	HeadItem,
 	ImmediatePack,
+	PagePayload,
 	PageServerFailure,
 	RouteRecord,
 } from "../protocol/wire.ts";
@@ -22,6 +23,7 @@ import type {
 } from "./client-loaders.ts";
 import {
 	createConfirmation,
+	reportClientLoaderFailure,
 	startClientLoader,
 	summarizeMatches,
 } from "./client-loaders.ts";
@@ -33,10 +35,11 @@ import { getFreshnessDemand } from "./freshness.ts";
 import type { RuntimeApp } from "./generated-types.ts";
 import type { AnyPatternMatch } from "./generated-types.ts";
 import type { HostStylesheetSet } from "./host.ts";
+import { preparePageAssets } from "./host.ts";
 import type { LayerResources } from "./layer-resources.ts";
 import { createLayerResources } from "./layer-resources.ts";
 import type { ModuleLoadError } from "./modules.ts";
-import { loadView } from "./modules.ts";
+import { loadView, validateView } from "./modules.ts";
 import { toBrowserPageError, toServerPageError } from "./page-error.ts";
 import { readPage } from "./read-page.ts";
 import type { PageRead } from "./read-page.ts";
@@ -46,12 +49,13 @@ import {
 	createRouteCacheWrite,
 	createClientLoaderInputCheck,
 	findCachedLayer,
-	trackRouteCacheWrite,
+	holdRouteCacheWrite,
+	recordPagePreparationTime,
 } from "./route-cache.ts";
 import { addSyncFinalizer, checkScopeClosed, closeScope } from "./runtime.ts";
 import { getCoreState } from "./state.ts";
 import { readDestination } from "./targets.ts";
-import type { BuildSkew, LayerDataState, RequestKind } from "./types.ts";
+import type { BuildSkew, LayerDataState, PageRequestKind } from "./types.ts";
 import type { RendererNeutralViewDef } from "./views.ts";
 
 /*
@@ -63,7 +67,10 @@ active `NavigationHost` without mutating history or committed state.
 
 export type PreparedPage = {
 	readonly kind: "prepared";
-	/** The path and search of the request. */
+	readonly coherence?: PagePayload["coherence"];
+	/** Asset snapshot selected by the server, independent of the running entry. */
+	readonly assetBuildId: string;
+	/** The page's path and search. A committed frame reflects any local URL edits. */
 	readonly destination: string;
 	/** Only successful positions own layers. The error, when present, follows this prefix. */
 	readonly entries: ReadonlyArray<RouteEntry>;
@@ -77,8 +84,9 @@ export type PreparedPage = {
 	readonly readSequence: number;
 	readonly generation: ClientCtx["generation"];
 	/**
-	 * The time at which the preparation completed, after its read, its modules,
-	 * and its client loaders. A retained copy keeps it.
+	 * The time when the first preparation of this answer completed. An immediate
+	 * server reconciliation can finish before individual client loaders settle.
+	 * Repeating client work preserves the original preparation time.
 	 */
 	readonly preparedAt: number;
 	/** Local URL and history updates leave the original client loader inputs intact. */
@@ -88,6 +96,8 @@ export type PreparedPage = {
 	};
 	/** The records, so that the client loaders can run again over the same server answer. */
 	readonly records: ReadonlyArray<RouteRecord>;
+	/** Set by a server-confirmed read. A local pack is never proof of a server match. */
+	readonly guaranteedPrefixLength?: number | undefined;
 	readonly serverFailure: PageServerFailure | undefined;
 	/** Authorized immediate transition packs returned for this route chain. */
 	readonly immediatePacks: ReadonlyArray<ImmediatePack>;
@@ -128,7 +138,8 @@ type SharedRead = {
 
 /** A preparation in flight, with the Effect `Scope` that owns its work. */
 export type Preparation = SharedRead & {
-	readonly retarget: (target: ClientLoaderTarget) => Preparation;
+	/** Request a complete page for these inputs, including any error view. */
+	readonly forFullPage: (target: ClientLoaderTarget) => Preparation;
 	readonly outcome: Effect.Effect<PreparationOutcome>;
 	/** Resolves true when the page, its modules, and its client loader starts exist, and false if the preparation ends without them. */
 	readonly ready: Effect.Effect<boolean>;
@@ -137,25 +148,24 @@ export type Preparation = SharedRead & {
 /** An immediate commit can take the read and each client loader independently. */
 export type PrefetchWork = {
 	readonly cacheWrite: RouteCacheWrite;
-	owner: "preparation" | "immediate";
+	readonly assemblyScope: Scope.Closeable;
+	readonly pageRequested: Deferred.Deferred<void>;
 	readonly confirmation: Confirmation;
 	readonly clientLoaders: Map<number, RunningClientLoader>;
 };
 
-export function createPrefetchWork(): PrefetchWork {
+export function createPrefetchWork(destination: string): PrefetchWork {
 	return {
-		owner: "preparation",
-		cacheWrite: createRouteCacheWrite(),
+		assemblyScope: Scope.makeUnsafe("sequential"),
+		pageRequested: Deferred.makeUnsafe(),
+		cacheWrite: createRouteCacheWrite(destination),
 		confirmation: createConfirmation(),
 		clientLoaders: new Map(),
 	};
 }
 
 type PrepareInput = ClientLoaderTarget & {
-	readonly requestKind: Extract<
-		RequestKind,
-		"nav" | "prefetch" | "revalidation"
-	>;
+	readonly requestKind: Exclude<PageRequestKind, "asset-preload">;
 	/** Whether client loaders may start before the server confirms the destination. */
 	readonly mayPrestartClientLoaders: boolean;
 	readonly prefetch?: PrefetchWork;
@@ -171,8 +181,9 @@ export function startPreparation(
 	const readSequence = ++ctx.lastSequence;
 	const generation = ctx.generation;
 	const destination = readDestination(input.url);
-	const cacheWrite = input.prefetch?.cacheWrite ?? createRouteCacheWrite();
-	trackRouteCacheWrite(ctx, { scope, destination, cacheWrite });
+	const cacheWrite =
+		input.prefetch?.cacheWrite ?? createRouteCacheWrite(destination);
+	addSyncFinalizer(scope, holdRouteCacheWrite(ctx, cacheWrite));
 	const fiber = ctx.runtime.forkInScope(
 		scope,
 		Effect.map(
@@ -212,7 +223,13 @@ function startClientLoaderPreparation(
 	shared: SharedRead,
 	input: PrepareInput,
 ): Preparation {
-	const scope = Scope.forkUnsafe(shared.scope, "sequential");
+	// Immediate adoption keeps the read and selected loaders, but retires
+	// the speculative page, its stylesheets and all of its observers.
+	const loaderScope = Scope.forkUnsafe(shared.scope, "sequential");
+	const scope = input.prefetch?.assemblyScope ?? loaderScope;
+	if (scope !== loaderScope) {
+		addSyncFinalizer(loaderScope, () => closeScope(scope));
+	}
 	const ready = Deferred.makeUnsafe<boolean>();
 	const outcome = Deferred.makeUnsafe<PreparationOutcome>();
 
@@ -235,6 +252,7 @@ function startClientLoaderPreparation(
 			...input,
 			shared,
 			scope,
+			loaderScope,
 			markReady,
 		}).pipe(Scope.provide(scope)),
 		{
@@ -256,7 +274,7 @@ function startClientLoaderPreparation(
 
 	const preparation: Preparation = {
 		...shared,
-		retarget(target) {
+		forFullPage(target) {
 			if (
 				target.url.href === input.url.href &&
 				compareValuesForStructuralEquality({
@@ -264,9 +282,15 @@ function startClientLoaderPreparation(
 					right: target.historyState,
 				})
 			) {
+				if (input.prefetch !== undefined) {
+					Deferred.doneUnsafe(
+						input.prefetch.pageRequested,
+						Effect.void,
+					);
+				}
 				return preparation;
 			}
-			closeScope(scope);
+			closeScope(loaderScope);
 			return startClientLoaderPreparation(ctx, shared, {
 				...target,
 				requestKind: "nav",
@@ -284,6 +308,7 @@ function preparePage(
 	input: PrepareInput & {
 		readonly shared: SharedRead;
 		readonly scope: Scope.Closeable;
+		readonly loaderScope: Scope.Closeable;
 		readonly markReady: (ready: boolean) => void;
 	},
 ): Effect.Effect<PreparationOutcome, never, Scope.Scope> {
@@ -352,7 +377,7 @@ function preparePage(
 						historyState: input.historyState,
 						matches,
 						confirmation,
-						parentScope: scope,
+						parentScope: input.loaderScope,
 						generation,
 						onCleanupErrorFn: (cause) => {
 							reportFailure(ctx, "client-output-cleanup", cause);
@@ -362,11 +387,7 @@ function preparePage(
 			}
 		}
 		const result = yield* input.shared.read;
-		if (
-			checkScopeClosed(scope) ||
-			generation !== ctx.generation ||
-			input.prefetch?.owner === "immediate"
-		) {
+		if (checkScopeClosed(scope) || generation !== ctx.generation) {
 			return { kind: "aborted" };
 		}
 		switch (result.kind) {
@@ -381,24 +402,30 @@ function preparePage(
 			default:
 				return result;
 		}
-		const { payload } = result;
-		const stylesheets = yield* ctx.host.prepareStylesheets(
-			payload.cssBundles,
-		);
-		ctx.host.preloadModules(payload.modulePreloadUrls);
+		const { payload, assetBuildId } = result;
+		const changedAssets =
+			assetBuildId !== getCoreState(ctx).frame?.assetBuildId;
+		if (changedAssets) {
+			for (const work of prestarted.values()) {
+				closeScope(work.scope);
+			}
+			prestarted.clear();
+		}
+		const stylesheets = yield* preparePageAssets(ctx.host, payload);
 		const completed = yield* completePages(ctx, {
+			assetBuildId,
 			generation,
 			scope,
+			loaderScope: input.loaderScope,
 			url,
 			historyState: input.historyState,
 			records: payload.routes,
-			guaranteedPrefixLength: payload.guaranteedPrefixLength,
 			serverFailure: payload.failure,
 			prestarted,
 			confirmation,
 			views: undefined,
 			stylesheetsReady: stylesheets.ready,
-			allowLayerCacheReuse,
+			allowLayerCacheReuse: allowLayerCacheReuse && !changedAssets,
 			prefetch: input.prefetch,
 			onReady: () => input.markReady(true),
 		});
@@ -407,6 +434,8 @@ function preparePage(
 		}
 		return {
 			kind: "prepared",
+			coherence: payload.coherence,
+			assetBuildId,
 			destination,
 			cacheWrite,
 			entries: completed.entries,
@@ -416,12 +445,13 @@ function preparePage(
 			stylesheets: stylesheets.stylesheets,
 			readSequence,
 			generation,
-			preparedAt: ctx.runtime.monotonicTimeMillis(),
+			preparedAt: recordPagePreparationTime(ctx, cacheWrite),
 			clientLoaderLocation: {
 				href: url.href,
 				historyState: input.historyState,
 			},
 			records: payload.routes,
+			guaranteedPrefixLength: payload.guaranteedPrefixLength,
 			serverFailure: payload.failure,
 			immediatePacks: payload.immediatePacks,
 			reusedLayerPreparedAt: completed.reusedLayerPreparedAt,
@@ -455,12 +485,13 @@ type CompletedPages =
 function completePages(
 	ctx: ClientCtx,
 	input: {
+		readonly assetBuildId: string;
 		readonly scope: Scope.Closeable;
+		readonly loaderScope?: Scope.Closeable;
 		readonly url: URL;
 		readonly historyState: unknown;
 		readonly records: ReadonlyArray<RouteRecord>;
 		readonly generation: ClientCtx["generation"];
-		readonly guaranteedPrefixLength: number | undefined;
 		readonly serverFailure: PageServerFailure | undefined;
 		readonly prestarted: Map<number, RunningClientLoader>;
 		readonly confirmation: Confirmation;
@@ -468,6 +499,7 @@ function completePages(
 			| ReadonlyArray<RendererNeutralViewDef | undefined>
 			| undefined;
 		readonly stylesheetsReady: Effect.Effect<void>;
+		readonly initialStylesheets?: HostStylesheetSet | undefined;
 		readonly allowLayerCacheReuse?: boolean;
 		readonly prefetch?: PrefetchWork | undefined;
 		readonly onReady?: () => void;
@@ -477,7 +509,7 @@ function completePages(
 		const { scope, records, prestarted } = input;
 		// An immediate navigation can take the read during stylesheet
 		// preparation. Only that owner may resolve the mounted shell snapshot.
-		if (input.prefetch?.owner === "immediate") {
+		if (checkScopeClosed(scope)) {
 			return { kind: "aborted" };
 		}
 		// Interrupt excluded client loaders before waking the successful prefix.
@@ -489,6 +521,7 @@ function completePages(
 		}
 		const matches = summarizeMatches(records, input.url.searchParams);
 		input.confirmation.confirm({
+			assetBuildId: input.assetBuildId,
 			records,
 			matches,
 			failure: input.serverFailure,
@@ -499,7 +532,7 @@ function completePages(
 		const demand = getFreshnessDemand(ctx.freshness);
 		let boundary = Number.POSITIVE_INFINITY;
 		function lowerBoundary(index: number): void {
-			if (input.prefetch?.owner === "immediate" || index >= boundary) {
+			if (checkScopeClosed(scope) || index >= boundary) {
 				return;
 			}
 			boundary = index;
@@ -526,7 +559,6 @@ function completePages(
 		): void {
 			const record = records[index];
 			if (
-				input.prefetch?.owner === "immediate" ||
 				record === undefined ||
 				view?.clientLoader === undefined ||
 				clientLoaders.has(index) ||
@@ -582,7 +614,7 @@ function completePages(
 					historyState: input.historyState,
 					matches,
 					confirmation: input.confirmation,
-					parentScope: scope,
+					parentScope: input.loaderScope ?? scope,
 					generation: input.generation,
 					onCleanupErrorFn: (cause) => {
 						reportFailure(ctx, "client-output-cleanup", cause);
@@ -594,16 +626,36 @@ function completePages(
 			);
 		}
 
-		function resolveResident(
-			record: RouteRecord,
-		): RendererNeutralViewDef | undefined {
-			return (
-				ctx.immediatePacks.resolveResidentPackView(record.pattern) ??
-				ctx.host.resolveResidentView?.({
+		function resolveResident(record: RouteRecord) {
+			const packed = ctx.immediatePacks.resolveResidentPackView(
+				record.pattern,
+			);
+			if (packed !== undefined) {
+				return Result.succeed(packed);
+			}
+			const { host } = ctx;
+			const resolved = Result.try(() => {
+				return host.resolveResidentView?.({
 					pattern: record.pattern,
 					url: record.moduleUrl,
-				})
-			);
+				});
+			});
+			if (Result.isFailure(resolved)) {
+				return resolved;
+			}
+			if (resolved.success === undefined) {
+				return record.requiresResidentView
+					? Result.fail(
+							new Error(
+								`Missing bundled view for ${record.pattern}.`,
+							),
+						)
+					: Result.succeed(undefined);
+			}
+			return validateView({
+				view: resolved.success,
+				pattern: record.pattern,
+			});
 		}
 
 		function loadPosition(
@@ -621,7 +673,7 @@ function completePages(
 				> =
 					resident !== undefined
 						? Result.succeed(resident)
-						: url === null
+						: url === null || ctx.host.moduleDelivery === "bundled"
 							? Result.succeed(undefined)
 							: yield* Effect.result(
 									loadView({
@@ -639,10 +691,20 @@ function completePages(
 			});
 		}
 
-		const residentViews: Array<RendererNeutralViewDef | undefined> =
-			input.views === undefined
-				? records.map((record) => resolveResident(record))
-				: [];
+		const residentViews: Array<RendererNeutralViewDef | undefined> = [];
+		if (input.views === undefined) {
+			for (const record of records) {
+				const resolved = resolveResident(record);
+				if (Result.isFailure(resolved)) {
+					return {
+						kind: "failure",
+						stage: "modules",
+						cause: resolved.failure,
+					};
+				}
+				residentViews.push(resolved.success);
+			}
+		}
 		const needsModuleLoads =
 			input.views === undefined &&
 			records.some((record, index) => {
@@ -688,21 +750,6 @@ function completePages(
 				return { kind: "aborted" };
 			}
 		}
-		if (
-			input.serverFailure === undefined &&
-			input.guaranteedPrefixLength !== undefined
-		) {
-			ctx.clientLoaderRegistry.recordConfirmedChain({
-				url: input.url,
-				guaranteedPrefixLength: input.guaranteedPrefixLength,
-				positions: records.map((record, index) => {
-					return {
-						record,
-						view: views[index],
-					};
-				}),
-			});
-		}
 		input.onReady?.();
 		let clientLoaderResults: ReadonlyArray<
 			readonly [number, ClientLoaderOutcome]
@@ -747,8 +794,20 @@ function completePages(
 						cause: outcome.cause,
 					}),
 				};
-				reportFailure(ctx, "client-loader", outcome.cause);
+				reportClientLoaderFailure(ctx, outcome);
 				break;
+			}
+		}
+		// A prefetched failure can become a blocking error page, an inline
+		// retry, or no page at all. Only a full-page consumer needs its view.
+		if (
+			input.prefetch !== undefined &&
+			(clientLoaderFailure !== undefined ||
+				input.serverFailure !== undefined)
+		) {
+			yield* Deferred.await(input.prefetch.pageRequested);
+			if (checkScopeClosed(scope)) {
+				return { kind: "aborted" };
 			}
 		}
 		const successful =
@@ -766,6 +825,8 @@ function completePages(
 			const hasReusedClientOutput = reused !== undefined;
 			const hasFreshClientOutput =
 				outcome?.kind === "success" && clientLoaderScopeOpen;
+			const hasClientLoader =
+				hasReusedClientOutput || hasFreshClientOutput;
 			const rawClientOutput = hasReusedClientOutput
 				? reused.rawClientOutput
 				: hasFreshClientOutput
@@ -788,8 +849,7 @@ function completePages(
 					: undefined
 				: rawServerOutput;
 			const clientOutput: unknown = isImmediate
-				? view?.clientLoader !== undefined &&
-					(hasReusedClientOutput || hasFreshClientOutput)
+				? hasClientLoader
 					? ({
 							kind: "ready",
 							data: rawClientOutput,
@@ -822,6 +882,7 @@ function completePages(
 					clientOutput,
 				} as AnyPatternMatch<RuntimeApp>,
 				view,
+				hasClientLoader,
 				layerResources,
 			};
 		});
@@ -842,6 +903,9 @@ function completePages(
 				clientLoaderFailure === undefined
 					? input.serverFailure?.errorView
 					: records[clientLoaderFailure.positionIndex]?.errorView,
+				clientLoaderFailure === undefined
+					? input.initialStylesheets
+					: undefined,
 			).pipe(Scope.provide(scope)),
 			reusedLayerPreparedAt:
 				reusedLayers.size > 0
@@ -870,12 +934,12 @@ export function rerunClientLoaders(
 ): Effect.Effect<PreparationOutcome> {
 	return Effect.gen(function* () {
 		const completed = yield* completePages(ctx, {
+			assetBuildId: input.prepared.assetBuildId,
 			scope: input.scope,
 			url: input.url,
 			historyState: input.historyState,
 			records: input.prepared.records,
 			generation: input.prepared.generation,
-			guaranteedPrefixLength: undefined,
 			serverFailure: input.prepared.serverFailure,
 			prestarted: new Map(),
 			confirmation: createConfirmation(),
@@ -903,12 +967,21 @@ export function rerunClientLoaders(
 	});
 }
 
-/** Prepares the page that the initial document already shows, from its bootstrap payload. */
-export function prepareBootPage(
+/** Prepares an entire page from admitted records without using prior views or loader outputs. */
+export function prepareFullPage(
 	ctx: ClientCtx,
 	input: {
+		readonly coherence: PagePayload["coherence"];
+		readonly assetBuildId: string;
 		readonly records: ReadonlyArray<RouteRecord>;
 		readonly guaranteedPrefixLength: number;
+		readonly read:
+			| { readonly kind: "bootstrap" }
+			| {
+					readonly kind: "reconciliation";
+					readonly readSequence: number;
+					readonly cacheWrite: RouteCacheWrite;
+			  };
 		readonly serverFailure: PageServerFailure | undefined;
 		readonly immediatePacks?: ReadonlyArray<ImmediatePack>;
 		readonly url: URL;
@@ -916,32 +989,48 @@ export function prepareBootPage(
 		readonly head: ReadonlyArray<HeadItem>;
 		readonly documentAttrs: DocumentAttrs;
 		readonly stylesheets: HostStylesheetSet;
+		readonly stylesheetsReady: Effect.Effect<void>;
 		readonly scope: Scope.Closeable;
 	},
 ): Effect.Effect<PreparationOutcome> {
 	return Effect.gen(function* () {
-		const readSequence = ++ctx.lastSequence;
+		// The server read the bootstrap data before any client-side mutation,
+		// even if the application starts requests before the initial commit.
+		const readSequence =
+			input.read.kind === "bootstrap" ? 0 : input.read.readSequence;
 		const generation = ctx.generation;
 		const completed = yield* completePages(ctx, {
+			assetBuildId: input.assetBuildId,
 			generation,
 			scope: input.scope,
 			url: input.url,
 			historyState: input.historyState,
 			records: input.records,
-			guaranteedPrefixLength: input.guaranteedPrefixLength,
 			serverFailure: input.serverFailure,
 			prestarted: new Map(),
 			confirmation: createConfirmation(),
 			views: undefined,
-			stylesheetsReady: Effect.void,
+			stylesheetsReady: input.stylesheetsReady,
+			initialStylesheets:
+				input.read.kind === "bootstrap" ? input.stylesheets : undefined,
 		});
 		if (completed.kind !== "completed") {
 			return completed;
 		}
+		const destination = readDestination(input.url);
+		const cacheWrite: RouteCacheWrite =
+			input.read.kind === "bootstrap"
+				? {
+						destination,
+						state: { kind: "received", records: input.records },
+					}
+				: input.read.cacheWrite;
 		return {
 			kind: "prepared",
-			destination: readDestination(input.url),
-			cacheWrite: { state: { kind: "received", records: input.records } },
+			coherence: input.coherence,
+			assetBuildId: input.assetBuildId,
+			destination,
+			cacheWrite,
 			entries: completed.entries,
 			error: completed.error,
 			head: input.head,
@@ -949,12 +1038,13 @@ export function prepareBootPage(
 			stylesheets: input.stylesheets,
 			readSequence,
 			generation,
-			preparedAt: ctx.runtime.monotonicTimeMillis(),
+			preparedAt: recordPagePreparationTime(ctx, cacheWrite),
 			clientLoaderLocation: {
 				href: input.url.href,
 				historyState: input.historyState,
 			},
 			records: input.records,
+			guaranteedPrefixLength: input.guaranteedPrefixLength,
 			serverFailure: input.serverFailure,
 			immediatePacks: input.immediatePacks ?? [],
 		};

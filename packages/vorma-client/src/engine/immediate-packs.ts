@@ -1,16 +1,13 @@
 import * as Effect from "effect/Effect";
 import * as Result from "effect/Result";
 import * as Scope from "effect/Scope";
-import type { CompiledFlatPattern } from "primitives-ts/path-matcher";
 import {
-	compareMatchingPatterns,
-	createFlatMatcher,
-	findBestPattern,
 	createNestedValueMatcher,
 	findNestedValueMatches,
 } from "primitives-ts/path-matcher";
 import { compareValuesForStructuralEquality } from "primitives-ts/value-comparison";
 import {
+	ASSET_REQUEST_PRIORITY,
 	IMMEDIATE_PACK_PROTOCOL,
 	TRANSITION_MODE_PROTOCOL,
 } from "../protocol/contract.ts";
@@ -20,12 +17,10 @@ import type {
 	ImmediatePackRoute,
 	RouteRecord,
 } from "../protocol/wire.ts";
-import {
-	readImmediatePackRoutes,
-	readPackGetEndpoints,
-} from "../protocol/wire.ts";
+import { readImmediatePackRoutes } from "../protocol/wire.ts";
 import type { EligibleMatch, ClientLoaderInput } from "./client-loaders.ts";
 import { parseClientLoaderInput } from "./client-loaders.ts";
+import { retainMountedRecord } from "./coherence.ts";
 import type { CommittedFrame, RouteEntry } from "./core-state.ts";
 import type { ClientCtx } from "./ctx.ts";
 import { reportFailure } from "./events.ts";
@@ -46,7 +41,6 @@ import { getCoreState } from "./state.ts";
 import { readDestination } from "./targets.ts";
 import type { LayerDataState } from "./types.ts";
 import type { RendererNeutralViewDef } from "./views.ts";
-import { checkRendererNeutralView } from "./views.ts";
 
 type DecodedPackRouteMatch = {
 	readonly route: ImmediatePackRoute;
@@ -60,22 +54,29 @@ type PackMatcher = {
 	) => ReadonlyArray<DecodedPackRouteMatch> | null;
 };
 
-type PackEntryState =
+type PackEntryState = (
 	| {
 			readonly kind: "loading";
-			readonly source: "server" | "host";
-			readonly pack: ImmediatePack;
 			readonly scope: Scope.Closeable;
 	  }
 	| {
 			readonly kind: "resident";
-			readonly source: "server" | "host";
-			readonly pack: ImmediatePack;
 			readonly scope: Scope.Closeable;
 			readonly matcher: PackMatcher;
 			readonly views: ReadonlyMap<string, RendererNeutralViewDef>;
 			readonly stylesheets: HostStylesheetSet;
-	  };
+	  }
+) &
+	(
+		| { readonly source: "server"; readonly pack: ImmediatePack }
+		| {
+				readonly source: "host";
+				readonly pack: Pick<
+					ImmediatePack,
+					"id" | "shellPattern" | "cssBundleUrls"
+				>;
+		  }
+	);
 
 /** Per-layer reconciliation instructions derived when an immediate transition matches. */
 export type ImmediateLayerPlan = {
@@ -92,6 +93,7 @@ export type ImmediateLayerPlan = {
 
 /** A local page and the work that can begin after it commits. */
 export type ImmediateTransitionPlan = {
+	readonly kind: "immediate";
 	readonly packId: string;
 	/** The positions through the mounted shell retain their entire snapshot. */
 	readonly mountedPrefixLength: number;
@@ -121,7 +123,10 @@ export type ImmediatePackRegistry = {
 			readonly historyState: unknown;
 			readonly forceServerPreparation: boolean;
 		},
-	) => ImmediateTransitionPlan | undefined;
+	) =>
+		| ImmediateTransitionPlan
+		| { readonly kind: "server-check" }
+		| undefined;
 	/** Extend the learned prefix through the positions that a resident pack can match. */
 	readonly extendEligibleMatches: (
 		frame: CommittedFrame | undefined,
@@ -140,14 +145,7 @@ export type ImmediatePackRegistry = {
 
 function compilePackMatcher(
 	routes: ReadonlyArray<ImmediatePackRoute>,
-	getEndpoints: ReadonlyArray<CompiledFlatPattern> | undefined,
 ): Result.Result<PackMatcher, unknown> {
-	const gets = getEndpoints?.length
-		? createFlatMatcher(getEndpoints)
-		: undefined;
-	if (gets !== undefined && Result.isFailure(gets)) {
-		return Result.fail(gets.failure);
-	}
 	const compiled = createNestedValueMatcher(
 		routes.map((route) => {
 			return {
@@ -176,16 +174,37 @@ function compilePackMatcher(
 			) {
 				return null;
 			}
-			if (gets !== undefined) {
-				const endpoint = findBestPattern(gets.success, canonicalPath);
-				if (
-					endpoint !== undefined &&
-					compareMatchingPatterns({
-						left: endpoint,
-						right: leaf.compiledPattern,
-					}) <= 0
-				) {
-					return null;
+			if (leaf.pathGuards?.length) {
+				const segments = canonicalPath.split("/").filter(Boolean);
+				for (const [
+					index,
+					lengths,
+					starts,
+					ends,
+					separator,
+				] of leaf.pathGuards) {
+					if (index === 0) {
+						if ((lengths & (1 << segments.length)) !== 0) {
+							return null;
+						}
+						continue;
+					}
+					const value = segments[index - 1];
+					if (
+						value === undefined ||
+						(separator &&
+							index === segments.length &&
+							!canonicalPath.endsWith("/"))
+					) {
+						continue;
+					}
+					if (
+						(lengths & (1 << value.length)) !== 0 &&
+						(starts & (1 << value.charCodeAt(0))) !== 0 &&
+						(ends & (1 << value.charCodeAt(value.length - 1))) !== 0
+					) {
+						return null;
+					}
 				}
 			}
 			const decoded: Array<DecodedPackRouteMatch> = [];
@@ -224,6 +243,40 @@ function ownsSearchKey(
 		: shape.key.values === undefined || shape.key.values.includes(key);
 }
 
+type InvalidPack = { readonly cause: unknown; readonly pattern?: string };
+
+function validatePackViews(
+	views: Readonly<Record<string, unknown>>,
+	routes: ReadonlyArray<ImmediatePackRoute>,
+): Result.Result<ReadonlyMap<string, RendererNeutralViewDef>, InvalidPack> {
+	const validated = new Map<string, RendererNeutralViewDef>();
+	for (const [pattern, candidate] of Object.entries(views)) {
+		const result = validateView({ view: candidate, pattern });
+		if (Result.isFailure(result)) {
+			// Only a route declaration can supply a public diagnostic label.
+			// Neither import errors nor keys invented by the view map can.
+			return Result.fail({
+				cause: result.failure,
+				...(routes.some((route) => route.pattern === pattern)
+					? { pattern }
+					: {}),
+			});
+		}
+		validated.set(pattern, result.success);
+	}
+	return Result.succeed(validated);
+}
+
+function reportPackFailure(ctx: ClientCtx, failure: InvalidPack) {
+	reportFailure(
+		ctx,
+		failure.pattern === undefined
+			? "immediate-pack"
+			: { source: "immediate-pack", pattern: failure.pattern },
+		failure.cause,
+	);
+}
+
 function readPackModule(input: {
 	readonly pack: ImmediatePack;
 	readonly imported: unknown;
@@ -232,12 +285,12 @@ function readPackModule(input: {
 		readonly views: ReadonlyMap<string, RendererNeutralViewDef>;
 		readonly matcher: PackMatcher;
 	},
-	unknown
+	InvalidPack
 > {
 	if (typeof input.imported !== "object" || input.imported === null) {
-		return Result.fail(
-			`Immediate pack ${JSON.stringify(input.pack.id)} did not export a module namespace.`,
-		);
+		return Result.fail({
+			cause: `Immediate pack ${JSON.stringify(input.pack.id)} did not export a module namespace.`,
+		});
 	}
 	const moduleNamespace = input.imported as Readonly<Record<string, unknown>>;
 	const exportedViews =
@@ -246,41 +299,49 @@ function readPackModule(input: {
 		moduleNamespace[IMMEDIATE_PACK_PROTOCOL.routesExportName],
 	);
 	if (Result.isFailure(routes)) {
-		return Result.fail(routes.failure);
+		return Result.fail({ cause: routes.failure });
 	}
-	const gets = readPackGetEndpoints(
-		moduleNamespace[IMMEDIATE_PACK_PROTOCOL.getEndpointsExportName],
-	);
-	if (Result.isFailure(gets)) {
-		return Result.fail(gets.failure);
+	const styled = routes.success.slice();
+	for (const [position, viewStyles, errorStyles] of input.pack.styles ?? []) {
+		const route = styled[position];
+		if (!route || (!route.errorView && errorStyles.length !== 0)) {
+			return Result.fail({
+				cause: "The pack's stylesheet positions do not match its members.",
+			});
+		}
+		function resolveStyle(index: number) {
+			return input.pack.cssBundleUrls[index]!;
+		}
+		styled[position] = {
+			...route,
+			cssBundles: viewStyles.map(resolveStyle),
+			...(route.errorView === undefined
+				? {}
+				: {
+						errorView: {
+							...route.errorView,
+							cssBundles: errorStyles.map(resolveStyle),
+						},
+					}),
+		};
 	}
-	const matcher = compilePackMatcher(routes.success, gets.success);
+	const matcher = compilePackMatcher(styled);
 	if (Result.isFailure(matcher)) {
-		return Result.fail(matcher.failure);
+		return Result.fail({ cause: matcher.failure });
 	}
 	if (typeof exportedViews !== "object" || exportedViews === null) {
-		return Result.fail(
-			`Immediate pack ${JSON.stringify(input.pack.id)} did not export a ${IMMEDIATE_PACK_PROTOCOL.viewsExportName} map.`,
-		);
-	}
-	const rawMap = exportedViews as Readonly<Record<string, unknown>>;
-	const validated = new Map<string, RendererNeutralViewDef>();
-	for (const [pattern, candidate] of Object.entries(rawMap)) {
-		if (!checkRendererNeutralView(candidate)) {
-			return Result.fail(
-				`Immediate pack ${JSON.stringify(input.pack.id)} exported an invalid view for ${JSON.stringify(pattern)}.`,
-			);
-		}
-		const validatedView = validateView({
-			view: candidate,
-			pattern,
+		return Result.fail({
+			cause: `Immediate pack ${JSON.stringify(input.pack.id)} did not export a ${IMMEDIATE_PACK_PROTOCOL.viewsExportName} map.`,
 		});
-		if (Result.isFailure(validatedView)) {
-			return Result.fail(validatedView.failure);
-		}
-		validated.set(pattern, validatedView.success);
 	}
-	return Result.succeed({ views: validated, matcher: matcher.success });
+	const views = validatePackViews(
+		exportedViews as Readonly<Record<string, unknown>>,
+		styled,
+	);
+	if (Result.isFailure(views)) {
+		return Result.fail(views.failure);
+	}
+	return Result.succeed({ views: views.success, matcher: matcher.success });
 }
 
 function checkSettledOutput(output: unknown): boolean {
@@ -296,8 +357,7 @@ function checkSettledLayer(entry: RouteEntry, record: RouteRecord): boolean {
 	return (
 		(!record.hasServerLoader ||
 			checkSettledOutput(entry.match.serverOutput)) &&
-		(entry.view?.clientLoader === undefined ||
-			checkSettledOutput(entry.match.clientOutput))
+		(!entry.hasClientLoader || checkSettledOutput(entry.match.clientOutput))
 	);
 }
 
@@ -306,8 +366,10 @@ type MountedPosition = ClientLoaderInput & {
 	readonly record: RouteRecord;
 };
 
-type PackDestination = {
-	readonly kind: "complete" | "prefix";
+type PackDestination = (
+	| { readonly kind: "complete"; readonly serverCheck: boolean }
+	| { readonly kind: "prefix" }
+) & {
 	readonly ancestors: ReadonlyArray<MountedPosition>;
 	readonly entering: ReadonlyArray<DecodedPackRouteMatch & ClientLoaderInput>;
 };
@@ -346,7 +408,10 @@ function prepareAncestors(
 }
 
 /** Failed positions and their descendants can have records even after their views unmount. */
-function mountedShellIndex(frame: CommittedFrame, pack: ImmediatePack): number {
+function mountedShellIndex(
+	frame: CommittedFrame,
+	pack: Pick<ImmediatePack, "shellPattern">,
+): number {
 	const end = frame.error?.positionIndex ?? frame.entries.length;
 	for (let index = 0; index < end; index++) {
 		if (frame.entries[index]?.match.pattern === pack.shellPattern) {
@@ -453,13 +518,38 @@ export function createImmediatePackRegistry(): ImmediatePackRegistry {
 			}
 			entering.push({ ...item, ...parsed.success });
 		}
-		return { kind: "complete", ancestors, entering };
+		return {
+			kind: "complete",
+			ancestors,
+			entering,
+			serverCheck: leaf.route.serverCheck === true,
+		};
 	}
 
 	return {
 		registerServerPacks: (ctx, { generation, immediatePacks: packs }) => {
-			if (packs.length === 0 || checkScopeClosed(ctx.scope)) {
+			const { host } = ctx;
+
+			if (
+				host.moduleDelivery === "bundled" ||
+				checkScopeClosed(ctx.scope)
+			) {
 				return;
+			}
+			const committed = getCoreState(ctx).frame;
+			if (
+				ctx.generation !== generation ||
+				committed?.generation !== generation ||
+				committed.immediatePacks !== packs
+			) {
+				return;
+			}
+			const selected = new Set(packs.map((pack) => pack.id));
+			for (const [id, state] of serverPacks) {
+				if (!selected.has(id)) {
+					serverPacks.delete(id);
+					closeScope(state.scope);
+				}
 			}
 			for (const pack of packs) {
 				// A subscriber can navigate again during frame publication.
@@ -475,7 +565,7 @@ export function createImmediatePackRegistry(): ImmediatePackRegistry {
 				if (
 					existing !== undefined &&
 					compareValuesForStructuralEquality({
-						left: existing.pack,
+						left: { ...existing.pack, depUrls: pack.depUrls },
 						right: pack,
 					})
 				) {
@@ -495,13 +585,12 @@ export function createImmediatePackRegistry(): ImmediatePackRegistry {
 
 				// Load the pack module and prepare its CSS in the background
 				// without triggering the global work indicator.
-				const loadModule =
-					ctx.options.loadModuleFn ?? ctx.host.loadModule;
+				const loadModule = ctx.options.loadModuleFn ?? host.loadModule;
 				ctx.runtime.forkInScope(
 					packScope,
 					Effect.gen(function* () {
-						if (ctx.host.yieldToPage !== undefined) {
-							yield* ctx.host.yieldToPage;
+						if (host.yieldToPage !== undefined) {
+							yield* host.yieldToPage;
 						}
 						if (
 							checkScopeClosed(packScope) ||
@@ -509,8 +598,8 @@ export function createImmediatePackRegistry(): ImmediatePackRegistry {
 						) {
 							return;
 						}
-						ctx.host.preloadModules(pack.depUrls, {
-							priority: "low",
+						host.preloadModules(pack.depUrls, {
+							priority: ASSET_REQUEST_PRIORITY.low,
 							...(ctx.options.loadModuleFn === undefined
 								? { importUrl: pack.importUrl }
 								: {}),
@@ -522,9 +611,9 @@ export function createImmediatePackRegistry(): ImmediatePackRegistry {
 										ready: Effect.void,
 									})
 								: Scope.provide(
-										ctx.host.prepareStylesheets(
+										host.prepareStylesheets(
 											pack.cssBundleUrls,
-											"low",
+											ASSET_REQUEST_PRIORITY.low,
 										),
 										packScope,
 									);
@@ -532,7 +621,9 @@ export function createImmediatePackRegistry(): ImmediatePackRegistry {
 							[
 								Effect.tryPromise({
 									try: () => loadModule(pack.importUrl),
-									catch: (cause) => cause,
+									catch: (cause): InvalidPack => {
+										return { cause };
+									},
 								}),
 								stylesheetsTask,
 							],
@@ -566,7 +657,7 @@ export function createImmediatePackRegistry(): ImmediatePackRegistry {
 								if (serverPacks.get(pack.id) === loadingState) {
 									serverPacks.delete(pack.id);
 									closeScope(packScope);
-									reportFailure(ctx, "immediate-pack", cause);
+									reportPackFailure(ctx, cause);
 								}
 							});
 						}),
@@ -585,23 +676,30 @@ export function createImmediatePackRegistry(): ImmediatePackRegistry {
 					hostPacks.delete(hostPack.id);
 					closeScope(existing.scope);
 				}
-				const pack: ImmediatePack = {
+				const declarations = readImmediatePackRoutes(hostPack.routes);
+				if (Result.isFailure(declarations)) {
+					reportPackFailure(ctx, { cause: declarations.failure });
+					continue;
+				}
+				const routes = declarations.success.map((route, index) => {
+					return {
+						...route,
+						cssBundles:
+							ctx.host.moduleDelivery === "bundled"
+								? []
+								: (hostPack.routes[index]!.cssBundles ?? []),
+					};
+				});
+				const pack = {
 					id: hostPack.id,
 					shellPattern: hostPack.shellPattern,
-					importUrl: `host://immediate-pack/${hostPack.id}`,
-					depUrls: [],
 					cssBundleUrls: [
 						...new Set(
-							hostPack.routes.flatMap(
-								(route) => route.cssBundles ?? [],
-							),
+							routes.flatMap((route) => route.cssBundles ?? []),
 						),
 					],
 				};
-				const matcherResult = compilePackMatcher(
-					hostPack.routes,
-					hostPack.getEndpoints,
-				);
+				const matcherResult = compilePackMatcher(routes);
 				if (Result.isFailure(matcherResult)) {
 					reportFailure(
 						ctx,
@@ -610,22 +708,17 @@ export function createImmediatePackRegistry(): ImmediatePackRegistry {
 					);
 					continue;
 				}
-				const views = new Map<string, RendererNeutralViewDef>();
-				let invalidViewMsg: string | undefined;
-				for (const [pattern, view] of Object.entries(hostPack.views)) {
-					const validatedView = validateView({ view, pattern });
-					if (Result.isFailure(validatedView)) {
-						invalidViewMsg = validatedView.failure;
-						break;
-					}
-					views.set(pattern, validatedView.success);
-				}
-				if (invalidViewMsg !== undefined) {
-					reportFailure(ctx, "immediate-pack", invalidViewMsg);
+				const checked = validatePackViews(hostPack.views, routes);
+				if (Result.isFailure(checked)) {
+					reportPackFailure(ctx, checked.failure);
 					continue;
 				}
+				const views = checked.success;
 				const packScope = Scope.forkUnsafe(ctx.scope, "sequential");
-				if (pack.cssBundleUrls.length === 0) {
+				if (
+					ctx.host.moduleDelivery === "bundled" ||
+					pack.cssBundleUrls.length === 0
+				) {
 					hostPacks.set(pack.id, {
 						kind: "resident",
 						source: "host",
@@ -712,7 +805,9 @@ export function createImmediatePackRegistry(): ImmediatePackRegistry {
 				if (entries === undefined) {
 					continue;
 				}
-				const records = matched.ancestors.map(({ record }) => record);
+				const records = matched.ancestors.map(({ record }) =>
+					retainMountedRecord(ctx, input.frame, record),
+				);
 				const destination = readDestination(input.url);
 				const clientLoaderLocation = {
 					href: input.url.href,
@@ -728,18 +823,29 @@ export function createImmediatePackRegistry(): ImmediatePackRegistry {
 					const isLeaf = offset === enteringSlice.length - 1;
 					const view = state.views.get(item.route.pattern);
 					const hasServerLoader = item.route.hasServerLoader;
-					const cached = findCachedLayer(ctx, {
-						destination,
-						pattern: item.route.pattern,
-						params: item.params,
-						splatValues: item.splatValues,
-						searchInput: mergedInput,
-					});
+					const cached =
+						input.frame.coherence !== undefined
+							? undefined
+							: findCachedLayer(ctx, {
+									destination,
+									pattern: item.route.pattern,
+									params: item.params,
+									splatValues: item.splatValues,
+									searchInput: mergedInput,
+								});
 					// A sibling can keep the mounted server snapshot even if the
 					// layout's client loader must read the new destination. Prefer
 					// a fresh response for that destination when one exists.
 					const existingEntry = input.frame.entries[positionIndex];
-					const existingRecord = input.frame.records[positionIndex];
+					const mountedRecord = input.frame.records[positionIndex];
+					const existingRecord =
+						mountedRecord === undefined
+							? undefined
+							: retainMountedRecord(
+									ctx,
+									input.frame,
+									mountedRecord,
+								);
 					const keepMountedServer =
 						hasServerLoader &&
 						cached?.kind !== "fresh" &&
@@ -764,6 +870,10 @@ export function createImmediatePackRegistry(): ImmediatePackRegistry {
 						});
 
 					const record: RouteRecord = {
+						...(keepMountedServer &&
+						existingRecord.coherenceToken !== undefined
+							? { coherenceToken: existingRecord.coherenceToken }
+							: {}),
 						pattern: item.route.pattern,
 						params: item.params,
 						splatValues: item.splatValues,
@@ -773,8 +883,20 @@ export function createImmediatePackRegistry(): ImmediatePackRegistry {
 						cssBundles: item.route.cssBundles ?? [],
 						...(item.route.errorView === undefined
 							? {}
-							: { errorView: item.route.errorView }),
-						moduleUrl: state.pack.importUrl,
+							: {
+									errorView:
+										ctx.host.moduleDelivery === "bundled"
+											? {
+													pattern:
+														item.route.errorView
+															.pattern,
+												}
+											: item.route.errorView,
+								}),
+						moduleUrl:
+							state.source === "host"
+								? null
+								: state.pack.importUrl,
 						transitionMode: TRANSITION_MODE_PROTOCOL.immediate,
 						hasServerLoader,
 						serverOutput: keepMountedServer
@@ -798,13 +920,44 @@ export function createImmediatePackRegistry(): ImmediatePackRegistry {
 						mergedInput,
 						needsServerReconciliation:
 							hasServerLoader &&
-							!keepMountedServer &&
+							(!keepMountedServer ||
+								input.frame.coherence !== undefined) &&
 							cached?.kind !== "fresh",
 					} as const;
 				});
 				const needsServerReconciliation = candidates.some(
 					(layer) => layer.needsServerReconciliation,
 				);
+				// A mandatory check can settle optimistically only when an
+				// entering server layer can expose its failure and retry. A
+				// client-only member or a fully cached chain has no such layer.
+				if (
+					(matched.serverCheck ||
+						(input.frame.coherence !== undefined &&
+							matched.ancestors.some(
+								({ record }) => record.hasServerLoader,
+							))) &&
+					!needsServerReconciliation
+				) {
+					return { kind: "server-check" };
+				}
+				function keepMountedTime(positionIndex: number): void {
+					reusedLayerPreparedAt.set(
+						positionIndex,
+						input.frame.reusedLayerPreparedAt?.get(positionIndex) ??
+							input.frame.preparedAt,
+					);
+				}
+				// The server can refresh the entering layers in place. The mounted
+				// shell keeps its own data for any subsequent local transition.
+				for (const [
+					index,
+					{ entry, record },
+				] of matched.ancestors.entries()) {
+					if (record.hasServerLoader || entry.hasClientLoader) {
+						keepMountedTime(index);
+					}
+				}
 				const sameServerAnswer = createClientLoaderInputCheck(records);
 				const layers: Array<ImmediateLayerPlan> = [];
 				for (const candidate of candidates) {
@@ -857,17 +1010,11 @@ export function createImmediatePackRegistry(): ImmediatePackRegistry {
 					const reuseFresh =
 						cached?.kind === "fresh" && !layerNeedsClient;
 					if (keepMountedServer && !needsServerReconciliation) {
-						reusedLayerPreparedAt.set(
-							positionIndex,
-							input.frame.reusedLayerPreparedAt?.get(
-								positionIndex,
-							) ?? input.frame.preparedAt,
-						);
+						keepMountedTime(positionIndex);
 					} else if (
-						reuseFresh ||
-						(cached?.kind === "fresh" &&
-							route.hasServerLoader &&
-							!needsServerReconciliation)
+						!needsServerReconciliation &&
+						cached?.kind === "fresh" &&
+						(reuseFresh || route.hasServerLoader)
 					) {
 						reusedLayerPreparedAt.set(
 							positionIndex,
@@ -897,6 +1044,7 @@ export function createImmediatePackRegistry(): ImmediatePackRegistry {
 							clientOutput: clientOutputState,
 						} as AnyPatternMatch<RuntimeApp>,
 						view,
+						hasClientLoader,
 						layerResources,
 					};
 					entries.push(entry);
@@ -916,7 +1064,12 @@ export function createImmediatePackRegistry(): ImmediatePackRegistry {
 
 				const prepared: PreparedPage = {
 					kind: "prepared",
-					cacheWrite: { state: { kind: "received", records } },
+					coherence: input.frame.coherence,
+					assetBuildId: input.frame.assetBuildId,
+					cacheWrite: {
+						destination,
+						state: { kind: "received", records },
+					},
 					destination,
 					entries,
 					error: undefined,
@@ -932,7 +1085,7 @@ export function createImmediatePackRegistry(): ImmediatePackRegistry {
 					clientLoaderLocation,
 					records,
 					serverFailure: undefined,
-					immediatePacks: [],
+					immediatePacks: input.frame.immediatePacks,
 					reusedLayerPreparedAt:
 						reusedLayerPreparedAt.size > 0
 							? reusedLayerPreparedAt
@@ -940,6 +1093,7 @@ export function createImmediatePackRegistry(): ImmediatePackRegistry {
 				};
 
 				return {
+					kind: "immediate",
 					packId: state.pack.id,
 					mountedPrefixLength: matched.ancestors.length,
 					prepared,
@@ -1021,7 +1175,10 @@ export function createImmediatePackRegistry(): ImmediatePackRegistry {
 		},
 
 		resolveResidentPackView: (pattern) => {
-			for (const state of listResidentPacks()) {
+			for (const state of hostPacks.values()) {
+				if (state.kind !== "resident") {
+					continue;
+				}
 				const found = state.views.get(pattern);
 				if (found !== undefined) {
 					return found;

@@ -7,6 +7,7 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 
 use crate::contract::constants as c;
+use crate::fleet::gates::settlements::LocalSettlements;
 use crate::installation::context::RuntimeContext;
 use crate::installation::instances::{
 	INSTANCE_HEARTBEAT_INTERVAL, TRANSITION_HEARTBEAT_INTERVAL, protocol_version_for_mode,
@@ -25,18 +26,62 @@ const ERROR_BACKOFF_INTERVAL: Duration = Duration::from_secs(2);
 /// `Running` (for example, when protocol-fence re-admission initiates self-shutdown).
 pub(crate) fn spawn_supervisor_task(
 	ctx: Arc<RuntimeContext>,
+	registry: Arc<LocalSettlements>,
 	shutdown_rx: watch::Receiver<bool>,
 	run_upgrade_driver: bool,
 ) -> tokio::task::JoinHandle<()> {
-	tokio::spawn(async move {
+	ctx.lifecycle.executor().clone().spawn(async move {
+		let coherence = crate::coherence::supervise(&ctx, shutdown_rx.clone());
 		let heartbeat = run_heartbeats(&ctx, shutdown_rx.clone());
+		let settlements = repair_settlements(&ctx, &registry, shutdown_rx.clone());
 		let upgrades = async {
 			if run_upgrade_driver {
 				run_upgrades(&ctx, shutdown_rx).await;
 			}
 		};
-		tokio::join!(heartbeat, upgrades);
+		tokio::join!(heartbeat, upgrades, settlements, coherence);
 	})
+}
+
+async fn repair_settlements(
+	ctx: &RuntimeContext,
+	registry: &LocalSettlements,
+	mut shutdown: watch::Receiver<bool>,
+) {
+	let repair = async {
+		// A grant may commit after its abandoned connection disappears.
+		// Scan promptly on notification, then one bounded window per tick
+		// for late commits that the first pass could not yet observe.
+		registry.wait_for_orphans().await;
+		let mut cursor = Vec::new();
+		let mut immediate = true;
+		while ctx.lifecycle.is_running() {
+			match registry.reclaim(ctx, &cursor).await {
+				Err(_) => {
+					tokio::time::sleep(ERROR_BACKOFF_INTERVAL).await;
+					continue;
+				}
+				Ok(Some(next)) => {
+					cursor = next;
+					if immediate {
+						continue;
+					}
+				}
+				Ok(None) => cursor.clear(),
+			}
+			tokio::select! {
+				() = registry.wait_for_orphans() => {
+					cursor.clear();
+					immediate = true;
+				}
+				() = tokio::time::sleep(INSTANCE_HEARTBEAT_INTERVAL) => immediate = false,
+			}
+		}
+	};
+	tokio::select! {
+		_ = shutdown.wait_for(|closing| *closing) => {}
+		() = repair => {}
+	}
 }
 
 async fn run_heartbeats(ctx: &RuntimeContext, mut shutdown: watch::Receiver<bool>) {

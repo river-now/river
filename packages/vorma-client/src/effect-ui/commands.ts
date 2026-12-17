@@ -2,35 +2,161 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as Command from "effect/ui/Command";
-import type { RuntimeApp } from "../engine/generated-types.ts";
+import { READABLE_FETCH_MODES } from "primitives-ts/__internal";
+import {
+	AssetPreloadError,
+	PrefetchError,
+	NavError,
+	RevalidationError,
+	DeclaredEndpointError,
+	EndpointRejectedError,
+	UndeclaredEndpointError,
+	QueryRedirectedError,
+	EndpointSupersededError,
+	InvalidEndpointInputError,
+	EndpointTransportError,
+	ApiVersionRejectedError,
+} from "../engine/errors.ts";
+import type {
+	ApiEndpointRequestOptions,
+	RuntimeApp,
+} from "../engine/generated-types.ts";
 import { VormaClient } from "../engine/public-client.ts";
 import type {
 	AnyApiEndpointCall,
+	ApiEndpointCallId,
 	ApiEndpointError,
 	ApiEndpointSuccess,
-	AssetPreloadError,
 	InvalidateClientDataOptions,
-	NavError,
+	RevalidationOptions,
 	NavOptions,
 	NavResult,
 	NavTarget,
-	PrefetchError,
-	PrefetchResult,
-	RevalidationError,
 	RevalidationResult,
 } from "../engine/public-client.ts";
+import { HTTP_PROTOCOL } from "../protocol/contract.ts";
 import { EFFECT_UI_CONTRACT } from "./contract.ts";
-import { opaqueSchema } from "./schemas.ts";
+import { NavigationTarget, NavigationRequest, pathFields } from "./schemas.ts";
+
+const NavigationOutcome = Schema.Union([
+	Schema.Struct({ kind: Schema.Literal("committed"), href: Schema.String }),
+	Schema.Struct({ kind: Schema.Literal("unchanged"), href: Schema.String }),
+	Schema.Struct({
+		kind: Schema.Literal("document-nav"),
+		href: Schema.String,
+	}),
+	Schema.Struct({ kind: Schema.Literal("superseded") }),
+	Schema.Struct({ kind: Schema.Literal("cancelled") }),
+]);
+
+const RevalidationOutcome = Schema.Union([
+	Schema.Struct({ kind: Schema.Literal("revalidated") }),
+	Schema.Struct({ kind: Schema.Literal("cancelled") }),
+]);
+
+const InvalidationOptions = Schema.Struct({
+	patterns: Schema.optional(Schema.Array(Schema.String)),
+	destinations: Schema.optional(Schema.Array(Schema.String)),
+	endpoints: Schema.optional(Schema.Array(Schema.String)),
+	skipRevalidate: Schema.optional(Schema.Boolean),
+});
+
+// Native Fetch values (including Headers) stay intact. The transport owns
+// method, body and signal and requires a mode permitting protocol headers.
+const FetchOptions = Schema.declare<ApiEndpointRequestOptions>(
+	(value): value is ApiEndpointRequestOptions => {
+		return (
+			typeof value === "object" &&
+			value !== null &&
+			!Array.isArray(value) &&
+			(!("method" in value) || value.method === undefined) &&
+			(!("body" in value) || value.body === undefined) &&
+			(!("signal" in value) || value.signal === undefined) &&
+			(!("mode" in value) ||
+				value.mode === undefined ||
+				value.mode === READABLE_FETCH_MODES.cors ||
+				value.mode === READABLE_FETCH_MODES.sameOrigin)
+		);
+	},
+);
+
+const endpointFields = {
+	...pathFields,
+	method: Schema.String,
+	formInput: Schema.optional(Schema.Unknown),
+	skipWorkIndicator: Schema.optional(Schema.Boolean),
+	skipAutoRevalidate: Schema.optional(Schema.Boolean),
+	requestOptions: Schema.optional(FetchOptions),
+	supersedeKey: Schema.optional(Schema.String),
+};
+
+const EndpointCall = Schema.Union([
+	Schema.Struct({ kind: Schema.Literal("query"), ...endpointFields }),
+	Schema.Struct({ kind: Schema.Literal("mutation"), ...endpointFields }),
+]);
+
+const callId = Schema.declare<ApiEndpointCallId>(
+	(value): value is ApiEndpointCallId =>
+		typeof value === "string" && value.length > 0,
+);
+const revalidation = Schema.Option(
+	Schema.declare<Effect.Effect<RevalidationResult, RevalidationError>>(
+		(
+			value,
+		): value is Effect.Effect<RevalidationResult, RevalidationError> =>
+			Effect.isEffect(value),
+		{ toEquivalence: () => Object.is },
+	),
+);
+const successFields = {
+	kind: Schema.Literal("success"),
+	callId,
+	headers: Schema.instanceOf(Headers),
+	status: Schema.Number,
+	output: Schema.Unknown,
+};
+const EndpointSuccess = Schema.Union([
+	Schema.Struct({ ...successFields, revalidation }),
+	Schema.Struct({
+		...successFields,
+		revalidation: Schema.optionalKey(Schema.Never),
+	}),
+	Schema.Struct({
+		kind: Schema.Literal("redirect"),
+		callId,
+		href: Schema.String,
+		redirectStatus: Schema.UndefinedOr(
+			Schema.Literals(HTTP_PROTOCOL.redirectStatuses),
+		),
+		nav: Schema.declare<Effect.Effect<NavResult, NavError>>(
+			(value): value is Effect.Effect<NavResult, NavError> =>
+				Effect.isEffect(value),
+			{ toEquivalence: () => Object.is },
+		),
+		revalidation,
+	}),
+]);
+
+const EndpointFailure = Schema.Union([
+	Schema.instanceOf(DeclaredEndpointError),
+	Schema.instanceOf(EndpointRejectedError),
+	Schema.instanceOf(UndeclaredEndpointError),
+	Schema.instanceOf(QueryRedirectedError),
+	Schema.instanceOf(EndpointSupersededError),
+	Schema.instanceOf(InvalidEndpointInputError),
+	Schema.instanceOf(EndpointTransportError),
+	Schema.instanceOf(ApiVersionRejectedError),
+]);
 
 /** Effect UI Command service that runs `client.navigate`. */
 export class VormaNavigate extends Command.Service<VormaNavigate>()(
 	EFFECT_UI_CONTRACT.serviceIds.commands.navigate,
 	{
 		args: {
-			target: opaqueSchema<NavTarget<RuntimeApp> & NavOptions>(),
+			target: NavigationRequest,
 		},
-		success: opaqueSchema<NavResult>(),
-		error: opaqueSchema<NavError>(),
+		success: NavigationOutcome,
+		error: Schema.instanceOf(NavError),
 	},
 ) {
 	/** Layer providing `VormaNavigate` from `VormaClient`. */
@@ -50,7 +176,7 @@ export class VormaTraverseHistory extends Command.Service<VormaTraverseHistory>(
 			delta: Schema.Number,
 		},
 		success: Schema.Void,
-		error: opaqueSchema<NavError>(),
+		error: Schema.instanceOf(NavError),
 	},
 ) {
 	/** Layer providing `VormaTraverseHistory` from `VormaClient`. */
@@ -67,10 +193,15 @@ export class VormaPrefetch extends Command.Service<VormaPrefetch>()(
 	EFFECT_UI_CONTRACT.serviceIds.commands.prefetch,
 	{
 		args: {
-			target: opaqueSchema<NavTarget<RuntimeApp>>(),
+			target: NavigationTarget,
 		},
-		success: opaqueSchema<PrefetchResult>(),
-		error: opaqueSchema<PrefetchError>(),
+		success: Schema.Union([
+			Schema.Struct({ kind: Schema.Literal("ready") }),
+			Schema.Struct({ kind: Schema.Literal("not-needed") }),
+			Schema.Struct({ kind: Schema.Literal("superseded") }),
+			Schema.Struct({ kind: Schema.Literal("taken-by-nav") }),
+		]),
+		error: Schema.instanceOf(PrefetchError),
 	},
 ) {
 	/** Layer providing `VormaPrefetch` from `VormaClient`. */
@@ -87,10 +218,10 @@ export class VormaPreloadAssets extends Command.Service<VormaPreloadAssets>()(
 	EFFECT_UI_CONTRACT.serviceIds.commands.preloadAssets,
 	{
 		args: {
-			target: opaqueSchema<NavTarget<RuntimeApp>>(),
+			target: NavigationTarget,
 		},
 		success: Schema.Void,
-		error: opaqueSchema<AssetPreloadError>(),
+		error: Schema.instanceOf(AssetPreloadError),
 	},
 ) {
 	/** Layer providing `VormaPreloadAssets` from `VormaClient`. */
@@ -107,10 +238,10 @@ export class VormaRevalidate extends Command.Service<VormaRevalidate>()(
 	EFFECT_UI_CONTRACT.serviceIds.commands.revalidate,
 	{
 		args: {
-			skipWorkIndicator: Schema.optionalKey(Schema.Boolean),
+			skipWorkIndicator: Schema.optional(Schema.Boolean),
 		},
-		success: opaqueSchema<RevalidationResult>(),
-		error: opaqueSchema<RevalidationError>(),
+		success: RevalidationOutcome,
+		error: Schema.instanceOf(RevalidationError),
 	},
 ) {
 	/** Layer providing `VormaRevalidate` from `VormaClient`. */
@@ -133,11 +264,10 @@ export class VormaInvalidateClientData extends Command.Service<VormaInvalidateCl
 	EFFECT_UI_CONTRACT.serviceIds.commands.invalidateClientData,
 	{
 		args: {
-			options:
-				Schema.optionalKey(opaqueSchema<InvalidateClientDataOptions>()),
+			options: Schema.optional(InvalidationOptions),
 		},
-		success: opaqueSchema<RevalidationResult>(),
-		error: opaqueSchema<RevalidationError>(),
+		success: RevalidationOutcome,
+		error: Schema.instanceOf(RevalidationError),
 	},
 ) {
 	/** Layer providing `VormaInvalidateClientData` from `VormaClient`. */
@@ -154,17 +284,17 @@ export class VormaCallApiEndpoint extends Command.Service<VormaCallApiEndpoint>(
 	EFFECT_UI_CONTRACT.serviceIds.commands.callApiEndpoint,
 	{
 		args: {
-			call: opaqueSchema<AnyApiEndpointCall<RuntimeApp>>(),
+			call: EndpointCall,
 		},
-		success: opaqueSchema<ApiEndpointSuccess<RuntimeApp>>(),
-		error: opaqueSchema<ApiEndpointError<RuntimeApp>>(),
+		success: EndpointSuccess,
+		error: EndpointFailure,
 	},
 ) {
 	/** Layer providing `VormaCallApiEndpoint` from `VormaClient`. */
 	static readonly layer = this.toLayer(
 		Effect.gen(function* () {
 			const client = yield* VormaClient;
-			return ({ call }) => client.callApiEndpoint(call as never);
+			return ({ call }) => client.callApiEndpoint<typeof call>(call);
 		}),
 	);
 }
@@ -221,9 +351,7 @@ export function preloadAssetsCommand(target: NavTarget<RuntimeApp>) {
 }
 
 /** Creates a revalidation Command. Match with `Command.match({ onSuccess, onFailure })` in `update`. */
-export function revalidateCommand(options?: {
-	readonly skipWorkIndicator?: boolean;
-}) {
+export function revalidateCommand(options?: RevalidationOptions) {
 	return VormaRevalidate.make(
 		options?.skipWorkIndicator === undefined
 			? {}
@@ -240,7 +368,7 @@ export function invalidateClientDataCommand(
 	);
 }
 
-/** Creates a typed API endpoint Command preserving `vorma.gen.ts` input, output, and declared-error types. */
+/** Creates a typed API endpoint Command preserving `vorma.gen.app.ts` input, output, and declared-error types. */
 export function callApiEndpointCommand<
 	const Call extends AnyApiEndpointCall<RuntimeApp>,
 >(
@@ -250,13 +378,7 @@ export function callApiEndpointCommand<
 	ApiEndpointError<RuntimeApp, Call>,
 	VormaCallApiEndpoint,
 	"Effect"
-> {
-	return VormaCallApiEndpoint.make({
-		call: call as AnyApiEndpointCall<RuntimeApp>,
-	}) as unknown as Command.Unmatched<
-		ApiEndpointSuccess<RuntimeApp, Call>,
-		ApiEndpointError<RuntimeApp, Call>,
-		VormaCallApiEndpoint,
-		"Effect"
-	>;
+>;
+export function callApiEndpointCommand(call: AnyApiEndpointCall<RuntimeApp>) {
+	return VormaCallApiEndpoint.make({ call });
 }

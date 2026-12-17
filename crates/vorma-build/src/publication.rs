@@ -13,8 +13,8 @@ use primitives_rs::processes::local_locks::{ExistingLockPermissions, LockOptions
 
 use crate::contract::{
 	ASSET_INVENTORY_FORMATS, BUILD_METADATA_FILE_NAME, BUILD_PUBLIC_DIR_NAME,
-	BUILD_SOURCEMAPS_DIR_NAME, DEV_PUBLISH_LOCK_FILE, MAP_INVENTORY_FILE, PROD_PUBLISH_LOCK_FILE,
-	RuntimeMode,
+	BUILD_SOURCEMAPS_DIR_NAME, BuildAssetInventory, DEV_PUBLISH_LOCK_FILE, MAP_INVENTORY_FILE,
+	PROD_PUBLISH_LOCK_FILE, RuntimeMode,
 };
 use crate::error::BuildError;
 use crate::metadata::{
@@ -237,6 +237,7 @@ pub(crate) fn publish_build(
 	target: &Path,
 	metadata: &ServerBuildMetadata,
 	expected_public_hashes: &BTreeMap<String, blake3::Hash>,
+	new_maps: Option<&MapInventory>,
 ) -> Result<(), BuildError> {
 	let dist = target.parent().expect("resolved build directory");
 	let publication = PublicationLock::acquire(lock, dist, metadata.runtime_mode)?;
@@ -255,18 +256,12 @@ pub(crate) fn publish_build(
 
 	// The verifier can inspect the staging directory. Only the verified manifest and its exact
 	// file bytes may be published.
-	let mut staged_manifest = Vec::new();
-	stage_dir
-		.open_file(&manifest_path)
-		.map_err(publication_error)?
-		.read_to_end(&mut staged_manifest)
-		.map_err(publication_error)?;
-	let expected_manifest = serialize_metadata_pretty(metadata)?;
-	if staged_manifest != expected_manifest.as_bytes() {
-		return Err(publication_error(
-			"staged metadata differs from the build output",
-		));
-	}
+	verify_staged_file(
+		&stage_dir,
+		&manifest_path,
+		serialize_metadata_pretty(metadata)?.as_bytes(),
+		"metadata",
+	)?;
 	let mut staged_names = BTreeSet::new();
 	collect_staged_names(&source, Path::new(""), &mut staged_names)?;
 	if staged_names != names {
@@ -298,7 +293,7 @@ pub(crate) fn publish_build(
 		}
 	}
 
-	let new_maps = map_inventory(&stage_dir)?;
+	verify_staged_maps(&stage_dir, new_maps)?;
 	publication.validate()?;
 	let target_name = RelativePath::new(target.file_name().expect("build directory name"))
 		.map_err(publication_error)?;
@@ -330,19 +325,30 @@ pub(crate) fn publish_build(
 	let mut owned = BTreeSet::new();
 	match target_dir.open_file(&manifest_path) {
 		Ok(file) => {
-			let old: ServerBuildMetadata =
-				serde_json::from_reader(file).map_err(publication_error)?;
+			let old: BuildAssetInventory = serde_json::from_reader(file).map_err(|error| {
+				publication_error(format!(
+					"cannot establish Vorma asset ownership in {}: {error}",
+					target.display()
+				))
+			})?;
 			if !ASSET_INVENTORY_FORMATS.contains(&old.format_version)
 				|| old.runtime_mode != metadata.runtime_mode
 				|| old.client_build_id.is_empty()
+				|| !old
+					.client_build_id
+					.bytes()
+					.all(|byte| byte.is_ascii_graphic())
+				|| blake3::Hash::from_hex(&old.declarations_hash).is_err()
 			{
 				return Err(publication_error(
 					"destination metadata does not identify a Vorma build in the selected mode",
 				));
 			}
-			owned.extend(old.static_public_asset_file_names);
-			for name in &owned {
-				validate_published_file_name(name)?;
+			for name in old.static_public_asset_file_names {
+				validate_published_file_name(&name)?;
+				if !owned.insert(name) {
+					return Err(publication_error("duplicate file in Vorma asset inventory"));
+				}
 			}
 		}
 		Err(err) if err.kind() == ErrorKind::NotFound => {
@@ -367,7 +373,7 @@ pub(crate) fn publish_build(
 		Err(err) => return Err(BuildError::io(target.join(BUILD_METADATA_FILE_NAME), err)),
 	}
 	let maps = RelativePath::new(BUILD_SOURCEMAPS_DIR_NAME).expect("map directory name");
-	let old_maps = map_inventory(&target_dir)?;
+	let old_maps = owned_destination_maps(&target_dir)?;
 	// Validate every unowned destination conflict before mutating `target/public`.
 	let mut already_present = BTreeSet::new();
 	match target_dir.open_dir(&assets_path) {
@@ -455,7 +461,7 @@ pub(crate) fn publish_build(
 	for name in &metadata.static_public_asset_file_names {
 		move_into_public(name)?;
 	}
-	if let Some(new_maps) = &new_maps {
+	if let Some(new_maps) = new_maps {
 		let source_maps = stage_dir.open_dir(&maps).map_err(publication_error)?;
 		let target_maps = target_dir
 			.create_dir_all(&maps, dirs)
@@ -517,10 +523,7 @@ pub(crate) fn publish_build(
 		if let Some(previous) = old_maps {
 			let dir = target_dir.open_dir(&maps).map_err(publication_error)?;
 			for name in previous.keys() {
-				if new_maps
-					.as_ref()
-					.is_some_and(|current| current.contains_key(name))
-				{
+				if new_maps.is_some_and(|current| current.contains_key(name)) {
 					continue;
 				}
 				let path = RelativePath::new(name).map_err(publication_error)?;
@@ -531,7 +534,7 @@ pub(crate) fn publish_build(
 				}
 			}
 			if let Some(current) = new_maps {
-				write_inventory(&dir, &current)?;
+				write_inventory(&dir, current)?;
 			} else {
 				dir.remove_file(&RelativePath::new(MAP_INVENTORY_FILE).expect("map inventory"))
 					.map_err(publication_error)?;
@@ -546,7 +549,27 @@ pub(crate) fn publish_build(
 	})
 }
 
-type MapInventory = BTreeMap<String, String>;
+pub(crate) type MapInventory = BTreeMap<String, String>;
+
+fn verify_staged_file(
+	dir: &Dir,
+	path: &RelativePath,
+	expected: &[u8],
+	label: &str,
+) -> Result<(), BuildError> {
+	let mut actual = Vec::new();
+	dir.open_file(path)
+		.map_err(publication_error)?
+		.take(expected.len() as u64 + 1)
+		.read_to_end(&mut actual)
+		.map_err(publication_error)?;
+	if actual != expected {
+		return Err(publication_error(format!(
+			"staged {label} differs from the build output"
+		)));
+	}
+	Ok(())
+}
 
 fn write_inventory(dir: &Dir, maps: &MapInventory) -> Result<(), BuildError> {
 	dir.write_file_atomically(
@@ -585,15 +608,37 @@ fn map_digests(dir: &Dir) -> Result<MapInventory, BuildError> {
 	Ok(files)
 }
 
-pub(crate) fn record_staged_maps(stage: &Path) -> Result<(), BuildError> {
+pub(crate) fn record_staged_maps(stage: &Path) -> Result<MapInventory, BuildError> {
 	let dir = Dir::open(stage)
 		.map_err(publication_error)?
 		.open_dir(&RelativePath::new(BUILD_SOURCEMAPS_DIR_NAME).expect("map directory"))
 		.map_err(publication_error)?;
-	write_inventory(&dir, &map_digests(&dir)?)
+	let expected = map_digests(&dir)?;
+	write_inventory(&dir, &expected)?;
+	Ok(expected)
 }
 
-fn map_inventory(build: &Dir) -> Result<Option<MapInventory>, BuildError> {
+fn verify_staged_maps(stage: &Dir, expected: Option<&MapInventory>) -> Result<(), BuildError> {
+	let maps = RelativePath::new(BUILD_SOURCEMAPS_DIR_NAME).expect("map directory");
+	match (stage.open_dir(&maps), expected) {
+		(Err(error), None) if error.kind() == ErrorKind::NotFound => Ok(()),
+		(Err(error), _) => Err(publication_error(error)),
+		(Ok(dir), Some(expected)) if map_digests(&dir)? == *expected => verify_staged_file(
+			&dir,
+			&RelativePath::new(MAP_INVENTORY_FILE).expect("map inventory"),
+			&serde_json::to_vec(expected).map_err(publication_error)?,
+			"hidden source map inventory",
+		),
+		_ => Err(publication_error(
+			"staged hidden source maps differ from the build output",
+		)),
+	}
+}
+
+// The destination inventory covers both generations during publication.
+// Interrupted moves can leave a subset on disk. Every present file must
+// still have the recorded digest before we can replace or remove it.
+fn owned_destination_maps(build: &Dir) -> Result<Option<MapInventory>, BuildError> {
 	let dir = match build
 		.open_dir(&RelativePath::new(BUILD_SOURCEMAPS_DIR_NAME).expect("map directory"))
 	{

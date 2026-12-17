@@ -1,4 +1,4 @@
-import { createView } from "../vorma.gen.ts";
+import { createView } from "../vorma.gen.app.ts";
 
 export default createView({
 	pattern: "/workspace/:section",

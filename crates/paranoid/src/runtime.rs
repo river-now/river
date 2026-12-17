@@ -24,9 +24,8 @@ use crate::db::{Database, PgSchemaName, Pool, Read, Write};
 use crate::fleet::{
 	CacheReader, CoalescingCacheKey, ConcurrencyLimit, CounterKey, CronKey, HolderPrefix, LeaseKey,
 	MutexKey, OnceKey, PgCoalescingCache, PgCoalescingCacheConfig, PgCounter, PgCron, PgCronConfig,
-	PgLease, PgLeaseRunOptions, PgMutex, PgOnce, PgRateLimiter, PgRateLimiterConfig, PgSemaphore,
-	PgThrottler, PgTopic, PgTopicConfig, PgTopicSubscription, SemaphoreKey, SubscriptionKey,
-	ThrottlerKey, ThrottlerSettings, TopicKey,
+	PgGateGroup, PgGatePolicy, PgLease, PgLeaseRunOptions, PgMutex, PgOnce, PgRateLimiter, PgTopic,
+	PgTopicConfig, PgTopicSubscription, RateLimit, SubscriptionKey, ThrottlerSettings, TopicKey,
 };
 use crate::installation::context::RuntimeContext;
 use crate::installation::layout::{PgLayout, V1LegacyLayout};
@@ -37,13 +36,16 @@ pub use crate::installation::lifecycle::{
 pub use crate::installation::mode::PgStorageCompatibility;
 use crate::installation::mode::{OpenedStorage, SharedRuntimeMode};
 use crate::installation::{
-	PgInstallationState, QueueRecoveryPolicy, RecordedInstallationIdentity,
-	inspect_installation_state,
+	PgInstallationState, RecordedInstallationIdentity, inspect_installation_state,
 };
-use crate::kv::{DocumentScope, Namespace, PgDocument, PgRaw, StateSchema};
+use crate::kv::{
+	PgDocuments, PgEncryptedDocuments, PgEncryptedRaw, PgRaw, RecordNamespace, StateSchema,
+};
 use crate::queue::PgQueue;
 use crate::upgrade::PgUpgradeStatus;
-use crate::upgrade::admission::{open_for_start, open_or_create_and_admit_runtime};
+use crate::upgrade::admission::{
+	RuntimeRegistration, open_for_start, open_or_create_and_admit_runtime,
+};
 pub use crate::{ParanoidError, ParanoidErrorKind};
 
 mod maintenance;
@@ -99,10 +101,34 @@ pub struct ParanoidConfig {
 /// new operations, drains active work, stops the background supervisor task, and removes this
 /// instance from `paranoid_instances`.
 pub struct Paranoid {
+	cache_fills: Arc<crate::fleet::cache::LocalFills>,
+	settlements: Arc<crate::fleet::gates::settlements::LocalSettlements>,
 	ctx: Arc<RuntimeContext>,
 }
 
+pub(super) mod upgrade_verification {
+	use super::{Paranoid, ParanoidConfig, ParanoidError};
+
+	/// Keeps the supervisor active without advancing storage upgrades in the background.
+	pub async fn start_runtime_without_upgrade_driver(
+		config: ParanoidConfig,
+	) -> Result<Paranoid, ParanoidError> {
+		Paranoid::start_inner(config, false).await
+	}
+
+	/// Stops at the V2 migrating phase so that tests can exercise lazy migration before backfill.
+	pub async fn cut_over_v1_to_v2_without_backfill(
+		runtime: &Paranoid,
+	) -> Result<(), ParanoidError> {
+		crate::upgrade::from_v1::cutover::perform_atomic_cutover(runtime.context()).await
+	}
+}
+
 impl Paranoid {
+	pub(crate) fn cache_waiter_count(&self) -> usize {
+		self.cache_fills.waiter_count()
+	}
+
 	/// Inspects what is recorded in `schema` without modifying the database, starting a runtime,
 	/// or spawning background tasks.
 	pub async fn inspect(
@@ -115,18 +141,12 @@ impl Paranoid {
 	/// Opens an existing installation (V2 or five-table v1) or creates a fresh V2 installation in
 	/// `config.schema`, registers this process in `paranoid_instances`, and starts the unified
 	/// background supervisor task.
+	///
+	/// Keep the Tokio runtime that starts Paranoid running until shutdown finishes. It runs
+	/// queue workers, managed claim renewal and cleanup, even for operations started from
+	/// another runtime. Each database pool also needs its own opening runtime to stay active.
 	pub async fn start(config: ParanoidConfig) -> Result<Self, ParanoidError> {
 		Self::start_inner(config, true).await
-	}
-
-	/// Internal integration-test hook: starts a runtime without activating the background upgrade
-	/// loop inside the supervisor so tests can deterministically exercise `V2Migrating`
-	/// lazy-migration paths before background backfill runs. Not part of the public API.
-	#[doc(hidden)]
-	pub async fn __test_start_without_upgrade_driver(
-		config: ParanoidConfig,
-	) -> Result<Self, ParanoidError> {
-		Self::start_inner(config, false).await
 	}
 
 	pub(crate) fn context(&self) -> &Arc<RuntimeContext> {
@@ -196,9 +216,11 @@ impl Paranoid {
 			&v1_layout,
 			installation,
 			identity,
-			instance_id,
-			storage_compatibility.storage_epoch(),
-			c::PARANOID_PROTOCOL_VERSION,
+			RuntimeRegistration {
+				instance_id,
+				storage_compatibility,
+				max_local_protocol: c::PARANOID_PROTOCOL_VERSION,
+			},
 		)
 		.await?;
 
@@ -219,6 +241,7 @@ impl Paranoid {
 			Some(lifecycle.clone()),
 		);
 		let ctx = Arc::new(RuntimeContext {
+			coherence: Default::default(),
 			installation_id: installation.installation_id,
 			instance_id,
 			layout: installation.layout,
@@ -229,7 +252,6 @@ impl Paranoid {
 			app_pool: pool,
 			background_pool,
 			holder_prefix: holder_prefix.as_str().to_owned(),
-			queue_recovery: installation.queue_recovery,
 			lifecycle,
 		});
 
@@ -241,10 +263,20 @@ impl Paranoid {
 				OpenedStorage::V2Migrating(_) | OpenedStorage::Draining => true,
 				OpenedStorage::Idle { .. } => false,
 			};
-		let supervisor = spawn_supervisor_task(Arc::clone(&ctx), shutdown_rx, run_upgrade_driver);
+		let settlements = Arc::default();
+		let supervisor = spawn_supervisor_task(
+			Arc::clone(&ctx),
+			Arc::clone(&settlements),
+			shutdown_rx,
+			run_upgrade_driver,
+		);
 		ctx.lifecycle.set_supervisor_task(supervisor);
 
-		Ok(Self { ctx })
+		Ok(Self {
+			ctx,
+			settlements,
+			cache_fills: Arc::default(),
+		})
 	}
 
 	/// Returns the persistent installation ID.
@@ -260,11 +292,6 @@ impl Paranoid {
 	/// Returns the PostgreSQL schema owned by this installation.
 	pub fn schema(&self) -> &PgSchemaName {
 		self.ctx.layout.schema()
-	}
-
-	/// Returns the installation's recorded Queue recovery policy.
-	pub fn queue_recovery(&self) -> QueueRecoveryPolicy {
-		self.ctx.queue_recovery
 	}
 
 	/// Initiates graceful shutdown idempotently and returns a handle to await completion.
@@ -289,22 +316,35 @@ impl Paranoid {
 	// KV and Document handles
 	// -----------------------------------------------------------------------
 
-	/// Builds a handle for a Raw KV namespace ([`Namespace::Core`] or [`Namespace::Named`])
-	/// without database work.
-	pub fn raw(&self, namespace: Namespace) -> PgRaw {
+	/// Selects a plaintext byte collection. The [`core_raw_namespace`](crate::kv::core_raw_namespace)
+	/// is also available before V1 cutover.
+	pub fn raw(&self, namespace: RecordNamespace) -> PgRaw {
 		PgRaw::new(Arc::clone(&self.ctx), namespace)
 	}
 
-	/// Builds a typed [`PgDocument`] handle for `scope` without database work.
-	pub fn document<T, C, Mode: Copy>(
+	/// Selects an encrypted byte collection. This neither accesses nor
+	/// converts the plaintext collection of the same name.
+	pub fn encrypted_raw(
 		&self,
-		scope: &DocumentScope<T, C, Mode>,
-	) -> PgDocument<T, C, Mode>
-	where
-		T: 'static,
-		C: 'static,
-	{
-		PgDocument::new(Arc::clone(&self.ctx), scope.clone())
+		namespace: RecordNamespace,
+		keyset: Arc<primitives_rs::crypto::keysets::Keyset>,
+	) -> PgEncryptedRaw {
+		PgEncryptedRaw::new(Arc::clone(&self.ctx), namespace, keyset)
+	}
+
+	/// Selects a plaintext collection. Use [`PgDocuments::using`] for typed reads and writes.
+	pub fn documents(&self, namespace: RecordNamespace) -> PgDocuments {
+		PgDocuments::new(Arc::clone(&self.ctx), namespace)
+	}
+
+	/// Selects an encrypted collection independent of plaintext documents.
+	/// The codec and application own decoded values and any copies they retain.
+	pub fn encrypted_documents(
+		&self,
+		namespace: RecordNamespace,
+		keyset: Arc<primitives_rs::crypto::keysets::Keyset>,
+	) -> PgEncryptedDocuments {
+		PgEncryptedDocuments::new(Arc::clone(&self.ctx), namespace, keyset)
 	}
 
 	// -----------------------------------------------------------------------
@@ -338,21 +378,42 @@ impl Paranoid {
 		PgOnce::new(Arc::clone(&self.ctx), key, options)
 	}
 
-	/// Builds a handle for one distributed semaphore without database work.
-	pub fn semaphore(&self, key: SemaphoreKey, settings: ConcurrencyLimit) -> PgSemaphore {
-		PgSemaphore::new(Arc::clone(&self.ctx), key, settings)
+	/// Registers a semaphore policy. Select resource keys with the returned group.
+	pub async fn open_semaphore(
+		&self,
+		database: impl Database<Write>,
+		policy: PgGatePolicy<ConcurrencyLimit>,
+	) -> Result<PgGateGroup<ConcurrencyLimit>, ParanoidError> {
+		crate::fleet::gates::policy::open_group(
+			Arc::clone(&self.ctx),
+			Arc::clone(&self.settlements),
+			database,
+			policy,
+		)
+		.await
 	}
 
-	/// Builds a handle from validated settings without database work.
-	pub fn throttler(&self, key: ThrottlerKey, settings: ThrottlerSettings) -> PgThrottler {
-		PgThrottler::new(Arc::clone(&self.ctx), key, settings)
+	/// Registers a throttler policy. Select resource keys with the returned group.
+	/// During V1 coexistence use unchanged settings and the original opaque key.
+	pub async fn open_throttler(
+		&self,
+		database: impl Database<Write>,
+		policy: PgGatePolicy<ThrottlerSettings>,
+	) -> Result<PgGateGroup<ThrottlerSettings>, ParanoidError> {
+		crate::fleet::gates::policy::open_group(
+			Arc::clone(&self.ctx),
+			Arc::clone(&self.settlements),
+			database,
+			policy,
+		)
+		.await
 	}
 
 	/// Opens a keyed rate-limiter group and creates or validates its persistent configuration.
 	pub async fn open_rate_limiter(
 		&self,
 		database: impl Database<Write>,
-		config: PgRateLimiterConfig,
+		config: PgGatePolicy<RateLimit>,
 	) -> Result<PgRateLimiter, ParanoidError> {
 		PgRateLimiter::open(Arc::clone(&self.ctx), database, config).await
 	}
@@ -362,7 +423,7 @@ impl Paranoid {
 		&self,
 		config: PgCoalescingCacheConfig<T, C>,
 	) -> Result<PgCoalescingCache<T, C>, crate::InvalidInputError> {
-		PgCoalescingCache::new(Arc::clone(&self.ctx), config)
+		PgCoalescingCache::new(Arc::clone(&self.ctx), Arc::clone(&self.cache_fills), config)
 	}
 
 	/// Opens a read-only cache handle. The schema may omit every encoder.
@@ -398,8 +459,8 @@ impl Paranoid {
 	// -----------------------------------------------------------------------
 
 	/// Builds a handle for the installation's Queue without database work.
-	pub fn queue(&self, payload_json_size_limit: usize) -> Result<PgQueue, ParanoidError> {
-		PgQueue::new(Arc::clone(&self.ctx), payload_json_size_limit)
+	pub fn queue(&self, payload_size_limit: usize) -> Result<PgQueue, ParanoidError> {
+		PgQueue::new(Arc::clone(&self.ctx), payload_size_limit)
 	}
 
 	// -----------------------------------------------------------------------

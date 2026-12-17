@@ -1,4 +1,5 @@
 import * as Result from "effect/Result";
+import { DOCUMENT_PROTOCOL } from "../protocol/contract.ts";
 
 /** A target scroll: a coordinate pair, or a hash that identifies an element to scroll into view. */
 export type ScrollTarget =
@@ -67,7 +68,7 @@ export function applyScroll(
 			}
 			if (
 				decoded.length === 0 ||
-				decoded.toLowerCase() === "top" ||
+				decoded.toLowerCase() === DOCUMENT_PROTOCOL.topFragment ||
 				target.scrollToTopIfMissing === true
 			) {
 				window.scrollTo(0, 0);

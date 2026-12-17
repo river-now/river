@@ -65,10 +65,33 @@ impl<'a> ErrorViewWire<'a> {
 	}
 }
 
+/// Conditional reuse settings for this page.
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CoherenceWire {
+	/// The origin-relative path for the client's live subscription.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub live_path: Option<&'static str>,
+}
+
+/// Proof of the successful output of a reusable data loader.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RouteProofWire {
+	/// Opaque proof for this exact data and its dependencies.
+	pub coherence_token: String,
+	/// When true, use the value paired with this same submitted token.
+	#[serde(skip_serializing_if = "std::ops::Not::not")]
+	pub unchanged: bool,
+}
+
 /// One matched route position on the wire. Only successful positions have records.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RouteRecordWire<'a> {
+	/// Present only for confirmed reusable data.
+	#[serde(flatten, skip_serializing_if = "Option::is_none")]
+	pub proof: Option<RouteProofWire>,
 	/// Optional error component for this position.
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub error_view: Option<ErrorViewWire<'a>>,
@@ -98,12 +121,12 @@ pub struct RouteRecordWire<'a> {
 	/// Navigation transition mode declared for this route position; omitted when `"blocking"`.
 	#[serde(skip_serializing_if = "TransitionMode::is_blocking")]
 	pub transition_mode: TransitionMode,
-	/// Present only for `"immediate"` routes to distinguish server-loaded routes
-	/// (including `()` output) from client-only routes (`false`).
+	/// Present on pages with conditional reuse and on `"immediate"` routes.
+	/// True for server loaders including those with `()` output.
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub has_server_loader: Option<bool>,
-	/// Absent for a position without a server loader or with a server loader that has output
-	/// type `()`. Present as `null` when the output is JSON `null`.
+	/// Omitted for client-only positions, `()` outputs, and confirmed reuse.
+	/// Present as `null` when a fresh output is JSON `null`.
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub server_output: Option<&'a RawValue>,
 }
@@ -210,6 +233,9 @@ impl DocumentAttrsWire<'_> {
 /// Matched route records and optional failure shared by document and navigation payloads.
 #[derive(Debug, Serialize)]
 pub struct PageWire<'a> {
+	/// Present only when the service enabled conditional reuse.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub coherence: Option<CoherenceWire>,
 	/// Successful route position records in outermost-to-innermost order.
 	pub routes: Vec<RouteRecordWire<'a>>,
 	/// Number of leading positions common to all paths matching the leaf pattern.
@@ -232,21 +258,20 @@ pub enum PackResolution {
 	Local,
 	/// The pack determines the route, but the full chain must own every query key.
 	StrictSearch,
-	/// The server resolves this member or outside exception when it wins the match.
+	/// The server resolves this member when it wins the match.
 	Server,
 }
 
-/// A GET pattern in an immediate pack. The pattern is already in wire form.
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PackGetEndpointWire<'a> {
-	/// Canonical pattern text.
-	pub pattern: &'a str,
-	/// Segments for the flat matcher.
-	pub segments: &'a [Segment],
-	/// Whether the path must end in a slash.
-	pub has_trailing_slash: bool,
-}
+/// Fixed-width, conservative routing guard. Position zero tests the path
+/// depth. Other positions test the length, first byte, and last byte of one
+/// canonical segment against 32-bit occupancy masks. The final flag requires
+/// a slash after that segment for flat trailing slash and subtree targets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct PackPathGuard(pub usize, pub u32, pub u32, pub u32, pub bool);
+
+/// The member's sorted position and its view and error stylesheet indices.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct PackStyles(pub usize, pub Vec<usize>, pub Vec<usize>);
 
 /// One route entry inside a local immediate transition pack on the wire.
 #[derive(Debug, Serialize)]
@@ -255,9 +280,12 @@ pub struct ImmediatePackRouteWire<'a> {
 	/// Optional error component for this position.
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub error_view: Option<ErrorViewWire<'a>>,
-	/// Static styles in this view's cascade order.
-	#[serde(skip_serializing_if = "<[String]>::is_empty")]
-	pub css_bundles: &'a [String],
+	/// Public hints about competing routes. A mask can identify a short segment.
+	#[serde(skip_serializing_if = "<[PackPathGuard]>::is_empty")]
+	pub path_guards: &'a [PackPathGuard],
+	/// The GET task middleware must run even without server loader data.
+	#[serde(skip_serializing_if = "std::ops::Not::not")]
+	pub server_check: bool,
 	/// Resolution policy when this route is the destination.
 	pub resolution: PackResolution,
 	/// Declared route pattern.
@@ -286,11 +314,14 @@ pub struct ImmediatePackWire<'a> {
 	/// Published URL of the module that exports the pack’s views and local routes.
 	pub import_url: &'a str,
 	/// Published URL paths of static chunk dependencies to preload.
-	#[serde(skip_serializing_if = "<[String]>::is_empty")]
-	pub dep_urls: &'a [String],
+	#[serde(skip_serializing_if = "Vec::is_empty")]
+	pub dep_urls: Vec<&'a str>,
 	/// Styles to prepare for this pack. Each route defines its own cascade order.
 	#[serde(skip_serializing_if = "<[String]>::is_empty")]
 	pub css_bundle_urls: &'a [String],
+	/// Indices in the pack's stylesheet list. The script is independent of stylesheet hashes.
+	#[serde(skip_serializing_if = "<[PackStyles]>::is_empty")]
+	pub styles: &'a [PackStyles],
 }
 
 /// Browser navigation JSON payload returned for `?vorma-json` requests.
@@ -308,7 +339,7 @@ pub struct NavPayload<'a> {
 	/// Additional module preload URLs beyond the client entry's static dependencies.
 	#[serde(skip_serializing_if = "<[String]>::is_empty")]
 	pub deps: &'a [String],
-	/// Layout-scoped immediate transition packs whose shell matched and committed in this response.
+	/// Immediate transition packs for layouts that matched and committed in this response.
 	#[serde(skip_serializing_if = "Vec::is_empty")]
 	pub immediate_packs: Vec<ImmediatePackWire<'a>>,
 }
@@ -335,8 +366,14 @@ pub struct BootstrapPayload<'a> {
 	pub page: PageWire<'a>,
 	/// Deterministic identifier of the active client build.
 	pub client_build_id: &'a str,
-	/// Server declaration contract hash.
+	/// Version of the Vorma wire encoding.
+	pub protocol_version: &'static str,
+	/// Immutable script graph that can execute with the document's entry.
+	pub runtime_version: &'a str,
+	/// Page data contract shared by browser and bundled clients.
 	pub contract_version: &'a str,
+	/// API version computed from the server's endpoint contracts.
+	pub api_version: &'a str,
 	/// Canonical request destination (path and optional non-empty query without a lone trailing `?`).
 	pub destination: &'a str,
 	/// Resolved attributes for `<html>`, `<head>`, and `<body>`.
@@ -345,7 +382,7 @@ pub struct BootstrapPayload<'a> {
 	/// Present as `true` only for development builds.
 	#[serde(skip_serializing_if = "std::ops::Not::not")]
 	pub is_dev: bool,
-	/// Layout-scoped immediate transition packs whose shell matched and committed in this response.
+	/// Immediate transition packs for layouts that matched and committed in this response.
 	#[serde(skip_serializing_if = "Vec::is_empty")]
 	pub immediate_packs: Vec<ImmediatePackWire<'a>>,
 }

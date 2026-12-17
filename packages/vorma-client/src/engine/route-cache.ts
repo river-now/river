@@ -8,6 +8,7 @@ import type { RouteRecord } from "../protocol/wire.ts";
 import { getActiveCandidate } from "./candidate-slot.ts";
 import type { ClientCache } from "./client-cache.ts";
 import { buildCacheKey, createClientCache } from "./client-cache.ts";
+import { recordPreparedChain } from "./client-loaders.ts";
 import type { CommittedFrame } from "./core-state.ts";
 import type { ClientCtx } from "./ctx.ts";
 import { PrefetchError } from "./errors.ts";
@@ -17,12 +18,7 @@ import { retainLayerResources } from "./layer-resources.ts";
 import type { PrefetchWork, Preparation, PreparedPage } from "./prepare.ts";
 import { createPrefetchWork, startPreparation } from "./prepare.ts";
 import type { ClientTimerHandle } from "./runtime.ts";
-import {
-	addSyncFinalizer,
-	checkScopeClosed,
-	closeScope,
-	MAX_TIMER_MILLIS,
-} from "./runtime.ts";
+import { checkScopeClosed, closeScope, MAX_TIMER_MILLIS } from "./runtime.ts";
 import { getCoreState, patchState, reportBuildSkew } from "./state.ts";
 import { readDestination } from "./targets.ts";
 import type { BuildSkew, LayerDataState, PrefetchResult } from "./types.ts";
@@ -225,6 +221,14 @@ export type InflightDestinationEntry = {
 };
 
 export type RouteCacheWrite = {
+	/** Local edits can change the visible destination without changing the inputs of this read. */
+	readonly destination: string;
+	/**
+	 * The first complete page preparation or server reconciliation sets this
+	 * timestamp. A new deployment can delay publication, and invalidation can
+	 * forbid publication. Neither event changes the age of the server answer.
+	 */
+	firstPreparedAt?: number;
 	state:
 		| {
 				readonly kind: "pending";
@@ -234,13 +238,18 @@ export type RouteCacheWrite = {
 				readonly kind: "received";
 				readonly records: ReadonlyArray<RouteRecord>;
 		  }
+		| {
+				/** A kept preparation already published its eligible cache entries. */
+				readonly kind: "published";
+				readonly records: ReadonlyArray<RouteRecord>;
+		  }
 		| { readonly kind: "retired" };
 };
 
 /** Unified route cache store owned by `ClientCtx`. */
 export type RouteCacheStore = {
 	readonly inflight: Map<string, InflightDestinationEntry>;
-	readonly writes: Map<RouteCacheWrite, string>;
+	readonly writes: Set<{ readonly write: RouteCacheWrite }>;
 	readonly destinations: ClientCache<RetainedDestination>;
 	readonly layers: ClientCache<RetainedLayer>;
 };
@@ -259,7 +268,7 @@ function releaseRetention(entry: Retention): void {
 export function createRouteCacheStore(owner: Scope.Closeable): RouteCacheStore {
 	return {
 		inflight: new Map(),
-		writes: new Map(),
+		writes: new Set(),
 		destinations: createClientCache<RetainedDestination>({
 			owner,
 			capacity: MAX_RETAINED_DESTINATIONS,
@@ -273,8 +282,17 @@ export function createRouteCacheStore(owner: Scope.Closeable): RouteCacheStore {
 	};
 }
 
-export function createRouteCacheWrite(): RouteCacheWrite {
-	return { state: { kind: "pending", excluded: new Map() } };
+export function createRouteCacheWrite(destination: string): RouteCacheWrite {
+	return { destination, state: { kind: "pending", excluded: new Map() } };
+}
+
+/** Only a complete page or server reconciliation can establish the age of a shared read. */
+export function recordPagePreparationTime(
+	ctx: ClientCtx,
+	write: RouteCacheWrite,
+): number {
+	write.firstPreparedAt ??= ctx.runtime.monotonicTimeMillis();
+	return write.firstPreparedAt;
 }
 
 /** A speculative read that lost eligibility before adoption must restart.
@@ -301,35 +319,32 @@ export function acceptRouteRecords(
 	return true;
 }
 
-/** Track reads only until their owner closes. The committed frame can keep writing during immediate reconciliation. */
-export function trackRouteCacheWrite(
+/** Each owner can release its hold independently during a handoff. */
+export function holdRouteCacheWrite(
 	ctx: ClientCtx,
-	input: {
-		readonly scope: Scope.Closeable;
-		readonly destination: string;
-		readonly cacheWrite: RouteCacheWrite;
-	},
-): void {
-	ctx.routeCache.writes.set(input.cacheWrite, input.destination);
-	addSyncFinalizer(input.scope, () => {
-		ctx.routeCache.writes.delete(input.cacheWrite);
-	});
+	write: RouteCacheWrite,
+): () => void {
+	const hold = { write };
+	ctx.routeCache.writes.add(hold);
+	return () => {
+		ctx.routeCache.writes.delete(hold);
+	};
 }
 
-function retireWrites(ctx: ClientCtx, selection?: PageSelection): void {
-	const frame = getCoreState(ctx).frame;
-	if (
-		frame !== undefined &&
-		(selection === undefined || checkSelectedPage(selection, frame))
-	) {
-		frame.cacheWrite.state = { kind: "retired" };
-	}
-	for (const [write, destination] of ctx.routeCache.writes) {
-		const { state } = write;
+function retireWrites(
+	ctx: ClientCtx,
+	selection?: PageSelection,
+	committing?: RouteCacheWrite,
+): void {
+	function retireWrite(write: RouteCacheWrite): void {
+		if (write === committing || write.state.kind === "retired") {
+			return;
+		}
+		const { destination, state } = write;
 		if (
 			selection === undefined ||
 			selection.destinations.has(destination) ||
-			(state.kind === "received" &&
+			(state.kind !== "pending" &&
 				state.records.some((record) =>
 					selection.patterns.has(record.pattern),
 				))
@@ -348,6 +363,13 @@ function retireWrites(ctx: ClientCtx, selection?: PageSelection): void {
 				}
 			}
 		}
+	}
+	const frame = getCoreState(ctx).frame;
+	if (frame !== undefined) {
+		retireWrite(frame.cacheWrite);
+	}
+	for (const { write } of ctx.routeCache.writes) {
+		retireWrite(write);
 	}
 }
 
@@ -468,16 +490,43 @@ function scheduleEviction(
 	return timer;
 }
 
+function canRetainOutputs(ctx: ClientCtx, prepared: PreparedPage): boolean {
+	const demand = getFreshnessDemand(ctx.freshness);
+	return (
+		prepared.cacheWrite.state.kind === "received" &&
+		prepared.error === undefined &&
+		getCoreState(ctx).lifecycle === "ready" &&
+		prepared.generation === ctx.generation &&
+		(demand === null || prepared.readSequence > demand.afterSequence)
+	);
+}
+
+/** Layer eviction can run application cleanup, including navigation or invalidation of this very read. */
+export function retainLayerEntries(
+	ctx: ClientCtx,
+	prepared: PreparedPage,
+	positions: Iterable<number>,
+): void {
+	const releaseWrite = holdRouteCacheWrite(ctx, prepared.cacheWrite);
+	try {
+		for (const index of positions) {
+			if (!canRetainOutputs(ctx, prepared)) {
+				return;
+			}
+			retainLayerEntry(ctx, prepared, index);
+		}
+	} finally {
+		releaseWrite();
+	}
+}
+
 /** Retains one individual route layer according to its `staleTimeMillis` and `retainTimeMillis`. */
-export function retainLayerEntry(
+function retainLayerEntry(
 	ctx: ClientCtx,
 	input: PreparedPage,
 	index: number,
 ): void {
-	if (
-		input.reusedLayerPreparedAt?.has(index) === true ||
-		input.generation !== ctx.generation
-	) {
+	if (input.reusedLayerPreparedAt?.has(index) === true) {
 		return;
 	}
 	const entry = input.entries[index];
@@ -488,20 +537,13 @@ export function retainLayerEntry(
 	const staleTimeMillis = entry.view?.staleTimeMillis ?? 0;
 	const retainTimeMillis = entry.view?.retainTimeMillis ?? 0;
 	const effectiveRetainMillis = Math.max(staleTimeMillis, retainTimeMillis);
-	if (
-		effectiveRetainMillis <= 0 ||
-		input.cacheWrite.state.kind === "retired"
-	) {
-		return;
-	}
-	const demand = getFreshnessDemand(ctx.freshness);
-	if (demand !== null && input.readSequence <= demand.afterSequence) {
+	if (effectiveRetainMillis <= 0) {
 		return;
 	}
 	const isImmediate =
 		record?.transitionMode === TRANSITION_MODE_PROTOCOL.immediate;
 	const hasServerLoader = record?.hasServerLoader ?? false;
-	const hasClientLoader = entry.view?.clientLoader !== undefined;
+	const { hasClientLoader } = entry;
 
 	const serverUnwrapped = unwrapLayerOutput({
 		value: entry.match.serverOutput,
@@ -517,7 +559,7 @@ export function retainLayerEntry(
 		return;
 	}
 	const key = buildCacheKey({
-		destination: input.destination,
+		destination: input.cacheWrite.destination,
 		pattern: entry.match.pattern,
 		params: entry.match.params,
 		splatValues: entry.match.splatValues,
@@ -550,7 +592,7 @@ export function retainLayerEntry(
 	}
 	const data: CachedLayerData = {
 		pattern: entry.match.pattern,
-		destination: input.destination,
+		destination: input.cacheWrite.destination,
 		clientLoaderInputRecords: hasClientLoader ? input.records : undefined,
 		rawServerOutput: serverUnwrapped.raw,
 		rawClientOutput: clientUnwrapped.raw,
@@ -609,30 +651,19 @@ export function retainPreparedOutputs(
 	input: { readonly prepared: PreparedPage },
 ): void {
 	const { prepared } = input;
-	if (
-		prepared.cacheWrite.state.kind === "retired" ||
-		prepared.error !== undefined ||
-		getCoreState(ctx).lifecycle !== "ready" ||
-		prepared.generation !== ctx.generation
-	) {
-		return;
-	}
-	const demand = getFreshnessDemand(ctx.freshness);
-	if (demand !== null && prepared.readSequence <= demand.afterSequence) {
-		return;
-	}
-
 	// Retain each individual layer independently (without requiring ancestors to declare staleTimeMillis),
 	// preserving the original TTL for any position reused from a fresh cache entry.
-	for (let index = 0; index < prepared.entries.length; index += 1) {
-		retainLayerEntry(ctx, prepared, index);
+	retainLayerEntries(ctx, prepared, prepared.entries.keys());
+	// Only reuse client loader work after the server has verified the inputs.
+	if (prepared.coherence !== undefined || !canRetainOutputs(ctx, prepared)) {
+		return;
 	}
 
 	const freshUntil = resolvePageFreshUntil(prepared);
 	if (freshUntil === undefined) {
 		return;
 	}
-	const key = prepared.destination;
+	const key = prepared.cacheWrite.destination;
 	const existing = ctx.routeCache.destinations.get(key);
 	if (
 		existing !== undefined &&
@@ -779,9 +810,12 @@ function endInflightEntry(
 	return preparation;
 }
 
-/** Retires all in-flight preparations, retained destinations, and cached per-layer entries. */
-export function retireAllRouteCache(ctx: ClientCtx): void {
-	retireWrites(ctx);
+/** Retire all prior writes and cached entries. A new deployment keeps only its committing read. */
+export function retireAllRouteCache(
+	ctx: ClientCtx,
+	committing?: RouteCacheWrite,
+): void {
+	retireWrites(ctx, undefined, committing);
 	ctx.routeCache.destinations.clear();
 	ctx.routeCache.layers.clear();
 	const entries = [...ctx.routeCache.inflight.values()];
@@ -796,7 +830,9 @@ export function recordBuildSkewAndRetire(
 	skew: BuildSkew,
 ): void {
 	ctx.immediatePacks.clear();
+	ctx.clientLoaderRegistry.clearDeployment();
 	retireAllRouteCache(ctx);
+
 	reportBuildSkew(ctx, skew);
 }
 
@@ -815,7 +851,12 @@ export function evictRouteCacheSelection(
 		destination,
 		retained,
 	] of ctx.routeCache.destinations.entries()) {
-		if (checkSelectedPage(selection, retained.prepared)) {
+		if (
+			checkSelectedPage(selection, {
+				destination,
+				records: retained.prepared.records,
+			})
+		) {
 			ctx.routeCache.destinations.remove(destination);
 		}
 	}
@@ -860,9 +901,10 @@ function openInflightEntry(
 		handles: new Set([handle]),
 		observers: new Set(),
 	};
+	const destination = readDestination(url);
 	const entry: InflightDestinationEntry = {
-		work: createPrefetchWork(),
-		destination: readDestination(url),
+		work: createPrefetchWork(destination),
+		destination,
 		href: url.href,
 		state: starting,
 	};
@@ -910,7 +952,22 @@ function openInflightEntry(
 				return;
 			}
 			if (outcome.kind === "prepared") {
-				retainPreparedOutputs(ctx, { prepared: outcome });
+				// A different deployment stays available for adoption as a
+				// complete page. Its views and outputs cannot serve this one.
+				if (
+					outcome.assetBuildId ===
+					getCoreState(ctx).frame?.assetBuildId
+				) {
+					recordPreparedChain(ctx.clientLoaderRegistry, outcome);
+					retainPreparedOutputs(ctx, { prepared: outcome });
+					const write = outcome.cacheWrite;
+					if (write.state.kind === "received") {
+						write.state = {
+							kind: "published",
+							records: write.state.records,
+						};
+					}
+				}
 				return;
 			}
 			endInflightEntry(
@@ -929,6 +986,7 @@ function openInflightEntry(
 			);
 			if (outcome.kind === "build-skew") {
 				recordBuildSkewAndRetire(ctx, outcome.skew);
+				ctx.replacePendingPageReads();
 			}
 		}),
 	);

@@ -4,6 +4,10 @@
 use crate::ParanoidError;
 use crate::contract::constants::{CURRENT_FORMAT_VERSION, MAX_SUPPORTED_FORMAT_VERSION};
 
+// A binary must be able to read every row it writes.
+const _: () =
+	assert!(CURRENT_FORMAT_VERSION >= 1 && CURRENT_FORMAT_VERSION <= MAX_SUPPORTED_FORMAT_VERSION);
+
 /// Verifies that a row's `format_version` is within `1..=MAX_SUPPORTED_FORMAT_VERSION`.
 pub(crate) fn check_row_format_version(found: i16) -> Result<(), ParanoidError> {
 	if (1..=MAX_SUPPORTED_FORMAT_VERSION).contains(&found) {

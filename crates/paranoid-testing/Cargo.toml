@@ -1,6 +1,6 @@
 [package]
 name = "paranoid-testing"
-version = "0.0.1-pre.16"
+version = "0.0.1-pre.17"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT OR Apache-2.0"
@@ -17,8 +17,8 @@ bollard = { version = "0.22.0", default-features = false, features = [
 futures-util = { version = "0.3.34", default-features = false, features = [
 	"std",
 ] }
-paranoid = { path = "../paranoid", version = "0.0.1-pre.16", default-features = false }
-primitives-rs = { version = "0.0.1-pre.17", default-features = false, features = [
+paranoid = { path = "../paranoid", version = "0.0.1-pre.17", default-features = false }
+primitives-rs = { version = "0.0.1-pre.18", default-features = false, features = [
 	"byte-encoding",
 	"child-process",
 	"json",

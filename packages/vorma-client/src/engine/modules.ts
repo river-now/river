@@ -1,5 +1,6 @@
 import * as Effect from "effect/Effect";
 import * as Result from "effect/Result";
+import { rememberRefreshFamilies } from "./refresh.ts";
 import type { RendererNeutralViewDef } from "./views.ts";
 import { checkRendererNeutralView } from "./views.ts";
 
@@ -50,9 +51,12 @@ export function selectView<View extends { readonly pattern: string }>(input: {
 }
 
 export function validateView(input: {
-	readonly view: RendererNeutralViewDef;
+	readonly view: unknown;
 	readonly pattern: string;
 }): Result.Result<RendererNeutralViewDef, string> {
+	if (!checkRendererNeutralView(input.view)) {
+		return Result.fail(`Invalid view for ${input.pattern}.`);
+	}
 	if (input.view.pattern !== input.pattern) {
 		return Result.fail(
 			`The view for ${input.pattern} declares pattern ${input.view.pattern}`,
@@ -119,6 +123,7 @@ export function loadView(input: {
 				cause: view.failure,
 			});
 		}
+		rememberRefreshFamilies(view.success, imported);
 		return view.success;
 	});
 }

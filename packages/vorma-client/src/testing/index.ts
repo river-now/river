@@ -2,17 +2,20 @@
  * `@vorma/client/testing` provides renderer-neutral in-memory test helpers
  * (`createMemoryHost` and `createVormaTestClient`) that execute the real
  * `@vorma/client` engine against a zero-DOM in-memory `NavigationHost`.
+ * Use inspectClient and observeClientInspections with any mounted client for
+ * opt-in redacted inspection without adding a renderer, global hook or transport.
  * Applications importing this entry must declare `effect` 4.2.1 or later.
  */
-
 import type * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import type * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Atom from "effect/reactivity/Atom";
 import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import * as Result from "effect/Result";
+import * as Stream from "effect/Stream";
 import { applicationContextsAtom, coreStateAtom } from "../engine/atoms.ts";
 import {
 	createClientCtx,
@@ -26,16 +29,22 @@ import type {
 } from "../engine/core-state.ts";
 import { INITIAL_CORE_STATE } from "../engine/core-state.ts";
 import type { ClientCtx } from "../engine/ctx.ts";
+import { registerClientService } from "../engine/ctx.ts";
+import type {
+	ApiEndpointStreamOptions,
+	StreamEndpointOperation,
+} from "../engine/endpoint-stream.ts";
 import type { ApiEndpointError } from "../engine/errors.ts";
 import {
 	AssetPreloadError,
 	NavError,
 	PrefetchError,
 } from "../engine/errors.ts";
-import { publishEvent, registerNavFailureReporter } from "../engine/events.ts";
+import { publishEvent } from "../engine/events.ts";
 import type { AppContract, RuntimeApp } from "../engine/generated-types.ts";
 import type {
 	AnyApiEndpointCall,
+	StreamApiEndpointCall,
 	AnyPatternMatch,
 	NavTarget,
 	RawTarget,
@@ -49,11 +58,7 @@ import { createLinkIntent } from "../engine/link-intent.ts";
 import { startNav } from "../engine/nav.ts";
 import { holdPrefetch } from "../engine/route-cache.ts";
 import { getCoreState, writeCoreState } from "../engine/state.ts";
-import {
-	DEFAULT_BASE_HREF,
-	readDestination,
-	resolveTargetHref,
-} from "../engine/targets.ts";
+import { readDestination, resolveTargetHref } from "../engine/targets.ts";
 import type {
 	ActiveApiEndpointCall,
 	ApiEndpointSuccess,
@@ -61,6 +66,7 @@ import type {
 	ClientEvent,
 	CommitReason,
 	InvalidateClientDataOptions,
+	RevalidationOptions,
 	NavOptions,
 	NavResult,
 	PageError,
@@ -72,11 +78,17 @@ import { createUiAdapterHost } from "../engine/ui-adapter-api.ts";
 import type { VormaUiAdapterHost } from "../engine/ui-adapter-api.ts";
 import { syncUrlOnCtx } from "../engine/url-sync.ts";
 import type { RendererNeutralViewDef } from "../engine/views.ts";
+import { DEFAULT_BASE_HREF } from "../protocol/contract.ts";
 import type {
 	BootstrapPayload,
 	DocumentAttrs,
 	RouteRecord,
 } from "../protocol/wire.ts";
+import {
+	MEMORY_CLIENT_CONTRACT,
+	MEMORY_RUNTIME_VERSION,
+} from "./memory-host.ts";
+export { MEMORY_CLIENT_CONTRACT } from "./memory-host.ts";
 import { buildMemoryPageResponse, createMemoryHost } from "./memory-host.ts";
 import type {
 	MemoryEndpointHandler,
@@ -91,6 +103,18 @@ import type {
 } from "./memory-host.ts";
 
 export {
+	inspectClient,
+	observeClientInspections,
+	type ClientInspection,
+	type ClientInspectionOverflow,
+	type PageInspection,
+	type FailureInspection,
+	type LoaderInspection,
+	type LayerInspection,
+} from "./inspection.ts";
+
+const TEST_BUILD_ID = "vorma-test";
+export {
 	buildMemoryPageResponse,
 	createMemoryHost,
 	type MemoryEndpointHandler,
@@ -104,7 +128,12 @@ export {
 	type MemoryWireRoute,
 };
 
-/** Seeded route pattern match for a test page state. */
+/**
+ * A successful blocking layer. Include an output key to declare a settled
+ * loader, even if its result is undefined. Omit the key to declare no loader.
+ * To drive an immediate layer through its pending and settled states use a
+ * MemoryHost route or pack with the corresponding loader declarations.
+ */
 export type VormaTestPageMatch = {
 	/** Authored route pattern string (for example, `"/"` or `"/rooms/:room_id"`). */
 	readonly pattern: string;
@@ -162,6 +191,8 @@ export type VormaTestClientHandlers<App extends AppContract> = {
 	readonly prefetchFn?: VormaClientService<App>["prefetch"];
 	/** Overrides `client.preloadAssets`; when omitted, the real engine preloads assets via `memoryHost`. */
 	readonly preloadAssetsFn?: VormaClientService<App>["preloadAssets"];
+	/** Overrides each stream subscription. The default uses memoryHost.fetch. */
+	readonly streamApiEndpointFn?: StreamEndpointOperation<App>;
 	/** Overrides `client.callApiEndpoint`; when omitted, the real engine calls `memoryHost.fetch`. */
 	readonly callApiEndpointFn?: (
 		call: AnyApiEndpointCall<App>,
@@ -244,12 +275,15 @@ export type VormaTestCalls<App extends AppContract> = {
 	readonly prefetches: ReadonlyArray<VormaTestPrefetchCall<App>>;
 	/** Recorded `client.preloadAssets` invocations with their resolved hrefs. */
 	readonly assetPreloads: ReadonlyArray<VormaTestAssetPreloadCall<App>>;
+	/** Recorded stream subscriptions, including the cursor and frame limit. */
+	readonly apiEndpointStreams: ReadonlyArray<{
+		readonly call: StreamApiEndpointCall<App>;
+		readonly options: ApiEndpointStreamOptions | undefined;
+	}>;
 	/** Recorded `client.callApiEndpoint` calls. */
 	readonly apiEndpointCalls: ReadonlyArray<AnyApiEndpointCall<App>>;
 	/** Recorded `client.revalidate` option payloads. */
-	readonly revalidations: ReadonlyArray<
-		{ readonly skipWorkIndicator?: boolean } | undefined
-	>;
+	readonly revalidations: ReadonlyArray<RevalidationOptions | undefined>;
 	/** Recorded `client.invalidateClientData` option payloads. */
 	readonly invalidations: ReadonlyArray<
 		InvalidateClientDataOptions | undefined
@@ -329,11 +363,10 @@ function toBootstrapRoutes(
 			clientOnlySearchShape: undefined,
 			moduleUrl: null,
 			transitionMode: "blocking",
-			hasServerLoader: entry.serverOutput !== undefined,
-			serverOutput:
-				entry.serverOutput === undefined
-					? { kind: "absent" }
-					: { kind: "present", value: entry.serverOutput },
+			hasServerLoader: Object.hasOwn(entry, "serverOutput"),
+			serverOutput: Object.hasOwn(entry, "serverOutput")
+				? { kind: "present", value: entry.serverOutput }
+				: { kind: "absent" },
 		};
 	});
 }
@@ -353,6 +386,7 @@ function toRouteEntries(
 				clientOutput: entry.clientOutput,
 			} as AnyPatternMatch<RuntimeApp>,
 			view: undefined,
+			hasClientLoader: Object.hasOwn(entry, "clientOutput"),
 			layerResources: createLayerResources({
 				owner: ctx.generation,
 				onCleanupErrorFn: () => undefined,
@@ -374,14 +408,18 @@ function readSeedFromCtx(
 		historyEntryKey: frame?.entryKey,
 		historyState: frame?.historyState,
 		matches:
-			frame?.entries.map((entry) => {
+			frame?.entries.map((entry, index) => {
 				return {
 					pattern: entry.match.pattern,
 					params: entry.match.params,
 					splatValues: entry.match.splatValues,
 					input: entry.match.input,
-					serverOutput: entry.match.serverOutput,
-					clientOutput: entry.match.clientOutput,
+					...(frame.records[index]!.hasServerLoader
+						? { serverOutput: entry.match.serverOutput }
+						: {}),
+					...(entry.hasClientLoader
+						? { clientOutput: entry.match.clientOutput }
+						: {}),
 				};
 			}) ?? [],
 		...(frame?.error?.error === undefined
@@ -410,6 +448,9 @@ function applySeedToCtx(input: {
 	readonly previousSeed?: VormaTestStateSeed;
 }): void {
 	const { ctx, memoryHost, seed } = input;
+	if (getCoreState(ctx).lifecycle === "disposed") {
+		return;
+	}
 	const origin = resolveTestOrigin(seed);
 	const resolvedUrl = new URL(seed.href ?? "/", origin);
 	memoryHost.setCurrentEntry({
@@ -431,12 +472,14 @@ function applySeedToCtx(input: {
 	const revision = input.advanceRevision
 		? ++ctx.frameRevision
 		: (previousFrame?.revision ?? ++ctx.frameRevision);
+	const destination = readDestination(resolvedUrl);
 	const nextFrame: CommittedFrame = {
+		assetBuildId: TEST_BUILD_ID,
 		kind: "prepared",
-		cacheWrite: { state: { kind: "retired" } },
+		cacheWrite: { destination, state: { kind: "retired" } },
 		revision,
 		href: resolvedUrl.href,
-		destination: readDestination(resolvedUrl),
+		destination,
 		clientLoaderLocation: {
 			href: resolvedUrl.href,
 			historyState: seed.historyState,
@@ -460,7 +503,10 @@ function applySeedToCtx(input: {
 		readSequence: ++ctx.lastSequence,
 		generation: ctx.generation,
 		preparedAt: ctx.runtime.monotonicTimeMillis(),
-		records: toBootstrapRoutes(seed.matches ?? []),
+		records:
+			entries === previousFrame?.entries
+				? previousFrame.records
+				: toBootstrapRoutes(seed.matches ?? []),
 		serverFailure: undefined,
 		immediatePacks: [],
 		entryKey: seed.historyEntryKey ?? entry?.entryKey,
@@ -500,9 +546,16 @@ function applySeedToCtx(input: {
 export function createVormaTestClient<App extends AppContract>(
 	options?: VormaTestClientOptions<App>,
 ): VormaTestClient<App> {
-	return createRuntimeTestClient(
-		options as unknown as VormaTestClientOptions<RuntimeApp>,
-	) as unknown as VormaTestClient<App>;
+	// A borrowed registry can have subscribers from a previous test. Publish
+	// its new frame and service ownership together so a listener cannot see
+	// the new frame through a disposed client during setup.
+	let runtimeClient!: VormaTestClient<RuntimeApp>;
+	Atom.batch(() => {
+		runtimeClient = createRuntimeTestClient(
+			options as unknown as VormaTestClientOptions<RuntimeApp>,
+		);
+	});
+	return runtimeClient as unknown as VormaTestClient<App>;
 }
 
 function createRuntimeTestClient(
@@ -523,8 +576,9 @@ function createRuntimeTestClient(
 		guaranteedPrefixLength: 0,
 		failure: undefined,
 		immediatePacks: [],
-		clientBuildId: "vorma-test",
-		contractVersion: undefined,
+		clientBuildId: TEST_BUILD_ID,
+		...MEMORY_CLIENT_CONTRACT,
+		runtimeVersion: MEMORY_RUNTIME_VERSION,
 		destination: readDestination(initialUrl),
 		documentAttrs: EMPTY_DOCUMENT_ATTRS,
 		devMode: false,
@@ -558,10 +612,12 @@ function createRuntimeTestClient(
 	const historyTraversals: Array<number> = [];
 	const prefetches: Array<VormaTestPrefetchCall<RuntimeApp>> = [];
 	const assetPreloads: Array<VormaTestAssetPreloadCall<RuntimeApp>> = [];
+	const apiEndpointStreams: Array<{
+		call: StreamApiEndpointCall<RuntimeApp>;
+		options: ApiEndpointStreamOptions | undefined;
+	}> = [];
 	const apiEndpointCalls: Array<AnyApiEndpointCall<RuntimeApp>> = [];
-	const revalidations: Array<
-		{ readonly skipWorkIndicator?: boolean } | undefined
-	> = [];
+	const revalidations: Array<RevalidationOptions | undefined> = [];
 	const invalidations: Array<InvalidateClientDataOptions | undefined> = [];
 	const navFailures: Array<NavError> = [];
 	const linkFailures: Array<unknown> = [];
@@ -573,6 +629,7 @@ function createRuntimeTestClient(
 		prefetches,
 		assetPreloads,
 		apiEndpointCalls,
+		apiEndpointStreams,
 		revalidations,
 		invalidations,
 		navFailures,
@@ -587,6 +644,7 @@ function createRuntimeTestClient(
 	>;
 
 	const ctx = createClientCtx({
+		clientContract: MEMORY_CLIENT_CONTRACT,
 		host: memoryHost,
 		registry,
 		getServices: () => assembledServices as Context.Context<never>,
@@ -607,8 +665,8 @@ function createRuntimeTestClient(
 		initialSeed.apiEndpointCalls !== undefined ||
 		initialSeed.workIndicatorActive !== undefined ||
 		initialSeed.buildSkew !== undefined ||
-		(initialSeed.matches?.some(
-			(match) => match.clientOutput !== undefined,
+		(initialSeed.matches?.some((match) =>
+			Object.hasOwn(match, "clientOutput"),
 		) ??
 			false);
 	if (hasSeedOverlay) {
@@ -709,6 +767,15 @@ function createRuntimeTestClient(
 				return managed.client.preloadAssets(target);
 			});
 		},
+		streamApiEndpoint: (call, streamOptions) => {
+			return Stream.suspend(() => {
+				apiEndpointStreams.push({ call, options: streamOptions });
+				return (
+					handlers.streamApiEndpointFn ??
+					managed.client.streamApiEndpoint
+				)(call, streamOptions);
+			});
+		},
 		callApiEndpoint: (call) => {
 			return Effect.suspend(() => {
 				const rawCall = call as AnyApiEndpointCall<RuntimeApp>;
@@ -754,13 +821,16 @@ function createRuntimeTestClient(
 			});
 		},
 	};
-	registerNavFailureReporter(wrappedClient, (error) => {
-		navFailures.push(error);
-		publishEvent(ctx, {
-			kind: "failure-reported",
-			source: "nav",
-			cause: error,
-		});
+	registerClientService(wrappedClient, {
+		ctx,
+		reportNavFailureFn: (error) => {
+			navFailures.push(error);
+			publishEvent(ctx, {
+				kind: "failure-reported",
+				source: "nav",
+				cause: error,
+			});
+		},
 	});
 
 	const baseServices = options?.services ?? Context.empty();
@@ -837,6 +907,9 @@ function createRuntimeTestClient(
 			});
 		},
 		updateState: (updateFn) => {
+			if (getCoreState(ctx).lifecycle === "disposed") {
+				return;
+			}
 			const current = readSeedFromCtx(ctx, initialOrigin);
 			applySeedToCtx({
 				ctx,
@@ -855,6 +928,7 @@ function createRuntimeTestClient(
 			prefetches.length = 0;
 			assetPreloads.length = 0;
 			apiEndpointCalls.length = 0;
+			apiEndpointStreams.length = 0;
 			revalidations.length = 0;
 			invalidations.length = 0;
 			navFailures.length = 0;
@@ -867,7 +941,10 @@ function createRuntimeTestClient(
 			}
 			Effect.runCallback(managed.disposeEffect(), {
 				onExit: () => {
-					registry.set(coreStateAtom, INITIAL_CORE_STATE);
+					registry.set(coreStateAtom, {
+						...INITIAL_CORE_STATE,
+						lifecycle: "disposed",
+					});
 					registry.set(applicationContextsAtom, Option.none());
 					if (ownsRegistry) {
 						registry.dispose();

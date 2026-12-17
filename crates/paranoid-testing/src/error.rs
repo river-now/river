@@ -88,10 +88,10 @@ impl PgTestHarnessError {
 	pub(crate) fn with_source(
 		phase: PgTestHarnessPhase,
 		reason: impl Into<String>,
-		source: impl Error + Send + Sync + 'static,
+		source: impl Into<Box<dyn Error + Send + Sync>>,
 	) -> Self {
 		Self {
-			source: Some(Box::new(source)),
+			source: Some(source.into()),
 			..Self::new(phase, reason)
 		}
 	}

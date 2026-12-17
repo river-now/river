@@ -4,7 +4,7 @@ import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
 import { navigationFailureMessage } from "../../../contract.ts";
 import { RenderCounter } from "../counter.tsx";
-import { createView, Link } from "../vorma.gen.ts";
+import { createView, Link } from "../vorma.gen.app.ts";
 
 export default createView({
 	pattern: "/",
@@ -18,9 +18,9 @@ export default createView({
 			<main>
 				<h1>{props.serverOutput.title}</h1>
 				<nav>
-					<Link pattern="/">Home</Link>{" "}
-					<Link pattern="/about">About</Link>{" "}
-					<Link pattern="/workspace">Workspace</Link>
+					<Link to={{ pattern: "/" }}>Home</Link>{" "}
+					<Link to={{ pattern: "/about" }}>About</Link>{" "}
+					<Link to={{ pattern: "/workspace" }}>Workspace</Link>
 				</nav>
 				{failed ? <p role="alert">{navigationFailureMessage}</p> : null}
 				<RenderCounter />

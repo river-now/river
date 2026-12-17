@@ -10,6 +10,7 @@ use crate::error::ParanoidError;
 use crate::fleet::CounterKey;
 use crate::installation::context::RuntimeContext;
 use crate::installation::format_fence::{check_row_format_version, write_format_version};
+use crate::installation::layout::NativeCollection;
 use crate::installation::layout::{PgLayout, V1LegacyLayout};
 use crate::installation::mode::SharedRuntimeMode;
 use crate::upgrade::from_v1::fleet::{
@@ -31,11 +32,16 @@ pub struct CappedIncrement {
 pub struct PgCounter {
 	ctx: Arc<RuntimeContext>,
 	key: CounterKey,
+	pub(crate) reads: Option<primitives_rs::coherence::ReadCollector>,
 }
 
 impl PgCounter {
 	pub(crate) fn new(ctx: Arc<RuntimeContext>, key: CounterKey) -> Self {
-		Self { ctx, key }
+		Self {
+			ctx,
+			key,
+			reads: None,
+		}
 	}
 
 	/// Returns the counter's key.
@@ -45,19 +51,24 @@ impl PgCounter {
 
 	/// Reads the counter's value. An absent counter has value `0`.
 	pub async fn fetch_value(&self, database: impl Database<Read>) -> Result<i64, ParanoidError> {
+		let pending = self.pending_read();
+		self.record_read(&database);
 		let _work = self
 			.ctx
 			.lifecycle
 			.enter_work()
 			.ok_or_else(ParanoidError::runtime_stopped)?;
-		fetch_counter_value_detached(
-			database,
-			&self.ctx.layout,
-			&self.ctx.v1_layout,
-			&self.ctx.mode,
-			&self.key,
+		pending.finish(
+			fetch_counter_value_detached(
+				database,
+				&self.ctx.layout,
+				&self.ctx.v1_layout,
+				&self.ctx.mode,
+				&self.key,
+				self.reads.as_ref(),
+			)
+			.await,
 		)
-		.await
 	}
 
 	/// Replaces the counter's value.
@@ -73,16 +84,27 @@ impl PgCounter {
 			.ok_or_else(ParanoidError::runtime_stopped)?;
 		let key = &self.key;
 		let ctx = &self.ctx;
-		ctx.write(database, c::COUNTER_SET_VALUE_LABEL, async |tx| {
-			if set_counter_in_v1(tx, ctx, key.as_str(), value)
-				.await?
-				.is_some()
-			{
-				return Ok(());
-			}
-			lazy_migrate_counter(tx, ctx, key.as_str()).await?;
-			set_counter_v2(tx, &ctx.layout, key, value).await
-		})
+		ctx.write_single_then(
+			database,
+			c::COUNTER_SET_VALUE_LABEL,
+			async |tx| {
+				if set_counter_in_v1(tx, ctx, key.as_str(), value)
+					.await?
+					.is_some()
+				{
+					return Ok(Some(()));
+				}
+				lazy_migrate_counter(tx, ctx, key.as_str()).await?;
+				Ok(None)
+			},
+			|| set_query(&ctx.layout, key, value),
+			async |tx, row| validate_set(tx, &ctx.layout, key, row).await,
+			|tx, result| {
+				ctx.coherence
+					.track_writes(tx, Some(NativeCollection::COUNTERS));
+				result
+			},
+		)
 		.await
 	}
 
@@ -121,13 +143,24 @@ impl PgCounter {
 			.ok_or_else(ParanoidError::runtime_stopped)?;
 		let key = &self.key;
 		let ctx = &self.ctx;
-		ctx.write(database, c::COUNTER_DECREMENT_LABEL, async |tx| {
-			if let Some(stored) = subtract_i64_min_in_v1(tx, ctx, key.as_str()).await? {
-				return Ok(stored);
-			}
-			lazy_migrate_counter(tx, ctx, key.as_str()).await?;
-			subtract_i64_min_v2(tx, &ctx.layout, key).await
-		})
+		ctx.write_single_then(
+			database,
+			c::COUNTER_DECREMENT_LABEL,
+			async |tx| {
+				if let Some(stored) = subtract_i64_min_in_v1(tx, ctx, key.as_str()).await? {
+					return Ok(Some(stored));
+				}
+				lazy_migrate_counter(tx, ctx, key.as_str()).await?;
+				Ok(None)
+			},
+			|| subtract_minimum_query(&ctx.layout, key),
+			async |tx, row| validate_subtract(tx, &ctx.layout, key, row).await,
+			|tx, result| {
+				ctx.coherence
+					.track_writes(tx, Some(NativeCollection::COUNTERS));
+				result
+			},
+		)
 		.await
 	}
 
@@ -149,11 +182,7 @@ impl PgCounter {
 			.enter_work()
 			.ok_or_else(ParanoidError::runtime_stopped)?;
 		let label = c::COUNTER_INCREMENT_CAPPED_LABEL;
-		self.ctx
-			.write(database, label, async |tx| {
-				self.increment_tx(tx, increment, label).await
-			})
-			.await
+		self.increment(database, increment, label, Ok).await
 	}
 
 	async fn add_with_label(
@@ -167,34 +196,50 @@ impl PgCounter {
 			.lifecycle
 			.enter_work()
 			.ok_or_else(ParanoidError::runtime_stopped)?;
-		self.ctx
-			.write(database, label, async |tx| {
-				self.increment_tx(
-					tx,
-					CappedIncrement {
-						delta,
-						cap: i64::MAX,
-					},
-					label,
-				)
-				.await?
-				.ok_or_else(counter_overflow)
-			})
-			.await
+		self.increment(
+			database,
+			CappedIncrement {
+				delta,
+				cap: i64::MAX,
+			},
+			label,
+			|value| value.ok_or_else(counter_overflow),
+		)
+		.await
 	}
-	async fn increment_tx(
+
+	async fn increment<R>(
 		&self,
-		tx: &mut Tx<'_, Write>,
+		database: impl Database<Write>,
 		increment: CappedIncrement,
 		label: &'static str,
-	) -> Result<Option<i64>, ParanoidError> {
-		if let Some(result) =
-			increment_capped_in_v1(tx, &self.ctx, self.key.as_str(), increment, label).await?
-		{
-			return Ok(result);
-		}
-		lazy_migrate_counter(tx, &self.ctx, self.key.as_str()).await?;
-		increment_capped_v2(tx, &self.ctx.layout, &self.key, increment, label).await
+		check_fn: impl Fn(Option<i64>) -> Result<R, ParanoidError>,
+	) -> Result<R, ParanoidError> {
+		let ctx = &self.ctx;
+		let key = &self.key;
+		ctx.write_single_then(
+			database,
+			label,
+			async |tx| {
+				if let Some(result) =
+					increment_capped_in_v1(tx, ctx, key.as_str(), increment, label).await?
+				{
+					return check_fn(result).map(Some);
+				}
+				lazy_migrate_counter(tx, ctx, key.as_str()).await?;
+				Ok(None)
+			},
+			|| increment_query(&ctx.layout, key, increment),
+			async |tx, row| {
+				check_fn(validate_increment(tx, &ctx.layout, key, increment, label, row).await?)
+			},
+			|tx, result| {
+				ctx.coherence
+					.track_writes(tx, Some(NativeCollection::COUNTERS));
+				result
+			},
+		)
+		.await
 	}
 }
 
@@ -214,7 +259,22 @@ pub(crate) async fn fetch_counter_value_detached(
 	v1_layout: &V1LegacyLayout,
 	mode: &SharedRuntimeMode,
 	key: &CounterKey,
+	reads: Option<&primitives_rs::coherence::ReadCollector>,
 ) -> Result<i64, ParanoidError> {
+	if mode.load() == crate::installation::mode::RuntimeMode::V2Native
+		&& let Some(pool) = database.standalone_pool()
+	{
+		let row = mode
+			.read_optional_native_point(
+				layout,
+				pool,
+				c::COUNTER_FETCH_VALUE_LABEL,
+				reads,
+				counter_query(layout, key),
+			)
+			.await?;
+		return Ok(decode_counter(row)?.unwrap_or(0));
+	}
 	mode.read(
 		database,
 		c::COUNTER_FETCH_VALUE_LABEL,
@@ -237,20 +297,15 @@ pub(crate) async fn fetch_counter_value_detached(
 	.await
 }
 
-async fn set_counter_v2(
-	tx: &mut Tx<'_, Write>,
-	layout: &PgLayout,
-	key: &CounterKey,
-	value: i64,
-) -> Result<(), ParanoidError> {
+fn set_query(layout: &PgLayout, key: &CounterKey, value: i64) -> crate::db::PortableQuery {
 	let format_version = write_format_version();
 	let max_format_version = c::MAX_SUPPORTED_FORMAT_VERSION;
 	let domain = c::COUNTER_DOMAIN_COUNTER;
 	let sql = audited_sql!(
-		"WITH db_clock AS MATERIALIZED (SELECT {clock} AS now_micros), \
+		"db_clock AS MATERIALIZED (SELECT {clock} AS now_micros FROM eligible), \
 		 existing AS MATERIALIZED ( \
 			SELECT format_version FROM {table} \
-			WHERE domain OPERATOR(pg_catalog.=) {domain} \
+			WHERE EXISTS (SELECT 1 FROM eligible) AND domain OPERATOR(pg_catalog.=) {domain} \
 			  AND key COLLATE pg_catalog.\"C\" OPERATOR(pg_catalog.=) $1::pg_catalog.text COLLATE pg_catalog.\"C\" \
 		 ), \
 		 upserted AS ( \
@@ -272,21 +327,24 @@ async fn set_counter_v2(
 		 ) \
 		 SELECT \
 			(SELECT format_version FROM existing) AS existing_format_version, \
-			EXISTS (SELECT 1 FROM upserted) AS wrote",
+			EXISTS (SELECT 1 FROM upserted) AS wrote, admission.* FROM admission",
 		table = &layout.counters,
 		domain = &domain,
 		clock = &PgStatementMicrosSql,
 		format_version = &format_version,
 		max_format_version = &max_format_version,
 	);
-	let (existing_format_version, wrote) = tx
-		.fetch_one_as::<(Option<i16>, bool)>(
-			c::COUNTER_SET_VALUE_LABEL,
-			owned_portable_query(sql)
-				.bind_validated(key.as_str())
-				.bind_validated(value),
-		)
-		.await?;
+	owned_portable_query(sql)
+		.bind_validated(key.as_str())
+		.bind_validated(value)
+}
+
+async fn validate_set(
+	tx: &mut Tx<'_, Write>,
+	layout: &PgLayout,
+	key: &CounterKey,
+	(existing_format_version, wrote): (Option<i16>, bool),
+) -> Result<(), ParanoidError> {
 	if let Some(found) = existing_format_version {
 		check_row_format_version(found)?;
 	}
@@ -298,20 +356,16 @@ async fn set_counter_v2(
 	Err(ParanoidError::fenced_by_newer_format_version())
 }
 
-async fn subtract_i64_min_v2(
-	tx: &mut Tx<'_, Write>,
-	layout: &PgLayout,
-	key: &CounterKey,
-) -> Result<i64, ParanoidError> {
+fn subtract_minimum_query(layout: &PgLayout, key: &CounterKey) -> crate::db::PortableQuery {
 	let format_version = write_format_version();
 	let max_format_version = c::MAX_SUPPORTED_FORMAT_VERSION;
 	let domain = c::COUNTER_DOMAIN_COUNTER;
 	let i64_max = i64::MAX;
 	let sql = audited_sql!(
-		"WITH db_clock AS MATERIALIZED (SELECT {clock} AS now_micros), \
+		"db_clock AS MATERIALIZED (SELECT {clock} AS now_micros FROM eligible), \
 		 existing AS MATERIALIZED ( \
 			SELECT format_version, value FROM {table} \
-			WHERE domain OPERATOR(pg_catalog.=) {domain} \
+			WHERE EXISTS (SELECT 1 FROM eligible) AND domain OPERATOR(pg_catalog.=) {domain} \
 			  AND key COLLATE pg_catalog.\"C\" OPERATOR(pg_catalog.=) $1::pg_catalog.text COLLATE pg_catalog.\"C\" \
 		 ), \
 		 updated AS ( \
@@ -320,7 +374,7 @@ async fn subtract_i64_min_v2(
 				format_version = {format_version}, \
 				value = (value OPERATOR(pg_catalog.+) {i64_max}) OPERATOR(pg_catalog.+) 1::pg_catalog.int8, \
 				updated_at = (SELECT now_micros FROM db_clock) \
-			WHERE domain OPERATOR(pg_catalog.=) {domain} \
+			WHERE EXISTS (SELECT 1 FROM eligible) AND domain OPERATOR(pg_catalog.=) {domain} \
 			  AND key COLLATE pg_catalog.\"C\" OPERATOR(pg_catalog.=) $1::pg_catalog.text COLLATE pg_catalog.\"C\" \
 			  AND format_version OPERATOR(pg_catalog.>=) 1 \
 			  AND format_version OPERATOR(pg_catalog.<=) {max_format_version} \
@@ -330,8 +384,8 @@ async fn subtract_i64_min_v2(
 		 SELECT \
 			(SELECT format_version FROM existing) AS existing_format_version, \
 			(SELECT value FROM existing) AS existing_value, \
-			updated.value AS new_value \
-		 FROM (SELECT 1) AS _one \
+			updated.value AS new_value, admission.* \
+		 FROM admission \
 		 LEFT JOIN updated ON TRUE",
 		table = &layout.counters,
 		domain = &domain,
@@ -340,12 +394,15 @@ async fn subtract_i64_min_v2(
 		max_format_version = &max_format_version,
 		i64_max = &i64_max,
 	);
-	let (existing_format_version, existing_value, new_value) = tx
-		.fetch_one_as::<(Option<i16>, Option<i64>, Option<i64>)>(
-			c::COUNTER_DECREMENT_LABEL,
-			owned_portable_query(sql).bind_validated(key.as_str()),
-		)
-		.await?;
+	owned_portable_query(sql).bind_validated(key.as_str())
+}
+
+async fn validate_subtract(
+	tx: &mut Tx<'_, Write>,
+	layout: &PgLayout,
+	key: &CounterKey,
+	(existing_format_version, existing_value, new_value): (Option<i16>, Option<i64>, Option<i64>),
+) -> Result<i64, ParanoidError> {
 	if let Some(found) = existing_format_version {
 		check_row_format_version(found)?;
 	}
@@ -377,13 +434,11 @@ fn compute_capped_add_bounds(CappedIncrement { delta, cap }: CappedIncrement) ->
 	}
 }
 
-async fn increment_capped_v2(
-	tx: &mut Tx<'_, Write>,
+fn increment_query(
 	layout: &PgLayout,
 	key: &CounterKey,
 	increment: CappedIncrement,
-	label: &'static str,
-) -> Result<Option<i64>, ParanoidError> {
+) -> crate::db::PortableQuery {
 	let bounds = compute_capped_add_bounds(increment);
 	let format_version = write_format_version();
 	let max_format_version = c::MAX_SUPPORTED_FORMAT_VERSION;
@@ -391,10 +446,10 @@ async fn increment_capped_v2(
 	let can_update = bounds.max_existing_under_cap.is_some();
 	let max_existing = bounds.max_existing_under_cap.unwrap_or(i64::MIN);
 	let sql = audited_sql!(
-		"WITH db_clock AS MATERIALIZED (SELECT {clock} AS now_micros), \
+		"db_clock AS MATERIALIZED (SELECT {clock} AS now_micros FROM eligible), \
 		 existing AS MATERIALIZED ( \
 			SELECT format_version, value FROM {table} \
-			WHERE domain OPERATOR(pg_catalog.=) {domain} \
+			WHERE EXISTS (SELECT 1 FROM eligible) AND domain OPERATOR(pg_catalog.=) {domain} \
 			  AND key COLLATE pg_catalog.\"C\" OPERATOR(pg_catalog.=) $1::pg_catalog.text COLLATE pg_catalog.\"C\" \
 		 ), \
 		 upserted AS ( \
@@ -421,8 +476,8 @@ async fn increment_capped_v2(
 		 SELECT \
 			(SELECT format_version FROM existing) AS existing_format_version, \
 			(SELECT value FROM existing) AS existing_value, \
-			upserted.value AS new_value \
-		 FROM (SELECT 1) AS _one \
+			upserted.value AS new_value, admission.* \
+		 FROM admission \
 		 LEFT JOIN upserted ON TRUE",
 		table = &layout.counters,
 		domain = &domain,
@@ -430,18 +485,26 @@ async fn increment_capped_v2(
 		format_version = &format_version,
 		max_format_version = &max_format_version,
 	);
-	let (existing_format_version, existing_value, new_value) = tx
-		.fetch_one_as::<(Option<i16>, Option<i64>, Option<i64>)>(
-			label,
-			owned_portable_query(sql)
-				.bind_validated(key.as_str())
-				.bind_validated(increment.delta)
-				.bind_validated(bounds.can_insert_from_zero)
-				.bind_validated(can_update)
-				.bind_validated(bounds.min_existing_no_overflow)
-				.bind_validated(max_existing),
-		)
-		.await?;
+	owned_portable_query(sql)
+		.bind_validated(key.as_str())
+		.bind_validated(increment.delta)
+		.bind_validated(bounds.can_insert_from_zero)
+		.bind_validated(can_update)
+		.bind_validated(bounds.min_existing_no_overflow)
+		.bind_validated(max_existing)
+}
+
+async fn validate_increment(
+	tx: &mut Tx<'_, Write>,
+	layout: &PgLayout,
+	key: &CounterKey,
+	increment: CappedIncrement,
+	label: &'static str,
+	(existing_format_version, existing_value, new_value): (Option<i16>, Option<i64>, Option<i64>),
+) -> Result<Option<i64>, ParanoidError> {
+	let bounds = compute_capped_add_bounds(increment);
+	let can_update = bounds.max_existing_under_cap.is_some();
+	let max_existing = bounds.max_existing_under_cap.unwrap_or(i64::MIN);
 	if let Some(found) = existing_format_version {
 		check_row_format_version(found)?;
 	}
@@ -471,6 +534,13 @@ async fn read_counter_v2(
 	key: &CounterKey,
 	label: &'static str,
 ) -> Result<Option<i64>, ParanoidError> {
+	decode_counter(
+		tx.fetch_optional_as(label, counter_query(layout, key))
+			.await?,
+	)
+}
+
+fn counter_query(layout: &PgLayout, key: &CounterKey) -> crate::db::PortableQuery {
 	let domain = c::COUNTER_DOMAIN_COUNTER;
 	let sql = audited_sql!(
 		"SELECT format_version, value FROM {table} \
@@ -479,13 +549,11 @@ async fn read_counter_v2(
 		table = &layout.counters,
 		domain = &domain,
 	);
-	let Some((format_version, value)) = tx
-		.fetch_optional_as::<(i16, i64)>(
-			label,
-			owned_portable_query(sql).bind_validated(key.as_str()),
-		)
-		.await?
-	else {
+	owned_portable_query(sql).bind_validated(key.as_str())
+}
+
+fn decode_counter(row: Option<(i16, i64)>) -> Result<Option<i64>, ParanoidError> {
+	let Some((format_version, value)) = row else {
 		return Ok(None);
 	};
 	check_row_format_version(format_version)?;

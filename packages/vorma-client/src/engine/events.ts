@@ -1,20 +1,20 @@
 import * as Stream from "effect/Stream";
 import { createBoundedBroadcast } from "primitives-ts/__internal";
+import type { FailureSource } from "../protocol/contract.ts";
+import {
+	BUILD_REFUSAL_MSG,
+	THEME_FAILURE_MESSAGES,
+	invalidImmediateViewMessage,
+	reportedFailureMessage,
+} from "../protocol/contract.ts";
 import type { ClientCtx } from "./ctx.ts";
+import { getClientBinding } from "./ctx.ts";
 import type { NavError } from "./errors.ts";
 import type { RuntimeApp } from "./generated-types.ts";
 import { getCoreState } from "./state.ts";
-import type {
-	ClientEvent,
-	FailureSource,
-	VormaClientService,
-} from "./types.ts";
+import type { ClientEvent, VormaClientService } from "./types.ts";
 
 const reportedNavErrors = new WeakSet<NavError>();
-const navFailureReporters = new WeakMap<
-	VormaClientService<RuntimeApp>,
-	(error: NavError) => void
->();
 
 type PublishedEvent = Exclude<ClientEvent, { kind: "events-missed" }>;
 
@@ -38,28 +38,41 @@ export function publishEvent(ctx: ClientCtx, event: PublishedEvent): void {
 }
 
 /**
- * Reports a failure that Vorma handled itself. The report goes to
- * `console.error` and to the event stream, which can forward it to error
- * tracking without knowing its source.
+ * Automatic diagnostics may reach shared logs. Only an explicit subscriber
+ * gets the cause, which can include application data, headers and full URLs.
  */
 export function reportFailure(
 	ctx: ClientCtx,
-	source: FailureSource,
+	report:
+		| FailureSource
+		| {
+				readonly source: "theme";
+				readonly operation: "install" | "storage";
+		  }
+		| { readonly source: "revalidation"; readonly reason: "build-skew" }
+		| { readonly source: "immediate-pack"; readonly pattern: string },
 	cause: unknown,
 ): void {
-	console.error(`Vorma reported a failure (${source}).`, cause);
+	const source = typeof report === "string" ? report : report.source;
+	const msg = reportedFailureMessage(source);
+	if (typeof report === "string") {
+		console.error(msg);
+	} else {
+		switch (report.source) {
+			case "theme":
+				console.error(msg, THEME_FAILURE_MESSAGES[report.operation]);
+				break;
+			case "revalidation":
+				console.error(msg, BUILD_REFUSAL_MSG);
+				break;
+			case "immediate-pack":
+				console.error(msg, invalidImmediateViewMessage(report.pattern));
+				break;
+		}
+	}
 	publishEvent(ctx, { kind: "failure-reported", source, cause });
 }
 
-/** Associates a client instance with its `"nav"` failure reporting callback. */
-export function registerNavFailureReporter(
-	client: VormaClientService<RuntimeApp>,
-	reporterFn: (error: NavError) => void,
-): void {
-	navFailureReporters.set(client, reporterFn);
-}
-
-/** Records that `error` was already reported through the client's `"nav"` failure channel. */
 export function markNavErrorReported(error: NavError): NavError {
 	reportedNavErrors.add(error);
 	return error;
@@ -77,10 +90,10 @@ export function reportUnhandledNavError(
 		return;
 	}
 	reportedNavErrors.add(error);
-	const reporterFn = navFailureReporters.get(client);
+	const reporterFn = getClientBinding(client)?.reportNavFailureFn;
 	if (reporterFn !== undefined) {
 		reporterFn(error);
 	} else {
-		console.error("Vorma reported a failure (nav).", error);
+		console.error(reportedFailureMessage("nav"));
 	}
 }

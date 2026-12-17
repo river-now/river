@@ -14,11 +14,10 @@ pub(in crate::fleet) const MAX_SETTINGS_DURATION_MICROS: i64 =
 	crate::contract::constants::MAX_DATABASE_DELAY.as_micros() as i64
 		/ FLEET_THROTTLER_ACTIVITY_TTL_MULTIPLIER as i64;
 
-/// The longest duration that Semaphore or Throttler settings accept.
+/// The longest supported concurrency or circuit window.
 ///
 /// This bound applies to a Semaphore's maximum hold, to a Throttler's maximum hold, recovery
-/// timeout, and probe window, and to the time that an empty Throttler rate-limit bucket takes
-/// to refill to its capacity.
+/// timeout, and probe window. Token bucket lifetimes are governed by [`crate::kv::MAX_TTL`].
 pub const MAX_SETTINGS_DURATION: Duration =
 	Duration::from_micros(MAX_SETTINGS_DURATION_MICROS as u64);
 

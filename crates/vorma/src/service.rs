@@ -1,5 +1,4 @@
-//! The Tower services that an application mounts: Vorma's application service and the
-//! static public assets layer.
+//! Vorma's Tower services for the host application, routes, and static public assets.
 
 use std::collections::HashSet;
 use std::convert::Infallible;
@@ -9,7 +8,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use bytes::{Buf, Bytes};
-use futures_util::future::{self, BoxFuture, FutureExt};
+use futures_util::future::{self, BoxFuture, FutureExt, TryFutureExt};
 use futures_util::{StreamExt, TryStreamExt};
 use http::header::{
 	ACCEPT_RANGES, CACHE_CONTROL, CONTENT_RANGE, CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS,
@@ -26,8 +25,9 @@ use tower_service::Service;
 use vorma_contract::contract::{
 	ACCEPT_RANGES_BYTES, ASSET_PRELOAD_QUERY_KEY, DEV_CLIENT_SCRIPT_PATH, DEV_CRITICAL_CSS_PATH,
 	DEV_OVERLAY_CSS_PATH, DEV_READINESS_PATH, IMMUTABLE_CACHE_CONTROL, NO_STORE_CACHE_CONTROL,
-	NOT_FOUND_VIEW_PATTERN, TEXT_CONTENT_TYPE, TRANSPORT_QUERY_KEYS, TransitionMode,
-	UNNAMED_BUILD_QUERY_VALUE, VIEW_PAYLOAD_QUERY_KEY, X_CONTENT_TYPE_OPTIONS_NOSNIFF,
+	NOT_FOUND_VIEW_PATTERN, PROTOCOL_VERSION, TEXT_CONTENT_TYPE, TRANSPORT_QUERY_KEYS,
+	TransitionMode, UNNAMED_BUILD_QUERY_VALUE, VIEW_PAYLOAD_QUERY_KEY,
+	X_CONTENT_TYPE_OPTIONS_NOSNIFF,
 };
 use vorma_contract::wire::{
 	AssetPreloadPayload, BootstrapPayload, FailureWire, ImmediatePackWire, NavPayload,
@@ -36,8 +36,8 @@ use vorma_contract::wire::{
 use vorma_contract::{canonicalize_destination, canonicalize_request_path, decode_path_segment};
 
 use crate::build_output::{
-	BrowserBuildAssets, BuildAssets, BuildOutput, BuildRead, BuildSnapshot, ClientBuildId,
-	ClientModule, RuntimeMode,
+	BrowserBuildAssets, BuildAssets, BuildOutput, BuildRead, BuildSnapshot, ClientModule,
+	RuntimeMode,
 };
 use crate::csp::DefaultCsp;
 use crate::ctx::{
@@ -48,12 +48,14 @@ use crate::declarations::{ApiEndpointInputSource, InputError, Invocation, input_
 use crate::document::DocumentRules;
 use crate::execution::{Committed, FailedPosition, PhaseInvocation, PhaseResult, run_phase};
 use crate::finalize::{
-	ACCEPTS_CLIENT_REDIRECT_HEADER, CLIENT_BUILD_ID_HEADER, HtmlFinalization, RedirectForm,
-	ResolvedRedirect, VormaBody, finalize_api_endpoint_failure, finalize_api_endpoint_or_report,
-	finalize_api_endpoint_success, finalize_build_skew, finalize_dev_client_script,
-	finalize_dev_critical_css, finalize_dev_overlay_css, finalize_html, finalize_json,
-	finalize_not_modified, finalize_or_report, finalize_readiness, finalize_redirect,
-	finalize_status, is_json_content_type, strip_head_body,
+	ACCEPTS_CLIENT_REDIRECT_HEADER, API_VERSION_HEADER, CLIENT_BUILD_ID_HEADER,
+	CONTRACT_VERSION_HEADER, HtmlFinalization, PROTOCOL_VERSION_HEADER, PageContract,
+	RUNTIME_VERSION_HEADER, RedirectForm, ResolvedRedirect, ResponseContract, VormaBody,
+	finalize_api_endpoint_failure, finalize_api_endpoint_or_report, finalize_api_endpoint_success,
+	finalize_build_skew, finalize_dev_client_script, finalize_dev_critical_css,
+	finalize_dev_overlay_css, finalize_event_stream, finalize_html, finalize_json,
+	finalize_not_modified, finalize_page_or_report, finalize_readiness, finalize_redirect,
+	finalize_status, is_json_content_type, reject_api_version, strip_head_body,
 };
 use crate::outcome::{
 	Contribution, HandlerLabel, Outcome, RedirectKind, Redirection, ResolveTarget,
@@ -64,8 +66,8 @@ use crate::payload::{
 	DocumentInput, prepare_preload_assets, render_document, to_document_attrs_wire, to_head_wire,
 };
 use crate::plan::{
-	ApiEndpointInputPlan, ApiEndpointNode, ClassifiedRequest, CurrentServingPlan, NotFoundViewNode,
-	ServingPlan, ViewNode, ViewPosition,
+	ApiEndpointInputPlan, ApiEndpointNode, ClassifiedRequest, CurrentServingPlan, MatchDecodeError,
+	NotFoundViewNode, ServingPlan, ViewNode, ViewPosition,
 };
 use crate::search::{ParsedSearch, QueryIndex, SearchShape};
 use crate::static_public_asset::{
@@ -74,8 +76,103 @@ use crate::static_public_asset::{
 };
 use primitives_rs::http::form_data::{FormContentType, FormContentTypeError};
 
-/// Vorma's application service, a Tower service. Mount it where the application
-/// delegates requests to Vorma, such as an axum router's fallback service.
+/// The Tower service that [`LoadedApp::service`](crate::LoadedApp::service)
+/// returns after the host has mounted Vorma's routes.
+///
+/// In development, Vorma answers `GET` and `HEAD` requests to its exact
+/// readiness path with no query string, Vorma version headers, or client
+/// build ID header. The response identifies the build that Vorma can serve.
+/// If Vorma cannot read or validate the latest build, the probe returns 500.
+/// These probes bypass the host and all application routes.
+/// Every other request goes to the host, including all production traffic.
+/// The host must implement [`Clone`] and controls Tower backpressure for the
+/// entire service. A probe replaces the ready host with a fresh clone so that
+/// the original drops any reservation that the probe did not consume.
+pub struct MountedApp<State, Host = AppService<State>> {
+	host: Host,
+	dev_readiness: Option<Arc<AppServiceInner<State>>>,
+}
+
+impl<State, Host: Clone> Clone for MountedApp<State, Host> {
+	fn clone(&self) -> Self {
+		Self {
+			host: self.host.clone(),
+			dev_readiness: self.dev_readiness.clone(),
+		}
+	}
+}
+
+impl<State: Send + Sync + 'static, Host> MountedApp<State, Host> {
+	pub(crate) fn new(
+		inner: AppServiceInner<State>,
+		mount_fn: impl FnOnce(AppService<State>) -> Host,
+	) -> Self {
+		let routes = AppService::new(inner);
+		let dev_readiness = routes
+			.inner
+			.build
+			.is_dev()
+			.then(|| Arc::clone(&routes.inner));
+		Self {
+			host: mount_fn(routes),
+			dev_readiness,
+		}
+	}
+}
+
+impl<State, Host, RequestBody, HostBody> Service<Request<RequestBody>> for MountedApp<State, Host>
+where
+	State: Send + Sync + 'static,
+	Host: Service<Request<RequestBody>, Response = Response<HostBody>> + Clone,
+{
+	type Response = Response<Either<VormaBody, HostBody>>;
+	type Error = Host::Error;
+	type Future = future::Either<
+		BoxFuture<'static, Result<Self::Response, Self::Error>>,
+		future::MapOk<Host::Future, fn(Response<HostBody>) -> Self::Response>,
+	>;
+
+	fn poll_ready(&mut self, ctx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+		self.host.poll_ready(ctx)
+	}
+
+	fn call(&mut self, mut request: Request<RequestBody>) -> Self::Future {
+		if let Some(inner) = &self.dev_readiness
+			&& request.uri().path() == DEV_READINESS_PATH
+			&& request.uri().query().is_none()
+			&& is_unversioned_get_or_head(request.method(), request.headers())
+			&& !request.headers().contains_key(CLIENT_BUILD_ID_HEADER)
+		{
+			// No host call will consume the capacity reserved by poll_ready.
+			self.host = self.host.clone();
+			let inner = Arc::clone(inner);
+			let is_head = request.method() == Method::HEAD;
+			let cached = request.extensions_mut().remove::<RequestBuildSnapshot>();
+			return future::Either::Left(
+				async move {
+					let response = inner.handle_readiness(cached).await;
+					let response = if is_head {
+						strip_head_body(response)
+					} else {
+						response
+					};
+					Ok(response.map(Either::Left))
+				}
+				.boxed(),
+			);
+		}
+		future::Either::Right(
+			self.host
+				.call(request)
+				.map_ok(|response| response.map(Either::Right)),
+		)
+	}
+}
+
+/// Vorma's routes as a Tower service. Mount them inside the function that
+/// [`LoadedApp::service`](crate::LoadedApp::service) calls, for example as an
+/// axum router's fallback service. An API-only app gets the routes directly
+/// from [`LoadedApiApp::service`](crate::LoadedApiApp::service).
 ///
 /// Mount the service so that it receives each request with its complete
 /// application path, as the browser's address bar shows it. Vorma matches the
@@ -115,14 +212,18 @@ use primitives_rs::http::form_data::{FormContentType, FormContentTypeError};
 /// limit wins; axum's `DefaultBodyLimit` does not apply to a fallback
 /// service.
 ///
-/// A page request with the query parameter `vorma-json` asks for the page's
-/// navigation payload, the JSON that Vorma's browser client reads, and the
-/// parameter's value names the client's build. A request that names another
-/// build than the server's gets the build-skew answer instead. The value `_`
-/// names no build, so a request with `vorma-json=_` gets the navigation
-/// payload whatever the server's build is: a developer can read the payload
-/// that the browser client receives, for example with `curl`. An empty value
-/// gets status 400.
+/// A generated API client supplies both the Vorma protocol version and
+/// the application's API version. A version mismatch returns 409 before
+/// task middleware, dispatch, or fallback. Hosts serving non-Vorma HTTP callers
+/// can still accept requests without any Vorma version or build headers.
+///
+/// A page request with the query parameter `vorma-json` asks for a JSON
+/// navigation payload. Typed requests pin the protocol, page contract, and
+/// browser runtime. Vorma reports mismatches before dispatch or fallback,
+/// even if the new build removed a route or replaced it with an endpoint.
+/// Bundled clients supply their own runtime. On a request without version
+/// headers the query value selects an exact build, or `_` accepts any build.
+/// An empty value gets status 400.
 ///
 /// By default, a `GET` or `HEAD` with the reserved `vorma-assets` query key
 /// receives a 404 whether or not a page matches. It bypasses task middleware,
@@ -138,8 +239,8 @@ use primitives_rs::http::form_data::{FormContentType, FormContentTypeError};
 /// server loader would reject. The preload response contains no server data
 /// from those views.
 /// When enabled, a page request with both transport parameters gets status 400.
-/// The service creates each request's task context from the task runtime that
-/// the application gave to [`LoadedApp::service`](crate::LoadedApp::service).
+/// The service creates each request's task context from the task runtime
+/// that the application supplied when it built the service.
 pub struct AppService<State, Fallback = NotFound> {
 	inner: Arc<AppServiceInner<State>>,
 	fallback: Fallback,
@@ -155,6 +256,10 @@ impl<State, Fallback: Clone> Clone for AppService<State, Fallback> {
 }
 
 pub(crate) struct AppServiceInner<State> {
+	#[cfg(feature = "coherence")]
+	pub(crate) coherence: Option<Arc<crate::coherence::CoherenceConfig>>,
+	pub(crate) api_version: HeaderValue,
+	pub(crate) contract_version: HeaderValue,
 	pub(crate) has_not_found_view: bool,
 	pub(crate) asset_preloading: bool,
 	pub(crate) document_rules: Arc<DocumentRules>,
@@ -178,7 +283,9 @@ impl<State: Send + Sync + 'static> AppService<State> {
 impl<State, Fallback> AppService<State, Fallback> {
 	/// Serves requests that match no Vorma pattern with this Tower service,
 	/// such as a page for unknown URLs, as tower-http's `ServeDir::fallback`
-	/// does.
+	/// does. The fallback controls readiness for all requests. Vorma releases
+	/// its reservation as soon as it claims a request, before reading the body
+	/// or running any handlers.
 	pub fn set_fallback<NewFallback>(
 		self,
 		fallback: NewFallback,
@@ -207,7 +314,8 @@ impl<State, Fallback> AppService<State, Fallback> {
 /// chain where unmatched browser page requests should render the in-layout 404
 /// view (after host routes, API 404 handlers, and missing static asset
 /// handling). Non-`GET`/`HEAD` requests and paths that cannot be percent-decoded
-/// as UTF-8 receive an empty 404 response.
+/// as UTF-8 receive a plain 404 response. This service checks the same
+/// version headers as [`AppService`] before it handles a fallback.
 pub struct NotFoundPageService<State> {
 	inner: Arc<AppServiceInner<State>>,
 }
@@ -291,28 +399,85 @@ where
 	}
 
 	fn call(&mut self, request: Request<RequestBody>) -> Self::Future {
-		// The ready clone serves this request; a fresh clone waits for the next.
+		// Keep the ready service for this request. Its clone waits for the next.
 		let clone = self.fallback.clone();
 		let mut fallback = std::mem::replace(&mut self.fallback, clone);
 		let inner = Arc::clone(&self.inner);
 		async move {
-			match inner.handle(request).await {
-				Handled::Response(response) => Ok(response.map(Either::Left)),
-				Handled::Unmatched(request) => fallback
-					.call(request)
-					.await
-					.map(|response| response.map(Either::Right)),
-			}
+			let policy = inner.response_policy(&request);
+			let (mut parts, body) = request.into_parts();
+			let cached = parts.extensions.get::<RequestBuildSnapshot>().cloned();
+			let response = if let Some(plan) = inner.read_plan(cached).await {
+				let Some(handler) = inner.select_handler(&plan, &parts) else {
+					drop(plan);
+					return fallback
+						.call(Request::from_parts(parts, body))
+						.await
+						.map(|response| response.map(Either::Right));
+				};
+				drop(fallback);
+				parts.extensions.remove::<RequestBuildSnapshot>();
+				match handler {
+					RequestHandler::Immediate(response) => response,
+					#[cfg(feature = "coherence")]
+					RequestHandler::Subscription { live_path } => {
+						inner
+							.respond_subscription(&plan, parts, body, live_path)
+							.await
+					}
+					RequestHandler::Route(route) => {
+						inner.respond_route(&plan, parts, body, route).await
+					}
+				}
+			} else {
+				drop(fallback);
+				finalize_status(StatusCode::INTERNAL_SERVER_ERROR, None)
+			};
+			Ok(policy.apply(response).map(Either::Left))
 		}
 		.boxed()
 	}
 }
 
-/// How Vorma handled a request.
-enum Handled<RequestBody> {
-	Response(Response<VormaBody>),
-	/// The request matches no Vorma pattern, so the fallback serves it.
-	Unmatched(Request<RequestBody>),
+/// The service releases the fallback's reservation before running any of these handlers.
+enum RequestHandler<'plan, State> {
+	Immediate(Response<VormaBody>),
+	#[cfg(feature = "coherence")]
+	Subscription {
+		live_path: &'static str,
+	},
+	Route(MatchedRoute<'plan, State>),
+}
+
+struct MatchedRoute<'plan, State> {
+	method: Method,
+	path: String,
+	classified: ClassifiedRequest<'plan, State>,
+	transport: RequestTransport,
+	search_entries: Vec<(String, String)>,
+}
+
+/// Request-wide rules also apply to early exits and in-layout 404 responses.
+struct ResponsePolicy {
+	head: bool,
+	#[cfg(feature = "coherence")]
+	conditional: bool,
+}
+
+impl ResponsePolicy {
+	fn apply(self, response: Response<VormaBody>) -> Response<VormaBody> {
+		#[cfg(feature = "coherence")]
+		let response = if self.conditional {
+			private_response(response)
+		} else {
+			response
+		};
+		if self.head {
+			strip_head_body(response)
+		} else {
+			response
+		}
+	}
 }
 
 /// The handlers that answer a matched request.
@@ -345,20 +510,45 @@ enum PageResponse {
 	NavPayload,
 }
 
+#[cfg(feature = "coherence")]
+enum CoherenceAdmission {
+	Inactive,
+	Unavailable,
+	Bound(Box<crate::coherence::RequestCoherence>),
+}
+
+#[cfg(feature = "coherence")]
+impl CoherenceAdmission {
+	fn bound(&self) -> Option<&crate::coherence::RequestCoherence> {
+		match self {
+			Self::Bound(request) => Some(request),
+			Self::Inactive | Self::Unavailable => None,
+		}
+	}
+}
+
 /// What every invocation of one request shares.
 struct RequestSession<'plan, State> {
+	#[cfg(feature = "coherence")]
+	coherence: CoherenceAdmission,
+	api_version: HeaderValue,
+	contract_version: HeaderValue,
 	plan: &'plan Arc<ServingPlan<State>>,
 	facts: Arc<RequestFacts>,
 	task_ctx: TaskCtx<State>,
 	accepts_client_redirect: bool,
 }
 impl<State> RequestSession<'_, State> {
-	fn client_build_id(&self) -> &ClientBuildId {
-		&self.plan.snapshot.metadata.client_build_id
+	fn loader_context(&self) -> TaskCtx<State> {
+		#[cfg(feature = "coherence")]
+		if self.coherence.bound().is_some() {
+			return self.task_ctx.fork_reads();
+		}
+		self.task_ctx.clone()
 	}
 
-	fn contract_version_header(&self) -> &HeaderValue {
-		self.plan.snapshot.metadata.declarations_hash.header_value()
+	fn page_contract(&self) -> PageContract<'_> {
+		page_contract(&self.plan.snapshot, &self.contract_version)
 	}
 
 	/// A navigation redirect is a client redirect when the request accepts
@@ -370,8 +560,10 @@ impl<State> RequestSession<'_, State> {
 		redirection: Redirection,
 		contribution: &Contribution,
 	) -> Response<VormaBody> {
-		let client_build_id = self.client_build_id();
-		let contract_version = self.contract_version_header();
+		let contract = match self.facts.kind {
+			RequestKind::Page { .. } => ResponseContract::Page(self.page_contract()),
+			RequestKind::ApiEndpoint { .. } => ResponseContract::Api(&self.api_version),
+		};
 		let form = match redirection.kind {
 			RedirectKind::ApiEndpoint => RedirectForm::ApiEndpoint,
 			RedirectKind::Nav if self.accepts_client_redirect => RedirectForm::NavFollowedByClient,
@@ -382,20 +574,16 @@ impl<State> RequestSession<'_, State> {
 			status: redirection.status,
 			form,
 		};
-		let finalized =
-			finalize_redirect(redirect, contribution, client_build_id, contract_version);
-		match self.facts.kind {
-			RequestKind::Page { .. } => finalize_or_report(finalized, client_build_id),
-			RequestKind::ApiEndpoint { .. } => {
-				finalize_api_endpoint_or_report(finalized, client_build_id, contract_version)
-			}
+		let finalized = finalize_redirect(redirect, contribution, contract);
+		match contract {
+			ResponseContract::Page(page) => finalize_page_or_report(finalized, page),
+			ResponseContract::Api(_) => finalize_api_endpoint_or_report(finalized, contract),
 		}
 	}
 }
 
-/// Internal per-request cache passed from [`StaticPublicAssetsService`] to
-/// [`AppService`] via request extensions so development mode does not read
-/// `dist/dev/metadata.json` twice on one request.
+/// [`StaticPublicAssetsService`] passes its metadata or read error in request
+/// extensions so that [`MountedApp`] and [`AppService`] can reuse it in development.
 #[derive(Clone)]
 struct RequestBuildSnapshot {
 	build: Arc<BuildOutput>,
@@ -405,9 +593,8 @@ struct RequestBuildSnapshot {
 impl<State: Send + Sync + 'static> AppServiceInner<State> {
 	/// The plan for the current build. In development, a new build gets a new
 	/// plan when a request first sees it. `None` after a build that cannot be
-	/// read or planned, which the read or the planning has reported. The plan's
-	/// state changes before another read of the build starts, so the state
-	/// follows the latest read.
+	/// read or planned. The read sequence keeps overlapping requests from
+	/// replacing a newer plan or clearing a newer rejection.
 	async fn read_plan(
 		&self,
 		cached: Option<RequestBuildSnapshot>,
@@ -415,14 +602,25 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 		let cached = cached
 			.filter(|cached| Arc::ptr_eq(&cached.build, &self.build))
 			.map(|cached| cached.read);
-		self.build
-			.read_snapshot_then(cached, |read| self.plan.update(read.result))
-			.await
+		let read = self.build.read_snapshot(cached).await;
+		self.plan.update(read, &self.default_csp)
+	}
+
+	async fn handle_readiness(&self, cached: Option<RequestBuildSnapshot>) -> Response<VormaBody> {
+		let Some(plan) = self.read_plan(cached).await else {
+			return finalize_status(StatusCode::INTERNAL_SERVER_ERROR, None);
+		};
+		let browser = plan.snapshot.metadata.browser().expect("development build");
+		finalize_readiness(
+			page_contract(&plan.snapshot, &self.contract_version),
+			browser,
+		)
 	}
 
 	fn spawn_invocation<Input>(
 		&self,
 		session: &RequestSession<'_, State>,
+		task_ctx: TaskCtx<State>,
 		invoke_handler_fn: &(
 		     dyn Fn(Invocation<State, Input>) -> BoxFuture<'static, Outcome> + Send + Sync
 		 ),
@@ -433,7 +631,7 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 		let future = invoke_handler_fn(Invocation {
 			state: Arc::clone(self.tasks.state()),
 			facts: Arc::clone(&session.facts),
-			task_ctx: session.task_ctx.clone(),
+			task_ctx,
 			decoded_match,
 			input,
 			label: label.clone(),
@@ -441,64 +639,39 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 		PhaseInvocation { future, label }
 	}
 
-	async fn handle<RequestBody>(&self, request: Request<RequestBody>) -> Handled<RequestBody>
-	where
-		RequestBody: http_body::Body + Send + 'static,
-		RequestBody::Data: Send,
-		RequestBody::Error: Into<Box<dyn StdError + Send + Sync>>,
-	{
-		let is_head = request.method() == Method::HEAD;
-		match self.handle_inner(request).await {
-			Handled::Response(response) if is_head => Handled::Response(strip_head_body(response)),
-			handled => handled,
+	fn response_policy<RequestBody>(&self, request: &Request<RequestBody>) -> ResponsePolicy {
+		ResponsePolicy {
+			head: request.method() == Method::HEAD,
+			#[cfg(feature = "coherence")]
+			conditional: self.coherence.is_some()
+				&& request
+					.headers()
+					.contains_key(vorma_contract::contract::COHERENCE_HEADER),
 		}
 	}
 
-	async fn handle_inner<RequestBody>(
+	/// Only unmatched requests with an accepted transport reach the fallback.
+	fn select_handler<'plan>(
 		&self,
-		mut request: Request<RequestBody>,
-	) -> Handled<RequestBody>
-	where
-		RequestBody: http_body::Body + Send + 'static,
-		RequestBody::Data: Send,
-		RequestBody::Error: Into<Box<dyn StdError + Send + Sync>>,
-	{
-		let cached_snapshot = request.extensions_mut().remove::<RequestBuildSnapshot>();
-		let Some(plan) = self.read_plan(cached_snapshot.clone()).await else {
-			return Handled::Response(finalize_status(StatusCode::INTERNAL_SERVER_ERROR, None));
-		};
-		let (mut parts, body) = request.into_parts();
+		plan: &'plan ServingPlan<State>,
+		parts: &http::request::Parts,
+	) -> Option<RequestHandler<'plan, State>> {
 		let snapshot: &BuildSnapshot = &plan.snapshot;
-		let client_build_id = &snapshot.metadata.client_build_id;
 		if let BuildAssets::Browser(browser) = &snapshot.metadata.assets
 			&& browser.runtime_mode == RuntimeMode::Dev
-			&& matches!(parts.method, Method::GET | Method::HEAD)
+			&& is_unversioned_get_or_head(&parts.method, &parts.headers)
 		{
 			let response = match parts.uri.path() {
-				DEV_READINESS_PATH => Some(finalize_readiness(client_build_id, browser)),
 				DEV_CRITICAL_CSS_PATH => Some(finalize_dev_critical_css(&browser.critical_css)),
 				DEV_CLIENT_SCRIPT_PATH => Some(finalize_dev_client_script()),
 				DEV_OVERLAY_CSS_PATH => Some(finalize_dev_overlay_css()),
 				_ => None,
 			};
 			if let Some(response) = response {
-				return Handled::Response(response);
+				return Some(RequestHandler::Immediate(response));
 			}
 		}
-		let bad_request = || {
-			Handled::Response(finalize_status(
-				StatusCode::BAD_REQUEST,
-				Some(client_build_id),
-			))
-		};
-		let unmatched = |mut parts: http::request::Parts, body: RequestBody| {
-			if let Some(cached) = cached_snapshot {
-				parts.extensions.insert(cached);
-			}
-			Handled::Unmatched(Request::from_parts(parts, body))
-		};
-		// A HEAD request is answered as the GET request for its URL, and
-		// `handle` strips the body frames while preserving the exact length.
+		// Match HEAD as GET. The response policy strips body frames and preserves the exact length.
 		let method = if parts.method == Method::HEAD {
 			Method::GET
 		} else {
@@ -506,37 +679,102 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 		};
 		// A path that cannot be decoded matches no Vorma pattern.
 		let path = canonicalize_request_path(parts.uri.path());
+		// Only the reserved typed transport selects this operation. Ordinary
+		// application requests keep their declared route, even on this path.
+		// A stale subscription must never reach a mutation after a deploy.
+		if parts.method == Method::POST
+			&& parts.headers.contains_key(API_VERSION_HEADER)
+			&& parts
+				.headers
+				.get_all(vorma_contract::contract::COHERENCE_HEADER)
+				.iter()
+				.any(|header| header == vorma_contract::contract::COHERENCE_LIVE)
+		{
+			#[cfg(feature = "coherence")]
+			if let Some(live_path) = self
+				.coherence
+				.as_ref()
+				.and_then(|config| config.live_path())
+				&& path.as_deref() == Ok(live_path)
+			{
+				return Some(RequestHandler::Subscription { live_path });
+			}
+			return Some(RequestHandler::Immediate(finalize_status(
+				StatusCode::CONFLICT,
+				Some(ResponseContract::Api(&self.api_version)),
+			)));
+		}
 		let classified = match &path {
 			Ok(path) => plan.classify(&method, path),
 			Err(_) => Ok(None),
 		};
-		let mut search_entries = read_search_entries(&parts.uri);
-		// A disabled preload must give no clue whether a page matched, including
-		// through the fallback, a malformed parameter, or a stale build ID.
-		// API-only applications serve no browser views, so they never intercept
-		// unmatched requests for this browser transport parameter.
-		if matches!(snapshot.metadata.assets, BuildAssets::Browser(_))
-			&& method == Method::GET
-			&& !matches!(classified, Ok(Some(ClassifiedRequest::ApiEndpoint { .. })))
-			&& let Some(response) = self.reject_disabled_preload(&search_entries)
-		{
-			return Handled::Response(response);
-		}
-		let (path, classified) = match (path, classified) {
-			(Ok(path), Ok(Some(classified))) => (path, classified),
+		let endpoint = matches!(
+			classified,
+			Ok(Some(ClassifiedRequest::ApiEndpoint { .. })) | Err(MatchDecodeError::ApiEndpoint(_))
+		);
+		let search_entries = read_search_entries(&parts.uri);
+		let transport = match self.admit_transport(snapshot, parts, &search_entries, endpoint) {
+			Ok(transport) => transport,
+			Err(response) => return Some(RequestHandler::Immediate(response)),
+		};
+		match (path, classified) {
+			(Ok(path), Ok(Some(classified))) => Some(RequestHandler::Route(MatchedRoute {
+				method,
+				path,
+				classified,
+				transport,
+				search_entries,
+			})),
 			// A matched param or splat value that cannot be decoded is
 			// Vorma's own input.
-			(_, Err(_)) => return bad_request(),
-			_ => return unmatched(parts, body),
-		};
-		let contract_version = snapshot.metadata.declarations_hash.header_value();
+			(_, Err(error)) => {
+				let contract = match error {
+					MatchDecodeError::ApiEndpoint(_) => ResponseContract::Api(&self.api_version),
+					MatchDecodeError::View(_) => {
+						ResponseContract::Page(page_contract(snapshot, &self.contract_version))
+					}
+				};
+				Some(RequestHandler::Immediate(finalize_status(
+					StatusCode::BAD_REQUEST,
+					Some(contract),
+				)))
+			}
+			_ => None,
+		}
+	}
+
+	async fn respond_route<RequestBody>(
+		&self,
+		plan: &Arc<ServingPlan<State>>,
+		mut parts: http::request::Parts,
+		body: RequestBody,
+		route: MatchedRoute<'_, State>,
+	) -> Response<VormaBody>
+	where
+		RequestBody: http_body::Body + Send + 'static,
+		RequestBody::Data: Send,
+		RequestBody::Error: Into<Box<dyn StdError + Send + Sync>>,
+	{
+		let MatchedRoute {
+			method,
+			path,
+			classified,
+			transport,
+			mut search_entries,
+		} = route;
+		let snapshot = &plan.snapshot;
+		let contract = ResponseContract::Api(&self.api_version);
 		let (kind, dispatch) = match classified {
 			ClassifiedRequest::View { positions } => {
-				let (mode, answer) =
-					match prepare_page_request(&mut parts, &mut search_entries, client_build_id) {
-						Ok(prepared) => prepared,
-						Err(response) => return Handled::Response(response),
-					};
+				let (mode, answer) = match prepare_page_request(
+					&mut parts,
+					&mut search_entries,
+					transport,
+					page_contract(snapshot, &self.contract_version),
+				) {
+					Ok(prepared) => prepared,
+					Err(response) => return response,
+				};
 				let kind = RequestKind::Page {
 					matched: MatchedPage {
 						pattern_matches: positions
@@ -553,13 +791,26 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 				};
 				(kind, Dispatch::View { positions, answer })
 			}
-			// An endpoint request from another build executes normally; its
-			// response carries this build's ID, which the browser reports as a
-			// mismatch.
 			ClassifiedRequest::ApiEndpoint {
 				node,
 				decoded_match,
 			} => {
+				let RequestTransport::Api {
+					requested_client_build_id,
+				} = transport
+				else {
+					unreachable!("only API requests reach an endpoint")
+				};
+				let reject = |status| {
+					let contribution = Contribution {
+						status: Some(status),
+						..Contribution::default()
+					};
+					finalize_api_endpoint_or_report(
+						finalize_api_endpoint_failure(status, None, &contribution, contract),
+						contract,
+					)
+				};
 				let requires_cross_origin_check =
 					crate::declarations::endpoint_requires_cross_origin_protection(
 						node.declaration.kind,
@@ -572,28 +823,33 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 						.verify_origin_headers(&parts.headers, &parts.uri)
 						.is_err()
 				{
-					let forbidden = Contribution {
-						status: Some(StatusCode::FORBIDDEN),
-						..Contribution::default()
-					};
-					return Handled::Response(finalize_api_endpoint_or_report(
-						finalize_api_endpoint_failure(
-							StatusCode::FORBIDDEN,
-							None,
-							&forbidden,
-							client_build_id,
-							contract_version,
-						),
-						client_build_id,
-						contract_version,
-					));
+					return reject(StatusCode::FORBIDDEN);
 				}
-				let Ok(requested_client_build_id) = read_requested_client_build_id(&parts.headers)
-				else {
-					return bad_request();
+				let response_kind = node.declaration.types.response_kind;
+				if parts.headers.contains_key(API_VERSION_HEADER)
+					&& (parts.headers.get_all(http::header::ACCEPT).iter().eq([
+						&HeaderValue::from_static(
+							primitives_rs::__internal::contract::SSE_MEDIA_TYPE,
+						),
+					])) != (response_kind == crate::ApiEndpointResponseKind::EventStream)
+				{
+					return reject(StatusCode::BAD_REQUEST);
+				}
+				let last_event_id = if response_kind == crate::ApiEndpointResponseKind::EventStream
+				{
+					match crate::event_stream::read_last_event_id(&parts.headers) {
+						Ok(cursor) => cursor.map(str::to_owned),
+						Err(()) => {
+							return reject(StatusCode::BAD_REQUEST);
+						}
+					}
+				} else {
+					None
 				};
 				let kind = RequestKind::ApiEndpoint {
 					matched: MatchedApiEndpoint {
+						response_kind,
+						last_event_id,
 						kind: node.declaration.kind,
 						method: node.declaration.method.clone(),
 						pattern: node.declaration.pattern,
@@ -611,9 +867,9 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 			}
 		};
 		let (session, middleware) = self
-			.run_request_middleware(&plan, parts, kind, &method, &path)
+			.run_request_middleware(plan, parts, kind, &method, &path)
 			.await;
-		Handled::Response(match dispatch {
+		match dispatch {
 			Dispatch::ApiEndpoint {
 				node,
 				decoded_match,
@@ -630,10 +886,7 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 			}
 			Dispatch::View { positions, answer } => {
 				let BuildAssets::Browser(browser) = &snapshot.metadata.assets else {
-					return Handled::Response(finalize_status(
-						StatusCode::INTERNAL_SERVER_ERROR,
-						Some(client_build_id),
-					));
+					return finalize_status(StatusCode::INTERNAL_SERVER_ERROR, None);
 				};
 				self.respond_page(PageRespondInput {
 					session: &session,
@@ -646,7 +899,136 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 				})
 				.await
 			}
-		})
+		}
+	}
+
+	#[cfg(feature = "coherence")]
+	async fn respond_subscription<RequestBody>(
+		&self,
+		plan: &Arc<ServingPlan<State>>,
+		parts: http::request::Parts,
+		body: RequestBody,
+		live_path: &'static str,
+	) -> Response<VormaBody>
+	where
+		RequestBody: http_body::Body + Send + 'static,
+		RequestBody::Data: Send,
+		RequestBody::Error: Into<Box<dyn StdError + Send + Sync>>,
+	{
+		use crate::coherence::one_header;
+		use vorma_contract::contract::{COHERENCE_HEADER, MAX_COHERENCE_LIVE_BYTES};
+		let contract = ResponseContract::Api(&self.api_version);
+		let reject = |status| finalize_status(status, Some(contract));
+		let transport = match self.admit_transport(&plan.snapshot, &parts, &[], true) {
+			Ok(transport) => transport,
+			Err(response) => return response,
+		};
+		let RequestTransport::Api {
+			requested_client_build_id: Some(build),
+		} = transport
+		else {
+			return reject(StatusCode::BAD_REQUEST);
+		};
+		if build != plan.snapshot.metadata.client_build_id.as_str()
+			|| plan.snapshot.metadata.browser().is_none()
+		{
+			return reject(StatusCode::CONFLICT);
+		}
+		if self
+			.cross_origin_protection
+			.verify_origin_headers(&parts.headers, &parts.uri)
+			.is_err()
+		{
+			return reject(StatusCode::FORBIDDEN);
+		}
+		if one_header(&parts.headers, COHERENCE_HEADER).is_none()
+			|| !one_header(&parts.headers, http::header::CONTENT_TYPE.as_str())
+				.is_some_and(is_json_content_type)
+			|| !one_header(&parts.headers, http::header::ACCEPT.as_str())
+				.is_some_and(|value| value == primitives_rs::__internal::contract::SSE_MEDIA_TYPE)
+			|| parts.uri.query().is_some()
+		{
+			return reject(StatusCode::BAD_REQUEST);
+		}
+		let kind = RequestKind::ApiEndpoint {
+			matched: MatchedApiEndpoint {
+				response_kind: crate::ApiEndpointResponseKind::EventStream,
+				kind: crate::ApiEndpointKind::Query,
+				method: Method::POST,
+				pattern: live_path,
+				last_event_id: None,
+				decoded_match: DecodedMatch::default(),
+			},
+			requested_client_build_id: Some(build),
+		};
+		let (session, middleware) = self
+			.run_request_middleware(plan, parts, kind, &Method::POST, live_path)
+			.await;
+		let contribution = match middleware {
+			PhaseResult::Completed { contribution, .. } => contribution,
+			PhaseResult::Redirect {
+				contribution,
+				redirection,
+			} => return session.finalize_redirect(redirection, &contribution),
+			PhaseResult::Failed {
+				contribution,
+				failed,
+				..
+			} => {
+				return finalize_api_endpoint_or_report(
+					finalize_api_endpoint_failure(
+						failed.status,
+						failed.public_error.as_ref(),
+						&contribution,
+						contract,
+					),
+					contract,
+				);
+			}
+		};
+		let reject_after_middleware = |status, mut contribution: Contribution| {
+			contribution.status = Some(status);
+			finalize_api_endpoint_or_report(
+				finalize_api_endpoint_failure(status, None, &contribution, contract),
+				contract,
+			)
+		};
+		let request = match session.coherence {
+			CoherenceAdmission::Bound(request) => request,
+			CoherenceAdmission::Inactive => {
+				return reject_after_middleware(StatusCode::FORBIDDEN, contribution);
+			}
+			CoherenceAdmission::Unavailable => {
+				return reject_after_middleware(StatusCode::SERVICE_UNAVAILABLE, contribution);
+			}
+		};
+		let limit = self.max_request_body_size.min(MAX_COHERENCE_LIVE_BYTES);
+		let body = match Limited::new(body, limit).collect().await {
+			Ok(collected) => collected.to_bytes(),
+			Err(error) => {
+				return reject_after_middleware(
+					crate::declarations::body_read_failure_status(&*error),
+					contribution,
+				);
+			}
+		};
+		let Some(subscription) = request.subscribe(&body).await else {
+			return reject_after_middleware(StatusCode::FORBIDDEN, contribution);
+		};
+		let pending = crate::event_stream::PendingEventStream::subscription(subscription);
+		let mut response = private_response(finalize_api_endpoint_or_report(
+			finalize_event_stream(pending, &contribution, contract, &Method::POST),
+			contract,
+		));
+		response.headers_mut().insert(
+			CLIENT_BUILD_ID_HEADER,
+			plan.snapshot
+				.metadata
+				.client_build_id
+				.header_value()
+				.clone(),
+		);
+		response
 	}
 
 	async fn respond_api_endpoint<RequestBody>(
@@ -659,8 +1041,7 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 		RequestBody::Error: Into<Box<dyn StdError + Send + Sync>>,
 	{
 		let session = request.session;
-		let client_build_id = session.client_build_id();
-		let contract_version = session.contract_version_header();
+		let contract = ResponseContract::Api(&self.api_version);
 		let contribution = match request.middleware {
 			PhaseResult::Completed { contribution, .. } => contribution,
 			PhaseResult::Redirect {
@@ -677,11 +1058,9 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 						failed.status,
 						failed.public_error.as_ref(),
 						&contribution,
-						client_build_id,
-						contract_version,
+						contract,
 					),
-					client_build_id,
-					contract_version,
+					contract,
 				);
 			}
 		};
@@ -753,9 +1132,11 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 				}
 			}
 		};
+		let endpoint_ctx = session.loader_context();
 		let invocation = match source {
 			Ok(source) => self.spawn_invocation(
 				session,
+				endpoint_ctx.clone(),
 				&*node.declaration.invoke_handler_fn,
 				request.decoded_match,
 				source,
@@ -766,6 +1147,8 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 				label,
 			},
 		};
+		#[cfg(feature = "coherence")]
+		let mut completed_json = false;
 		let response = match run_phase(vec![((), Some(invocation))], contribution).await {
 			PhaseResult::Completed {
 				contribution,
@@ -773,21 +1156,26 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 			} => {
 				let committed = positions.into_iter().next();
 				match committed {
+					Some(Committed::EventStream { pending }) => finalize_event_stream(
+						*pending,
+						&contribution,
+						contract,
+						&session.facts.request_parts.method,
+					),
 					Some(Committed::NotModified { .. }) => {
-						finalize_not_modified(&contribution, client_build_id, contract_version)
+						finalize_not_modified(&contribution, contract)
 					}
-					Some(Committed::Completed { output, .. }) => finalize_api_endpoint_success(
-						output.as_deref(),
-						&contribution,
-						client_build_id,
-						contract_version,
-					),
-					Some(Committed::NoHandler { .. }) | None => finalize_api_endpoint_success(
-						None,
-						&contribution,
-						client_build_id,
-						contract_version,
-					),
+					Some(Committed::Completed { output, .. }) => {
+						#[cfg(feature = "coherence")]
+						{
+							completed_json = output.is_some()
+								|| node.declaration.kind == crate::ApiEndpointKind::Mutation;
+						}
+						finalize_api_endpoint_success(output.as_deref(), &contribution, contract)
+					}
+					Some(Committed::NoHandler { .. }) | None => {
+						finalize_api_endpoint_success(None, &contribution, contract)
+					}
 				}
 			}
 			PhaseResult::Redirect {
@@ -802,24 +1190,52 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 				failed.status,
 				failed.public_error.as_ref(),
 				&contribution,
-				client_build_id,
-				contract_version,
+				contract,
 			),
 		};
-		finalize_api_endpoint_or_report(response, client_build_id, contract_version)
+		let response = finalize_api_endpoint_or_report(response, contract);
+		#[cfg(feature = "coherence")]
+		if completed_json
+			&& node.declaration.tracked
+			&& response.status().is_success()
+			&& let Some(request) = session.coherence.bound()
+		{
+			use vorma_contract::contract::{COHERENCE_TOKEN_HEADER, INVALIDATED_HEADER};
+			let header = match node.declaration.kind {
+				crate::ApiEndpointKind::Query => request
+					.query_token(endpoint_ctx.reads())
+					.map(|value| (COHERENCE_TOKEN_HEADER, value)),
+				crate::ApiEndpointKind::Mutation => endpoint_ctx
+					.writes()
+					.snapshot()
+					.and_then(|writes| request.invalidated(&writes))
+					.map(|value| (INVALIDATED_HEADER, value)),
+			};
+			if let Some((name, value)) = header {
+				let mut response = private_response(response);
+				response.headers_mut().insert(name, value);
+				response.headers_mut().insert(
+					CLIENT_BUILD_ID_HEADER,
+					session
+						.plan
+						.snapshot
+						.metadata
+						.client_build_id
+						.header_value()
+						.clone(),
+				);
+				return response;
+			}
+		}
+		response
 	}
 
 	async fn handle_not_found<RequestBody>(
 		&self,
 		request: Request<RequestBody>,
 	) -> Response<VormaBody> {
-		let is_head = request.method() == Method::HEAD;
-		let response = self.handle_not_found_inner(request).await;
-		if is_head {
-			strip_head_body(response)
-		} else {
-			response
-		}
+		let policy = self.response_policy(&request);
+		policy.apply(self.handle_not_found_inner(request).await)
 	}
 
 	async fn run_request_middleware<'plan>(
@@ -844,16 +1260,32 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 		});
 		let selected = plan.select_middleware(method, path);
 		let mut session = RequestSession {
+			#[cfg(feature = "coherence")]
+			coherence: CoherenceAdmission::Inactive,
+			api_version: self.api_version.clone(),
+			contract_version: self.contract_version.clone(),
 			plan,
 			facts,
 			task_ctx: self.tasks.task_ctx(),
 			accepts_client_redirect,
 		};
+		#[cfg(feature = "coherence")]
+		let prepared = self.coherence.is_some()
+			&& session
+				.task_ctx
+				.prepare_reads(self.tasks.coherence().authoritative_freshness())
+				.await;
+		#[cfg(feature = "coherence")]
+		if prepared {
+			// The middleware's own evidence begins at the fresh source snapshot.
+			session.task_ctx = session.task_ctx.fork_reads();
+		}
 		let middleware = selected
 			.into_iter()
 			.map(|node| {
 				let invocation = self.spawn_invocation(
 					&session,
+					session.task_ctx.clone(),
 					&*node.declaration.invoke_handler_fn,
 					DecodedMatch::default(),
 					(),
@@ -874,19 +1306,176 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 			inserters.apply_to(&mut extensions);
 			Arc::make_mut(&mut session.facts).middleware_extensions = Arc::new(extensions);
 		}
+		#[cfg(feature = "coherence")]
+		if let Some(config) = &self.coherence
+			&& matches!(&middleware, PhaseResult::Completed { .. })
+		{
+			let binding = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+				config.binding(&session.facts)
+			})) {
+				Ok(Ok(Some(binding))) => binding,
+				Ok(Ok(None)) => return (session, middleware),
+				failure => {
+					// A binding or panic payload can contain private request data.
+					if failure.is_err() {
+						tracing::error!("Vorma's coherence binding callback panicked");
+					} else {
+						tracing::error!("Vorma could not encode and verify the coherence binding");
+					}
+					let PhaseResult::Completed {
+						mut contribution, ..
+					} = middleware
+					else {
+						unreachable!()
+					};
+					contribution.status = Some(StatusCode::INTERNAL_SERVER_ERROR);
+					return (
+						session,
+						PhaseResult::Failed {
+							contribution,
+							before: Vec::new(),
+							failed: FailedPosition {
+								index: 0,
+								status: StatusCode::INTERNAL_SERVER_ERROR,
+								public_error: None,
+							},
+						},
+					);
+				}
+			};
+			let facts = Arc::make_mut(&mut session.facts);
+			Arc::make_mut(&mut facts.middleware_extensions).insert(binding);
+			let headers = &facts.request_parts.headers;
+			let exact = match &facts.kind {
+				RequestKind::Page {
+					mode: PageRequestMode::Render(PageRenderMode::Document),
+					..
+				} => true,
+				RequestKind::Page {
+					mode:
+						PageRequestMode::Render(PageRenderMode::NavPayload(RequestedBuild::Named(id))),
+					..
+				} => headers.contains_key(PROTOCOL_VERSION_HEADER) && id == client_build_id.as_str(),
+				RequestKind::ApiEndpoint {
+					requested_client_build_id,
+					..
+				} => {
+					headers.contains_key(API_VERSION_HEADER)
+						&& requested_client_build_id.as_deref() == Some(client_build_id.as_str())
+				}
+				_ => false,
+			};
+			if exact {
+				session.coherence = if !prepared {
+					CoherenceAdmission::Unavailable
+				} else if let Some(request) = crate::coherence::RequestCoherence::bind(
+					config,
+					&session.task_ctx,
+					facts,
+					crate::coherence::ProofVersions {
+						contract_version: &self.contract_version,
+						api_version: &self.api_version,
+					},
+				)
+				.await
+				{
+					CoherenceAdmission::Bound(Box::new(request))
+				} else {
+					CoherenceAdmission::Inactive
+				};
+			}
+		}
 		(session, middleware)
 	}
 
-	fn reject_disabled_preload(&self, entries: &[(String, String)]) -> Option<Response<VormaBody>> {
-		if self.asset_preloading
-			|| !entries
+	// Every Vorma service checks typed requests before middleware and fallback.
+	// A route may have moved or a GET endpoint may now occupy a former page URL.
+	fn admit_transport(
+		&self,
+		snapshot: &BuildSnapshot,
+		parts: &http::request::Parts,
+		entries: &[(String, String)],
+		endpoint: bool,
+	) -> Result<RequestTransport, Response<VormaBody>> {
+		let headers = &parts.headers;
+		let has_api = headers.contains_key(API_VERSION_HEADER);
+		let has_protocol = headers.contains_key(PROTOCOL_VERSION_HEADER);
+		let reads_page = matches!(parts.method, Method::GET | Method::HEAD);
+		let browser = snapshot.metadata.browser().is_some();
+		let has_page = headers.contains_key(CONTRACT_VERSION_HEADER)
+			|| headers.contains_key(RUNTIME_VERSION_HEADER)
+			|| (browser
+				&& reads_page
+				&& has_protocol
+				&& !has_api
+				&& entries.iter().any(|(key, _)| is_transport_param(key)));
+		if has_api && has_page {
+			return Err(finalize_status(StatusCode::BAD_REQUEST, None));
+		}
+		// Ordinary endpoint calls may include browser query keys. Typed page
+		// preloads must remain opaque even when an endpoint occupies the path.
+		if browser
+			&& reads_page
+			&& !self.asset_preloading
+			&& !has_api
+			&& (!endpoint || has_page)
+			&& entries
 				.iter()
 				.any(|(key, _)| key == ASSET_PRELOAD_QUERY_KEY)
 		{
-			return None;
+			return Err(finalize_status(StatusCode::NOT_FOUND, None));
 		}
-		// This server policy can change without changing the browser build ID.
-		Some(finalize_status(StatusCode::NOT_FOUND, None))
+		let matches = |name, expected: &HeaderValue| headers.get_all(name).iter().eq([expected]);
+		let protocol_matches = || {
+			matches(
+				PROTOCOL_VERSION_HEADER,
+				&HeaderValue::from_static(PROTOCOL_VERSION),
+			)
+		};
+		if has_api || (endpoint && !has_page) {
+			let api = Some(ResponseContract::Api(&self.api_version));
+			if has_api && (!matches(API_VERSION_HEADER, &self.api_version) || !protocol_matches()) {
+				return Err(reject_api_version(&self.api_version));
+			}
+			let requested_client_build_id = read_requested_client_build_id(headers)
+				.map_err(|()| finalize_status(StatusCode::BAD_REQUEST, api))?;
+			if !has_api && (has_protocol || requested_client_build_id.is_some()) {
+				return Err(reject_api_version(&self.api_version));
+			}
+			if !endpoint {
+				return Err(finalize_status(StatusCode::BAD_REQUEST, api));
+			}
+			return Ok(RequestTransport::Api {
+				requested_client_build_id,
+			});
+		}
+		if !has_page && !has_protocol {
+			return Ok(RequestTransport::Ordinary);
+		}
+		if !browser {
+			return Err(finalize_status(StatusCode::BAD_REQUEST, None));
+		}
+		let contract = page_contract(snapshot, &self.contract_version);
+		let page = Some(ResponseContract::Page(contract));
+		let bundled = matches(
+			RUNTIME_VERSION_HEADER,
+			&HeaderValue::from_static(vorma_contract::contract::BUNDLED_RUNTIME),
+		);
+		if !protocol_matches()
+			|| !matches(CONTRACT_VERSION_HEADER, contract.contract_version)
+			|| (!bundled && !matches(RUNTIME_VERSION_HEADER, contract.runtime_version))
+		{
+			return Err(finalize_build_skew(contract));
+		}
+		if !reads_page || endpoint {
+			return Err(finalize_status(StatusCode::BAD_REQUEST, page));
+		}
+		let mode = read_page_request_mode(entries)
+			.map_err(|()| finalize_status(StatusCode::BAD_REQUEST, page))?;
+		if matches!(mode, PageRequestMode::Render(PageRenderMode::Document)) {
+			return Err(finalize_build_skew(contract));
+		}
+		Ok(RequestTransport::TypedPage(mode))
 	}
 
 	async fn handle_not_found_inner<RequestBody>(
@@ -899,22 +1488,29 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 		};
 		let (mut parts, _body) = request.into_parts();
 		let snapshot: &BuildSnapshot = &plan.snapshot;
-		let client_build_id = &snapshot.metadata.client_build_id;
+		let mut search_entries = read_search_entries(&parts.uri);
+		let transport = match self.admit_transport(snapshot, &parts, &search_entries, false) {
+			Ok(transport) => transport,
+			Err(response) => return response,
+		};
+		let contract = page_contract(snapshot, &self.contract_version);
+		let not_found = || {
+			finalize_status(
+				StatusCode::NOT_FOUND,
+				Some(ResponseContract::Page(contract)),
+			)
+		};
 		let Some(not_found_node) = &plan.not_found_view else {
-			return finalize_status(StatusCode::NOT_FOUND, Some(client_build_id));
+			return not_found();
 		};
 		if !matches!(parts.method, Method::GET | Method::HEAD) {
-			return finalize_status(StatusCode::NOT_FOUND, Some(client_build_id));
-		}
-		let mut search_entries = read_search_entries(&parts.uri);
-		if let Some(response) = self.reject_disabled_preload(&search_entries) {
-			return response;
+			return not_found();
 		}
 		let Ok(path) = canonicalize_request_path(parts.uri.path()) else {
-			return finalize_status(StatusCode::NOT_FOUND, Some(client_build_id));
+			return not_found();
 		};
 		let (mode, answer) =
-			match prepare_page_request(&mut parts, &mut search_entries, client_build_id) {
+			match prepare_page_request(&mut parts, &mut search_entries, transport, contract) {
 				Ok(prepared) => prepared,
 				Err(response) => return response,
 			};
@@ -942,7 +1538,7 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 			.run_request_middleware(&plan, parts, kind, &Method::GET, &path)
 			.await;
 		let BuildAssets::Browser(browser) = &snapshot.metadata.assets else {
-			return finalize_status(StatusCode::INTERNAL_SERVER_ERROR, Some(client_build_id));
+			return finalize_status(StatusCode::INTERNAL_SERVER_ERROR, None);
 		};
 		self.respond_page(PageRespondInput {
 			session: &session,
@@ -997,6 +1593,7 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 		let mut slots = Vec::with_capacity(count);
 		for (index, position) in request.positions.iter().enumerate() {
 			let search = searches[index].as_ref();
+			let loader_ctx = session.loader_context();
 			slots.push(build_view_render_slot(
 				position.node,
 				&position.decoded_match,
@@ -1014,10 +1611,34 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 				));
 				break;
 			}
+			#[cfg(feature = "coherence")]
+			if let Some(coherence) = session.coherence.bound()
+				&& position
+					.node
+					.kind
+					.server_loader()
+					.is_some_and(|loader| loader.server.reusable)
+				&& !matches!(search, Some(Err(())))
+				&& request.not_found_node.is_none()
+			{
+				let evidence = coherence.route(
+					position.node.pattern,
+					&position.decoded_match,
+					search.and_then(|parsed| parsed.as_ref().ok()),
+					loader_ctx.reads().clone(),
+				);
+				let unchanged = matches!(&evidence, crate::coherence::RouteEvidence::Unchanged(_));
+				slots[index].evidence = evidence;
+				if unchanged {
+					phase.push((index, None));
+					continue;
+				}
+			}
 			phase.push((
 				index,
 				self.spawn_server_view_loader(
 					session,
+					loader_ctx,
 					position.node,
 					&position.decoded_match,
 					search,
@@ -1030,6 +1651,8 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 		{
 			let index = slots.len();
 			slots.push(RenderRouteSlot {
+				#[cfg(feature = "coherence")]
+				evidence: crate::coherence::RouteEvidence::Untracked,
 				pattern: NOT_FOUND_VIEW_PATTERN,
 				packs: &[],
 				decoded_match: &empty_match,
@@ -1045,6 +1668,7 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 				let label = HandlerLabel::ServerViewLoader(NOT_FOUND_VIEW_PATTERN);
 				self.spawn_invocation(
 					session,
+					session.loader_context(),
 					&*server_loader.invoke_handler_fn,
 					DecodedMatch::default(),
 					(),
@@ -1071,7 +1695,6 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 	) -> Response<VormaBody> {
 		let session = request.session;
 		let browser = request.browser;
-		let client_build_id = &session.plan.snapshot.metadata.client_build_id;
 		let (contribution, allowed) = match request.middleware {
 			PhaseResult::Redirect {
 				contribution,
@@ -1111,15 +1734,8 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 		};
 		let response = serde_json::to_string(&payload)
 			.map_err(crate::finalize::FinalizeError::Serialization)
-			.and_then(|json| {
-				finalize_json(
-					json,
-					&contribution,
-					client_build_id,
-					session.contract_version_header(),
-				)
-			});
-		finalize_or_report(response, client_build_id)
+			.and_then(|json| finalize_json(json, &contribution, session.page_contract()));
+		finalize_page_or_report(response, session.page_contract())
 	}
 
 	fn extract_page_middleware_contribution(
@@ -1158,6 +1774,7 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 	fn spawn_server_view_loader(
 		&self,
 		session: &RequestSession<'_, State>,
+		loader_ctx: TaskCtx<State>,
 		node: &ViewNode<State>,
 		decoded_match: &DecodedMatch,
 		search: Option<&Result<ParsedSearch, ()>>,
@@ -1179,6 +1796,7 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 				};
 				self.spawn_invocation(
 					session,
+					loader_ctx,
 					&*server_loader.server.invoke_handler_fn,
 					decoded_match.clone(),
 					input,
@@ -1245,13 +1863,21 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 		let browser = input.browser;
 		let metadata = &session.plan.snapshot.metadata;
 		let client_build_id = &metadata.client_build_id;
-		let contract_version = session.contract_version_header();
+		let contract = session.page_contract();
 		let entry = &browser.client_entry;
+		#[cfg(feature = "coherence")]
+		let coherence = session
+			.coherence
+			.bound()
+			.map(crate::coherence::RequestCoherence::wire);
+		#[cfg(not(feature = "coherence"))]
+		let coherence: Option<vorma_contract::wire::CoherenceWire> = None;
 		let mut routes = Vec::with_capacity(input.committed.len());
 		let mut views = Vec::with_capacity(input.committed.len());
 		let mut immediate_packs = Vec::new();
 		for committed in &input.committed {
 			let (index, output) = match committed {
+				Committed::EventStream { .. } => unreachable!("only an endpoint can stream"),
 				Committed::Completed {
 					position_key,
 					output,
@@ -1262,15 +1888,20 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 			};
 			let slot = &input.slots[index];
 			// A committed layout owns its packs even when its child fails.
-			immediate_packs.extend(
-				slot.packs
-					.iter()
-					.map(|pack| to_immediate_pack_wire(browser, slot.pattern, pack)),
-			);
+			immediate_packs.extend(slot.packs.iter().map(|pack| {
+				to_immediate_pack_wire(browser, slot.pattern, crate::ImmediatePackId(pack))
+			}));
 			if let Some(module) = slot.client_view_module {
 				views.push(module);
 			}
 			routes.push(RouteRecordWire {
+				#[cfg(feature = "coherence")]
+				proof: session
+					.coherence
+					.bound()
+					.and_then(|request| slot.evidence.wire(request, output.is_some())),
+				#[cfg(not(feature = "coherence"))]
+				proof: None,
 				error_view: browser
 					.error_views
 					.get(slot.pattern)
@@ -1294,7 +1925,8 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 					.client_view_module
 					.map(|module| module.import_url.as_str()),
 				transition_mode: slot.transition_mode,
-				has_server_loader: (slot.transition_mode == TransitionMode::Immediate)
+				has_server_loader: (coherence.is_some()
+					|| slot.transition_mode == TransitionMode::Immediate)
 					.then_some(slot.has_server_loader),
 				server_output: output,
 			});
@@ -1328,6 +1960,7 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 			.filter(|_| input.complete_match)
 			.and_then(|slot| std::num::NonZeroUsize::new(slot.guaranteed_prefix_length));
 		let page = PageWire {
+			coherence,
 			routes,
 			guaranteed_prefix_length,
 			failure,
@@ -1335,6 +1968,19 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 		let contribution = &input.contribution;
 		let document = &contribution.document;
 		let head = self.document_rules.deduplicate(document.head_changes());
+		// Entry and active view hints win priority over the pack's speculative
+		// hints. Each dependency appears once even when several selected packs
+		// share an import. The browser still orders styles per committed route.
+		if !immediate_packs.is_empty() {
+			let mut hinted: HashSet<&str> = std::iter::once(entry)
+				.chain(views.iter().copied())
+				.flat_map(|module| std::iter::once(&module.import_url).chain(&module.dep_urls))
+				.map(String::as_str)
+				.collect();
+			for pack in &mut immediate_packs {
+				pack.dep_urls.retain(|url| hinted.insert(url));
+			}
+		}
 		let view_deps = views.iter().flat_map(|view| &view.dep_urls);
 		let response = match input.page_response {
 			PageResponse::NavPayload => {
@@ -1349,9 +1995,7 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 				};
 				serde_json::to_string(&payload)
 					.map_err(crate::finalize::FinalizeError::Serialization)
-					.and_then(|json| {
-						finalize_json(json, contribution, client_build_id, contract_version)
-					})
+					.and_then(|json| finalize_json(json, contribution, contract))
 			}
 			PageResponse::Document => {
 				let mut seen_preload_urls = HashSet::new();
@@ -1359,8 +2003,7 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 					.chain(views.iter().map(|view| view.import_url.as_str()))
 					.chain(entry.dep_urls.iter().chain(view_deps).map(String::as_str))
 					.chain(immediate_packs.iter().flat_map(|pack| {
-						std::iter::once(pack.import_url)
-							.chain(pack.dep_urls.iter().map(String::as_str))
+						std::iter::once(pack.import_url).chain(pack.dep_urls.iter().copied())
 					}))
 					.filter(|url| seen_preload_urls.insert(*url))
 					.collect();
@@ -1376,7 +2019,16 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 				let payload = BootstrapPayload {
 					page,
 					client_build_id: client_build_id.as_str(),
-					contract_version: metadata.declarations_hash.as_str(),
+					protocol_version: PROTOCOL_VERSION,
+					contract_version: contract
+						.contract_version
+						.to_str()
+						.expect("hex page version"),
+					runtime_version: contract
+						.runtime_version
+						.to_str()
+						.expect("hex runtime version"),
+					api_version: self.api_version.to_str().expect("hex API version"),
 					destination,
 					document_attrs: to_document_attrs_wire(document),
 					is_dev: browser.runtime_mode == RuntimeMode::Dev,
@@ -1409,8 +2061,7 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 						finalize_html(HtmlFinalization {
 							html,
 							contribution,
-							client_build_id,
-							contract_version,
+							contract,
 							default_csp: &self.default_csp,
 							snapshot: &session.plan.snapshot,
 							head: &head,
@@ -1418,8 +2069,25 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 					})
 			}
 		};
-		finalize_or_report(response, client_build_id)
+		let response = finalize_page_or_report(response, contract);
+		#[cfg(feature = "coherence")]
+		if coherence.is_some() {
+			return private_response(response);
+		}
+		response
 	}
+}
+
+#[cfg(feature = "coherence")]
+fn private_response(mut response: Response<VormaBody>) -> Response<VormaBody> {
+	let headers = response.headers_mut();
+	headers.insert(
+		CACHE_CONTROL,
+		HeaderValue::from_static(NO_STORE_CACHE_CONTROL),
+	);
+	headers.remove(http::header::ETAG);
+	headers.remove(http::header::LAST_MODIFIED);
+	response
 }
 
 fn read_search_entries(uri: &Uri) -> Vec<(String, String)> {
@@ -1428,18 +2096,56 @@ fn read_search_entries(uri: &Uri) -> Vec<(String, String)> {
 		.collect()
 }
 
-/// Validates the page request mode, checks build skew, and strips Vorma
-/// transport query parameters from `search_entries` and `parts.uri`.
+enum RequestTransport {
+	Ordinary,
+	TypedPage(PageRequestMode),
+	Api {
+		requested_client_build_id: Option<String>,
+	},
+}
+
+fn is_unversioned_get_or_head(method: &Method, headers: &HeaderMap) -> bool {
+	matches!(*method, Method::GET | Method::HEAD)
+		&& ![
+			PROTOCOL_VERSION_HEADER,
+			CONTRACT_VERSION_HEADER,
+			RUNTIME_VERSION_HEADER,
+			API_VERSION_HEADER,
+		]
+		.iter()
+		.any(|name| headers.contains_key(name))
+}
+
+fn page_contract<'a>(
+	snapshot: &'a BuildSnapshot,
+	contract_version: &'a HeaderValue,
+) -> PageContract<'a> {
+	PageContract {
+		client_build_id: &snapshot.metadata.client_build_id,
+		contract_version,
+		runtime_version: snapshot
+			.runtime_version
+			.as_ref()
+			.expect("a page has a browser build"),
+	}
+}
+
 fn prepare_page_request(
 	parts: &mut http::request::Parts,
 	search_entries: &mut Vec<(String, String)>,
-	client_build_id: &ClientBuildId,
+	transport: RequestTransport,
+	contract: PageContract<'_>,
 ) -> Result<(PageRequestMode, PageAnswer), Response<VormaBody>> {
-	let Ok(mode) = read_page_request_mode(search_entries) else {
-		return Err(finalize_status(
-			StatusCode::BAD_REQUEST,
-			Some(client_build_id),
-		));
+	let typed = matches!(transport, RequestTransport::TypedPage(_));
+	let mode = match transport {
+		RequestTransport::TypedPage(mode) => mode,
+		RequestTransport::Ordinary => read_page_request_mode(search_entries).map_err(|()| {
+			finalize_status(
+				StatusCode::BAD_REQUEST,
+				Some(ResponseContract::Page(contract)),
+			)
+		})?,
+		RequestTransport::Api { .. } => unreachable!("an API request cannot dispatch a page"),
 	};
 	let (answer, requested_build) = match &mode {
 		PageRequestMode::Render(PageRenderMode::Document) => {
@@ -1450,12 +2156,12 @@ fn prepare_page_request(
 		}
 		PageRequestMode::AssetPreload(build) => (PageAnswer::AssetPreload, Some(build)),
 	};
-	// A navigation payload or an asset preload list is only served to the
-	// build that can use its module URLs.
-	if let Some(RequestedBuild::Named(id)) = requested_build
-		&& id != client_build_id.as_str()
+	if !typed
+		&& let Some(RequestedBuild::Named(id)) = requested_build
+		&& id != contract.client_build_id.as_str()
 	{
-		return Err(finalize_build_skew(client_build_id));
+		// A raw read naming only a build explicitly asks for that exact build.
+		return Err(finalize_build_skew(contract));
 	}
 	if requested_build.is_some() {
 		search_entries.retain(|(key, _)| !is_transport_param(key));
@@ -1554,6 +2260,8 @@ fn build_view_render_slot<'a, State>(
 ) -> RenderRouteSlot<'a> {
 	let client_view_module = node.kind.client_view_module();
 	RenderRouteSlot {
+		#[cfg(feature = "coherence")]
+		evidence: crate::coherence::RouteEvidence::Untracked,
 		packs: &node.packs,
 		pattern: node.pattern,
 		decoded_match,
@@ -1607,6 +2315,8 @@ struct PageRespondInput<'session, 'plan, 'entries, State> {
 }
 
 struct RenderRouteSlot<'a> {
+	#[cfg(feature = "coherence")]
+	evidence: crate::coherence::RouteEvidence,
 	packs: &'a [String],
 	pattern: &'a str,
 	decoded_match: &'a DecodedMatch,
@@ -1643,15 +2353,16 @@ struct RenderPageInput<'session, 'plan, 'request, State> {
 fn to_immediate_pack_wire<'a>(
 	browser: &'a BrowserBuildAssets,
 	shell_pattern: &'a str,
-	id: &'a str,
+	crate::ImmediatePackId(id): crate::ImmediatePackId<'a>,
 ) -> ImmediatePackWire<'a> {
 	let assets = &browser.immediate_packs[id];
 	ImmediatePackWire {
 		id,
 		shell_pattern,
 		import_url: &assets.import_url,
-		dep_urls: &assets.dep_urls,
+		dep_urls: assets.dep_urls.iter().map(String::as_str).collect(),
 		css_bundle_urls: &assets.css_bundle_urls,
+		styles: &assets.styles,
 	}
 }
 
@@ -1664,7 +2375,8 @@ fn to_immediate_pack_wire<'a>(
 /// The layer percent-decodes the request path after the build's URL path
 /// prefix for static public assets, and it serves the published file with
 /// that decoded name. A path that cannot be decoded, or that names no
-/// published file, passes on to the inner service.
+/// published file, passes on to the inner service. The inner service also
+/// receives requests with Vorma version headers so that it can check compatibility.
 ///
 /// The layer evaluates `If-Match` and `If-None-Match` before byte ranges.
 /// Published files have no entity tags, so only a single wildcard matches.
@@ -1693,10 +2405,10 @@ fn to_immediate_pack_wire<'a>(
 /// both modes. Responses with status 412 or 416 carry `no-store` because their
 /// status depends on request headers outside the cache key.
 ///
-/// In development, the layer reads the build's metadata for each `GET` or `HEAD`
-/// request that it receives and passes that snapshot on request extensions to
-/// [`AppService`] so that `metadata.json` is not read twice on the same request.
-/// When the metadata cannot be read, the layer passes the request on.
+/// In development, the layer reads the build metadata for each `GET` or `HEAD`
+/// without Vorma version headers. When forwarding a request, it passes the
+/// snapshot or read error in request extensions. [`AppService`] and
+/// [`MountedApp`] reuse the result while it remains current.
 #[derive(Clone)]
 pub struct StaticPublicAssetsLayer {
 	build: Arc<BuildOutput>,
@@ -1719,7 +2431,9 @@ impl<Inner> Layer<Inner> for StaticPublicAssetsLayer {
 	}
 }
 
-/// The service that [`StaticPublicAssetsLayer`] makes.
+/// The service that [`StaticPublicAssetsLayer`] makes. The inner service
+/// controls readiness. Once Vorma identifies an asset, it releases any
+/// unused reservation before opening the file.
 #[derive(Clone)]
 pub struct StaticPublicAssetsService<Inner> {
 	inner: Inner,
@@ -1743,12 +2457,10 @@ where
 	}
 
 	fn call(&mut self, mut request: Request<RequestBody>) -> Self::Future {
-		// The ready clone serves this request; a fresh clone waits for the next.
+		// Keep the ready service for this request. Its clone waits for the next.
 		let clone = self.inner.clone();
 		let mut inner = std::mem::replace(&mut self.inner, clone);
-		// Non-GET/HEAD requests never match static public assets; skip snapshot
-		// reads and avoid cloning method, path, or headers.
-		if !matches!(*request.method(), Method::GET | Method::HEAD) {
+		if !is_unversioned_get_or_head(request.method(), request.headers()) {
 			return async move {
 				inner
 					.call(request)
@@ -1759,17 +2471,21 @@ where
 		}
 		let build = Arc::clone(&self.build);
 		async move {
-			let read = build.read_snapshot_then(None, |read| read).await;
+			let read = build.read_snapshot(None).await;
 			if let Ok(snapshot) = &read.result
-				&& let Some(response) = serve_static_public_asset(
-					&build,
+				&& let Some(public_dir) = build.public_dir()
+				&& let Some(file_name) =
+					find_static_public_asset_file_name(snapshot, request.uri().path())
+			{
+				drop(inner);
+				let response = serve_static_public_asset(
+					public_dir,
 					snapshot,
 					request.method(),
-					request.uri().path(),
+					file_name,
 					request.headers(),
 				)
-				.await
-			{
+				.await;
 				return Ok(response.map(Either::Left));
 			}
 			request
@@ -1784,7 +2500,7 @@ where
 	}
 }
 
-/// The published hashed file under `static_public_assets_serve_url_path_prefix`
+/// The published hashed file under `asset_base_url`
 /// that a request path names. `None` for any path outside the prefix, any path
 /// that cannot be decoded, or any path that names no published file.
 fn find_static_public_asset_file_name<'a>(
@@ -1792,7 +2508,7 @@ fn find_static_public_asset_file_name<'a>(
 	path: &str,
 ) -> Option<&'a str> {
 	let browser = snapshot.metadata.browser()?;
-	let encoded = path.strip_prefix(&browser.static_public_assets_serve_url_path_prefix)?;
+	let encoded = path.strip_prefix(&browser.asset_path_prefix)?;
 	let file_name = decode_relative_asset_path(encoded)?;
 	browser
 		.static_public_asset_file_names
@@ -1815,15 +2531,13 @@ fn decode_relative_asset_path(encoded: &str) -> Option<String> {
 /// one satisfiable range, and `416` for a range that selects nothing. See
 /// [`decide_static_public_asset_answer`].
 async fn serve_static_public_asset(
-	build: &BuildOutput,
+	public_dir: &Path,
 	snapshot: &BuildSnapshot,
 	method: &Method,
-	path: &str,
+	file_name: &str,
 	headers: &HeaderMap,
-) -> Option<Response<StaticPublicAssetBody>> {
+) -> Response<StaticPublicAssetBody> {
 	debug_assert!(matches!(*method, Method::GET | Method::HEAD));
-	let file_name = find_static_public_asset_file_name(snapshot, path)?;
-	let public_dir = build.public_dir()?;
 	let answer = match answer_static_public_asset_request(public_dir, file_name, method, headers)
 		.await
 	{
@@ -1831,15 +2545,22 @@ async fn serve_static_public_asset(
 		Err(error) => {
 			let file_path = public_dir.join(file_name);
 			tracing::error!(path = %file_path.display(), error = &error as &(dyn StdError + 'static), "Vorma could not read a static public asset");
-			return Some(create_status_response(
-				method,
-				StatusCode::INTERNAL_SERVER_ERROR,
-			));
+			return create_status_response(method, StatusCode::INTERNAL_SERVER_ERROR);
 		}
 	};
 	let mut response = Response::new(answer.body);
 	*response.status_mut() = answer.status;
 	let headers = response.headers_mut();
+	if snapshot
+		.metadata
+		.browser()
+		.is_some_and(|assets| assets.external_asset_origin)
+	{
+		headers.insert(
+			http::header::ACCESS_CONTROL_ALLOW_ORIGIN,
+			HeaderValue::from_static(vorma_contract::contract::PUBLIC_ASSET_ALLOW_ORIGIN),
+		);
+	}
 	let cache_control = match answer.status {
 		StatusCode::PRECONDITION_FAILED | StatusCode::RANGE_NOT_SATISFIABLE => {
 			NO_STORE_CACHE_CONTROL
@@ -1858,7 +2579,7 @@ async fn serve_static_public_asset(
 	if let Some(content_range) = answer.content_range {
 		headers.insert(CONTENT_RANGE, content_range);
 	}
-	Some(response)
+	response
 }
 
 /// The status, body, and range header of the answer to a request
@@ -1882,9 +2603,9 @@ async fn answer_static_public_asset_request(
 	let owned_name = file_name.to_owned();
 	let std_file = tokio::task::spawn_blocking(move || -> std::io::Result<std::fs::File> {
 		let dir = primitives_rs::fs::Dir::open(&owned_dir)?;
-		let rel = primitives_rs::fs::RelativePath::new(&owned_name)
+		let relative_path = primitives_rs::fs::RelativePath::new(&owned_name)
 			.map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
-		dir.open_file(&rel)
+		dir.open_file(&relative_path)
 	})
 	.await
 	.map_err(|err| std::io::Error::other(err.to_string()))??;

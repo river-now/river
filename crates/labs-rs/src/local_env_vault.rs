@@ -25,18 +25,23 @@
 //! the complete record. [`LocalEnvVault::check_profile_completeness`] checks presence
 //! without a password; it does not authenticate ciphertext.
 //!
-//! [`VaultEditSession`] holds the writer lock until dropped. Each mutation saves
+//! [`VaultEditSession`] holds the writer lock until dropped. Each write first
+//! verifies that the configured path beneath the open root still names the
+//! locked directory, the current process owns the guard, and the lock entry
+//! still names the locked file. If the directory or lock has moved, the
+//! session returns [`VaultError::Lock`]. It rechecks owner-only access to
+//! the directory, lock, and any record being replaced. Each mutation saves
 //! one complete file atomically and synchronizes the file and its directory.
 //! Readers see complete snapshots and do not block on an interactive editor.
 //! Vault creation publishes the first file only if no file exists at that moment.
-//! Only vault creation needs this create-only publication, which Primitives
-//! supports on Linux, Android, Apple platforms, and Redox; on other platforms,
-//! vault creation fails. Creation applies mode `0700` to the vault directory and
+//! Vault creation requires both process locks and create-only publication,
+//! available together on Linux and Apple platforms. Editing an existing vault
+//! also works on FreeBSD. Creation applies mode `0700` to the vault directory and
 //! `0600` to its files, while read and edit operations verify effective-user
 //! ownership and owner-only permissions and fail closed on drift without modifying
-//! permissions. Applications
-//! must keep the vault directory and persistent lock entry stable
-//! while cooperating processes use them. File authentication cannot detect
+//! permissions. A check cannot prevent a subsequent rename. Applications must
+//! keep the vault directory and persistent lock entry stable while cooperating
+//! processes use them. File authentication cannot detect
 //! restoration of a complete previously valid file.
 //!
 //! Vault creation writes a `.gitignore` file that contains `*` in the vault
@@ -89,7 +94,6 @@
 
 use primitives_rs::crypto::{Key32, keysets::Keyset, password_derivation};
 use primitives_rs::fs::{Dir, RelativePath};
-use primitives_rs::processes::local_locks::ProcessLock;
 use primitives_rs::secret_bytes::SecretBytes;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -104,6 +108,7 @@ pub use command::{
 };
 pub use error::VaultError;
 use record::AuthenticatedVault;
+use storage::{LockedVaultDir, VaultLocation};
 
 /// A portable environment variable name: `[A-Za-z_][A-Za-z0-9_]*`.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -226,8 +231,7 @@ pub struct VaultOptions {
 
 /// Application-owned vault configuration. Construction performs no filesystem writes.
 pub struct LocalEnvVault {
-	root_dir: Dir,
-	relative_vault_path: RelativePath,
+	location: VaultLocation,
 	profiles: BTreeMap<String, VaultProfile>,
 	required_variable_names: BTreeSet<EnvironmentVariableName>,
 	password_options: VaultPasswordOptions,
@@ -264,8 +268,7 @@ impl ProfileEnvironment {
 /// Every mutation persists immediately; dropping this value releases the lock.
 pub struct VaultEditSession<'a> {
 	vault: &'a LocalEnvVault,
-	dir: Dir,
-	_lock: ProcessLock,
+	locked_dir: LockedVaultDir<'a>,
 	record: AuthenticatedVault,
 }
 
@@ -311,8 +314,10 @@ impl LocalEnvVault {
 			));
 		}
 		Ok(Self {
-			root_dir: options.root_dir,
-			relative_vault_path: options.relative_vault_path,
+			location: VaultLocation {
+				root_dir: options.root_dir,
+				relative_vault_path: options.relative_vault_path,
+			},
 			profiles,
 			required_variable_names,
 			password_options: options.password_options,
@@ -344,22 +349,13 @@ impl LocalEnvVault {
 	/// operation, are never replaced by this operation.
 	pub fn create(&self, password: &[u8]) -> Result<VaultEditSession<'_>, VaultError> {
 		self.password_options.check_new_password(password)?;
-		let (dir, lock) = self.create_and_lock_dir()?;
-		self.create_locked(dir, lock, password)
-	}
-	fn create_locked(
-		&self,
-		dir: Dir,
-		lock: ProcessLock,
-		password: &[u8],
-	) -> Result<VaultEditSession<'_>, VaultError> {
+		let locked_dir = self.create_and_lock_dir()?;
 		let record =
 			record::AuthenticatedVault::create(password, &self.password_options, self.limits)?;
-		self.publish_new_record(&dir, record.record())?;
+		locked_dir.publish_new_record(record.record(), self.limits)?;
 		Ok(VaultEditSession {
 			vault: self,
-			dir,
-			_lock: lock,
+			locked_dir,
 			record,
 		})
 	}
@@ -367,22 +363,21 @@ impl LocalEnvVault {
 	/// Returns `VaultError::MissingVault` without creating directories or lock files
 	/// when no vault exists.
 	pub fn edit(&self, password: &[u8]) -> Result<VaultEditSession<'_>, VaultError> {
-		let (dir, lock) = self.lock_existing_dir()?;
-		let record = self.read_record(&dir)?;
-		self.edit_locked(dir, lock, record, password)
+		let locked_dir = self.lock_existing_dir()?;
+		let record = self.read_record(locked_dir.validated_dir()?)?;
+		self.edit_locked(locked_dir, record, password)
 	}
-	fn edit_locked(
-		&self,
-		dir: Dir,
-		lock: ProcessLock,
+	fn edit_locked<'a>(
+		&'a self,
+		locked_dir: LockedVaultDir<'a>,
 		record: record::CheckedVault,
 		password: &[u8],
-	) -> Result<VaultEditSession<'_>, VaultError> {
+	) -> Result<VaultEditSession<'a>, VaultError> {
 		let record = record.unlock(password, &self.password_options, self.limits)?;
+		locked_dir.validated_dir()?;
 		Ok(VaultEditSession {
 			vault: self,
-			dir,
-			_lock: lock,
+			locked_dir,
 			record,
 		})
 	}

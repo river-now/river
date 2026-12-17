@@ -7,9 +7,15 @@ import {
 	TRANSPORT_QUERY_KEYS,
 } from "../protocol/contract.ts";
 import { searchWithoutKeys } from "../protocol/search.ts";
-import type { AssetPreloadPayload, NavPayload } from "../protocol/wire.ts";
+import type {
+	AssetPreloadPayload,
+	NavPayload,
+	BootstrapPayload,
+	PagePayload,
+} from "../protocol/wire.ts";
 import { readAssetPreloadPayload, readNavPayload } from "../protocol/wire.ts";
 import { getBootMetadata } from "./boot-metadata.ts";
+import { pageSubmission } from "./coherence.ts";
 import type { BootMetadata, ClientCtx } from "./ctx.ts";
 import {
 	readClientRedirect,
@@ -18,10 +24,14 @@ import {
 	sendPreparedRequest,
 } from "./http-transport.ts";
 import { readDestination } from "./targets.ts";
-import type { BuildSkew, RequestKind } from "./types.ts";
+import type { BuildSkew, PageRequestKind } from "./types.ts";
 
 export type PageRead<Payload = NavPayload> =
-	| { readonly kind: "payload"; readonly payload: Payload }
+	| {
+			readonly kind: "payload";
+			readonly payload: Payload;
+			readonly assetBuildId: string;
+	  }
 	/** Vorma's redirect of the read. */
 	| {
 			readonly kind: "redirect";
@@ -93,10 +103,8 @@ function sendPageRead(
 	input: {
 		readonly url: URL;
 		readonly queryKey: string;
-		readonly requestKind: Extract<
-			RequestKind,
-			"nav" | "prefetch" | "asset-preload" | "revalidation"
-		>;
+		readonly submission?: ReturnType<typeof pageSubmission>;
+		readonly requestKind: PageRequestKind;
 	},
 ): Effect.Effect<PageRead<PageJson>> {
 	return Effect.scoped(
@@ -110,11 +118,23 @@ function sendPageRead(
 			const built = Result.try(() => {
 				return new Request(requestUrl, {
 					headers: {
+						...(input.submission === undefined
+							? {}
+							: {
+									[REQUEST_HEADERS.coherence]:
+										input.submission.header,
+								}),
 						[REQUEST_HEADERS.accept]: HTTP_PROTOCOL.mediaTypes.json,
+						[REQUEST_HEADERS.protocolVersion]:
+							metadata.protocolVersion,
+						[REQUEST_HEADERS.runtimeVersion]:
+							metadata.runtimeVersion,
+						[REQUEST_HEADERS.contractVersion]:
+							metadata.contractVersion,
 						[REQUEST_HEADERS.clientAcceptsRedirect]:
 							HTTP_PROTOCOL.headerFlagValue,
 					},
-					redirect: "manual",
+					redirect: HTTP_PROTOCOL.fetch.redirect.manual,
 				});
 			});
 			if (Result.isFailure(built)) {
@@ -124,13 +144,13 @@ function sendPageRead(
 				request: built.success,
 				requestKind: input.requestKind,
 				callId: undefined,
-				redirect: "manual",
+				redirect: HTTP_PROTOCOL.fetch.redirect.manual,
 			});
 			if (sent.kind !== "ok") {
 				return { kind: "failure", cause: sent.cause };
 			}
 			const response = sent.response;
-			if (response.type === "opaqueredirect") {
+			if (response.type === HTTP_PROTOCOL.fetch.opaqueRedirect) {
 				return { kind: "document" };
 			}
 			const strippedRequestUrl = stripTransportKeys(requestUrl);
@@ -138,7 +158,22 @@ function sendPageRead(
 			const serverBuildId = response.headers.get(
 				RESPONSE_HEADERS.clientBuildId,
 			);
-			if (response.headers.get(RESPONSE_HEADERS.buildSkew) !== null) {
+			const runtimeVersion = response.headers.get(
+				RESPONSE_HEADERS.runtimeVersion,
+			);
+			if (
+				response.headers.has(RESPONSE_HEADERS.buildSkew) ||
+				(serverBuildId !== null &&
+					(response.headers.get(RESPONSE_HEADERS.protocolVersion) !==
+						metadata.protocolVersion ||
+						response.headers.get(
+							RESPONSE_HEADERS.contractVersion,
+						) !== metadata.contractVersion ||
+						!runtimeVersion ||
+						(metadata.runtimeVersion !==
+							HTTP_PROTOCOL.bundledRuntime &&
+							runtimeVersion !== metadata.runtimeVersion)))
+			) {
 				return {
 					kind: "build-skew",
 					skew: {
@@ -149,6 +184,9 @@ function sendPageRead(
 						status: response.status,
 					},
 				};
+			}
+			if (!serverBuildId) {
+				return { kind: "document" };
 			}
 			const redirect = readClientRedirect(response.headers);
 			if (redirect.kind === "invalid") {
@@ -172,22 +210,7 @@ function sendPageRead(
 						}
 					: { kind: "failure", cause: baseUrl.failure };
 			}
-			if (serverBuildId === null) {
-				return { kind: "document" };
-			}
-			if (serverBuildId !== metadata.clientBuildId) {
-				// The payload's module URLs belong to the other build's module graph.
-				return {
-					kind: "build-skew",
-					skew: {
-						clientBuildId: metadata.clientBuildId,
-						serverBuildId,
-						requestedHref,
-						requestKind: input.requestKind,
-						status: response.status,
-					},
-				};
-			}
+
 			const isJson =
 				responseMediaType(response.headers) ===
 				HTTP_PROTOCOL.mediaTypes.json;
@@ -214,9 +237,62 @@ function sendPageRead(
 			return {
 				kind: "payload",
 				payload: { value: parsed.success, response },
+				// A bundled UI keeps its local asset generation across compatible
+				// server releases. Only browser modules follow the deployment.
+				assetBuildId:
+					ctx.host.moduleDelivery === "bundled"
+						? metadata.clientBuildId
+						: serverBuildId,
 			};
 		}),
 	);
+}
+
+/** A bundled host resolves views locally by pattern. Preserve which routes require a view. */
+export function pageForHost(
+	ctx: Pick<ClientCtx, "host">,
+	page: BootstrapPayload,
+): BootstrapPayload;
+export function pageForHost(
+	ctx: Pick<ClientCtx, "host">,
+	page: NavPayload,
+): NavPayload;
+export function pageForHost(
+	ctx: Pick<ClientCtx, "host">,
+	page: NavPayload | BootstrapPayload,
+): NavPayload | BootstrapPayload {
+	if (ctx.host.moduleDelivery !== "bundled") {
+		return page;
+	}
+	const local: PagePayload = {
+		guaranteedPrefixLength: page.guaranteedPrefixLength,
+		immediatePacks: [],
+		routes: page.routes.map(
+			({ moduleUrl, errorView, requiresResidentView, ...record }) => {
+				return {
+					...record,
+					moduleUrl: null,
+					cssBundles: [],
+					...(moduleUrl !== null || requiresResidentView
+						? { requiresResidentView: true as const }
+						: {}),
+					...(errorView === undefined
+						? {}
+						: { errorView: { pattern: errorView.pattern } }),
+				};
+			},
+		),
+		failure:
+			page.failure?.errorView === undefined
+				? page.failure
+				: {
+						...page.failure,
+						errorView: { pattern: page.failure.errorView.pattern },
+					},
+	};
+	return "modulePreloadUrls" in page
+		? { ...page, ...local, modulePreloadUrls: [], cssBundles: [] }
+		: { ...page, ...local };
 }
 
 /** Reads a page's navigation payload for a navigation, a prefetch, or a revalidation. */
@@ -224,20 +300,29 @@ export function readPage(
 	ctx: ClientCtx,
 	input: {
 		readonly url: URL;
-		readonly requestKind: Extract<
-			RequestKind,
-			"nav" | "prefetch" | "revalidation"
-		>;
+		readonly requestKind: Exclude<PageRequestKind, "asset-preload">;
 	},
 ): Effect.Effect<PageRead> {
+	const submission =
+		input.requestKind === "prefetch" ? undefined : pageSubmission(ctx);
 	return Effect.map(
-		sendPageRead(ctx, { ...input, queryKey: QUERY_KEYS.viewPayload }),
+		sendPageRead(ctx, {
+			...input,
+			submission,
+			queryKey: QUERY_KEYS.viewPayload,
+		}),
 		(read): PageRead => {
 			if (read.kind !== "payload") {
 				return read;
 			}
 			const { value, response } = read.payload;
-			const payload = readNavPayload(value);
+			const exactBuild =
+				response.headers.get(RESPONSE_HEADERS.clientBuildId) ===
+				getBootMetadata(ctx).clientBuildId;
+			const payload = readNavPayload(
+				value,
+				exactBuild ? submission?.records : undefined,
+			);
 			if (Result.isFailure(payload)) {
 				return { kind: "failure", cause: payload.failure };
 			}
@@ -260,7 +345,26 @@ export function readPage(
 					),
 				};
 			}
-			return { kind: "payload", payload: payload.success };
+			// A compatible build may serve a complete answer. It cannot extend
+			// the running build's proofs or negotiate a live subscription.
+			const page = payload.success;
+			return {
+				kind: "payload",
+				payload: pageForHost(
+					ctx,
+					exactBuild || page.coherence === undefined
+						? page
+						: {
+								...page,
+								coherence: {},
+								routes: page.routes.map(
+									({ coherenceToken: _proof, ...record }) =>
+										record,
+								),
+							},
+				),
+				assetBuildId: read.assetBuildId,
+			};
 		},
 	);
 }
@@ -288,7 +392,11 @@ export function readAssetPreload(
 			const payload = readAssetPreloadPayload(read.payload.value);
 			return Result.isFailure(payload)
 				? { kind: "failure", cause: payload.failure }
-				: { kind: "payload", payload: payload.success };
+				: {
+						kind: "payload",
+						payload: payload.success,
+						assetBuildId: read.assetBuildId,
+					};
 		},
 	);
 }

@@ -4,8 +4,8 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
-use crate::installation::QueueRecoveryPolicy;
 use crate::installation::lifecycle::RuntimeLifecycle;
+use crate::installation::recovery::{QueueDeadLetterPolicy, V1QueueRecovery};
 use primitives_rs::encoding::binary_to_text::{ByteEncoding, DecodeOptions};
 use primitives_rs::id::time_sortable::SortableId;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -194,8 +194,10 @@ mod namespace_hex {
 }
 
 /// Legacy storage metadata that the cutover transaction records before backfill begins.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub(crate) struct V1BridgeRuntimeState {
+	pub(crate) cutover_micros: i64,
+	pub(crate) queue_recovery: V1QueueRecovery,
 	pub(crate) app_scopes: Vec<V1AppScopeDescriptor>,
 	pub(crate) retired_v10: Option<RetiredV10Source>,
 }
@@ -203,9 +205,9 @@ pub(crate) struct V1BridgeRuntimeState {
 /// Failure decoding `paranoid_installation.upgrade_state`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum RecordedUpgradeDecodeError {
-	/// An unrecognized phase or missing required phase-level metadata.
+	/// The phase is missing or unrecognized.
 	Unsupported(String),
-	/// Malformed persisted bridge metadata inside a recognized upgrade phase.
+	/// A recognized phase has missing or malformed metadata.
 	Decode(String),
 }
 
@@ -237,7 +239,32 @@ pub(crate) enum RecordedUpgrade {
 	FromV1Draining(Option<RetiredV10Source>),
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct InstallationVersions {
+	pub(crate) schema_version: i32,
+	pub(crate) min_protocol_version: i32,
+}
+
 impl RecordedUpgrade {
+	pub(super) fn for_installation(
+		versions: InstallationVersions,
+		state: Option<&serde_json::Value>,
+	) -> Result<Self, crate::ParanoidError> {
+		let InstallationVersions {
+			schema_version,
+			min_protocol_version,
+		} = versions;
+		super::check_schema_version(schema_version)?;
+		// Protocols 1 and 2 describe participant states during V1 migration.
+		// A lower minimum cannot establish that the layout is readable.
+		if min_protocol_version != c::PARANOID_PROTOCOL_VERSION {
+			return Err(crate::ParanoidError::unsupported_version(format!(
+				"unsupported native installation protocol {min_protocol_version}"
+			)));
+		}
+		Ok(Self::decode(state)?)
+	}
+
 	pub(crate) fn decode(
 		state: Option<&serde_json::Value>,
 	) -> Result<Self, RecordedUpgradeDecodeError> {
@@ -250,7 +277,33 @@ impl RecordedUpgrade {
 		{
 			Some(c::UPGRADE_PHASE_FROM_V1_MIGRATING) => {
 				Ok(Self::FromV1Migrating(V1BridgeRuntimeState {
+					cutover_micros: json[c::UPGRADE_STATE_FIELD_CUTOVER_MICROS]
+						.as_i64()
+						.ok_or_else(|| {
+							RecordedUpgradeDecodeError::Decode(
+								"missing or invalid V1 cutover timestamp".to_owned(),
+							)
+						})?,
 					app_scopes: parse_app_scopes_from_upgrade_state(json)?,
+					queue_recovery: {
+						let (stale_micros, terminal_code): (i64, i16) = serde_json::from_value(
+							json[c::UPGRADE_STATE_FIELD_QUEUE_RECOVERY].clone(),
+						)
+						.map_err(|error| {
+							RecordedUpgradeDecodeError::Decode(format!(
+								"invalid V1 queue recovery metadata: {error}"
+							))
+						})?;
+						let terminal =
+							QueueDeadLetterPolicy::from_code(terminal_code).ok_or_else(|| {
+								RecordedUpgradeDecodeError::Decode(
+									"invalid V1 terminal policy".into(),
+								)
+							})?;
+						V1QueueRecovery::from_positive_micros(stale_micros, terminal).map_err(
+							|error| RecordedUpgradeDecodeError::Decode(error.to_string()),
+						)?
+					},
 					retired_v10: parse_retired_v10_from_upgrade_state(json)?,
 				}))
 			}
@@ -286,7 +339,7 @@ pub(crate) fn parse_app_scopes_from_upgrade_state(
 	let raw_scopes = upgrade_state
 		.get(c::UPGRADE_STATE_FIELD_APP_SCOPES)
 		.ok_or_else(|| {
-			RecordedUpgradeDecodeError::Unsupported(
+			RecordedUpgradeDecodeError::Decode(
 				"paranoid_installation.upgrade_state for from_v1_migrating is missing app_scopes"
 					.to_owned(),
 			)
@@ -414,7 +467,7 @@ impl V1UpgradeStatus {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct V1ControlSnapshot {
 	pub(crate) installation_id: SortableId,
-	pub(crate) queue_recovery: QueueRecoveryPolicy,
+	pub(crate) queue_recovery: V1QueueRecovery,
 	pub(crate) queue_job_writer_version: u32,
 	pub(crate) app_scopes: Vec<V1AppScopeDescriptor>,
 	pub(crate) cache_payload_policy: Option<V1CachePayloadPolicy>,
@@ -431,19 +484,13 @@ pub(crate) enum OpenedStorage {
 
 impl OpenedStorage {
 	pub(crate) fn from_v2(
-		min_protocol_version: i32,
-		upgrade: RecordedUpgrade,
+		versions: InstallationVersions,
+		state: Option<&serde_json::Value>,
 	) -> Result<Self, crate::ParanoidError> {
-		// Protocols 1 and 2 describe participant states during V1 migration.
-		// A lower minimum cannot establish that the layout is readable.
-		if min_protocol_version != c::PARANOID_PROTOCOL_VERSION {
-			return Err(crate::ParanoidError::unsupported_version(format!(
-				"unsupported native installation protocol {min_protocol_version}"
-			)));
-		}
+		let upgrade = RecordedUpgrade::for_installation(versions, state)?;
 		Ok(match upgrade {
 			RecordedUpgrade::Idle => Self::Idle {
-				min_protocol_version,
+				min_protocol_version: versions.min_protocol_version,
 			},
 			RecordedUpgrade::FromV1Migrating(bridge) => Self::V2Migrating(Arc::new(bridge)),
 			RecordedUpgrade::FromV1Draining(_) => Self::Draining,
@@ -460,6 +507,16 @@ impl OpenedStorage {
 }
 
 impl RuntimeMode {
+	/// Operations without a V1 representation may start after Paranoid fences V1 writers.
+	pub(crate) fn require_v2_storage(self) -> Result<(), crate::error::ParanoidError> {
+		if self == Self::V1Coexisting {
+			return Err(crate::error::ParanoidError::precondition_failed(
+				"this operation requires V2 storage cutover",
+			));
+		}
+		Ok(())
+	}
+
 	fn from_u8(raw: u8) -> Self {
 		match raw {
 			0 => Self::V2Native,
@@ -570,6 +627,14 @@ impl<M: AccessMode> Tx<'_, M> {
 
 	pub(crate) fn storage_mode(&self) -> RuntimeMode {
 		self.admitted_storage().mode()
+	}
+
+	pub(crate) fn v1_queue_recovery(&self) -> V1QueueRecovery {
+		match self.admitted_storage() {
+			OpenedStorage::V1Coexisting(snapshot) => snapshot.queue_recovery,
+			OpenedStorage::V2Migrating(bridge) => bridge.queue_recovery,
+			_ => unreachable!("only legacy queue records use installation-wide recovery"),
+		}
 	}
 
 	pub(crate) fn v1_control(&self) -> Option<Arc<V1ControlSnapshot>> {

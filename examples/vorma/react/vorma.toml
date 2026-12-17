@@ -1,0 +1,17 @@
+[server]
+cargo_manifest_file = "../server/Cargo.toml"
+cargo_bin = "vorma-renderer-example"
+
+[static_public_assets]
+src_dir = "../public"
+
+[client]
+entry_file = "client/main.tsx"
+ui_adapter = "react"
+critical_css_file = "client/critical.css"
+
+[api]
+tsgen_out_dir = "api"
+
+[dev]
+live_view_updates = true

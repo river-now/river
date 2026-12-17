@@ -22,10 +22,7 @@ export function createStartupRenderer(
 			if (Result.isSuccess(rendered)) {
 				return;
 			}
-			console.error(
-				"The custom startup fallback failed.",
-				rendered.failure,
-			);
+			console.error("The custom startup fallback failed.");
 		}
 		target.textContent =
 			"The application could not start. Please reload the page.";

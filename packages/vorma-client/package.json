@@ -1,6 +1,6 @@
 {
 	"name": "@vorma/client",
-	"version": "0.86.0-pre.17",
+	"version": "0.86.0-pre.18",
 	"private": true,
 	"release": {
 		"family": "vorma",
@@ -10,7 +10,7 @@
 	"scripts": {
 		"build": "tsc --build tsconfig.json"
 	},
-	"description": "Browser runtime and UI adapters for Vorma applications.",
+	"description": "Typed API client, browser runtime and UI adapters for Vorma applications.",
 	"type": "module",
 	"license": "MIT OR Apache-2.0",
 	"author": "Samuel J. Cook",
@@ -37,6 +37,16 @@
 			"types": "./dist/ui-adapter/index.d.ts",
 			"import": "./dist/ui-adapter/index.js",
 			"default": "./dist/ui-adapter/index.js"
+		},
+		"./api": {
+			"types": "./dist/api/index.d.ts",
+			"import": "./dist/api/index.js",
+			"default": "./dist/api/index.js"
+		},
+		"./__internal/api": {
+			"types": "./dist/api/runtime.d.ts",
+			"import": "./dist/api/runtime.js",
+			"default": "./dist/api/runtime.js"
 		},
 		"./browser": {
 			"types": "./dist/browser/index.d.ts",
@@ -78,6 +88,11 @@
 			"import": "./dist/engine/public-client.js",
 			"default": "./dist/engine/public-client.js"
 		},
+		"./__internal/protocol": {
+			"types": "./dist/protocol/contract.d.ts",
+			"import": "./dist/protocol/contract.js",
+			"default": "./dist/protocol/contract.js"
+		},
 		"./__internal/react": {
 			"types": "./dist/react/runtime-api.d.ts",
 			"import": "./dist/react/runtime-api.js",
@@ -90,7 +105,7 @@
 		}
 	},
 	"dependencies": {
-		"primitives-ts": "0.0.1-pre.17"
+		"primitives-ts": "0.0.1-pre.18"
 	},
 	"peerDependencies": {
 		"@effect/atom-react": ">=4.2.0",

@@ -1,6 +1,7 @@
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import type * as Scope from "effect/Scope";
+import type { FetchRequestOptions } from "../request-init.ts";
 import { withRequestFields } from "../request-init.ts";
 
 /** Failed `Request` construction or underlying `fetch` network error. */
@@ -17,7 +18,7 @@ export type FetchInput = {
 	/** A URL or a Request. Aborting the original Request also aborts this fetch. */
 	readonly request: RequestInfo | URL;
 	/** A native options signal cancels the fetch in addition to the input Request's signal. */
-	readonly options?: RequestInit;
+	readonly options?: FetchRequestOptions | undefined;
 	/** Transport that receives the prepared Request. Defaults to globalThis.fetch. */
 	readonly fetchFn?: FetchFn;
 };

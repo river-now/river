@@ -1,13 +1,21 @@
 import type * as Effect from "effect/Effect";
-import type { FETCH_MODE_NO_CORS } from "primitives-ts/__internal";
-import type { PATTERN_PROTOCOL, TransitionMode } from "../protocol/contract.ts";
+import type {
+	FETCH_CACHE_NO_STORE,
+	HTTP_METHOD_GET,
+	ReadableFetchMode,
+	FetchRequestOptions,
+} from "primitives-ts/__internal";
+import type {
+	HTTP_PROTOCOL,
+	PATTERN_PROTOCOL,
+	TransitionMode,
+} from "../protocol/contract.ts";
 export type { TransitionMode };
 
 // Every application supplies its own generated contract. The shared runtime handles arbitrary wire values.
 
 type DynamicParamPrefix = (typeof PATTERN_PROTOCOL)["dynamicParamPrefix"];
 type SplatSegment = (typeof PATTERN_PROTOCOL)["splatSegment"];
-type IndexSegment = (typeof PATTERN_PROTOCOL)["indexSegment"];
 
 /** Reserved wire identity for an application's dedicated in-layout not-found view. */
 export type NotFoundViewPattern = (typeof PATTERN_PROTOCOL)["notFoundPattern"];
@@ -115,12 +123,18 @@ export type LayerDataState<Value, Error = PageError> =
 			readonly retryFn: () => void;
 	  };
 
-/** Structural contract exported by one generated client module. */
-export type AppContract = {
-	/** View contracts indexed by route pattern. */
-	readonly views: object;
+/** The endpoint table shared by standalone and mounted clients. */
+export type ApiContract = {
 	/** Endpoint declarations indexed by HTTP method and path pattern. */
 	readonly apiEndpoints: object;
+};
+
+/** Structural contract exported by one generated client module. */
+export type AppContract = ApiContract & {
+	/** View contracts indexed by route pattern. */
+	readonly views: object;
+	/** Complete destinations indexed by URL pattern, including index aliases. */
+	readonly pages: object;
 	/** Public asset names relative to the configured source directory. */
 	readonly assets: string;
 	/** Effect services that the client entry provides. */
@@ -130,6 +144,7 @@ export type AppContract = {
 /** The runtime handles all applications. Only the generated module specializes its public operations. */
 export type RuntimeApp = {
 	readonly views: Readonly<Record<string, RuntimeView>>;
+	readonly pages: Readonly<Record<string, RuntimePageTarget>>;
 	readonly notFoundView: RuntimeView;
 	readonly apiEndpoints: Readonly<Record<string, RuntimeApiEndpoint>>;
 	readonly assets: string;
@@ -147,6 +162,7 @@ type RuntimeView = {
 };
 
 type RuntimeApiEndpoint = {
+	readonly responseKind: ApiResponseKind;
 	readonly kind: "query" | "mutation";
 	readonly input: unknown;
 	readonly output: unknown;
@@ -158,14 +174,12 @@ export type ClientServices<App extends AppContract> = App["services"];
 /** Views declared by the application. */
 export type ViewContracts<App extends AppContract> = App["views"];
 /** Endpoints declared by the application. */
-export type ApiEndpointContracts<App extends AppContract> = App["apiEndpoints"];
+export type ApiEndpointContracts<App extends ApiContract> = App["apiEndpoints"];
 /** Names of this application's public assets. */
 export type StaticPublicAssetName<App extends AppContract> = App["assets"];
 /** Union of declared route pattern strings in the application. */
-export type ViewPattern<App extends AppContract> = Extract<
-	keyof ViewContracts<App>,
-	string
->;
+export type ViewPattern<App extends AppContract> = keyof ViewContracts<App> &
+	string;
 
 /** Union of dynamic parameter names extracted from a route pattern string. */
 export type ParamName<Pattern extends string> =
@@ -214,53 +228,10 @@ type SplatField<Pattern extends string> = string extends Pattern
 				readonly splatValues?: never;
 			};
 
-/** The patterns that address a page: an explicit index page is also addressed by its layout's pattern. */
-type DestinationPattern<Pattern extends string> =
-	Pattern extends `${infer Prefix}/${IndexSegment}`
-		? Pattern | (Prefix extends "" ? "/" : Prefix)
-		: Pattern;
-
-// An explicit index and its layout spell the same URL. Even if the layout
-// has its own contract, navigation must satisfy the whole index chain.
-type IndexPattern<Pattern extends string> =
-	`${Pattern extends "/" ? "" : Pattern}/${IndexSegment}`;
-type DestinationSearch<
-	App extends AppContract,
-	Pattern extends ViewPattern<App>,
-> =
-	IndexPattern<Pattern> extends ViewPattern<App>
-		? ViewSearchOf<App, IndexPattern<Pattern>>
-		: ViewSearchOf<App, Pattern>;
-
-type RequiredKeys<Value> = Value extends object
-	? {
-			[Key in keyof Value]-?: {} extends Pick<Value, Key> ? never : Key;
-		}[keyof Value]
-	: never;
+/** Patterns accepted by URL writers, including layout aliases of explicit index pages. */
+export type PagePattern<App extends AppContract> = keyof App["pages"] & string;
 
 type IsAny<Value> = 0 extends 1 & Value ? true : false;
-
-/** The `input` field: absent for a page without search input. */
-type InputField<Search> =
-	IsAny<Search> extends true
-		? {
-				/** Search-parameter input encoded into the destination query string. */
-				readonly input?: unknown;
-			}
-		: [Search] extends [undefined]
-			? {
-					/** Disallowed when the destination declares no search input. */
-					readonly input?: never;
-				}
-			: RequiredKeys<Search> extends never
-				? {
-						/** Optional search-parameter input encoded into the destination query string. */
-						readonly input?: Search;
-					}
-				: {
-						/** Required search-parameter input encoded into the destination query string. */
-						readonly input: Search;
-					};
 
 /**
  * The search input of a whole page: the composed input of every loader at or
@@ -295,7 +266,7 @@ export type ViewServerOutputOf<
 	? Output
 	: never;
 
-// A client loader returning undefined or never still has pending, ready and error states.
+// A client loader returning undefined or never still has pending, ready, and error states.
 type ClientLoaderOutput<
 	ClientLoader,
 	Mode extends TransitionMode,
@@ -376,7 +347,7 @@ type PatternMatchClientOutputOf<
 /** A value that can also be absent. */
 export type OrUndefined<Value> = Value | undefined;
 
-/** Patterns whose server loader produces an output value. A unit loader has no output. */
+/** Patterns with a server loader that produces an output value. A unit loader has no output. */
 export type ViewServerOutputPattern<App extends AppContract> = {
 	[Pattern in ViewPattern<App>]: IsAny<
 		ViewServerOutputOf<App, Pattern>
@@ -495,18 +466,12 @@ export type AnyPatternMatch<App extends AppContract> =
 /** A page given by one of the application's patterns, with its params, splat values, search input, and hash. */
 export type PageTarget<
 	App extends AppContract,
-	Pattern extends ViewPattern<App> = ViewPattern<App>,
+	Pattern extends PagePattern<App> = PagePattern<App>,
 > = Pattern extends string
 	? {
-			/** Disallowed on typed pattern targets; use `HrefTarget` for raw URLs. */
-			readonly href?: never;
-			/** Target route pattern, including a layout pattern addressing its explicit index route. */
-			readonly pattern: DestinationPattern<Pattern>;
-			/** Optional URL fragment identifier, with or without a leading `#`. */
-			readonly hash?: string;
-		} & ParamsField<Pattern> &
-			SplatField<Pattern> &
-			InputField<DestinationSearch<App, Pattern>>
+			/** Registered page pattern identifying the destination. */
+			readonly pattern: Pattern;
+		} & App["pages"][Pattern]
 	: never;
 
 /** A target given by a raw href, which the build does not check. */
@@ -525,34 +490,36 @@ export type HrefTarget = {
 	readonly hash?: never;
 };
 
-/** What `navigate` and `Link` accept: a page target or a raw href. */
-export type NavTarget<App extends AppContract> = PageTarget<App> | HrefTarget;
+/** What `navigate` and `Link` accept. Callable bindings default their inferred
+ * pattern to `never` so that raw href calls never expand the page target union. */
+export type NavTarget<
+	App extends AppContract,
+	Pattern extends PagePattern<App> = PagePattern<App>,
+> = PageTarget<App, Pattern> | HrefTarget;
 
 /** The runtime form of a target. */
-export type RawTarget =
-	| HrefTarget
-	| {
-			readonly href?: never;
-			readonly pattern: string;
-			readonly params?: Readonly<Record<string, string>> | undefined;
-			readonly splatValues?: ReadonlyArray<string> | undefined;
-			readonly input?: unknown;
-			readonly hash?: string | undefined;
-	  };
+export type RawTarget = HrefTarget | RuntimePageTarget;
+
+type RuntimePageTarget = {
+	readonly href?: never;
+	readonly pattern: string;
+	readonly params?: Readonly<Record<string, string>> | undefined;
+	readonly splatValues?: ReadonlyArray<string> | undefined;
+	readonly input?: unknown;
+	readonly hash?: string | undefined;
+};
 
 /** Fetch options for a declared endpoint. Vorma sets the method, body, and cancellation signal. */
 export type ApiEndpointRequestOptions = Omit<
-	RequestInit,
+	FetchRequestOptions,
 	"method" | "body" | "signal" | "mode"
 > & {
 	/** The request mode must permit Vorma's protocol headers. */
-	readonly mode?: Exclude<
-		RequestMode,
-		typeof FETCH_MODE_NO_CORS | "navigate"
-	>;
+	readonly mode?: ReadableFetchMode | undefined;
 };
 
 type ApiEndpointKind = "query" | "mutation";
+type ApiResponseKind = "json" | "event-stream";
 
 /**
  * The input of a call. A form endpoint takes `formInput`: the form's fields
@@ -562,141 +529,211 @@ type ApiEndpointKind = "query" | "mutation";
 type ApiEndpointInputField<Contract, Method extends string> = Contract extends {
 	readonly formInput: infer Fields;
 }
-	? { readonly formInput: Fields | FormData; readonly input?: never }
+	? {
+			/** Form fields or a FormData instance, instead of input. */
+			readonly formInput: Fields | FormData;
+			/** Form endpoints always take formInput. */
+			readonly input?: never;
+		}
 	: Contract extends { readonly input: infer Input }
 		? [Input] extends [undefined]
-			? { readonly input?: never; readonly formInput?: never }
-			: {
-					readonly input:
-						| Input
-						| (Method extends "GET" ? FormData : never);
+			? {
+					/** This endpoint has no request input. */
+					readonly input?: never;
+					/** This endpoint has no request input. */
 					readonly formInput?: never;
 				}
-		: { readonly input?: never; readonly formInput?: never };
+			: {
+					/** Request search or JSON body, as declared by this endpoint. */
+					readonly input:
+						| Input
+						| (Method extends typeof HTTP_METHOD_GET
+								? FormData
+								: never);
+					/** This endpoint takes input directly. */
+					readonly formInput?: never;
+				}
+		: {
+				/** No input was declared. */
+				readonly input?: never;
+				/** No form fields were declared. */
+				readonly formInput?: never;
+			};
 
 type ApiEndpointCommon = {
 	/** When true, excludes this endpoint call from the client work indicator. */
-	readonly skipWorkIndicator?: boolean;
+	readonly skipWorkIndicator?: boolean | undefined;
 	/** Native Fetch request options merged into the endpoint request. */
-	readonly requestOptions?: ApiEndpointRequestOptions;
+	readonly requestOptions?: ApiEndpointRequestOptions | undefined;
 	/**
 	 * A later call with the same key stops the client from waiting for this call.
 	 * A mutation that reached the server can still commit, even after the later
 	 * call succeeds. Enforce write ordering on the server when order matters.
 	 */
-	readonly supersedeKey?: string;
+	readonly supersedeKey?: string | undefined;
 };
 
-type ApiEndpointCallFor<App extends AppContract, Kind extends ApiEndpointKind> =
-	string extends Extract<keyof ApiEndpointContracts<App>, string>
-		? ApiEndpointCommon & {
-				/** Endpoint category (`"query"` or `"mutation"`). */
+/** An endpoint is identified by both its method and its pattern. */
+export type ApiEndpointIdentity<App extends ApiContract> =
+	keyof ApiEndpointContracts<App> & string;
+
+type ApiEndpointCallFor<
+	App extends ApiContract,
+	Kind extends ApiEndpointKind,
+	Identity extends string,
+	ResponseKind extends ApiResponseKind = "json",
+> =
+	string extends ApiEndpointIdentity<App>
+		? RawApiEndpointCall & {
+				/** Intent declared by the server for this endpoint. */
 				readonly kind: Kind;
-				/** HTTP method declared by the endpoint. */
-				readonly method: string;
-				/** Route pattern declared by the endpoint. */
-				readonly pattern: string;
-				/** Dynamic path parameters for the endpoint pattern. */
-				readonly params?: Readonly<Record<string, string>>;
-				/** Trailing splat segments for the endpoint pattern. */
-				readonly splatValues?: ReadonlyArray<string>;
-				/** Structured query or JSON request payload for the endpoint. */
-				readonly input?: unknown;
-				/** Form or multipart request payload for form endpoints. */
-				readonly formInput?: unknown;
-			} & (Kind extends "mutation"
-					? {
-							/** When true, prevents this mutation from scheduling automatic post-dispatch revalidation. */
-							readonly skipAutoRevalidate?: boolean;
-						}
-					: { readonly skipAutoRevalidate?: never })
-		: {
-				[
-					Identity in Extract<keyof ApiEndpointContracts<App>, string>
-				]: ApiEndpointContracts<App>[Identity] extends {
-					readonly kind: Kind;
-				}
-					? Identity extends `${infer Method} ${infer Pattern}`
-						? ApiEndpointCommon & {
-								readonly kind: Kind;
-								readonly method: Method;
-								readonly pattern: Pattern;
-							} & (Kind extends "mutation"
-									? { readonly skipAutoRevalidate?: boolean }
-									: { readonly skipAutoRevalidate?: never }) &
-								ParamsField<Pattern> &
-								SplatField<Pattern> &
-								ApiEndpointInputField<
-									ApiEndpointContracts<App>[Identity],
-									Method
-								>
-						: never
-					: never;
-			}[Extract<keyof ApiEndpointContracts<App>, string>];
+			}
+		: Identity extends `${infer Method} ${infer Pattern}`
+			? Identity extends keyof ApiEndpointContracts<App>
+				? ApiEndpointContracts<App>[Identity] extends {
+						/** Intent declared by the server for this endpoint. */
+						readonly kind: infer DeclaredKind extends Kind;
+						readonly responseKind: ResponseKind;
+					}
+					? ApiEndpointCommon & {
+							/** Intent declared by the server for this endpoint. */
+							readonly kind: DeclaredKind;
+							/** HTTP method declared by the endpoint. */
+							readonly method: Method;
+							/** Registered endpoint path pattern. */
+							readonly pattern: Pattern;
+							/** Suppress this mutation's automatic eviction and revalidation, including after failure or cancellation. Live updates remain independent. */
+							readonly skipAutoRevalidate?: DeclaredKind extends "mutation"
+								? boolean | undefined
+								: never;
+						} & ParamsField<Pattern> &
+							SplatField<Pattern> &
+							ApiEndpointInputField<
+								ApiEndpointContracts<App>[Identity],
+								Method
+							>
+					: never
+				: never
+			: never;
 
 /** Typed descriptor for invoking a declared query API endpoint. */
-export type QueryApiEndpointCall<App extends AppContract> = ApiEndpointCallFor<
-	App,
-	"query"
->;
+export type QueryApiEndpointCall<
+	App extends ApiContract,
+	Identity extends ApiEndpointIdentity<App> = ApiEndpointIdentity<App>,
+> = ApiEndpointCallFor<App, "query", Identity>;
 /** Typed descriptor for invoking a declared mutation API endpoint. */
-export type MutationApiEndpointCall<App extends AppContract> =
-	ApiEndpointCallFor<App, "mutation">;
-/** Union of all declared query and mutation API endpoint call descriptors. */
-export type AnyApiEndpointCall<App extends AppContract> =
-	| QueryApiEndpointCall<App>
-	| MutationApiEndpointCall<App>;
-
-/**
- * Turns every property of `Call` that its own endpoint declaration does not
- * take into `never`. A generic parameter hides excess properties from
- * TypeScript's own check, so a call is checked against its declaration's
- * property names instead. For example, `skipAutoRevalidate` belongs to
- * mutations only, and `body` belongs to no call.
- */
-export type RejectUndeclaredOptions<
-	App extends AppContract,
-	Call extends AnyApiEndpointCall<App>,
-> = Call extends unknown
-	? {
-			readonly [
-				Name in Exclude<keyof Call, OptionNamesOfDeclaration<App, Call>>
-			]: never;
-		}
-	: never;
-
-type ApiEndpointIdentityNames = "kind" | "method" | "pattern";
-
-type OptionNamesOfDeclaration<
-	App extends AppContract,
-	Call extends AnyApiEndpointCall<App>,
+export type MutationApiEndpointCall<
+	App extends ApiContract,
+	Identity extends ApiEndpointIdentity<App> = ApiEndpointIdentity<App>,
+> = ApiEndpointCallFor<App, "mutation", Identity>;
+/** A call to one or more declared endpoints. */
+export type AnyApiEndpointCall<
+	App extends ApiContract,
+	Identity extends ApiEndpointIdentity<App> = ApiEndpointIdentity<App>,
 > =
-	AnyApiEndpointCall<App> extends infer Declaration extends
-		AnyApiEndpointCall<App>
-		? Declaration extends unknown
-			? Pick<Call, ApiEndpointIdentityNames> extends Pick<
-					Declaration,
-					ApiEndpointIdentityNames
-				>
-				? keyof Declaration
-				: never
-			: never
-		: never;
+	| QueryApiEndpointCall<App, Identity>
+	| MutationApiEndpointCall<App, Identity>;
+
+// A stream can remain open across navigation. Its consuming scope owns cancellation.
+type StreamCallOptions = {
+	/** Fetch options that preserve delivery on a single uncached connection. */
+	readonly requestOptions?:
+		| undefined
+		| (ApiEndpointRequestOptions & {
+				/** Stream requests bypass the HTTP cache. */
+				readonly cache?: typeof FETCH_CACHE_NO_STORE | undefined;
+				/** Fetch must never replay this request through a redirect. */
+				readonly redirect?:
+					| typeof HTTP_PROTOCOL.fetch.redirect.error
+					| undefined;
+		  });
+	/** Long-lived streams always run outside the work indicator. */
+	readonly skipWorkIndicator?: never;
+	/** Interrupt the subscription to stop streaming. */
+	readonly supersedeKey?: never;
+};
+
+/** The selected stream endpoint's declared input and query or mutation intent. */
+export type StreamApiEndpointCall<
+	App extends ApiContract,
+	Identity extends ApiEndpointIdentity<App> = ApiEndpointIdentity<App>,
+> = ApiEndpointCallFor<App, ApiEndpointKind, Identity, "event-stream"> &
+	StreamCallOptions;
+
+export type CheckedStreamApiEndpointCall<
+	App extends ApiContract,
+	Call extends ApiEndpointSelector,
+> = CheckedApiEndpointCall<App, Call, "event-stream"> & StreamCallOptions;
+
+// Distribute over the caller's alternatives. Expanding the application's entire
+// endpoint table here both loses correlations and exceeds TypeScript's budget.
+export type ApiEndpointSelector = Pick<
+	RawApiEndpointCall,
+	"kind" | "method" | "pattern"
+>;
+// A single non-distributive match gives the editor literal completions
+// without materializing any endpoint input or result types.
+type ApiEndpointHints<App extends ApiContract> =
+	string extends ApiEndpointIdentity<App>
+		? ApiEndpointSelector
+		: [ApiEndpointIdentity<App>] extends [never]
+			? never
+			: [ApiEndpointIdentity<App>] extends [
+						`${infer Method} ${infer Pattern}`,
+				  ]
+				? { readonly method: Method; readonly pattern: Pattern }
+				: never;
+
+export type CheckedApiEndpointCall<
+	App extends ApiContract,
+	Call extends ApiEndpointSelector,
+	ResponseKind extends ApiResponseKind = "json",
+> =
+	string extends ApiEndpointIdentity<App>
+		? Call & RawApiEndpointCall
+		: ApiEndpointSelector & {
+				readonly [Key in keyof Call]: Key extends "method" | "pattern"
+					? Call[Key] & ApiEndpointHints<App>[Key]
+					: Key extends "kind"
+						? Call[Key]
+						: Key extends keyof RawApiEndpointCall
+							? unknown
+							: never;
+			} & (Call extends ApiEndpointHints<App>
+					? ApiEndpointCallFor<
+							App,
+							Call["kind"],
+							`${Call["method"]} ${Call["pattern"]}`,
+							ResponseKind
+						>
+					: Call["method"] extends ApiEndpointHints<App>["method"]
+						? { readonly pattern: never }
+						: Call["pattern"] extends ApiEndpointHints<App>["pattern"]
+							? { readonly method: never }
+							: never);
 
 /** The runtime form of an endpoint call. */
 export type RawApiEndpointCall = ApiEndpointCommon & {
+	/** Intent declared by the server for this endpoint. */
 	readonly kind: ApiEndpointKind;
+	/** Declared HTTP request method. */
 	readonly method: string;
+	/** Declared path pattern, before substitution. */
 	readonly pattern: string;
+	/** Decoded values for named path segments. */
 	readonly params?: Readonly<Record<string, string>> | undefined;
+	/** Decoded segments for a trailing wildcard. */
 	readonly splatValues?: ReadonlyArray<string> | undefined;
+	/** Search input for GET or JSON body input for other methods. */
 	readonly input?: unknown;
+	/** Form fields or a FormData instance, instead of input. */
 	readonly formInput?: unknown;
-	readonly skipAutoRevalidate?: boolean;
+	/** Suppress this mutation's automatic eviction and revalidation, including after failure or cancellation. Live updates remain independent. */
+	readonly skipAutoRevalidate?: boolean | undefined;
 };
 
 type ContractOf<
-	App extends AppContract,
+	App extends ApiContract,
 	Call extends { method: string; pattern: string },
 > = Call extends { method: string; pattern: string }
 	? `${Call["method"]} ${Call["pattern"]}` extends infer Identity extends
@@ -707,7 +744,7 @@ type ContractOf<
 
 /** Resolved output type for an API endpoint call descriptor. */
 export type ApiEndpointOutputOf<
-	App extends AppContract,
+	App extends ApiContract,
 	Call extends { method: string; pattern: string },
 > = Call extends { method: string; pattern: string }
 	? [ContractOf<App, Call>] extends [never]
@@ -719,7 +756,7 @@ export type ApiEndpointOutputOf<
 
 /** Resolved declared domain error type for an API endpoint call descriptor. */
 export type ApiEndpointDeclaredErrorOf<
-	App extends AppContract,
+	App extends ApiContract,
 	Call extends { method: string; pattern: string },
 > = Call extends { method: string; pattern: string }
 	? [ContractOf<App, Call>] extends [never]

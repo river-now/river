@@ -30,6 +30,7 @@ use crate::result::{
 /// types, and its input type when the follow-up request carries the body.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ApiEndpointTypes {
+	pub(crate) response_kind: crate::ApiEndpointResponseKind,
 	pub(crate) input: std::any::TypeId,
 	pub(crate) output: std::any::TypeId,
 	pub(crate) declared_error: std::any::TypeId,
@@ -179,6 +180,11 @@ pub(crate) enum Outcome {
 		contribution: Contribution,
 		output: Option<Box<RawValue>>,
 	},
+	/// An endpoint produced a stream that starts after response validation.
+	EventStream {
+		contribution: Contribution,
+		pending: Box<crate::event_stream::PendingEventStream>,
+	},
 	/// The endpoint answered 304 without a body. The contribution carries the
 	/// status.
 	NotModified { contribution: Contribution },
@@ -198,7 +204,10 @@ pub(crate) enum Outcome {
 impl Outcome {
 	/// Whether this outcome ends the response for every later position.
 	pub(crate) fn is_terminal(&self) -> bool {
-		!matches!(self, Self::Continue { .. } | Self::NotModified { .. })
+		!matches!(
+			self,
+			Self::Continue { .. } | Self::NotModified { .. } | Self::EventStream { .. }
+		)
 	}
 
 	pub(crate) fn internal_server_error() -> Self {
@@ -493,39 +502,92 @@ pub(crate) fn from_server_view_loader_result<
 	}
 }
 
-pub(crate) fn from_api_endpoint_result<Output: Serialize + 'static, DeclaredError: Serialize>(
+pub(crate) trait EndpointSuccess: Sized {
+	type Output: crate::TsGen + 'static;
+	const RESPONSE_KIND: crate::ApiEndpointResponseKind;
+	fn into_outcome(
+		self,
+		label: &HandlerLabel,
+		redirecting: &RedirectingApiEndpoint,
+		resolver: &dyn ResolveTarget,
+	) -> Outcome;
+}
+
+impl<Output: Serialize + crate::TsGen + 'static> EndpointSuccess for ApiEndpointResult<Output> {
+	type Output = Output;
+	const RESPONSE_KIND: crate::ApiEndpointResponseKind = crate::ApiEndpointResponseKind::Json;
+
+	fn into_outcome(
+		self,
+		label: &HandlerLabel,
+		redirecting: &RedirectingApiEndpoint,
+		resolver: &dyn ResolveTarget,
+	) -> Outcome {
+		match self {
+			ApiEndpointResult::Respond(Respond { output, meta }) => continue_outcome(
+				label,
+				Some(&output),
+				DocumentParts::default(),
+				meta,
+				ResponseTarget::ApiEndpoint,
+			),
+			ApiEndpointResult::Redirect(redirect) => {
+				api_endpoint_redirect_outcome(label, redirecting, redirect, resolver)
+			}
+			ApiEndpointResult::NotModified(NotModified { mut meta }) => {
+				if redirecting.method != http::Method::GET {
+					return invalid_server_result_outcome(
+						label,
+						"NotModified is valid only for a GET endpoint",
+					);
+				}
+				meta.status = Some(StatusCode::NOT_MODIFIED);
+				match to_contribution(meta, PreparedDocument::default()) {
+					Ok(contribution) => Outcome::NotModified { contribution },
+					Err(problem) => invalid_server_result_outcome(label, &problem),
+				}
+			}
+		}
+	}
+}
+
+impl<Event: crate::TsGen + 'static, DeclaredError> EndpointSuccess
+	for crate::EventStream<Event, DeclaredError>
+{
+	type Output = Event;
+	const RESPONSE_KIND: crate::ApiEndpointResponseKind =
+		crate::ApiEndpointResponseKind::EventStream;
+
+	fn into_outcome(
+		self,
+		label: &HandlerLabel,
+		_: &RedirectingApiEndpoint,
+		_: &dyn ResolveTarget,
+	) -> Outcome {
+		match to_contribution(self.meta, PreparedDocument::default()) {
+			Ok(contribution) => Outcome::EventStream {
+				contribution,
+				pending: Box::new(self.pending),
+			},
+			Err(problem) => invalid_server_result_outcome(label, &problem),
+		}
+	}
+}
+
+pub(crate) fn from_api_endpoint_result<Success: EndpointSuccess, DeclaredError: Serialize>(
 	label: &HandlerLabel,
 	redirecting: &RedirectingApiEndpoint,
-	result: Result<ApiEndpointResult<Output>, TerminalOutcome<DeclaredError>>,
+	result: Result<Success, TerminalOutcome<DeclaredError>>,
 	resolver: &dyn ResolveTarget,
-	target: ResponseTarget<'_>,
 ) -> Outcome {
 	match result {
-		Ok(ApiEndpointResult::Respond(Respond { output, meta })) => {
-			continue_outcome(label, Some(&output), DocumentParts::default(), meta, target)
-		}
-		Ok(ApiEndpointResult::Redirect(redirect)) => {
-			api_endpoint_redirect_outcome(label, redirecting, redirect, resolver)
-		}
-		Ok(ApiEndpointResult::NotModified(NotModified { mut meta })) => {
-			if redirecting.method != http::Method::GET {
-				return invalid_server_result_outcome(
-					label,
-					"NotModified is valid only for a GET endpoint",
-				);
-			}
-			meta.status = Some(StatusCode::NOT_MODIFIED);
-			match to_contribution(meta, PreparedDocument::default()) {
-				Ok(contribution) => Outcome::NotModified { contribution },
-				Err(problem) => invalid_server_result_outcome(label, &problem),
-			}
-		}
+		Ok(success) => success.into_outcome(label, redirecting, resolver),
 		Err(terminal) => terminal_outcome(
 			label,
 			DeclaredErrorKind::Declared,
 			terminal,
 			resolver,
-			target,
+			ResponseTarget::ApiEndpoint,
 		),
 	}
 }

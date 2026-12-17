@@ -164,6 +164,9 @@ impl<State: Send + Sync + 'static> ResolveTarget for ServingPlan<State> {
 				)
 			})?;
 		let types = &node.declaration.types;
+		if types.response_kind != redirecting.types.response_kind {
+			return Err("its response transport differs from the redirecting endpoint".to_owned());
+		}
 		if types.output != redirecting.types.output {
 			return Err(
 				"its output type differs from the redirecting endpoint's output type".to_owned(),

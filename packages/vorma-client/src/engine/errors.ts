@@ -7,11 +7,11 @@ import type {
 	ApiEndpointDeclaredErrorOf,
 	MutationApiEndpointCall,
 	QueryApiEndpointCall,
+	ApiEndpointSelector,
 } from "./generated-types.ts";
 import type {
 	ActiveApiEndpointCall,
 	ApiEndpointCallId,
-	BuildSkew,
 	NavResult,
 	RevalidationFailureReason,
 } from "./types.ts";
@@ -172,18 +172,30 @@ export class EndpointTransportError extends Data.TaggedError(
 	readonly cause: unknown;
 }> {}
 
-/** Raised when the server refuses an API endpoint call because of build skew. */
-export class BuildSkewError extends Data.TaggedError("BuildSkewError")<{
-	/** Opaque identifier assigned to the refused call. */
-	readonly callId: ApiEndpointCallId;
-	/** Build skew details reported by the refusing response. */
-	readonly skew: BuildSkew;
-}> {}
+/** The server rejected the call before running middleware or an endpoint.
+ * If Fetch followed an earlier redirect, that earlier handler may have run. */
+export class ApiVersionRejectedError extends Data.TaggedError(
+	"ApiVersionRejectedError",
+)<
+	EndpointResponseMeta & {
+		/** API fingerprint compiled into the caller. */
+		readonly clientApiVersion: string;
+		/** API fingerprint currently admitted by this server. */
+		readonly serverApiVersion: string;
+		/** Vorma wire version sent with the request. */
+		readonly clientProtocolVersion: string;
+		/** Vorma wire version expected by this server. */
+		readonly serverProtocolVersion: string;
+		/** Whether an earlier server could already have handled the call before redirecting. */
+		readonly redirected: boolean;
+	}
+> {}
 
 /** Union of all typed errors that a query endpoint call can fail with. */
 export type QueryEndpointError<
 	App extends AppContract,
-	Call extends QueryApiEndpointCall<App> = QueryApiEndpointCall<App>,
+	Call extends ApiEndpointSelector & { readonly kind: "query" } =
+		QueryApiEndpointCall<App>,
 > =
 	| DeclaredEndpointError<ApiEndpointDeclaredErrorOf<App, Call>>
 	| EndpointRejectedError
@@ -192,12 +204,13 @@ export type QueryEndpointError<
 	| EndpointSupersededError
 	| InvalidEndpointInputError
 	| EndpointTransportError
-	| BuildSkewError;
+	| ApiVersionRejectedError;
 
 /** Union of all typed errors that a mutation endpoint call can fail with. */
 export type MutationEndpointError<
 	App extends AppContract,
-	Call extends MutationApiEndpointCall<App> = MutationApiEndpointCall<App>,
+	Call extends ApiEndpointSelector & { readonly kind: "mutation" } =
+		MutationApiEndpointCall<App>,
 > =
 	| DeclaredEndpointError<ApiEndpointDeclaredErrorOf<App, Call>>
 	| EndpointRejectedError
@@ -205,15 +218,14 @@ export type MutationEndpointError<
 	| EndpointSupersededError
 	| InvalidEndpointInputError
 	| EndpointTransportError
-	| BuildSkewError;
+	| ApiVersionRejectedError;
 
 /** Typed error union for an API endpoint call, narrowed by query versus mutation. */
 export type ApiEndpointError<
 	App extends AppContract,
-	Call extends AnyApiEndpointCall<App> = AnyApiEndpointCall<App>,
-> =
-	Call extends MutationApiEndpointCall<App>
-		? MutationEndpointError<App, Call>
-		: Call extends QueryApiEndpointCall<App>
-			? QueryEndpointError<App, Call>
-			: never;
+	Call extends ApiEndpointSelector = AnyApiEndpointCall<App>,
+> = Call extends ApiEndpointSelector & { readonly kind: "mutation" }
+	? MutationEndpointError<App, Call>
+	: Call extends ApiEndpointSelector & { readonly kind: "query" }
+		? QueryEndpointError<App, Call>
+		: never;

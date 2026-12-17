@@ -15,13 +15,13 @@ use crate::contract::constants as c;
 use crate::db::audited_sql::PgStatementMicrosSql;
 use crate::db::bytea::Bytea;
 use crate::db::{AccessMode, Tx, Write, owned_portable_query};
-use crate::installation::QueueDeadLetterPolicy;
 use crate::installation::context::RuntimeContext;
 use crate::installation::format_fence::write_format_version;
 use crate::installation::layout::V1LegacyLayout;
+use crate::queue::QueueDeadLetterPolicy;
 use crate::queue::claim_token::hash_claim_token;
 use crate::queue::job_model::HeartbeatOutcome;
-use crate::queue::storage::ReturnPendingFilter;
+use crate::queue::storage::{ActiveDedupe, ReturnPendingFilter};
 use crate::upgrade::from_v1::codec::{
 	DecodedV1DeadLetter, DecodedV1Job, NewV1QueueJob, V1JobClaim, V1JobLifecycle,
 	V1JobPayloadStorage, V1NewJobTimeout, decode_active_dedupe_body, decode_queue_dead_letter_body,
@@ -820,7 +820,7 @@ pub(crate) async fn heartbeat_available_jobs(
 		"WITH locked AS MATERIALIZED (SELECT key, body FROM {table} \
 		 WHERE namespace OPERATOR(pg_catalog.=) $1 AND key OPERATOR(pg_catalog.=) ANY($2::pg_catalog.bytea[]) \
 		 ORDER BY key FOR UPDATE SKIP LOCKED) \
-		 SELECT requested_jobs.request_ordinal, seen.key IS NOT NULL AND locked.key IS NULL, locked.body, {clock} \
+		 SELECT requested_jobs.request_ordinal, locked.key IS NULL, CASE WHEN locked.key IS NULL THEN seen.body ELSE locked.body END, {clock} \
 		 FROM pg_catalog.unnest($2::pg_catalog.bytea[]) WITH ORDINALITY AS requested_jobs(key,request_ordinal) \
 		 LEFT JOIN {table} seen ON seen.namespace OPERATOR(pg_catalog.=) $1 AND seen.key OPERATOR(pg_catalog.=) requested_jobs.key \
 		 LEFT JOIN locked ON locked.key OPERATOR(pg_catalog.=) requested_jobs.key ORDER BY requested_jobs.request_ordinal",
@@ -838,11 +838,7 @@ pub(crate) async fn heartbeat_available_jobs(
 	let mut outcomes = Vec::with_capacity(rows.len());
 	for ((_, contended, body, now), (job_id, token, owner)) in rows.into_iter().zip(claims) {
 		let Some(Bytea(body)) = body else {
-			outcomes.push(if contended {
-				HeartbeatOutcome::Contended
-			} else {
-				HeartbeatOutcome::NotHeld
-			});
+			outcomes.push(HeartbeatOutcome::NotHeld);
 			continue;
 		};
 		let mut job = decode_queue_job_body(job_id, &body).map_err(V1BridgeError::Decode)?;
@@ -857,6 +853,10 @@ pub(crate) async fn heartbeat_available_jobs(
 			..
 		} = &mut job.lifecycle
 		{
+			if contended {
+				outcomes.push(HeartbeatOutcome::Contended);
+				continue;
+			}
 			*execution_heartbeat_at = (*execution_heartbeat_at).max(now);
 			job.updated_at = now;
 			update_v1_job_row(tx, v1, &job, c::QUEUE_HEARTBEAT_LABEL).await?;
@@ -1113,7 +1113,7 @@ pub(crate) async fn fail_in_v1(
 	)
 	.await?;
 
-	match ctx.queue_recovery.dead_letters() {
+	match tx.v1_queue_recovery().dead_letters() {
 		QueueDeadLetterPolicy::KeepFailed => {
 			job.lifecycle = V1JobLifecycle::Failed {
 				finished_at: now_micros,
@@ -1702,7 +1702,7 @@ pub(crate) async fn reclaim_stale_running_jobs_in_v1(
 		return Ok(Some(0));
 	}
 	let now_micros = read_statement_clock(tx, c::QUEUE_RECLAIM_STALE_LABEL).await?;
-	let cutoff = now_micros.saturating_sub(ctx.queue_recovery.stale_threshold_micros());
+	let cutoff = now_micros.saturating_sub(tx.v1_queue_recovery().stale_threshold_micros());
 	let hex_running = encode_v1_index_text(c::QUEUE_JOB_STATUS_RUNNING);
 
 	// Phase 1: Peek candidate stale running jobs without taking row locks so we can acquire locks
@@ -1853,7 +1853,7 @@ pub(crate) async fn reclaim_stale_running_jobs_in_v1(
 				)
 				.await?;
 			}
-			match ctx.queue_recovery.dead_letters() {
+			match tx.v1_queue_recovery().dead_letters() {
 				QueueDeadLetterPolicy::KeepFailed => {
 					job.lifecycle = V1JobLifecycle::Failed {
 						finished_at: now_micros,
@@ -2003,7 +2003,7 @@ pub(crate) async fn cleanup_in_v1(
 		&ctx.v1_layout,
 		c::QUEUE_JOB_STATUS_COMPLETED,
 		now_micros.saturating_sub(completed_retention_micros),
-		limit_i64,
+		limit,
 	)
 	.await?;
 	let failed_count = cleanup_finished_status_in_v1(
@@ -2011,7 +2011,7 @@ pub(crate) async fn cleanup_in_v1(
 		&ctx.v1_layout,
 		c::QUEUE_JOB_STATUS_FAILED,
 		now_micros.saturating_sub(failed_retention_micros),
-		limit_i64,
+		limit,
 	)
 	.await?;
 	Ok(Some((completed_count, failed_count, dead_letter_count)))
@@ -2021,8 +2021,8 @@ async fn cleanup_finished_status_in_v1(
 	tx: &mut Tx<'_, Write>,
 	v1: &V1LegacyLayout,
 	status_str: &str,
-	cutoff: i64,
-	limit_i64: i64,
+	cutoff_micros: i64,
+	limit: u32,
 ) -> Result<u32, V1BridgeError> {
 	let hex_status = encode_v1_index_text(status_str);
 	let select_sql = audited_sql!(
@@ -2050,8 +2050,8 @@ async fn cleanup_finished_status_in_v1(
 				.bind_validated(c::V1_QUEUE_FIELD_STATUS_HEX)
 				.bind_validated(hex_status.as_str())
 				.bind_validated(c::V1_QUEUE_FIELD_FINISHED_AT_HEX)
-				.bind_validated(cutoff)
-				.bind_validated(limit_i64),
+				.bind_validated(cutoff_micros)
+				.bind_validated(i64::from(limit)),
 		)
 		.await?;
 	let mut deleted = 0_u32;
@@ -2061,7 +2061,7 @@ async fn cleanup_finished_status_in_v1(
 			|| job
 				.lifecycle
 				.finished_at()
-				.is_none_or(|finished| finished >= cutoff)
+				.is_none_or(|finished| finished >= cutoff_micros)
 		{
 			return Err(V1BridgeError::Decode(
 				"v1 job is ineligible for the indexed cleanup".into(),
@@ -2128,13 +2128,15 @@ async fn take_legacy_job(
 	.transpose()
 }
 
-/// If legacy `paranoid_queue` still holds an `active_dedupe` owner for `(task_name, dedupe_key)`,
-/// lazily migrates that owner job into `paranoid_queue_jobs` so V2 active-dedupe uniqueness sees it.
+/// Migrates any remaining `active_dedupe` owner for this task and key from `paranoid_queue`
+/// to `paranoid_queue_jobs` so that V2 can enforce uniqueness.
 pub(crate) async fn lazy_migrate_active_dedupe_job(
 	tx: &mut Tx<'_, Write>,
 	ctx: &RuntimeContext,
-	task_name: &str,
-	dedupe_key: &str,
+	ActiveDedupe {
+		task_name,
+		dedupe_key,
+	}: ActiveDedupe<'_>,
 ) -> Result<(), V1BridgeError> {
 	let key = encode_active_dedupe_key(task_name, dedupe_key).map_err(V1BridgeError::Decode)?;
 	let Some(body) = peek_body(
@@ -2177,36 +2179,64 @@ pub(crate) async fn lazy_migrate_active_dedupe_job(
 pub(crate) async fn lazy_migrate_due_queue_jobs(
 	tx: &mut Tx<'_, Write>,
 	ctx: &RuntimeContext,
-	task_names: &[&str],
+	task_names: &[&crate::queue::TaskName],
+	pause_scope_keys: &[String],
 	limit: i64,
-) -> Result<(), V1BridgeError> {
+) -> Result<(), crate::ParanoidError> {
 	if task_names.is_empty() || limit <= 0 {
 		return Ok(());
 	}
 	let hex_pending = encode_v1_index_text(c::QUEUE_JOB_STATUS_PENDING);
-	let hex_tasks: Vec<String> = task_names.iter().map(|n| encode_v1_index_text(n)).collect();
+	let hex_tasks: Vec<String> = task_names
+		.iter()
+		.map(|n| encode_v1_index_text(n.as_str()))
+		.collect();
+	let task_scopes: Vec<String> = task_names
+		.iter()
+		.map(|name| crate::queue::storage::task_pause_scope_key(name))
+		.collect();
 	let select_sql = audited_sql!(
-		"SELECT key FROM {table} \
-		 WHERE namespace OPERATOR(pg_catalog.=) $1 \
-		   AND body IS NOT NULL \
-		   AND (index_fields OPERATOR(pg_catalog.->) $2::pg_catalog.text \
-		       OPERATOR(pg_catalog.->>) 'value'::pg_catalog.text) \
-		       COLLATE pg_catalog.\"C\" OPERATOR(pg_catalog.=) $3::pg_catalog.text \
-		   AND ((index_fields OPERATOR(pg_catalog.->) $4::pg_catalog.text \
-		       OPERATOR(pg_catalog.->>) 'value'::pg_catalog.text))::pg_catalog.int8 \
-		       OPERATOR(pg_catalog.<=) {clock} \
-		   AND (index_fields OPERATOR(pg_catalog.->) $5::pg_catalog.text \
-		       OPERATOR(pg_catalog.->>) 'value'::pg_catalog.text) \
-		       COLLATE pg_catalog.\"C\" OPERATOR(pg_catalog.=) ANY($6::pg_catalog.text[]) \
-		 ORDER BY ((index_fields OPERATOR(pg_catalog.->) $4::pg_catalog.text \
-		     OPERATOR(pg_catalog.->>) 'value'::pg_catalog.text))::pg_catalog.int8 ASC, \
-		     key ASC \
-		 LIMIT $7::pg_catalog.int8 \
-		 FOR UPDATE SKIP LOCKED",
+		"WITH pauses AS MATERIALIZED ( \
+			SELECT key, format_version FROM {counters} \
+			WHERE domain OPERATOR(pg_catalog.=) {pause_domain} \
+			  AND key COLLATE pg_catalog.\"C\" OPERATOR(pg_catalog.=) ANY($8::pg_catalog.text[]) \
+			  AND ((value OPERATOR(pg_catalog.&) {claims}) OPERATOR(pg_catalog.<>) 0 \
+				OR format_version OPERATOR(pg_catalog.<) 1 OR format_version OPERATOR(pg_catalog.>) {max_format}) \
+		 ), unsupported AS MATERIALIZED ( \
+			SELECT format_version FROM pauses WHERE format_version OPERATOR(pg_catalog.<) 1 OR format_version OPERATOR(pg_catalog.>) {max_format} \
+		 ), eligible AS MATERIALIZED ( \
+			SELECT encoded FROM ROWS FROM (pg_catalog.unnest($6::pg_catalog.text[]), pg_catalog.unnest($9::pg_catalog.text[])) tasks(encoded, scope) \
+			WHERE NOT EXISTS (SELECT 1 FROM unsupported) AND NOT EXISTS ( \
+				SELECT 1 FROM pauses WHERE key COLLATE pg_catalog.\"C\" OPERATOR(pg_catalog.=) $10::pg_catalog.text COLLATE pg_catalog.\"C\" \
+				OR key COLLATE pg_catalog.\"C\" OPERATOR(pg_catalog.=) tasks.scope COLLATE pg_catalog.\"C\") \
+		 ), due AS ( \
+			SELECT key FROM {table} \
+			WHERE EXISTS (SELECT 1 FROM eligible) AND namespace OPERATOR(pg_catalog.=) $1 \
+			  AND body IS NOT NULL \
+			  AND (index_fields OPERATOR(pg_catalog.->) $2::pg_catalog.text \
+			      OPERATOR(pg_catalog.->>) 'value'::pg_catalog.text) \
+			      COLLATE pg_catalog.\"C\" OPERATOR(pg_catalog.=) $3::pg_catalog.text \
+			  AND ((index_fields OPERATOR(pg_catalog.->) $4::pg_catalog.text \
+			      OPERATOR(pg_catalog.->>) 'value'::pg_catalog.text))::pg_catalog.int8 \
+			      OPERATOR(pg_catalog.<=) {clock} \
+			  AND (index_fields OPERATOR(pg_catalog.->) $5::pg_catalog.text \
+			      OPERATOR(pg_catalog.->>) 'value'::pg_catalog.text) \
+			      COLLATE pg_catalog.\"C\" OPERATOR(pg_catalog.=) ANY(ARRAY(SELECT encoded FROM eligible)) \
+			ORDER BY ((index_fields OPERATOR(pg_catalog.->) $4::pg_catalog.text \
+			    OPERATOR(pg_catalog.->>) 'value'::pg_catalog.text))::pg_catalog.int8 ASC, \
+			    key ASC \
+			LIMIT $7::pg_catalog.int8 \
+			FOR UPDATE SKIP LOCKED \
+		 ) SELECT key, NULL::pg_catalog.int2 FROM due \
+		 UNION ALL SELECT NULL::pg_catalog.bytea, format_version FROM unsupported",
+		counters = &ctx.layout.counters,
+		pause_domain = &c::COUNTER_DOMAIN_QUEUE_PAUSE,
+		claims = &c::QUEUE_PAUSE_CLAIMS,
+		max_format = &c::MAX_SUPPORTED_FORMAT_VERSION,
 		table = &ctx.v1_layout.queue,
 		clock = &PgStatementMicrosSql,
 	);
-	let keys: Vec<(Bytea,)> = tx
+	let rows: Vec<(Option<Bytea>, Option<i16>)> = tx
 		.fetch_all_as(
 			c::DB_UPGRADE_BACKFILL_BATCH_LABEL,
 			owned_portable_query(select_sql)
@@ -2216,10 +2246,22 @@ pub(crate) async fn lazy_migrate_due_queue_jobs(
 				.bind_validated(c::V1_QUEUE_FIELD_RUN_AT_OR_AFTER_HEX)
 				.bind_validated(c::V1_QUEUE_FIELD_TASK_NAME_HEX)
 				.bind_validated(hex_tasks)
-				.bind_validated(limit),
+				.bind_validated(limit)
+				.bind_validated(pause_scope_keys)
+				.bind_validated(task_scopes)
+				.bind_validated(c::QUEUE_PAUSE_GLOBAL_SCOPE_KEY),
 		)
 		.await?;
-	lazy_migrate_job_keys(tx, ctx, keys).await
+	let mut keys = Vec::with_capacity(rows.len());
+	for (key, unsupported) in rows {
+		if let Some(format) = unsupported {
+			crate::installation::format_fence::check_row_format_version(format)?;
+		}
+		keys.push((
+			key.ok_or_else(|| crate::ParanoidError::invalid_state("legacy due job key missing"))?,
+		));
+	}
+	Ok(lazy_migrate_job_keys(tx, ctx, keys).await?)
 }
 
 /// Lazily migrates up to `limit` stale running jobs from legacy `paranoid_queue` into
@@ -2311,11 +2353,15 @@ pub(crate) async fn migrate_decoded_queue_dead_letter(
 		"INSERT INTO {table} (\
 			id, format_version, task_name, status, payload, dedupe_key, run_at_or_after, \
 			retry_count, max_retries, timeout_kind, timeout_micros, finished_at, last_error, \
-			original_job_id, dead_letter_reason, created_at, updated_at\
+			original_job_id, dead_letter_reason, created_at, updated_at, schema_identifier, schema_version, payload_format, priority, dead_letter_policy\
 		) VALUES (\
-			$1, {format_version}, $2, {dead_letter_i2}, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15\
+			$1, {format_version}, $2, {dead_letter_i2}, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, {schema_version}, {json}, {normal}, {policy}\
 		)",
-		table = &ctx.layout.queue_jobs,
+		table = &ctx.layout.queue_history,
+		schema_version = &c::QUEUE_JSON_VERSION.cast_signed(),
+		json = &c::STATE_FORMAT_JSON,
+		normal = &c::QUEUE_PRIORITY_NORMAL,
+		policy = &tx.v1_queue_recovery().dead_letters().to_code(),
 		format_version = &format_version,
 		dead_letter_i2 = &dead_letter_i2,
 	);
@@ -2336,7 +2382,8 @@ pub(crate) async fn migrate_decoded_queue_dead_letter(
 			.bind_validated(dead_letter.original_job_id.as_slice())
 			.bind_validated(dead_letter.reason_code)
 			.bind_validated(dead_letter.created_at)
-			.bind_validated(dead_letter.dead_lettered_at),
+			.bind_validated(dead_letter.dead_lettered_at)
+			.bind_validated(c::QUEUE_JSON_SCHEMA),
 	)
 	.await
 	.map(|_| ())
@@ -2392,17 +2439,32 @@ pub(crate) async fn migrate_decoded_queue_job(
 
 	let format_version = write_format_version();
 	let claim_token_hash = job.lifecycle.claim_token().map(hash_claim_token);
+	let recovery = tx.v1_queue_recovery();
 	let insert_sql = audited_sql!(
-		"INSERT INTO {table} (\
-			id, format_version, task_name, status, payload, dedupe_key, run_at_or_after, \
-			retry_count, max_retries, timeout_kind, timeout_micros, worker_owner_id, \
-			claim_token_hash, claimed_at, execution_started_at, execution_heartbeat_at, \
-			finished_at, last_error, created_at, updated_at\
-		) VALUES (\
-			$1, {format_version}, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19\
-		)",
-		table = &ctx.layout.queue_jobs,
+		"WITH active AS (\
+			INSERT INTO {jobs}(id, format_version, task_name, status, payload, dedupe_key, run_at_or_after, \
+				retry_count, max_retries, timeout_kind, timeout_micros, last_error, created_at, updated_at, \
+				schema_identifier, schema_version, payload_format, priority, dead_letter_policy) \
+			SELECT $1, {format_version}, $2, $3, $4, $5, $6, $7, $8, $9, $10, $17, $18, $19, $20, {schema_version}, {json}, {normal}, {policy} \
+			WHERE $16::pg_catalog.int8 IS NULL RETURNING id, status\
+		), claimed AS (\
+			INSERT INTO {claims}(id, format_version, worker_owner_id, claim_token_hash, claimed_at, execution_started_at, execution_heartbeat_at, stale_threshold_micros) \
+			SELECT id, {format_version}, $11, $12, $13, $14, $15, {threshold} FROM active WHERE status OPERATOR(pg_catalog.=) {running}\
+		) INSERT INTO {history}(id, format_version, task_name, status, payload, dedupe_key, run_at_or_after, \
+			retry_count, max_retries, timeout_kind, timeout_micros, finished_at, last_error, created_at, updated_at, \
+			schema_identifier, schema_version, payload_format, priority, dead_letter_policy) \
+		SELECT $1, {format_version}, $2, $3, $4, $5, $6, $7, $8, $9, $10, $16, $17, $18, $19, $20, {schema_version}, {json}, {normal}, {policy} \
+		WHERE $16::pg_catalog.int8 IS NOT NULL",
+		jobs = &ctx.layout.queue_jobs,
+		claims = &ctx.layout.queue_claims,
+		history = &ctx.layout.queue_history,
 		format_version = &format_version,
+		schema_version = &c::QUEUE_JSON_VERSION.cast_signed(),
+		policy = &recovery.dead_letters().to_code(),
+		threshold = &recovery.stale_threshold_micros(),
+		json = &c::STATE_FORMAT_JSON,
+		normal = &c::QUEUE_PRIORITY_NORMAL,
+		running = &c::QUEUE_JOB_STATUS_CODE_RUNNING,
 	);
 	tx.exec(
 		c::DB_UPGRADE_BACKFILL_BATCH_LABEL,
@@ -2425,7 +2487,8 @@ pub(crate) async fn migrate_decoded_queue_job(
 			.bind_validated(job.lifecycle.finished_at())
 			.bind_validated(job.last_error.as_deref())
 			.bind_validated(job.created_at)
-			.bind_validated(job.updated_at),
+			.bind_validated(job.updated_at)
+			.bind_validated(c::QUEUE_JSON_SCHEMA),
 	)
 	.await
 	.map(|_| ())

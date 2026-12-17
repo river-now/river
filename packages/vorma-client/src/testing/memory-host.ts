@@ -14,18 +14,23 @@ import type {
 	HostScrollTarget,
 	HostStylesheetSet,
 	HostUnsettledTraversal,
-	NavigationHost,
+	BrowserNavigationHost,
 } from "../engine/host.ts";
 import { checkHistoryDelta } from "../engine/host.ts";
 import { stripTransportKeys } from "../engine/read-page.ts";
-import { DEFAULT_BASE_HREF, readDestination } from "../engine/targets.ts";
+import { readDestination } from "../engine/targets.ts";
 import type { PendingNav, TransitionMode } from "../engine/types.ts";
 import type { RendererNeutralViewDef } from "../engine/views.ts";
-import { HTTP_PROTOCOL, PATTERN_PROTOCOL } from "../protocol/contract.ts";
+import {
+	DEFAULT_BASE_HREF,
+	HTTP_PROTOCOL,
+	PATTERN_PROTOCOL,
+} from "../protocol/contract.ts";
 import type {
 	AssetPreloadPayload,
 	BootstrapPayload,
 	DocumentAttrs,
+	ErrorViewAssets,
 	HeadItem,
 	ImmediatePack,
 	PageServerFailure,
@@ -42,9 +47,21 @@ module loading, and deterministic focus/dev/bfcache triggers.
 */
 
 const DEFAULT_MEMORY_BUILD_ID = "memory-host";
+export const MEMORY_API_VERSION = "memory-api";
+/** Simulated protocol and data identities of a default in-memory server. */
+export const MEMORY_CLIENT_CONTRACT = {
+	apiVersion: MEMORY_API_VERSION,
+	protocolVersion: HTTP_PROTOCOL.version,
+	contractVersion: "memory-pages",
+} as const;
+export const MEMORY_RUNTIME_VERSION = "memory-runtime";
 
 /** Wire route entry accepted by `MemoryRoutePayload`. */
 export type MemoryWireRoute = {
+	/** Opaque server proof for this route's exact loader inputs and output. Requires page-level `coherence`. */
+	readonly coherenceToken?: string;
+	/** Reuse the mounted output at this position. Echo the submitted `coherenceToken` and inputs, and omit `serverOutput`. */
+	readonly unchanged?: true;
 	/** Route pattern string (for example, `"/"` or `"/items/:id"`). */
 	readonly pattern: string;
 	/** Decoded dynamic path parameters for this position. */
@@ -64,7 +81,7 @@ export type MemoryWireRoute = {
 	/** Server search contract used to prestart learned client loaders. */
 	readonly searchShape?: RouteRecord["searchShape"];
 	/** Assets of the independently loaded error component for this route. */
-	readonly errorView?: RouteRecord["errorView"];
+	readonly errorView?: ErrorViewAssets;
 	/** Route transition mode; defaults to `"blocking"`. */
 	readonly transitionMode?: TransitionMode;
 	/** Whether this route declares a server loader on the server. */
@@ -73,6 +90,8 @@ export type MemoryWireRoute = {
 
 /** Declarative navigation payload returned by a `MemoryRouteHandler`. */
 export type MemoryRoutePayload = {
+	/** Supply `{}` to enable conditional reuse. Set `livePath` to the same-origin subscription path to also enable live invalidation. */
+	readonly coherence?: BootstrapPayload["coherence"];
 	/** Ordered matched route records from outermost layout to leaf view. */
 	readonly routes: ReadonlyArray<MemoryWireRoute>;
 	/** Layout-scoped immediate transition packs returned with this navigation payload. */
@@ -84,7 +103,10 @@ export type MemoryRoutePayload = {
 	/** Static JavaScript module dependency URLs to preload. */
 	readonly deps?: ReadonlyArray<string>;
 	/** Optional server failure envelope at a failing route position. */
-	readonly failure?:
+	readonly failure?: {
+		/** Assets of the error component at the failing position. */
+		readonly errorView?: ErrorViewAssets;
+	} & (
 		| {
 				/** Zero-based index of the failing route position. */
 				readonly index: number;
@@ -109,7 +131,8 @@ export type MemoryRoutePayload = {
 				readonly index: number;
 				/** HTTP failure status code (`400`–`599`). */
 				readonly status: number;
-		  };
+		  }
+	);
 	/** HTTP response status, inferred from the failure or not-found view when omitted. */
 	readonly status?: number;
 	/** Optional extra HTTP headers merged onto the synthesized response. */
@@ -216,74 +239,75 @@ export type MemoryScrollAndFocusCall = {
 };
 
 /** Inspectable, deterministic in-memory `NavigationHost` for pure-Node testing. */
-export type MemoryHost<MountTarget = unknown> = NavigationHost<MountTarget> & {
-	/** Snapshot of the in-memory history stack and current active index. */
-	readonly getHistorySnapshot: () => {
-		readonly entries: ReadonlyArray<HostHistoryEntry>;
-		readonly index: number;
+export type MemoryHost<MountTarget = unknown> =
+	BrowserNavigationHost<MountTarget> & {
+		/** Snapshot of the in-memory history stack and current active index. */
+		readonly getHistorySnapshot: () => {
+			readonly entries: ReadonlyArray<HostHistoryEntry>;
+			readonly index: number;
+		};
+		/** Current virtual managed head items. */
+		readonly getHead: () => ReadonlyArray<HeadItem>;
+		/** Current virtual document attributes (`html`, `head`, `body`). */
+		readonly getDocumentAttrs: () => DocumentAttrs;
+		/** Currently active managed stylesheet bundle identifiers. */
+		readonly getActiveStylesheets: () => ReadonlyArray<string>;
+		/** Stylesheet bundles that settled with simulated load failure (without failing navigation). */
+		readonly getFailedStylesheets: () => ReadonlyArray<string>;
+		/** Stylesheet bundles currently waiting for manual settlement via `settleStylesheet`. */
+		readonly getPendingStylesheets: () => ReadonlyArray<string>;
+		/** Resolves a manual-mode stylesheet preparation with `"success"` or `"failure"`. */
+		readonly settleStylesheet: (
+			bundle: string,
+			outcome?: "success" | "failure",
+		) => void;
+		/** Module URLs requested via `preloadModules`. */
+		readonly getPreloadedModules: () => ReadonlyArray<string>;
+		/** Assets that asset preloads started downloading, in call order. */
+		readonly getAssetPreloads: () => ReadonlyArray<AssetPreloadPayload>;
+		/** Full document loads requested via `leaveDocument` or `reloadDocument`. */
+		readonly getDocumentLoads: () => ReadonlyArray<HostDocumentLoad>;
+		/** Recorded `applyScrollAndFocus` calls in chronological order. */
+		readonly getScrollAndFocusCalls: () => ReadonlyArray<MemoryScrollAndFocusCall>;
+		/** Saved scroll positions keyed by history entry key. */
+		readonly getSavedScrolls: () => ReadonlyMap<string, HostScrollPosition>;
+		/** Updates the virtual viewport scroll offset read by `readScrollPosition`. */
+		readonly setScrollPosition: (position: HostScrollPosition) => void;
+		/** Reports whether host runtime hooks are currently registered. */
+		readonly checkRuntimeHooksRegistered: () => boolean;
+		/** Reports whether host event listeners are currently attached. */
+		readonly checkListenersAttached: () => boolean;
+		/** Replaces the current history entry metadata in place without firing traversal. */
+		readonly setCurrentEntry: (input: {
+			readonly href: string;
+			readonly userState?: unknown;
+			readonly entryKey?: string;
+		}) => void;
+		/** Appends an external history entry and fires `onTraversal` synchronously. */
+		readonly pushExternalHistoryEntry: (input: {
+			readonly href: string;
+			readonly userState?: unknown;
+			readonly entryKey?: string;
+		}) => void;
+		/** Moves history by a nonzero signed 32-bit delta and fires `onTraversal` synchronously when in bounds. */
+		readonly traverse: (delta: number) => Result.Result<void, RangeError>;
+		/** Fires a host focus/visibility revalidation signal. */
+		readonly triggerFocusRevalidate: () => void;
+		/** Fires the registered dev-mode revalidation hook (no-op when not in dev mode). */
+		readonly triggerDevRevalidate: () => void;
+		/** Fires the registered dev-mode CSS link swap hook (no-op when not in dev mode). */
+		readonly triggerDevCssLinks: (
+			replacements?: ReadonlyArray<readonly [string, string]>,
+		) => void;
+		/** Fires a host `pagehide` signal so the client persists current scroll position. */
+		readonly triggerPageHide: () => void;
+		/** Fires a persisted back-forward cache restoration signal. */
+		readonly triggerPageShowPersisted: (href?: string) => void;
+		/** Updates host pointer modality and notifies the attached client. */
+		readonly setPointerModality: (modality: HostPointerModality) => void;
+		/** Triggers any active touch-cancel guard registered by link intent. */
+		readonly triggerTouchCancel: () => void;
 	};
-	/** Current virtual managed head items. */
-	readonly getHead: () => ReadonlyArray<HeadItem>;
-	/** Current virtual document attributes (`html`, `head`, `body`). */
-	readonly getDocumentAttrs: () => DocumentAttrs;
-	/** Currently active managed stylesheet bundle identifiers. */
-	readonly getActiveStylesheets: () => ReadonlyArray<string>;
-	/** Stylesheet bundles that settled with simulated load failure (without failing navigation). */
-	readonly getFailedStylesheets: () => ReadonlyArray<string>;
-	/** Stylesheet bundles currently waiting for manual settlement via `settleStylesheet`. */
-	readonly getPendingStylesheets: () => ReadonlyArray<string>;
-	/** Resolves a manual-mode stylesheet preparation with `"success"` or `"failure"`. */
-	readonly settleStylesheet: (
-		bundle: string,
-		outcome?: "success" | "failure",
-	) => void;
-	/** Module URLs requested via `preloadModules`. */
-	readonly getPreloadedModules: () => ReadonlyArray<string>;
-	/** Assets that asset preloads started downloading, in call order. */
-	readonly getAssetPreloads: () => ReadonlyArray<AssetPreloadPayload>;
-	/** Full document loads requested via `leaveDocument` or `reloadDocument`. */
-	readonly getDocumentLoads: () => ReadonlyArray<HostDocumentLoad>;
-	/** Recorded `applyScrollAndFocus` calls in chronological order. */
-	readonly getScrollAndFocusCalls: () => ReadonlyArray<MemoryScrollAndFocusCall>;
-	/** Saved scroll positions keyed by history entry key. */
-	readonly getSavedScrolls: () => ReadonlyMap<string, HostScrollPosition>;
-	/** Updates the virtual viewport scroll offset read by `readScrollPosition`. */
-	readonly setScrollPosition: (position: HostScrollPosition) => void;
-	/** Reports whether host runtime hooks are currently registered. */
-	readonly checkRuntimeHooksRegistered: () => boolean;
-	/** Reports whether host event listeners are currently attached. */
-	readonly checkListenersAttached: () => boolean;
-	/** Replaces the current history entry metadata in place without firing traversal. */
-	readonly setCurrentEntry: (input: {
-		readonly href: string;
-		readonly userState?: unknown;
-		readonly entryKey?: string;
-	}) => void;
-	/** Appends an external history entry and fires `onTraversal` synchronously. */
-	readonly pushExternalHistoryEntry: (input: {
-		readonly href: string;
-		readonly userState?: unknown;
-		readonly entryKey?: string;
-	}) => void;
-	/** Moves history by a nonzero signed 32-bit delta and fires `onTraversal` synchronously when in bounds. */
-	readonly traverse: (delta: number) => Result.Result<void, RangeError>;
-	/** Fires a host focus/visibility revalidation signal. */
-	readonly triggerFocusRevalidate: () => void;
-	/** Fires the registered dev-mode revalidation hook (no-op when not in dev mode). */
-	readonly triggerDevRevalidate: () => void;
-	/** Fires the registered dev-mode CSS link swap hook (no-op when not in dev mode). */
-	readonly triggerDevCssLinks: (
-		replacements?: ReadonlyArray<readonly [string, string]>,
-	) => void;
-	/** Fires a host `pagehide` signal so the client persists current scroll position. */
-	readonly triggerPageHide: () => void;
-	/** Fires a persisted back-forward cache restoration signal. */
-	readonly triggerPageShowPersisted: (href?: string) => void;
-	/** Updates host pointer modality and notifies the attached client. */
-	readonly setPointerModality: (modality: HostPointerModality) => void;
-	/** Triggers any active touch-cancel guard registered by link intent. */
-	readonly triggerTouchCancel: () => void;
-};
 
 function mergeDocumentAttrs(
 	partial: Partial<DocumentAttrs> | undefined,
@@ -326,12 +350,32 @@ function serializeWireRoute(route: MemoryWireRoute): Record<string, unknown> {
 	return { ...route, importUrl: route.importUrl ?? null };
 }
 
+function pageHeaders(
+	contract: Pick<BootstrapPayload, "contractVersion" | "runtimeVersion">,
+) {
+	return {
+		[HTTP_PROTOCOL.responseHeaders.protocolVersion]: HTTP_PROTOCOL.version,
+		[HTTP_PROTOCOL.responseHeaders.contractVersion]:
+			contract.contractVersion,
+		[HTTP_PROTOCOL.responseHeaders.runtimeVersion]: contract.runtimeVersion,
+	};
+}
+
 /** Builds a valid Vorma JSON page response matching the server navigation wire protocol. */
 export function buildMemoryPageResponse(
 	payload: MemoryRoutePayload,
 	clientBuildId: string = DEFAULT_MEMORY_BUILD_ID,
+	clientContract: Pick<
+		BootstrapPayload,
+		"contractVersion" | "runtimeVersion"
+	> = { ...MEMORY_CLIENT_CONTRACT, runtimeVersion: MEMORY_RUNTIME_VERSION },
 ): Response {
 	const headers = new Headers(payload.headers);
+	for (const [name, value] of Object.entries(pageHeaders(clientContract))) {
+		if (!headers.has(name)) {
+			headers.set(name, value);
+		}
+	}
 	if (!headers.has(HTTP_PROTOCOL.responseHeaders.contentType)) {
 		headers.set(
 			HTTP_PROTOCOL.responseHeaders.contentType,
@@ -342,6 +386,7 @@ export function buildMemoryPageResponse(
 		headers.set(HTTP_PROTOCOL.responseHeaders.clientBuildId, clientBuildId);
 	}
 	const body: Record<string, unknown> = {
+		coherence: payload.coherence,
 		routes: payload.routes.map(serializeWireRoute),
 		head: payload.head ?? [],
 		documentAttrs: mergeDocumentAttrs(payload.documentAttrs),
@@ -369,14 +414,20 @@ export function buildMemoryPageResponse(
 
 function buildMemoryEndpointResponse(
 	reply: MemoryEndpointReply,
-	clientBuildId: string,
+	apiVersion: string,
 ): Response {
 	if (reply instanceof Response) {
 		return reply;
 	}
 	const headers = new Headers(reply.headers);
-	if (!headers.has(HTTP_PROTOCOL.responseHeaders.clientBuildId)) {
-		headers.set(HTTP_PROTOCOL.responseHeaders.clientBuildId, clientBuildId);
+	if (!headers.has(HTTP_PROTOCOL.responseHeaders.apiVersion)) {
+		headers.set(HTTP_PROTOCOL.responseHeaders.apiVersion, apiVersion);
+	}
+	if (!headers.has(HTTP_PROTOCOL.responseHeaders.protocolVersion)) {
+		headers.set(
+			HTTP_PROTOCOL.responseHeaders.protocolVersion,
+			HTTP_PROTOCOL.version,
+		);
 	}
 	if (reply.noOutput === true) {
 		headers.set(
@@ -411,7 +462,8 @@ function buildDefaultBootstrap(input: {
 		failure: input.failure,
 		immediatePacks: [],
 		clientBuildId: input.clientBuildId,
-		contractVersion: undefined,
+		...MEMORY_CLIENT_CONTRACT,
+		runtimeVersion: MEMORY_RUNTIME_VERSION,
 		destination: readDestination(input.initialUrl),
 		documentAttrs: input.documentAttrs,
 		devMode: input.devMode,
@@ -433,16 +485,24 @@ export function createMemoryHost<MountTarget = unknown>(
 ): MemoryHost<MountTarget> {
 	const origin = resolveOrigin(options);
 	const initialUrl = new URL(options?.initialHref ?? "/", origin);
-	const bootstrapBuildId =
-		options?.bootstrap === undefined
+	const bootstrap = options?.bootstrap;
+	const initialPayload =
+		bootstrap === undefined
 			? undefined
-			: checkHostBootstrapData(options.bootstrap)
-				? options.bootstrap.kind === "parsed"
-					? options.bootstrap.payload.clientBuildId
+			: checkHostBootstrapData(bootstrap)
+				? bootstrap.kind === "parsed"
+					? bootstrap.payload
 					: undefined
-				: options.bootstrap.clientBuildId;
+				: bootstrap;
 	const clientBuildId =
-		options?.clientBuildId ?? bootstrapBuildId ?? DEFAULT_MEMORY_BUILD_ID;
+		options?.clientBuildId ??
+		initialPayload?.clientBuildId ??
+		DEFAULT_MEMORY_BUILD_ID;
+	const pageContract = initialPayload ?? {
+		...MEMORY_CLIENT_CONTRACT,
+		runtimeVersion: MEMORY_RUNTIME_VERSION,
+	};
+	const apiVersion = initialPayload?.apiVersion ?? MEMORY_API_VERSION;
 	const devMode = options?.devMode === true;
 	const defaultTarget =
 		options?.mountTarget !== undefined
@@ -486,13 +546,9 @@ export function createMemoryHost<MountTarget = unknown>(
 
 	let activeListeners: HostEventHandlers | undefined;
 	let activeRuntimeHooks:
-		| {
-				readonly devMode: boolean;
-				readonly onDevRevalidate: () => void;
-				readonly onDevCssLinks: (
-					replacements?: ReadonlyArray<readonly [string, string]>,
-				) => void;
-		  }
+		| Parameters<
+				BrowserNavigationHost<MountTarget>["attachRuntimeHooks"]
+		  >[0]
 		| undefined;
 	const touchCancelGuards = new Set<() => void>();
 
@@ -553,7 +609,11 @@ export function createMemoryHost<MountTarget = unknown>(
 					? value
 					: assets
 						? answerAssetPreload(value)
-						: buildMemoryPageResponse(value, clientBuildId);
+						: buildMemoryPageResponse(
+								value,
+								clientBuildId,
+								pageContract,
+							);
 			});
 		}
 		const keyWithMethod = `${request.method.toUpperCase()} ${url.pathname}`;
@@ -576,7 +636,7 @@ export function createMemoryHost<MountTarget = unknown>(
 				? endpointHandler(url, request)
 				: endpointHandler;
 		return Promise.resolve(produced).then((value) => {
-			return buildMemoryEndpointResponse(value, clientBuildId);
+			return buildMemoryEndpointResponse(value, apiVersion);
 		});
 	}
 
@@ -606,6 +666,7 @@ export function createMemoryHost<MountTarget = unknown>(
 			},
 			{
 				headers: {
+					...pageHeaders(pageContract),
 					[HTTP_PROTOCOL.responseHeaders.clientBuildId]:
 						clientBuildId,
 				},
@@ -1078,7 +1139,12 @@ export function createMemoryHost<MountTarget = unknown>(
 
 		triggerDevCssLinks: (replacements) => {
 			if (activeRuntimeHooks?.devMode === true) {
-				activeRuntimeHooks.onDevCssLinks(replacements);
+				const plan = activeRuntimeHooks.planDevCssUpdate(replacements);
+				if (plan.kind === "ready") {
+					plan.commitFn();
+				} else {
+					documentLoads.push({ kind: "reload" });
+				}
 			}
 		},
 

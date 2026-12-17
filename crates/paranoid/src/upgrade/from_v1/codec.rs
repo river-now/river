@@ -1620,35 +1620,53 @@ impl V1JobLifecycle {
 		ownership: OwnershipWire,
 		token: Option<ClaimTokenWire>,
 	) -> Result<Self, String> {
-		let lifecycle = JobLifecycle::from_stored_fields(fields)
-			.ok_or("v1 queue job lifecycle fields disagree with status")?;
-		match (lifecycle, ownership, token) {
-			(JobLifecycle::Pending, OwnershipWire::Inactive {}, None) => Ok(Self::Pending),
+		match (
+			fields.status,
+			fields.worker_owner_id,
+			fields.claimed_at,
+			fields.started_at,
+			fields.heartbeat_at,
+			fields.finished_at,
+			ownership,
+			token,
+		) {
 			(
-				JobLifecycle::Completed {
-					finished_at_unix_micros,
-				},
+				JobStatus::Pending,
+				None,
+				None,
+				None,
+				None,
+				None,
 				OwnershipWire::Inactive {},
 				None,
-			) => Ok(Self::Completed {
-				finished_at: finished_at_unix_micros,
-			}),
+			) => Ok(Self::Pending),
 			(
-				JobLifecycle::Failed {
-					finished_at_unix_micros,
-				},
+				JobStatus::Completed,
+				None,
+				None,
+				None,
+				None,
+				Some(finished_at),
 				OwnershipWire::Inactive {},
 				None,
-			) => Ok(Self::Failed {
-				finished_at: finished_at_unix_micros,
-			}),
+			) => Ok(Self::Completed { finished_at }),
 			(
-				JobLifecycle::Running {
-					worker_owner_id,
-					claimed_at_unix_micros,
-					execution,
-					execution_heartbeat_at_unix_micros,
-				},
+				JobStatus::Failed,
+				None,
+				None,
+				None,
+				None,
+				Some(finished_at),
+				OwnershipWire::Inactive {},
+				None,
+			) => Ok(Self::Failed { finished_at }),
+			(
+				JobStatus::Running,
+				Some(worker_owner_id),
+				Some(claimed_at),
+				execution_started_at,
+				Some(execution_heartbeat_at),
+				None,
 				ownership,
 				token,
 			) => {
@@ -1662,21 +1680,16 @@ impl V1JobLifecycle {
 				Ok(Self::Running {
 					worker_owner_id,
 					claim,
-					claimed_at: claimed_at_unix_micros,
-					execution_started_at: match execution {
-						JobExecution::Started {
-							started_at_unix_micros,
-						} => Some(started_at_unix_micros),
-						JobExecution::Unstarted => None,
-					},
-					execution_heartbeat_at: execution_heartbeat_at_unix_micros,
+					claimed_at,
+					execution_started_at,
+					execution_heartbeat_at,
 				})
 			}
-			_ => Err("inactive v1 queue job cannot have a claim".into()),
+			_ => Err("v1 queue job lifecycle fields disagree with status or ownership".into()),
 		}
 	}
 
-	pub(crate) fn into_public(self) -> JobLifecycle {
+	pub(crate) fn into_public(self, stale_threshold: std::time::Duration) -> JobLifecycle {
 		match self {
 			Self::Pending => JobLifecycle::Pending,
 			Self::Running {
@@ -1686,6 +1699,7 @@ impl V1JobLifecycle {
 				execution_heartbeat_at,
 				..
 			} => JobLifecycle::Running {
+				stale_threshold,
 				worker_owner_id,
 				claimed_at_unix_micros: claimed_at,
 				execution: match execution_started_at {

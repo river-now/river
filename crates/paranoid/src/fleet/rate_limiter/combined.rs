@@ -1,11 +1,12 @@
-use super::{
-	Admission, BucketRow, BucketWrite, PgRateLimitInput, PgRateLimitResult, PgRateLimiter, decide,
-	invalid_rate_limit_record,
-};
+use super::{PgRateLimitInput, PgRateLimitResult, PgRateLimiter};
 use crate::contract::constants as c;
-use crate::db::audited_sql::PgClockMicrosSql;
 use crate::db::{Database, Tx, Write, owned_portable_query};
 use crate::error::ParanoidError;
+use crate::fleet::gates::{
+	activity::{self, Charge, Resource},
+	policy::{Controls, invalid_activity},
+};
+use crate::fleet::rate::BucketWrite;
 use crate::installation::format_fence::write_format_version;
 use crate::installation::layout::PgLayout;
 use std::num::NonZeroU32;
@@ -111,83 +112,42 @@ async fn acquire_all(
 	layout: &PgLayout,
 	requests: &[RateLimitChargeRequest<'_>],
 ) -> Result<PgRateLimitResult, ParanoidError> {
-	let (groups, keys): (Vec<_>, Vec<_>) = requests
+	let resources: Vec<_> = requests
 		.iter()
-		.map(|request| (request.limiter.group.clone(), request.key.to_vec()))
-		.unzip();
-	let generations: Vec<_> = requests
-		.iter()
-		.map(|request| request.limiter.generation_i64)
+		.map(|request| Resource {
+			group: &request.limiter.group,
+			key: &request.key,
+			generation: request.limiter.generation_i64,
+			controls: Controls {
+				kind: c::GATE_KIND_RATE_LIMITER,
+				rate: Some(request.limiter.config),
+				concurrency: None,
+				circuit: None,
+			},
+		})
 		.collect();
-	let format_version = write_format_version();
-	// A sorted SELECT FOR UPDATE would skip missing keys. A later insert could
-	// then wait behind a transaction that acquired those keys in the opposite
-	// order. PostgreSQL locks conflicting rows before testing the update filter.
-	// New rows start expired. A denial removes them and a failure rolls back the reservation.
-	// The second statement takes a fresh snapshot after all lock waits. Send
-	// both statements in one simple query so this costs one round trip.
-	let read = audited_sql!(
-		"INSERT INTO {buckets} (group_name, bucket_key, format_version, generation, credit_units, refilled_at, expires_at) \
-		 SELECT i.g, i.k, {format_version}, i.gen, $4, $5, $5 \
-		 FROM ROWS FROM (pg_catalog.unnest($1::pg_catalog.text[]), pg_catalog.unnest($2::pg_catalog.bytea[]), \
-		                 pg_catalog.unnest($3::pg_catalog.int8[])) AS i(g,k,gen) \
-		 ORDER BY i.g COLLATE pg_catalog.\"C\" USING OPERATOR(pg_catalog.<), i.k USING OPERATOR(pg_catalog.<) \
-		 ON CONFLICT (group_name, bucket_key) DO UPDATE SET generation = EXCLUDED.generation WHERE FALSE; \
-		 WITH observation AS MATERIALIZED (SELECT {clock} AS now_micros) \
-		 SELECT g.format_version, g.generation, g.capacity, g.tokens_per_interval, g.interval_nanos, observation.now_micros, \
-		        b.format_version, b.generation, b.credit_units, b.refilled_at, b.expires_at, \
-		        bg.format_version, bg.capacity, bg.tokens_per_interval, bg.interval_nanos \
-		 FROM ROWS FROM (pg_catalog.unnest($1::pg_catalog.text[]), pg_catalog.unnest($2::pg_catalog.bytea[])) \
-		      WITH ORDINALITY AS i(g,k,ord) \
-		 CROSS JOIN observation \
-		 JOIN {buckets} b ON b.group_name OPERATOR(pg_catalog.=) i.g COLLATE pg_catalog.\"C\" \
-		                  AND b.bucket_key OPERATOR(pg_catalog.=) i.k \
-		 CROSS JOIN LATERAL (SELECT format_version, generation, capacity, tokens_per_interval, interval_nanos FROM {groups} current_config \
-		    WHERE current_config.group_name OPERATOR(pg_catalog.=) i.g COLLATE pg_catalog.\"C\" \
-		    ORDER BY current_config.generation USING OPERATOR(pg_catalog.>) LIMIT 1) g \
-		 LEFT JOIN {groups} bg ON bg.group_name OPERATOR(pg_catalog.=) i.g COLLATE pg_catalog.\"C\" \
-		                      AND bg.generation OPERATOR(pg_catalog.=) b.generation \
-		 ORDER BY i.ord USING OPERATOR(pg_catalog.<)",
-		format_version = &format_version,
-		clock = &PgClockMicrosSql,
-		buckets = &layout.rate_limit_buckets,
-		groups = &layout.rate_limit_groups,
-	);
-	let rows: Vec<BucketRow> = tx
-		.fetch_all_as(
-			c::RATE_LIMITER_CHARGE_LABEL,
-			owned_portable_query(read)
-				.bind_validated(groups)
-				.bind_validated(keys)
-				.bind_validated(generations)
-				.bind_validated(0_u128.to_be_bytes().as_slice())
-				.bind_validated(c::ABSENT_LOCK_PLACEHOLDER_EXPIRES_AT),
-		)
-		.await?;
-	if rows.len() != requests.len() {
-		return Err(invalid_rate_limit_record());
-	}
+	let rows = activity::lock(tx, layout, &resources, c::RATE_LIMITER_CHARGE_LABEL).await?;
 	let mut decisions = Vec::with_capacity(rows.len());
 	let mut wait = None;
 	for (request, row) in requests.iter().zip(rows) {
-		let reserved = row.stored.expiry == c::ABSENT_LOCK_PLACEHOLDER_EXPIRES_AT;
-		let decision = decide(row, request.limiter, request.cost)?;
-		if let Admission::RetryAfter(delay) = decision.admission {
-			wait = wait.max(Some(delay));
+		let decision = row.charge(request.cost)?;
+		if let Charge::RetryAfter(delay) = decision {
+			wait = wait.max(Some(delay))
 		}
-		decisions.push((request, decision, reserved));
+		decisions.push((request, row, decision));
 	}
 	let mut changes = Changes::default();
-	for (request, decision, reserved) in decisions {
-		match (wait, decision.admission) {
-			(None, Admission::Allowed(write)) => changes.store(request, write),
-			(None, Admission::RetryAfter(_)) => unreachable!("every denial contributes a wait"),
-			(Some(_), _) if reserved => changes.remove_reservation(request),
-			(Some(_), _) => {
-				if let Some(write) = decision.conversion {
-					changes.store(request, write);
-				}
-			}
+	for (request, row, decision) in decisions {
+		match (wait, decision) {
+			(None, Charge::Allowed(write)) => changes.store(request, row.version.generation, write),
+			(None, Charge::RetryAfter(_)) => unreachable!("all denials contribute a wait"),
+			(Some(_), _) if row.reserved => changes.remove_reservation(request),
+			(Some(_), _) if row.converted => changes.store(
+				request,
+				row.version.generation,
+				row.balance.ok_or_else(invalid_activity)?,
+			),
+			_ => (),
 		}
 	}
 	changes.apply(tx, layout).await?;
@@ -207,10 +167,10 @@ struct Changes {
 }
 
 impl Changes {
-	fn store(&mut self, request: &RateLimitChargeRequest<'_>, write: BucketWrite) {
+	fn store(&mut self, request: &RateLimitChargeRequest<'_>, generation: i64, write: BucketWrite) {
 		self.groups.push(request.limiter.group.clone());
 		self.keys.push(request.key.to_vec());
-		self.generations.push(request.limiter.generation_i64);
+		self.generations.push(generation);
 		self.credits.push(write.credit_units.to_vec());
 		self.refills.push(write.refilled_at);
 		self.expiries.push(write.expires_at);
@@ -229,7 +189,7 @@ impl Changes {
 			"WITH removed AS (\
 			 DELETE FROM {table} b USING ROWS FROM (pg_catalog.unnest($7::pg_catalog.text[]), \
 			     pg_catalog.unnest($8::pg_catalog.bytea[])) AS r(g,k) \
-			 WHERE b.group_name OPERATOR(pg_catalog.=) r.g COLLATE pg_catalog.\"C\" \
+			 WHERE b.kind OPERATOR(pg_catalog.=) {limiter} AND b.group_name OPERATOR(pg_catalog.=) r.g COLLATE pg_catalog.\"C\" \
 			   AND b.bucket_key OPERATOR(pg_catalog.=) r.k \
 			   AND b.expires_at OPERATOR(pg_catalog.=) $9) \
 			 UPDATE {table} b SET format_version = {format_version}, generation = i.gen, credit_units = i.credit, \
@@ -237,8 +197,9 @@ impl Changes {
 			 FROM ROWS FROM (pg_catalog.unnest($1::pg_catalog.text[]), pg_catalog.unnest($2::pg_catalog.bytea[]), \
 			 pg_catalog.unnest($3::pg_catalog.int8[]), pg_catalog.unnest($4::pg_catalog.bytea[]), \
 			 pg_catalog.unnest($5::pg_catalog.int8[]), pg_catalog.unnest($6::pg_catalog.int8[])) AS i(g,k,gen,credit,last_time,expiry) \
-			 WHERE b.group_name OPERATOR(pg_catalog.=) i.g COLLATE pg_catalog.\"C\" AND b.bucket_key OPERATOR(pg_catalog.=) i.k",
-			table = &layout.rate_limit_buckets,
+			 WHERE b.kind OPERATOR(pg_catalog.=) {limiter} AND b.group_name OPERATOR(pg_catalog.=) i.g COLLATE pg_catalog.\"C\" AND b.bucket_key OPERATOR(pg_catalog.=) i.k",
+			table = &layout.gate_activity,
+			limiter = &c::GATE_KIND_RATE_LIMITER,
 			format_version = &write_format_version(),
 		);
 		tx.exec(

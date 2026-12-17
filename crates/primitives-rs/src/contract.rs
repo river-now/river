@@ -1,6 +1,15 @@
 //! Internal protocol, wire, schema, header, format, and record constants
 //! shared across `primitives-rs` modules and verification suites.
 
+/// Version of the canonical dependency key encoding, independent of an
+/// application's version of its dependency declarations.
+#[cfg(feature = "coherence")]
+pub const DEPENDENCY_KEY_ENCODING_VERSION: u8 = 1;
+
+/// A zero-length namespace separates storage-provider keys from application keys.
+#[cfg(feature = "coherence")]
+pub const NATIVE_DEPENDENCY_NAMESPACE_LENGTH: u8 = 0;
+
 /// JSON state envelope. Field order is part of the writer's byte representation.
 #[cfg(feature = "versioned-state")]
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -23,6 +32,26 @@ pub const TSGEN_DESERIALIZE_PHASE_KEY_SUFFIX: &str = "::deserialize";
 /// Starts a generic specialization's list of one-based optional argument positions.
 #[cfg(feature = "tsgen")]
 pub const TSGEN_OPTIONAL_ARGUMENTS_SUFFIX: &str = "_Optional";
+
+/// TypeScript's global namespace identifier.
+#[cfg(feature = "tsgen")]
+pub const TSGEN_GLOBAL_THIS: &str = "globalThis";
+
+/// TypeScript's global type for arrays.
+#[cfg(feature = "tsgen")]
+pub const TSGEN_ARRAY_TYPE_NAME: &str = "Array";
+
+/// TypeScript's global type for records.
+#[cfg(feature = "tsgen")]
+pub const TSGEN_RECORD_TYPE_NAME: &str = "Record";
+
+/// The platform `FormData` type name in generated TypeScript.
+#[cfg(feature = "tsgen")]
+pub const TSGEN_FORM_DATA_TYPE_NAME: &str = "FormData";
+
+/// The platform `Blob` type name in generated TypeScript.
+#[cfg(feature = "tsgen")]
+pub const TSGEN_BLOB_TYPE_NAME: &str = "Blob";
 
 /// Fixed diagnostic header written at the start of a local process lock file.
 #[cfg(feature = "process-lock")]
@@ -139,6 +168,10 @@ pub const CSRF_HEADER_NAME: http::HeaderName = http::HeaderName::from_static("x-
 /// Cache-Control header value attached to responses that set CSRF token cookies.
 #[cfg(feature = "csrf")]
 pub const CSRF_TOKEN_CACHE_CONTROL: &str = "private, no-store";
+
+/// Last committed SSE cursor supplied on a resumed request.
+#[cfg(feature = "sse")]
+pub const HTTP_HEADER_LAST_EVENT_ID: &str = "last-event-id";
 
 /// MIME media type for Server-Sent Events responses.
 #[cfg(feature = "sse")]

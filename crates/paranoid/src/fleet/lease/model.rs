@@ -43,7 +43,7 @@ pub struct HolderPrefix(String);
 /// carries a smaller token. The claims of a lease, a mutex, a once task, a cron, and a cache
 /// computation expose this token. A semaphore slot and a throttler slot have none.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct FencingToken(pub(super) i64);
+pub struct FencingToken(u64);
 
 #[derive(Clone, Debug)]
 pub(crate) struct Token(SecretToken32);
@@ -192,9 +192,30 @@ pub const MAX_HOLDER_PREFIX_LEN: usize =
 	MAX_HOLDER_ID_LEN - HOLDER_SEPARATOR.len() - id::SORTABLE_ID_TEXT_LEN;
 
 impl FencingToken {
-	/// Returns the positive fencing token as a signed Postgres integer.
-	pub fn as_i64(self) -> i64 {
+	/// Returns the unsigned generation. Compare all 64 bits in unsigned order.
+	/// A V1 claim keeps its positive signed value. Native claims use the upper
+	/// half of the unsigned range, so every grant exceeds every imported token.
+	pub fn as_u64(self) -> u64 {
 		self.0
+	}
+
+	// PostgreSQL stores the same bits in an int8. The native identity
+	// sequence runs from i64::MIN to -1, in unsigned order, without cycling.
+	pub(crate) fn from_native(value: i64) -> Result<Self, ParanoidError> {
+		if value >= 0 {
+			return Err(ParanoidError::invalid_state(
+				"expected a native fencing token",
+			));
+		}
+		Ok(Self(value.cast_unsigned()))
+	}
+
+	pub(crate) fn from_storage(value: i64) -> Result<Self, ParanoidError> {
+		if value < 0 {
+			Self::from_native(value)
+		} else {
+			Self::from_i64(value)
+		}
 	}
 
 	pub(crate) fn from_i64(value: i64) -> Result<Self, ParanoidError> {
@@ -203,7 +224,7 @@ impl FencingToken {
 				"persisted coordination fencing token must be positive, got {value}"
 			)));
 		}
-		Ok(Self(value))
+		Ok(Self(value.cast_unsigned()))
 	}
 }
 
@@ -215,11 +236,6 @@ impl Token {
 				error,
 			)
 		})
-	}
-
-	#[cfg(test)]
-	pub(super) fn from_bytes(bytes: [u8; LEASE_TOKEN_LEN]) -> Self {
-		Self(SecretToken32::from_array(bytes))
 	}
 
 	pub(crate) fn as_bytes(&self) -> &[u8; LEASE_TOKEN_LEN] {

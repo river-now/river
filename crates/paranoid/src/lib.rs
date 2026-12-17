@@ -7,7 +7,7 @@
 //! coalescing caches, semaphores, throttlers, rate limiters, topics ([`fleet`]), and the durable
 //! queue ([`queue`]).
 //!
-//! The `uuid` feature adds a pooler-safe literal encoding for `uuid::Uuid` values.
+//! The `uuid` feature adds a binary encoding for `uuid::Uuid` values.
 //!
 //! Cryptographic sealing and identifier generation come from `primitives-rs`
 //! (`primitives_rs::crypto`, `primitives_rs::id`); this crate composes them into PostgreSQL-backed
@@ -20,8 +20,7 @@
 //! PgBouncer in statement pooling. The verified releases are PostgreSQL 14.24, 15.19, 16.16,
 //! 17.11, and 18.6.
 //!
-//! Paranoid sends its statements in the simple query protocol and disables the `sqlx` statement
-//! cache on its pools, so Paranoid does not depend on PgBouncer's `max_prepared_statements`
+//! Paranoid uses unnamed statements and binds each execution before a single Sync, so Paranoid does not depend on PgBouncer's `max_prepared_statements`
 //! setting. The verified PgBouncer releases are 1.21.0, 1.23.1, 1.26.0, and 1.26.1 with
 //! PostgreSQL 16, with `max_prepared_statements` at 0 and at 200.
 //!
@@ -29,17 +28,13 @@
 //!
 //! - Connect Paranoid operations to PostgreSQL directly or through a pooler in transaction
 //!   pooling mode: [`db`](db#pooler-independence).
-//! - Leave `PGOPTIONS`, `PGSSLCERT`, `PGSSLKEY`, and `PGSSLROOTCERT` unset, leave `PGPASSWORD`
-//!   unset when the database URL has no password, and leave `PGHOSTADDR` unset when the database
-//!   URL has no `hostaddr` parameter: [`PoolConfig`](db::PoolConfig).
-//! - Run extended-protocol SQL inside an owned transaction: [`db`](db#pooler-independence).
 //! - Pass one transaction to Paranoid operations and application SQL when they must commit
 //!   together: [`db`](db#pools-and-transactions).
 //! - Treat every table, column, constraint, and index inside Paranoid's installation schema as
 //!   exclusively owned by Paranoid, and interact with Paranoid storage exclusively through
 //!   Paranoid's Rust APIs: [`installation`].
-//! - Keep every Queue worker's heartbeat interval below the installation's stale threshold:
-//!   [`QueueRecoveryPolicy`](installation::QueueRecoveryPolicy).
+//! - Keep every Queue worker's heartbeat interval below the stale threshold for each registered task:
+//!   [`TaskReader`](queue::TaskReader).
 //! - Keep the Tokio runtime that started a [`Paranoid`] instance alive until its shutdown
 //!   finishes.
 //! - Use the same key texts in every process that shares state: [`fleet`] and [`kv::Key`].
@@ -52,11 +47,6 @@
 #![deny(missing_docs)]
 #![deny(rustdoc::broken_intra_doc_links)]
 #![deny(clippy::mod_module_files)]
-
-/// The `sqlx` crate that Paranoid's transactions use. Paranoid's [`db::Tx`] implements
-/// [`sqlx::Executor`], and an application that uses this re-export builds its queries against the
-/// same `sqlx` version.
-pub use sqlx;
 
 /// Builds [`db::AuditedSql`] from a string literal template with named placeholders.
 ///
@@ -134,6 +124,12 @@ macro_rules! audited_sql {
 /// workspace crates. Not part of the public API.
 #[doc(hidden)]
 pub mod __internal {
+	pub use crate::db::pool::{PgBouncerAdmin, PgSession};
+	/// Number of local receivers currently subscribed to active cache attempts.
+	pub fn cache_waiter_count(runtime: &crate::Paranoid) -> usize {
+		runtime.cache_waiter_count()
+	}
+
 	pub use crate::db::audited_sql::{
 		AuditedSqlPlan, AuditedTemplatePiece, audited_sql_from_static_plan, audited_sql_has_braces,
 		build_audited_sql_plan, build_static_portable_segments, count_audited_sql_pieces,
@@ -183,11 +179,9 @@ pub mod __internal {
 			.count()
 	}
 
-	pub async fn __test_cutover_v1_to_migrating_only(
-		runtime: &crate::runtime::Paranoid,
-	) -> Result<(), crate::ParanoidError> {
-		crate::upgrade::from_v1::cutover::perform_atomic_cutover(runtime.context()).await
-	}
+	pub use crate::runtime::upgrade_verification::{
+		cut_over_v1_to_v2_without_backfill, start_runtime_without_upgrade_driver,
+	};
 
 	pub use crate::upgrade::format_upgrade::{MigrationStep, NativeMigration, run_native_step};
 	pub use crate::upgrade::from_v1::codec::{
@@ -207,6 +201,7 @@ pub use invalid_input::InvalidInputError;
 pub use runtime::{BackgroundPool, DetachedObserver, InstallationPolicy, Paranoid, ParanoidConfig};
 
 mod capability;
+pub mod coherence;
 pub(crate) mod contract;
 pub mod db;
 mod error;

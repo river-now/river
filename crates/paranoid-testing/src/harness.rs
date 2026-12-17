@@ -1,6 +1,4 @@
-use crate::client::{
-	ConnectionTarget, HarnessClient, Login, PGOPTIONS_REJECTION, is_pgoptions_set,
-};
+use crate::client::{ConnectionTarget, HarnessClient, Login};
 use crate::config::{ParsedConfig, ParsedPgBouncerConfig, ParsedPoolers, PgTestHarnessConfig};
 use crate::containers::{
 	ContainerCleanup, ContainerLifecycle, ContainerRemoval, ContainerRuntime, ContainerStartup,
@@ -11,9 +9,7 @@ use crate::containers::{
 use crate::contract::{
 	DATABASE_NAME, LOOPBACK_HOST, PASSWORD_RANDOM_BYTES, PGBOUNCER_CONFIG_KEY_DEFAULT_POOL_SIZE,
 	PGBOUNCER_CONFIG_KEY_MAX_CLIENT_CONN, PGBOUNCER_CONFIG_KEY_MAX_PREPARED_STATEMENTS,
-	PGBOUNCER_CONFIG_KEY_POOL_MODE, PGBOUNCER_SHOW_CONFIG_COLUMN_KEY,
-	PGBOUNCER_SHOW_CONFIG_COLUMN_VALUE, PGBOUNCER_SHOW_CONFIG_SQL,
-	PGBOUNCER_SHOW_VERSION_COLUMN_VERSION, PGBOUNCER_SHOW_VERSION_SQL, READ_ONLY_ROLE_NAME,
+	PGBOUNCER_CONFIG_KEY_POOL_MODE, PGBOUNCER_SHOW_VERSION_COLUMN_VERSION, READ_ONLY_ROLE_NAME,
 	STATEMENT_TIMEOUT_ROLE_NAME, SUBJECT_TO_ROW_SECURITY_ROLE_NAME, UNLOGGED_SESSION_SQL,
 	WRITER_ROLE_NAME, create_role_provisioning_sql,
 };
@@ -23,10 +19,9 @@ use crate::port::{
 	CreationTarget, HarnessRecord, IdentifierPorts, PortReservation, RecordedContainer,
 	RecordedContainers, UnheldReservation, create_harness_identifier,
 };
+use crate::{PgBouncerAdmin, PgSession};
 use bollard::Docker;
-use paranoid::db::{DatabaseTls, PgIdentifier, PoolConfig};
-use paranoid::sqlx::postgres::PgRow;
-use paranoid::sqlx::{AssertSqlSafe, PgConnection, Row, raw_sql};
+use paranoid::db::{DatabaseTls, PgIdentifier, PoolConfig, PortableQuery, Sql};
 use primitives_rs::encoding::binary_to_text::ByteEncoding;
 use primitives_rs::random::secure_bytes::generate_random_byte_array;
 use secrecy::{ExposeSecret, SecretString};
@@ -444,12 +439,6 @@ impl PgTestHarness {
 	) -> Result<Self, PgTestHarnessError> {
 		let config = config.parse()?;
 		let end = Deadline::after(config.startup_timeout, "startup_timeout")?;
-		if is_pgoptions_set() {
-			return Err(PgTestHarnessError::new(
-				PgTestHarnessPhase::Environment,
-				PGOPTIONS_REJECTION,
-			));
-		}
 		let role_password = create_password()?;
 		let superuser_password = create_password()?;
 		let runtime =
@@ -625,7 +614,7 @@ impl PgTestHarness {
 	pub async fn connect_direct(
 		&self,
 		role: PgTestHarnessRole,
-	) -> Result<PgConnection, PgTestHarnessError> {
+	) -> Result<PgSession, PgTestHarnessError> {
 		self.client.connect_direct(role, DATABASE_NAME).await
 	}
 
@@ -646,7 +635,7 @@ impl PgTestHarness {
 	pub async fn connect_pgbouncer_admin(
 		&self,
 		pooler: PgTestHarnessPooler,
-	) -> Result<PgConnection, PgTestHarnessError> {
+	) -> Result<PgBouncerAdmin, PgTestHarnessError> {
 		let target = self.client.pgbouncer_admin_target(pooler).ok_or_else(|| {
 			PgTestHarnessError::new(
 				PgTestHarnessPhase::ClientConnect,
@@ -656,9 +645,7 @@ impl PgTestHarness {
 				),
 			)
 		})?;
-		self.client
-			.connect(target, "could not connect to the PgBouncer admin console")
-			.await
+		self.client.connect_admin(target).await
 	}
 
 	async fn start_servers(&mut self, end: Deadline) -> Result<(), PgTestHarnessError> {
@@ -794,7 +781,7 @@ async fn provision_roles(
 			.run_query(
 				PgTestHarnessPhase::PgRoles,
 				"could not turn off the server's statement logging for the session that creates the roles",
-				raw_sql(UNLOGGED_SESSION_SQL).execute(&mut connection),
+				PortableQuery::unparameterized(UNLOGGED_SESSION_SQL).execute(&mut connection),
 			)
 			.await?;
 		client
@@ -804,19 +791,25 @@ async fn provision_roles(
 				async {
 					// The statements come from constants, one validated number, and the
 					// hexadecimal role password.
-					raw_sql(AssertSqlSafe(create_role_provisioning_sql(
-						config.statement_timeout_millis,
-						client.role_password.expose_secret(),
-					)))
+					PortableQuery::unparameterized(Sql::dangerous_dynamic(
+						create_role_provisioning_sql(
+							config.statement_timeout_millis,
+							client.role_password.expose_secret(),
+						),
+					))
 					.execute(&mut connection)
 					.await
 					.map(|_| ())
+					// The template itself contains a generated password. Preserve
+					// the redacted operation and SQLSTATE without retaining it
+					// or server diagnostic fields in a downcastable source.
+					.map_err(|error| error.to_string())
 				},
 			)
 			.await
 	}
 	.await;
-	client.close(connection, provisioned).await
+	client.close(connection.close(), provisioned).await
 }
 
 async fn verify_pgbouncer(
@@ -827,57 +820,37 @@ async fn verify_pgbouncer(
 	let target = client
 		.pgbouncer_admin_target(pooler)
 		.expect("enabled pooler must have an admin target");
-	let mut connection = client
-		.connect(target, "could not connect to the PgBouncer admin console")
-		.await?;
+	let mut connection = client.connect_admin(target).await?;
 	let verified = inspect_pgbouncer(config, client, &mut connection, pooler).await;
-	client.close(connection, verified).await
+	client.close(connection.close(), verified).await
 }
 
 async fn inspect_pgbouncer(
 	config: &ParsedPgBouncerConfig,
 	client: &HarnessClient,
-	connection: &mut PgConnection,
+	connection: &mut PgBouncerAdmin,
 	pooler: PgTestHarnessPooler,
 ) -> Result<(), PgTestHarnessError> {
 	let phase = PgTestHarnessPhase::PgBouncerVerify;
 	let version = client
-		.run_query(phase, "could not inspect the PgBouncer version", async {
-			raw_sql(PGBOUNCER_SHOW_VERSION_SQL)
-				.fetch_all(&mut *connection)
-				.await
-		})
+		.run_query(
+			phase,
+			"could not inspect the PgBouncer version",
+			connection.version(),
+		)
 		.await?;
 	let settings = client
 		.run_query(
 			phase,
 			"could not inspect the PgBouncer configuration",
-			async {
-				raw_sql(PGBOUNCER_SHOW_CONFIG_SQL)
-					.fetch_all(&mut *connection)
-					.await
-			},
+			connection.settings(),
 		)
 		.await?;
-	let setting = |key: &str| {
-		settings
-			.iter()
-			.find(|row: &&PgRow| {
-				row.try_get::<String, _>(PGBOUNCER_SHOW_CONFIG_COLUMN_KEY)
-					.is_ok_and(|name| name == key)
-			})
-			.and_then(|row| {
-				row.try_get::<String, _>(PGBOUNCER_SHOW_CONFIG_COLUMN_VALUE)
-					.ok()
-			})
-	};
+	let setting = |key: &str| settings.get(key).cloned().flatten();
 	let reported_and_expected = [
 		(
 			PGBOUNCER_SHOW_VERSION_COLUMN_VERSION,
-			version.first().and_then(|row| {
-				row.try_get::<String, _>(PGBOUNCER_SHOW_VERSION_COLUMN_VERSION)
-					.ok()
-			}),
+			Some(version),
 			format!("PgBouncer {}", config.expected_version),
 		),
 		(

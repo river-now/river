@@ -1,18 +1,65 @@
 //! Shared protocol constants, filename validation, and wire types for Vorma crates.
 
 /// Format version of the declaration contract exported by `vorma` and read by `vorma-build`.
-pub const CONTRACT_FORMAT_VERSION: u32 = 6;
+pub const CONTRACT_FORMAT_VERSION: u32 = 11;
+/// Maximum declaration JSON size accepted by the build and inspection tools.
+pub const MAX_DECLARATION_BYTES: usize = 64 * 1024 * 1024;
+/// Preserve room for outer declarations within JSON's nesting limit.
+pub(crate) const MAX_TYPE_DEPTH: usize = 28;
+/// Bound recursive normalization by expression visits and the size of their names and literals.
+pub(crate) const MAX_RECURSIVE_TYPE_WORK: usize = 8 * 1024 * 1024;
+
+/// A typed event's application data.
+pub const STREAM_EVENT_DATA: &str = "data";
+/// A declared failure after the HTTP response has started.
+pub const STREAM_EVENT_ERROR: &str = "declared-error";
+/// Successful completion. EOF without this event is a transport failure.
+pub const STREAM_EVENT_END: &str = "end";
+/// Default encoded frame bound, including fields and delimiters.
+pub const DEFAULT_STREAM_FRAME_SIZE: usize = 1 << 20;
+/// Encoded byte length of the terminal success event, including delimiters.
+pub const MIN_STREAM_FRAME_SIZE: usize = 23;
 
 /// Format version of `metadata.json` written by `vorma-build` and read by `vorma`.
-pub const BUILD_METADATA_FORMAT_VERSION: u32 = 3;
+pub const BUILD_METADATA_FORMAT_VERSION: u32 = 5;
 
 /// The generated module that exposes one application's typed API.
-pub const CLIENT_MODULE_FILE_NAME: &str = "vorma.gen.ts";
+pub const CLIENT_MODULE_FILE_NAME: &str = "vorma.gen.app.ts";
 
 /// Application-specific URL exports for static public assets.
 pub const ASSET_MODULE_FILE_NAME: &str = "vorma.gen.assets.ts";
 
-/// CLI subcommand that generates `vorma.gen.ts` and `vorma.gen.assets.ts`.
+/// Type-only checks for the application entry and all declared view exports.
+pub const CHECK_MODULE_FILE_NAME: &str = "vorma.gen.check.ts";
+
+/// Standalone client for an API-only application.
+pub const API_MODULE_FILE_NAME: &str = "vorma.gen.api.ts";
+
+/// Generated files excluded from source tooling and example publication.
+pub const GENERATED_MODULE_FILE_NAMES: &[&str] = &[
+	CLIENT_MODULE_FILE_NAME,
+	ASSET_MODULE_FILE_NAME,
+	CHECK_MODULE_FILE_NAME,
+	API_MODULE_FILE_NAME,
+];
+
+/// Cargo supplies the package root to procedural macros and their expansions.
+pub const CARGO_MANIFEST_DIR_ENV: &str = "CARGO_MANIFEST_DIR";
+
+/// Direct service testing exchange between the CLI and a dedicated test binary.
+pub const TEST_SERVICE_ARG: &str = "--vorma-test-service";
+/// Exact format expected at both ends of a test-service exchange.
+pub const TEST_SERVICE_FORMAT_VERSION: u32 = 1;
+/// Maximum size of a test batch encoded as JSON, including whitespace.
+pub const MAX_TEST_BATCH_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum size of a test report encoded as JSON, including whitespace.
+pub const MAX_TEST_REPORT_BYTES: usize = 64 * 1024 * 1024;
+/// Test-service request file in a private temporary directory.
+pub const TEST_BATCH_FILE: &str = "batch.json";
+/// Test-service report file in a private temporary directory.
+pub const TEST_REPORT_FILE: &str = "report.json";
+
+/// CLI subcommand that generates the application's TypeScript modules.
 pub const CLI_TSGEN_SUBCOMMAND: &str = "tsgen";
 
 /// CLI subcommand that runs a production build and promotes it into `<dist_dir>/prod`.
@@ -36,6 +83,12 @@ pub const DEV_SERVER_PORT_ENV_VAR: &str = "PORT";
 
 /// Default CLI flag that requests a server binary to export its declaration contract JSON.
 pub const EXPORT_CONTRACT_ARG: &str = "--export-contract";
+
+/// CLI request to verify the staged build against the running server declarations.
+pub const VERIFY_BUILD_ARG: &str = "--verify-build";
+
+/// Preferred development port when none was configured.
+pub const DEFAULT_DEV_PORT: u16 = 8080;
 
 /// Prefix of a dynamic segment in Vorma's route patterns, such as `/users/:user_id`.
 pub const DYNAMIC_PARAM_PREFIX: char = ':';
@@ -89,6 +142,45 @@ pub const DEV_EVENTS_PATH: &str = "/.vorma/events";
 /// A new SSE connection receives the latest development state under this event name.
 pub const DEV_SNAPSHOT_EVENT: &str = "snapshot";
 
+pub(crate) const DEV_OVERLAY_ALERT_ROLE: &str = "alert";
+pub(crate) const DEV_OVERLAY_STATUS_ROLE: &str = "status";
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DevBrowserBindings {
+	overlay_element: &'static str,
+	alert_role: &'static str,
+	status_role: &'static str,
+	link_element: &'static str,
+	stylesheet_rel: &'static str,
+	rel_attr: &'static str,
+	href_attr: &'static str,
+	media_attr: &'static str,
+	stylesheet_error: &'static str,
+	rebuilding_label: &'static str,
+	build_error_label: &'static str,
+	readiness_method: &'static str,
+	readiness_cache: &'static str,
+	readiness_redirect: &'static str,
+}
+
+pub(crate) const DEV_BROWSER_BINDINGS: DevBrowserBindings = DevBrowserBindings {
+	overlay_element: "div",
+	alert_role: DEV_OVERLAY_ALERT_ROLE,
+	status_role: DEV_OVERLAY_STATUS_ROLE,
+	link_element: LINK_ELEMENT,
+	stylesheet_rel: STYLESHEET_REL,
+	rel_attr: REL_ATTR,
+	href_attr: HREF_ATTR,
+	media_attr: "media",
+	stylesheet_error: "Stylesheet update failed.",
+	rebuilding_label: "Rebuilding…",
+	build_error_label: "[vorma dev] Build error",
+	readiness_method: HEAD_REQUEST_METHOD,
+	readiness_cache: NO_STORE_CACHE_CONTROL,
+	readiness_redirect: "error",
+};
+
 /// SSE event `kind` sent while `vorma dev` is rebuilding.
 pub const DEV_EVENT_REBUILDING: &str = "rebuilding";
 
@@ -122,8 +214,10 @@ pub const ASSET_PRELOAD_QUERY_KEY: &str = "vorma-assets";
 /// handlers see.
 pub const TRANSPORT_QUERY_KEYS: [&str; 2] = [VIEW_PAYLOAD_QUERY_KEY, ASSET_PRELOAD_QUERY_KEY];
 
-/// Serde JSON accepts 127 nested containers. The enclosing query object uses one.
-pub const MAX_JSON_FIELD_DEPTH: usize = 126;
+/// Number of nested containers accepted by Serde JSON.
+pub const MAX_JSON_DEPTH: usize = 127;
+/// The enclosing query object uses one level.
+pub const MAX_JSON_FIELD_DEPTH: usize = MAX_JSON_DEPTH - 1;
 
 /// Value of a [`TRANSPORT_QUERY_KEYS`] key that requests the page's answer
 /// without naming a build.
@@ -132,7 +226,95 @@ pub const UNNAMED_BUILD_QUERY_VALUE: &str = "_";
 /// HTTP header carrying the client or server build identifier.
 pub const CLIENT_BUILD_ID_HEADER_NAME: &str = "x-vorma-client-build-id";
 
-/// HTTP response header carrying the server declarations hash.
+/// Version of Vorma's request, response, and redirect encodings.
+pub const PROTOCOL_VERSION: &str = "4";
+
+/// Prior mounted tokens, or the marker identifying a live subscription.
+pub const COHERENCE_HEADER: &str = "x-vorma-coherence";
+/// A successful tracked query's opaque read proof.
+pub const COHERENCE_TOKEN_HEADER: &str = "x-vorma-coherence-token";
+/// Indices of stale entries in the submitted mutation watch set.
+pub const INVALIDATED_HEADER: &str = "x-vorma-invalidated";
+/// Request marker for a live subscription.
+pub const COHERENCE_LIVE: &str = "live";
+/// Default POST endpoint for a client's live subscription.
+pub const COHERENCE_PATH: &str = "/.vorma/coherence";
+/// The subscription's matching indices became stale.
+pub const COHERENCE_INVALIDATE_EVENT: &str = "invalidate";
+/// All active state must be revalidated.
+pub const COHERENCE_RESET_EVENT: &str = "reset";
+/// Maximum encoded bytes per token (unpadded Base64url).
+pub const MAX_COHERENCE_TOKEN_BYTES: usize = 4096;
+/// Maximum bytes of mounted token JSON in one request header.
+pub const MAX_COHERENCE_HEADER_BYTES: usize = 6144;
+/// Maximum mounted tokens in a navigation or mutation request.
+pub const MAX_COHERENCE_HEADER_TOKENS: usize = 32;
+/// Maximum JSON bytes in a live subscription request.
+pub const MAX_COHERENCE_LIVE_BYTES: usize = 262144;
+/// Maximum number of tokens in a live subscription.
+pub const MAX_COHERENCE_LIVE_TOKENS: usize = 128;
+/// Key derivation domain for browser read proofs.
+pub const COHERENCE_PROOF_PURPOSE: &str = "vorma.read-proof.v1";
+/// Version of the private, sealed payload.
+pub const COHERENCE_PROOF_VERSION: u8 = 1;
+
+/// Private payload of a purpose-bound, encrypted read proof.
+#[doc(hidden)]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CoherenceProof {
+	/// Schema version of the sealed payload.
+	pub version: u8,
+	/// Identifies the service instance that holds the local read set.
+	pub instance: String,
+	/// Loader inputs or query classification covered by the proof.
+	pub target: CoherenceTarget,
+	/// Issue time in Unix microseconds on the service clock.
+	pub issued_micros: u64,
+	/// Exclusive deadline in Unix microseconds on the service clock.
+	pub expires_micros: u64,
+	/// Independent exclusive deadline in microseconds on the source clock.
+	pub source_expiry_micros: Option<i64>,
+	/// Encoded dependencies of the loader and its middleware.
+	pub keys: Vec<String>,
+	/// Encoded snapshot evidence for validation outside the local cache.
+	pub checkpoint: Option<String>,
+}
+
+/// The operation covered by a read proof.
+#[doc(hidden)]
+#[derive(Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub enum CoherenceTarget {
+	/// The server can confirm reuse only for identical loader inputs.
+	View {
+		/// Declared route pattern.
+		pattern: String,
+		/// Decoded route parameter names and values.
+		params: Vec<(String, String)>,
+		/// Decoded path segments matched by the splat.
+		splat: Vec<String>,
+		/// Serialized server search input, when declared.
+		search: Option<String>,
+	},
+	/// The client can watch a query result. The server always runs the query.
+	Query,
+}
+
+/// Header carrying the Vorma wire protocol version.
+pub const PROTOCOL_VERSION_HEADER_NAME: &str = "x-vorma-protocol-version";
+
+/// Header carrying the API endpoint contract version on typed API calls.
+pub const API_VERSION_HEADER_NAME: &str = "x-vorma-api-version";
+
+/// Header marking a request rejected before middleware or endpoint execution.
+pub const API_VERSION_REJECTED_HEADER_NAME: &str = "x-vorma-api-version-rejected";
+
+/// Running browser module graph or bundled host identity.
+pub const RUNTIME_VERSION_HEADER_NAME: &str = "x-vorma-runtime-version";
+/// A host with all views and error modules built into its own application.
+pub const BUNDLED_RUNTIME: &str = "bundled";
+
+/// HTTP header carrying the page data contract version.
 pub const CONTRACT_VERSION_HEADER_NAME: &str = "x-vorma-contract-version";
 
 /// HTTP response header marking a build-skew response.
@@ -218,6 +400,17 @@ pub const DATA_ELEMENT_ID: &str = "vorma-data-json";
 /// The attribute that lists class names on HTML elements.
 pub const HTML_CLASS_ATTR: &str = "class";
 
+/// Link element shared by server markup and browser asset loaders.
+pub const LINK_ELEMENT: &str = "link";
+/// Link relationship attribute.
+pub const REL_ATTR: &str = "rel";
+/// Resource URL attribute of a link.
+pub const HREF_ATTR: &str = "href";
+/// Link relationship for a stylesheet.
+pub const STYLESHEET_REL: &str = "stylesheet";
+/// Link relationship for preloading an ES module.
+pub const MODULE_PRELOAD_REL: &str = "modulepreload";
+
 /// The document startup script carries the theme storage key and initial preference.
 pub const THEME_CONFIG_ATTR: &str = "data-vorma-theme";
 /// Light theme content for a named meta element.
@@ -288,6 +481,12 @@ pub const CSS_PERSISTENT_ATTR: &str = "data-vorma-css-persistent";
 /// HTML attribute marking a preloaded Vorma stylesheet link element before commit.
 pub const CSS_PRELOAD_ATTR: &str = "data-vorma-css-preload";
 
+/// Media query used to load CSS without applying it before a commit.
+pub const CSS_UNAPPLIED_MEDIA: &str = "not all";
+
+/// Document hook for resolving dynamic imports and handing development CSS to each host.
+pub const DEV_CSS_HANDOFF_SYMBOL_KEY: &str = "@vorma/client/devCssHandoff";
+
 /// `name` attribute of `<meta>` elements that mark managed head regions.
 pub const HEAD_MARKER_NAME: &str = "vorma-head";
 
@@ -303,12 +502,15 @@ pub const RAW_HTML_MARKER_START: &str = "vorma-raw:";
 /// Closing HTML comment prefix that precedes a raw HTML head item key.
 pub const RAW_HTML_MARKER_END: &str = "/vorma-raw:";
 
-/// Global `Symbol.for(...)` registry key on `globalThis` holding registered Vorma host hooks
-/// (`loadStyledModule`, `onDevRevalidate`, `onDevCssLinks`).
+/// Registry key for Vorma host hooks on `globalThis` and, during development, on `document`
+/// (`loadStyledModule`, `onDevRevalidate`, `onDevCssLinks`, and `onDevCssImport`).
 pub const HOST_HOOKS_SYMBOL_KEY: &str = "@vorma/client/hostHooks";
 
-/// Global `Symbol.for(...)` registry key on a `<link>` element holding the pending lazy stylesheet promise.
+/// Global `Symbol.for(...)` key for a lazy stylesheet's readiness promise and replacement callback.
 pub const LAZY_STYLESHEET_SYMBOL_KEY: &str = "@vorma/client/lazyStylesheet";
+
+/// Latest requested URL on a still-applied stylesheet, independent of its current loader.
+pub const REQUESTED_STYLESHEET_SYMBOL_KEY: &str = "@vorma/client/requestedStylesheet";
 
 /// Global `Symbol.for(...)` registry key on a `<link>` element holding the callback that applies a prepared stylesheet.
 pub const APPLY_PREPARED_STYLESHEET_SYMBOL_KEY: &str = "@vorma/client/applyPreparedStylesheet";
@@ -320,7 +522,7 @@ pub const DEV_REVALIDATE_EVENT: &str = "vorma:revalidate";
 /// elements so that the client retires cached route outputs referencing pre-edit CSS URLs.
 pub const DEV_CSS_LINKS_EVENT: &str = "vorma:css-links";
 
-/// Module specifier imported by generated `vorma.gen.ts` files.
+/// Module specifier imported by generated `vorma.gen.app.ts` files.
 pub const GENERATED_TYPES_MODULE_SPECIFIER: &str = "@vorma/client";
 
 /// Module specifier for the first-party React UI adapter.
@@ -336,10 +538,19 @@ pub const PUBLIC_ASSET_SPECIFIER_PREFIX: &str = "@public/";
 pub const PACK_VIEWS_EXPORT_NAME: &str = "views";
 /// Named export for the local matcher data in a pack module.
 pub const PACK_ROUTES_EXPORT_NAME: &str = "routes";
-/// Optional export of compiled GET patterns that compete with pack members.
-pub const PACK_GET_ENDPOINTS_EXPORT_NAME: &str = "getEndpoints";
 /// Method of API endpoints that compete with view requests.
 pub const VIEW_REQUEST_METHOD: &str = "GET";
+/// HEAD dispatches through the GET handler and cannot be selected independently.
+pub const HEAD_REQUEST_METHOD: &str = "HEAD";
+/// Methods that can identify independent endpoint handlers. HEAD follows GET.
+pub const API_ENDPOINT_METHODS: &[&str] = &[
+	VIEW_REQUEST_METHOD,
+	"POST",
+	"PUT",
+	"PATCH",
+	"DELETE",
+	"OPTIONS",
+];
 
 /// Wire and generated-type value for blocking navigation transitions.
 pub const TRANSITION_MODE_BLOCKING: &str = "blocking";
@@ -347,19 +558,85 @@ pub const TRANSITION_MODE_BLOCKING: &str = "blocking";
 /// Wire and generated-type value for immediate navigation transitions.
 pub const TRANSITION_MODE_IMMEDIATE: &str = "immediate";
 
-/// The asset server strips this prefix from the raw request path. A browser
-/// must preserve the prefix and resolve it against the document's origin.
-pub fn is_valid_asset_path_prefix(prefix: &str) -> bool {
-	prefix.starts_with('/')
-		&& !prefix.starts_with("//")
-		&& prefix.ends_with('/')
-		&& prefix.split('/').all(|segment| {
-			segment.is_empty()
-				|| (segment.bytes().all(|byte| {
-					byte.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@%".contains(&byte)
-				}) && crate::decode_path_segment(segment).is_ok())
-		})
+/// Whether the browser serializes this HTTPS or loopback HTTP origin unchanged.
+pub fn is_canonical_browser_origin(origin: &str) -> bool {
+	use primitives_rs::http::cross_origin_protection::{OriginSchemePolicy, TrustedOrigin};
+	TrustedOrigin::parse(origin).is_ok_and(|parsed| {
+		OriginSchemePolicy::HttpsOrLoopbackHttp.allows(&parsed) && parsed.to_string() == origin
+	})
 }
+
+/// Parsed browser asset base and corresponding public file server mount.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AssetBase<'a> {
+	/// HTTP origin for CDN deployment, absent for document-relative origins.
+	pub origin: Option<&'a str>,
+	/// Absolute URL path, including its trailing slash.
+	pub path: &'a str,
+}
+
+impl<'a> AssetBase<'a> {
+	/// Accept an absolute path or the canonical HTTPS (loopback HTTP) URL
+	/// spelling. Never let URL resolution change the origin, remove a segment,
+	/// or reinterpret a credential, query, or fragment as part of the prefix.
+	pub fn parse(base: &'a str) -> Option<Self> {
+		let (origin, path) = if base.starts_with('/') {
+			(None, base)
+		} else {
+			let (_, authority_and_path) = base.split_once("://")?;
+			let (_, suffix) = authority_and_path.split_once('/')?;
+			let (origin, path) = base.split_at(base.len() - suffix.len() - 1);
+			if !is_canonical_browser_origin(origin) {
+				return None;
+			}
+			(Some(origin), path)
+		};
+		if !path.ends_with('/') || path.contains("//") {
+			return None;
+		}
+		for segment in path.split('/').filter(|part| !part.is_empty()) {
+			if !segment
+				.bytes()
+				.all(|byte| byte.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@%".contains(&byte))
+			{
+				return None;
+			}
+			let decoded = crate::decode_path_segment(segment).ok()?;
+			if decoded.contains(['/', '\\']) || decoded.chars().any(char::is_control) {
+				return None;
+			}
+		}
+		Some(Self { origin, path })
+	}
+}
+
+/// macOS directory metadata is never a public asset.
+pub fn is_ignored_public_asset_name(name: &str) -> bool {
+	name.eq_ignore_ascii_case(".ds_store")
+}
+
+/// Environment files are forbidden anywhere in a public asset path.
+pub fn is_forbidden_public_asset_name(name: &str) -> bool {
+	let lower = name.to_ascii_lowercase();
+	lower == ".env" || lower.starts_with(".env.")
+}
+
+/// Whether a public file's path component can appear in the inventory.
+pub fn is_public_asset_component(name: &str) -> bool {
+	!is_ignored_public_asset_name(name) && !is_forbidden_public_asset_name(name)
+}
+
+/// Digest stored in both compiler-checked declarations and browser inventories.
+pub fn public_asset_digest(bytes: &[u8]) -> String {
+	blake3::hash(bytes).to_hex().to_string()
+}
+
+/// Fetch cross-origin public assets without credentials.
+pub const ASSET_CROSS_ORIGIN_MODE: &str = "anonymous";
+/// HTML request mode attribute for public stylesheets.
+pub const CROSS_ORIGIN_ATTR: &str = "crossorigin";
+/// Cross-origin reads without credentials are safe only for public assets.
+pub const PUBLIC_ASSET_ALLOW_ORIGIN: &str = "*";
 
 /// Returns whether `file_name` is a valid slash-separated relative published asset path.
 pub fn is_valid_published_file_name(file_name: &str) -> bool {
@@ -381,7 +658,7 @@ pub fn is_valid_immediate_pack_id(id: &str) -> bool {
 			.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
 }
 
-mod wire_types {
+pub(crate) mod wire_types {
 	use std::collections::{BTreeMap, BTreeSet};
 
 	use serde::{Deserialize, Serialize};
@@ -451,6 +728,16 @@ mod wire_types {
 		Mutation,
 	}
 
+	/// The response transport is independent of query or mutation semantics.
+	#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+	#[serde(rename_all = "kebab-case")]
+	pub enum ApiEndpointResponseKind {
+		/// One JSON value or an empty response.
+		Json,
+		/// A stream of JSON values in server-sent events.
+		EventStream,
+	}
+
 	/// Where an endpoint's input arrives.
 	#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 	#[serde(rename_all = "kebab-case")]
@@ -483,7 +770,8 @@ mod wire_types {
 	#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 	#[serde(rename_all = "camelCase")]
 	pub struct DevCspMetadata {
-		/// Origin of the loopback development event stream (`connect-src`).
+		/// Canonical HTTPS or loopback HTTP origin of the development event
+		/// stream, used for `connect-src` and the readiness response.
 		pub events_origin: String,
 	}
 
@@ -499,6 +787,9 @@ mod wire_types {
 		/// Styles to prepare for this pack. Each route defines its own cascade order.
 		#[serde(default, skip_serializing_if = "Vec::is_empty")]
 		pub css_bundle_urls: Vec<String>,
+		/// Sparse mapping from sorted route positions to cascade-ordered style indices.
+		#[serde(default, skip_serializing_if = "Vec::is_empty")]
+		pub styles: Vec<crate::wire::PackStyles>,
 	}
 
 	/// Serialized representation of `metadata.json` shared by `vorma-build` and `vorma`.
@@ -513,13 +804,15 @@ mod wire_types {
 		pub declarations_hash: String,
 		/// Whether this build targets production or development.
 		pub runtime_mode: RuntimeMode,
-		/// Absolute, percent-encoded path for local asset requests. Individual
-		/// module and asset URLs can refer to a separate origin.
-		pub static_public_assets_serve_url_path_prefix: String,
+		/// Canonical browser asset base, either an absolute path or a public
+		/// origin followed by the asset server mount path.
+		pub asset_base_url: String,
 		/// Relative filenames inside `public/` served under the asset prefix.
 		pub static_public_asset_file_names: Vec<String>,
 		/// Mapping from source asset key to published URL path.
 		pub static_public_asset_urls: BTreeMap<String, String>,
+		/// Digests of compiler-checked Rust references verified during this build.
+		pub required_public_assets: BTreeMap<String, String>,
 		/// Compiled critical CSS text inlined into the document head.
 		pub critical_css: String,
 		/// Optional development HTML injected at the end of `<head>`.
@@ -546,43 +839,27 @@ mod wire_types {
 		pub immediate_packs: BTreeMap<String, ImmediatePackMetadata>,
 	}
 
-	/// One TypeScript type expression and the named declarations that it references directly.
-	#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-	pub struct TypeTextContract {
-		/// Rendered TypeScript type expression.
-		pub text: String,
-		/// Directly referenced type declaration names.
-		#[serde(default)]
-		pub references: BTreeSet<String>,
-	}
-
-	/// One handler's TypeScript input, output, and declared error types.
+	pub use primitives_rs::tsgen::{
+		ExportedField as TypeFieldContract, ExportedTypeDef as TypeDeclarationContract,
+		ExportedTypeRef as TypeExpressionContract, FieldPresence,
+	};
+	/// One handler's resolved input, output, and declared error types.
 	#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 	pub struct TypesContract {
 		/// Input type, or `None` when the handler takes no input.
-		pub input: Option<TypeTextContract>,
+		pub input: Option<TypeExpressionContract>,
 		/// Output type, or `None` when the handler produces no output.
-		pub output: Option<TypeTextContract>,
+		pub output: Option<TypeExpressionContract>,
 		/// Declared error type, or `None` when the handler declares no error.
-		pub error: Option<TypeTextContract>,
-	}
-
-	/// One named TypeScript declaration exported by the server's `TsGen` registry.
-	#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-	pub struct TypeDeclarationContract {
-		/// Declared TypeScript type name.
-		pub name: String,
-		/// Complete module-local `type` statement text.
-		pub declaration: String,
-		/// Directly referenced type declaration names.
-		#[serde(default)]
-		pub references: BTreeSet<String>,
+		pub error: Option<TypeExpressionContract>,
 	}
 
 	/// One server view loader declaration in the declaration contract.
 	#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-	#[serde(rename_all = "camelCase")]
+	#[serde(rename_all = "camelCase", deny_unknown_fields)]
 	pub struct ServerViewLoaderContract {
+		/// Whether the matched route chain rejects unowned search parameters.
+		pub reject_unknown_search_params: bool,
 		/// Source location string for diagnostics.
 		#[serde(default, skip_serializing_if = "Option::is_none")]
 		pub location: Option<String>,
@@ -600,17 +877,19 @@ mod wire_types {
 		/// Optional URL search parameter shape for browser-only search input.
 		#[serde(default, skip_serializing_if = "Option::is_none")]
 		pub client_only_search_shape: Option<SearchShape>,
-		/// Optional TypeScript type text for browser-only search input.
+		/// Optional type expression for browser-only search input.
 		#[serde(default, skip_serializing_if = "Option::is_none")]
-		pub client_only_search_type: Option<TypeTextContract>,
-		/// Handler TypeScript input, output, and declared error types.
+		pub client_only_search_type: Option<TypeExpressionContract>,
+		/// Handler input, output, and declared error types.
 		pub types: TypesContract,
 	}
 
 	/// One client-only view declaration in the declaration contract.
 	#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-	#[serde(rename_all = "camelCase")]
+	#[serde(rename_all = "camelCase", deny_unknown_fields)]
 	pub struct ClientViewContract {
+		/// Whether the matched route chain rejects unowned search parameters.
+		pub reject_unknown_search_params: bool,
 		/// Source location string for diagnostics.
 		#[serde(default, skip_serializing_if = "Option::is_none")]
 		pub location: Option<String>,
@@ -624,14 +903,14 @@ mod wire_types {
 		/// Optional URL search parameter shape for browser-only search input.
 		#[serde(default, skip_serializing_if = "Option::is_none")]
 		pub client_only_search_shape: Option<SearchShape>,
-		/// Optional TypeScript type text for browser-only search input.
+		/// Optional type expression for browser-only search input.
 		#[serde(default, skip_serializing_if = "Option::is_none")]
-		pub client_only_search_type: Option<TypeTextContract>,
+		pub client_only_search_type: Option<TypeExpressionContract>,
 	}
 
 	/// Dedicated in-layout not-found view declaration in the declaration contract.
 	#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-	#[serde(rename_all = "camelCase")]
+	#[serde(rename_all = "camelCase", deny_unknown_fields)]
 	pub struct NotFoundViewContract {
 		/// Source location string for diagnostics.
 		#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -654,23 +933,27 @@ mod wire_types {
 		pub shell_pattern: String,
 		/// Each member's resolution policy includes any inherited search restrictions.
 		pub routes: BTreeMap<String, crate::wire::PackResolution>,
-		/// Competing views included for routing alone.
+		/// Bounded tests for paths where a competing view or endpoint might win.
+		#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+		pub path_guards: BTreeMap<String, Vec<crate::wire::PackPathGuard>>,
+		/// Destinations with overlapping GET middleware must always reconcile.
 		#[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-		pub server_views: BTreeSet<String>,
-		/// Competing GET endpoints included for routing alone.
-		#[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-		pub server_get_endpoints: BTreeSet<String>,
+		pub server_checks: BTreeSet<String>,
 	}
 
 	/// One API endpoint declaration in the declaration contract.
 	#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-	#[serde(rename_all = "camelCase")]
+	#[serde(rename_all = "camelCase", deny_unknown_fields)]
 	pub struct ApiEndpointContract {
+		/// Whether this GET endpoint rejects unowned search parameters.
+		pub reject_unknown_search_params: bool,
 		/// Source location string for diagnostics.
 		#[serde(default, skip_serializing_if = "Option::is_none")]
 		pub location: Option<String>,
 		/// Whether this endpoint is a query or a mutation.
 		pub api_endpoint_kind: ApiEndpointKind,
+		/// Whether the output type describes one result or each event in a stream.
+		pub api_endpoint_response_kind: ApiEndpointResponseKind,
 		/// Uppercase HTTP method name.
 		pub method: String,
 		/// API route pattern.
@@ -680,7 +963,7 @@ mod wire_types {
 		/// Optional URL search parameter shape for query endpoints.
 		#[serde(default)]
 		pub search_shape: Option<SearchShape>,
-		/// Handler TypeScript input, output, and declared error types.
+		/// Handler input, output, and declared error types.
 		pub types: TypesContract,
 	}
 
@@ -688,11 +971,14 @@ mod wire_types {
 	#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 	#[serde(rename_all = "camelCase")]
 	pub struct DeclarationContractBody {
+		/// Exact BLAKE3 digests of assets referenced by the Rust application.
+		#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+		pub required_public_assets: BTreeMap<String, String>,
 		/// Whether the client bundle includes document theme management.
 		pub theme_enabled: bool,
 		/// Declaration contract format version.
 		pub format_version: u32,
-		/// Named TypeScript declarations referenced by handler types, sorted by name.
+		/// Resolved declarations referenced by handler types, sorted by name.
 		#[serde(default)]
 		pub type_declarations: Vec<TypeDeclarationContract>,
 		/// Server view loader declarations sorted by pattern.
@@ -715,11 +1001,100 @@ mod wire_types {
 		pub api_endpoints: Vec<ApiEndpointContract>,
 	}
 
+	/// Wire and data identities embedded into generated client factories.
+	#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+	#[serde(rename_all = "camelCase")]
+	pub struct ClientContract {
+		/// Vorma wire version.
+		pub protocol_version: &'static str,
+		/// Page routes and server loader types.
+		pub contract_version: String,
+		/// Endpoint inputs, results, and declared failures.
+		pub api_version: String,
+	}
+
+	pub(crate) fn fingerprint(value: impl Serialize) -> String {
+		let mut canonical = serde_json::to_value(value).expect("contract serializes");
+		canonical.sort_all_objects();
+		let bytes = serde_json::to_vec(&canonical).expect("canonical contract serializes");
+		blake3::hash(&bytes).to_hex().to_string()
+	}
+
 	impl DeclarationContractBody {
+		/// Build-directory integrity over the canonical declaration document.
+		pub fn declarations_hash(&self) -> String {
+			fingerprint(self.without_locations())
+		}
+
+		/// Named roots of every page data type, including browser-only search.
+		pub fn page_type_roots(&self) -> BTreeSet<String> {
+			self.page_types()
+				.flat_map(TypeExpressionContract::referenced_names)
+				.collect()
+		}
+
+		pub(crate) fn page_types(&self) -> impl Iterator<Item = &TypeExpressionContract> {
+			self.server_view_loaders
+				.iter()
+				.map(|view| &view.types)
+				.chain(
+					self.not_found_view
+						.iter()
+						.filter_map(|view| view.types.as_ref()),
+				)
+				.flat_map(TypesContract::roots)
+				.chain(
+					self.server_view_loaders
+						.iter()
+						.filter_map(|view| view.client_only_search_type.as_ref()),
+				)
+				.chain(
+					self.client_views
+						.iter()
+						.filter_map(|view| view.client_only_search_type.as_ref()),
+				)
+		}
+
+		/// Names used in API inputs, outputs, and public failures.
+		pub fn api_type_roots(&self) -> BTreeSet<String> {
+			self.api_endpoints
+				.iter()
+				.flat_map(|endpoint| endpoint.types.roots())
+				.flat_map(TypeExpressionContract::referenced_names)
+				.collect()
+		}
+
+		/// The full transitive closure of the named types, including recursive ones,
+		/// in stable order. The client generator and the version must see the same graph.
+		pub fn reachable_type_declarations(
+			&self,
+			roots: &BTreeSet<String>,
+		) -> Vec<&TypeDeclarationContract> {
+			let declarations: BTreeMap<_, _> = self
+				.type_declarations
+				.iter()
+				.map(|decl| (decl.name(), decl))
+				.collect();
+			let mut pending: Vec<_> = roots.iter().cloned().collect();
+			let mut seen = BTreeSet::new();
+			while let Some(name) = pending.pop() {
+				if seen.insert(name.clone())
+					&& let Some(declaration) = declarations.get(name.as_str())
+				{
+					pending.extend(declaration.type_ref().referenced_names());
+				}
+			}
+			declarations
+				.into_iter()
+				.filter_map(|(name, declaration)| seen.contains(name).then_some(declaration))
+				.collect()
+		}
+
 		/// Returns a copy of this contract body with all source `location`
 		/// diagnostics cleared for canonical hashing.
 		pub fn without_locations(&self) -> Self {
 			Self {
+				required_public_assets: self.required_public_assets.clone(),
 				theme_enabled: self.theme_enabled,
 				format_version: self.format_version,
 				type_declarations: self.type_declarations.clone(),
@@ -759,10 +1134,35 @@ mod wire_types {
 		}
 	}
 
+	/// Which request paths a middleware filter selects.
+	#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+	#[serde(tag = "kind", content = "pattern", rename_all = "camelCase")]
+	pub enum MiddlewarePath {
+		/// One flat route pattern, with ordinary splat semantics.
+		Exact(String),
+		/// A path and all of its descendants.
+		Subtree(String),
+	}
+
+	/// Static filter declaration. The handler and captured state stay in the application.
+	#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+	#[serde(rename_all = "camelCase", deny_unknown_fields)]
+	pub struct MiddlewareContract {
+		/// None selects every method, an empty list selects none.
+		pub methods: Option<Vec<String>>,
+		/// None selects every path, an empty list selects none.
+		pub paths: Option<Vec<MiddlewarePath>>,
+		/// Whether unused filter entries are permitted by this declaration.
+		pub allow_unused: bool,
+	}
+
 	/// Complete declaration contract JSON document exchanged between `vorma` and `vorma-build`.
 	#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 	#[serde(rename_all = "camelCase")]
 	pub struct DeclarationContractFile {
+		/// Middleware filters in contribution order. The page identity includes
+		/// the server checks that these filters require for pack members.
+		pub middleware: Vec<MiddlewareContract>,
 		/// BLAKE3 hash of the canonical contract body without source locations.
 		pub declarations_hash: String,
 		/// Flattened contract body.
@@ -775,9 +1175,23 @@ mod wire_types {
 }
 
 pub use wire_types::{
-	ApiEndpointContract, ApiEndpointInputKind, ApiEndpointKind, BuildMetadataDocument,
-	ClientModuleMetadata, ClientViewContract, DeclarationContract, DeclarationContractBody,
-	DeclarationContractFile, DevCspMetadata, ImmediatePackContract, ImmediatePackMetadata,
-	NotFoundViewContract, RuntimeMode, ServerViewLoaderContract, TransitionMode,
-	TypeDeclarationContract, TypeTextContract, TypesContract,
+	ApiEndpointContract, ApiEndpointInputKind, ApiEndpointKind, ApiEndpointResponseKind,
+	BuildMetadataDocument, ClientContract, ClientModuleMetadata, ClientViewContract,
+	DeclarationContract, DeclarationContractBody, DeclarationContractFile, DevCspMetadata,
+	FieldPresence, ImmediatePackContract, ImmediatePackMetadata, MiddlewareContract,
+	MiddlewarePath, NotFoundViewContract, RuntimeMode, ServerViewLoaderContract, TransitionMode,
+	TypeDeclarationContract, TypeExpressionContract, TypeFieldContract, TypesContract,
 };
+
+/// Coherence settings for a delivered page.
+pub const PAGE_COHERENCE_FIELD: &str = "coherence";
+/// Live subscription path in a page's coherence settings.
+pub const COHERENCE_LIVE_PATH_FIELD: &str = "livePath";
+/// Successful positions of a delivered page.
+pub const PAGE_ROUTES_FIELD: &str = "routes";
+/// Opaque evidence attached to one delivered position.
+pub const ROUTE_PROOF_FIELD: &str = "coherenceToken";
+/// An authenticated result carried by the client.
+pub const ROUTE_UNCHANGED_FIELD: &str = "unchanged";
+/// Successful JSON loader output, including explicit null.
+pub const ROUTE_SERVER_OUTPUT_FIELD: &str = "serverOutput";

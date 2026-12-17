@@ -6,8 +6,8 @@ pub(in crate::queue) mod read;
 pub(in crate::queue) mod write;
 
 use crate::installation::mode::RuntimeMode;
-use sqlx::Row;
-use sqlx::postgres::PgRow;
+
+use crate::db::PgRow;
 
 use crate::contract::constants as c;
 use crate::db::bytea::Bytea;
@@ -23,7 +23,26 @@ use super::job_model::{
 	JobLifecycle, JobStatus, StoredJobLifecycleFields,
 };
 use super::names::{DedupeKey, TaskName, WorkerOwnerId};
-use super::task_def::JobTimeout;
+use super::task_def::JobTimeoutColumns;
+use super::{
+	JobPayload, JobPriority, JobTimeout, QueueDeadLetterPolicy, TaskClaim, V1QueueRecovery,
+};
+use crate::records::state_schema::StateRepresentationFormat;
+
+// Bound fresh-snapshot retries for invisible dedupe winners and job moves.
+const MAX_QUEUE_CHANGE_ATTEMPTS: usize = 8;
+
+struct QueueChangeRetries(std::ops::Range<usize>);
+impl QueueChangeRetries {
+	fn after_first_attempt() -> Self {
+		Self(1..MAX_QUEUE_CHANGE_ATTEMPTS)
+	}
+	fn consume(&mut self) -> Result<(), ParanoidError> {
+		self.0.next().map(|_| ()).ok_or_else(|| {
+			ParanoidError::conflict("concurrent queue operations exhausted retry attempts")
+		})
+	}
+}
 
 /// Filter on `execution_started_at` when returning a running claim to pending.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -153,18 +172,20 @@ pub(in crate::queue) async fn maybe_lazy_migrate_pauses<'a>(
 	Ok(())
 }
 
-/// Lazily migrates any unmigrated active dedupe owner for `(task_name, dedupe_key)` during `V2Migrating`.
+/// Legacy and native deduplication scope a key to the task that owns it.
+pub(crate) struct ActiveDedupe<'a> {
+	pub(crate) task_name: &'a str,
+	pub(crate) dedupe_key: &'a str,
+}
+
+/// Lazily migrates an active deduplication owner during `V2Migrating`.
 pub(in crate::queue) async fn maybe_lazy_migrate_active_dedupe(
 	tx: &mut Tx<'_, Write>,
 	ctx: &RuntimeContext,
-	task_name: &str,
-	dedupe_key: &str,
+	owner: ActiveDedupe<'_>,
 ) -> Result<(), ParanoidError> {
 	if tx.storage_mode() == RuntimeMode::V2Migrating {
-		crate::upgrade::from_v1::queue::lazy_migrate_active_dedupe_job(
-			tx, ctx, task_name, dedupe_key,
-		)
-		.await?;
+		crate::upgrade::from_v1::queue::lazy_migrate_active_dedupe_job(tx, ctx, owner).await?;
 	}
 	Ok(())
 }
@@ -173,14 +194,25 @@ pub(in crate::queue) async fn maybe_lazy_migrate_active_dedupe(
 pub(in crate::queue) async fn maybe_lazy_migrate_due_jobs(
 	tx: &mut Tx<'_, Write>,
 	ctx: &RuntimeContext,
-	task_names: &[TaskName],
+	tasks: &[TaskClaim],
+	pause_scope_keys: &[String],
 	limit: usize,
 ) -> Result<(), ParanoidError> {
 	if tx.storage_mode() == RuntimeMode::V2Migrating {
-		let names: Vec<&str> = task_names.iter().map(TaskName::as_str).collect();
+		let names: Vec<&TaskName> = tasks
+			.iter()
+			.filter(|task| task.reads_v1())
+			.map(|task| &task.name)
+			.collect();
 		let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
-		crate::upgrade::from_v1::queue::lazy_migrate_due_queue_jobs(tx, ctx, &names, limit_i64)
-			.await?;
+		crate::upgrade::from_v1::queue::lazy_migrate_due_queue_jobs(
+			tx,
+			ctx,
+			&names,
+			pause_scope_keys,
+			limit_i64,
+		)
+		.await?;
 	}
 	Ok(())
 }
@@ -195,7 +227,7 @@ pub(in crate::queue) async fn maybe_lazy_migrate_stale_running(
 		crate::upgrade::from_v1::queue::lazy_migrate_stale_running_jobs(
 			tx,
 			ctx,
-			ctx.queue_recovery.stale_threshold_micros(),
+			tx.v1_queue_recovery().stale_threshold_micros(),
 			i64::from(limit),
 		)
 		.await?;
@@ -224,6 +256,7 @@ pub(in crate::queue) async fn maybe_lazy_migrate_dead_letter(
 pub(in crate::queue) fn v1_job_to_public(
 	job: crate::upgrade::from_v1::codec::DecodedV1Job,
 	payload_json: String,
+	recovery: V1QueueRecovery,
 ) -> Result<Job, ParanoidError> {
 	let id = decode_sortable_id(job.id.to_vec(), "v1 job id")?;
 	let task_name = TaskName::new(job.task_name)
@@ -237,18 +270,23 @@ pub(in crate::queue) fn v1_job_to_public(
 		.transpose()?;
 	let retry_count = decode_non_negative_u32(job.retry_count, "v1 retry_count")?;
 	let max_retries = decode_non_negative_u32(job.max_retries, "v1 max_retries")?;
-	let timeout =
-		JobTimeout::from_columns(job.timeout_kind, job.timeout_micros).ok_or_else(|| {
-			ParanoidError::invalid_state(format!(
-				"stored v1 timeout ({}, {:?}) is invalid",
-				job.timeout_kind, job.timeout_micros
-			))
-		})?;
-	let lifecycle = job.lifecycle.into_public();
+	let timeout = JobTimeout::from_columns(JobTimeoutColumns {
+		kind: job.timeout_kind,
+		micros: job.timeout_micros,
+	})
+	.ok_or_else(|| {
+		ParanoidError::invalid_state(format!(
+			"stored v1 timeout ({}, {:?}) is invalid",
+			job.timeout_kind, job.timeout_micros
+		))
+	})?;
+	let lifecycle = job.lifecycle.into_public(recovery.stale_threshold());
 	Ok(Job {
 		id,
 		task_name,
-		payload_json,
+		payload: JobPayload::from_v1(payload_json),
+		dead_letters: recovery.dead_letters(),
+		priority: JobPriority::Normal,
 		lifecycle,
 		run_at_or_after_unix_micros: job.run_at_or_after,
 		last_error_msg: job.last_error,
@@ -265,13 +303,14 @@ pub(in crate::queue) fn v1_job_to_public(
 pub(in crate::queue) fn v1_job_to_claimed(
 	job: crate::upgrade::from_v1::codec::DecodedV1Job,
 	payload_json: String,
+	recovery: V1QueueRecovery,
 ) -> Result<ClaimedJob, ParanoidError> {
 	let claim_token_bytes =
 		job.lifecycle.claim_token().copied().ok_or_else(|| {
 			ParanoidError::invalid_state("claimed v1 running job lacks claim_token")
 		})?;
 	let claim_token = WorkerClaimToken::from_persisted_bytes(claim_token_bytes);
-	let public_job = v1_job_to_public(job, payload_json)?;
+	let public_job = v1_job_to_public(job, payload_json, recovery)?;
 	let worker_owner_id = match &public_job.lifecycle {
 		JobLifecycle::Running {
 			worker_owner_id, ..
@@ -288,6 +327,7 @@ pub(in crate::queue) fn v1_job_to_claimed(
 /// Converts a decoded `0.0.1-pre.14` dead letter into a public [`DeadLetterJob`].
 pub(in crate::queue) fn v1_dead_letter_to_public(
 	dead_letter: crate::upgrade::from_v1::codec::DecodedV1DeadLetter,
+	recovery: V1QueueRecovery,
 ) -> Result<DeadLetterJob, ParanoidError> {
 	let id: DeadLetterId = decode_sortable_id(dead_letter.id.to_vec(), "v1 dead-letter id")?;
 	let original_job_id = decode_sortable_id(
@@ -308,13 +348,16 @@ pub(in crate::queue) fn v1_dead_letter_to_public(
 		decode_non_negative_u32(dead_letter.retry_count, "v1 dead-letter retry_count")?;
 	let max_retries =
 		decode_non_negative_u32(dead_letter.max_retries, "v1 dead-letter max_retries")?;
-	let timeout = JobTimeout::from_columns(dead_letter.timeout_kind, dead_letter.timeout_micros)
-		.ok_or_else(|| {
-			ParanoidError::invalid_state(format!(
-				"stored v1 dead-letter timeout ({}, {:?}) is invalid",
-				dead_letter.timeout_kind, dead_letter.timeout_micros
-			))
-		})?;
+	let timeout = JobTimeout::from_columns(JobTimeoutColumns {
+		kind: dead_letter.timeout_kind,
+		micros: dead_letter.timeout_micros,
+	})
+	.ok_or_else(|| {
+		ParanoidError::invalid_state(format!(
+			"stored v1 dead-letter timeout ({}, {:?}) is invalid",
+			dead_letter.timeout_kind, dead_letter.timeout_micros
+		))
+	})?;
 	let reason = DeadLetterReason::from_code(dead_letter.reason_code).ok_or_else(|| {
 		ParanoidError::invalid_state(format!(
 			"stored v1 dead-letter reason code {} is invalid",
@@ -325,7 +368,9 @@ pub(in crate::queue) fn v1_dead_letter_to_public(
 		id,
 		original_job_id,
 		task_name,
-		payload_json: dead_letter.payload_json,
+		payload: JobPayload::from_v1(dead_letter.payload_json),
+		dead_letters: recovery.dead_letters(),
+		priority: JobPriority::Normal,
 		last_error_msg: dead_letter.last_error.unwrap_or_default(),
 		retry_count,
 		max_retries,
@@ -344,7 +389,7 @@ pub(in crate::queue) fn col<T>(
 	statement: &str,
 ) -> Result<T, ParanoidError>
 where
-	T: for<'r> sqlx::Decode<'r, sqlx::Postgres> + sqlx::Type<sqlx::Postgres>,
+	T: postgres_types::FromSqlOwned,
 {
 	row.try_get(index).map_err(|error| {
 		ParanoidError::database(DatabaseError::for_statement(label, statement, error))
@@ -367,10 +412,52 @@ pub(in crate::queue) fn decode_non_negative_u32(
 		.map_err(|_| ParanoidError::invalid_state(format!("stored {field} ({value}) is negative")))
 }
 
-/// Decodes a job row with the standard 19-column reader projection:
-/// `(id, format_version, task_name, status, payload, dedupe_key, run_at_or_after, retry_count,
-/// max_retries, timeout_kind, timeout_micros, worker_owner_id, claimed_at, execution_started_at,
-/// execution_heartbeat_at, finished_at, last_error, created_at, updated_at)`.
+fn decode_payload(
+	row: &PgRow,
+	offset: usize,
+	bytes: Vec<u8>,
+	label: &'static str,
+	statement: &str,
+) -> Result<(JobPayload, JobPriority, QueueDeadLetterPolicy), ParanoidError> {
+	let schema_identifier = col::<String>(row, offset, label, statement)?;
+	let version = col::<i32>(row, offset + 1, label, statement)?;
+	if version <= 0
+		|| schema_identifier.is_empty()
+		|| schema_identifier.len() > super::MAX_SCHEMA_IDENTIFIER_LEN
+	{
+		return Err(ParanoidError::invalid_state(
+			"stored queue schema identity is invalid",
+		));
+	}
+	let format = match col::<i16>(row, offset + 2, label, statement)? {
+		c::STATE_FORMAT_JSON => {
+			std::str::from_utf8(&bytes)
+				.map_err(|_| ParanoidError::invalid_state("stored JSON payload is not UTF-8"))?;
+			StateRepresentationFormat::Json
+		}
+		c::STATE_FORMAT_BYTES => StateRepresentationFormat::Bytes,
+		_ => {
+			return Err(ParanoidError::invalid_state(
+				"unknown stored queue payload format",
+			));
+		}
+	};
+	let priority = JobPriority::from_code(col(row, offset + 3, label, statement)?)
+		.ok_or_else(|| ParanoidError::invalid_state("unknown stored job priority"))?;
+	let policy = QueueDeadLetterPolicy::from_code(col(row, offset + 4, label, statement)?)
+		.ok_or_else(|| ParanoidError::invalid_state("unknown stored terminal failure policy"))?;
+	Ok((
+		JobPayload {
+			schema_identifier,
+			schema_version: version.cast_unsigned(),
+			format,
+			bytes,
+		},
+		priority,
+		policy,
+	))
+}
+
 pub(in crate::queue) fn decode_job_row(
 	row: &PgRow,
 	offset: usize,
@@ -390,8 +477,8 @@ pub(in crate::queue) fn decode_job_row(
 		ParanoidError::invalid_state(format!("stored job status code {status_code} is invalid"))
 	})?;
 	let Bytea(payload_bytes): Bytea = col(row, offset + 4, label, statement)?;
-	let payload_json = String::from_utf8(payload_bytes)
-		.map_err(|_| ParanoidError::invalid_state("stored job payload is not valid UTF-8"))?;
+	let (payload, priority, dead_letters) =
+		decode_payload(row, offset + 19, payload_bytes, label, statement)?;
 	let dedupe_key_raw: Option<String> = col(row, offset + 5, label, statement)?;
 	let dedupe_key = dedupe_key_raw
 		.map(|text| {
@@ -406,7 +493,11 @@ pub(in crate::queue) fn decode_job_row(
 		decode_non_negative_u32(col(row, offset + 8, label, statement)?, "max_retries")?;
 	let timeout_kind: i16 = col(row, offset + 9, label, statement)?;
 	let timeout_micros: Option<i64> = col(row, offset + 10, label, statement)?;
-	let timeout = JobTimeout::from_columns(timeout_kind, timeout_micros).ok_or_else(|| {
+	let timeout = JobTimeout::from_columns(JobTimeoutColumns {
+		kind: timeout_kind,
+		micros: timeout_micros,
+	})
+	.ok_or_else(|| {
 		ParanoidError::invalid_state(format!(
 			"stored timeout ({timeout_kind}, {timeout_micros:?}) is invalid"
 		))
@@ -426,14 +517,17 @@ pub(in crate::queue) fn decode_job_row(
 	let created_at_unix_micros: i64 = col(row, offset + 17, label, statement)?;
 	let updated_at_unix_micros: i64 = col(row, offset + 18, label, statement)?;
 
-	let lifecycle = JobLifecycle::from_stored_fields(StoredJobLifecycleFields {
-		status,
-		worker_owner_id,
-		claimed_at,
-		started_at,
-		heartbeat_at,
-		finished_at,
-	})
+	let lifecycle = JobLifecycle::from_stored_fields(
+		StoredJobLifecycleFields {
+			status,
+			worker_owner_id,
+			claimed_at,
+			started_at,
+			heartbeat_at,
+			finished_at,
+		},
+		col(row, offset + 24, label, statement)?,
+	)
 	.ok_or_else(|| {
 		ParanoidError::invalid_state("stored job lifecycle columns do not match status")
 	})?;
@@ -441,7 +535,9 @@ pub(in crate::queue) fn decode_job_row(
 	Ok(Job {
 		id,
 		task_name,
-		payload_json,
+		payload,
+		priority,
+		dead_letters,
 		lifecycle,
 		run_at_or_after_unix_micros,
 		last_error_msg,
@@ -454,9 +550,7 @@ pub(in crate::queue) fn decode_job_row(
 	})
 }
 
-/// Decodes a claimed running job row with the 20-column claim projection (19 job columns plus
-/// 1-based `token_ordinality` at `offset + 19` pairing the row with its pre-generated token in
-/// `tokens`).
+/// Pair the claimed row with its private capability by the returned 1-based ordinal.
 pub(in crate::queue) fn decode_claimed_job_row(
 	row: &PgRow,
 	offset: usize,
@@ -465,7 +559,7 @@ pub(in crate::queue) fn decode_claimed_job_row(
 	statement: &str,
 ) -> Result<ClaimedJob, ParanoidError> {
 	let job = decode_job_row(row, offset, label, statement)?;
-	let token_ordinality: Option<i64> = col(row, offset + 19, label, statement)?;
+	let token_ordinality: Option<i64> = col(row, offset + 25, label, statement)?;
 	let ordinality = token_ordinality.ok_or_else(|| {
 		ParanoidError::invalid_state("claimed running job lacks token ordinality")
 	})?;
@@ -494,10 +588,6 @@ pub(in crate::queue) fn decode_claimed_job_row(
 	Ok(ClaimedJob::new(job, worker_owner_id, claim_token))
 }
 
-/// Decodes a dead-letter row with the standard 14-column projection from `paranoid_queue_jobs`:
-/// `(id, format_version, original_job_id, task_name, payload, dedupe_key, retry_count,
-/// max_retries, timeout_kind, timeout_micros, last_error, dead_letter_reason, finished_at,
-/// created_at)`.
 pub(in crate::queue) fn decode_dead_letter_row(
 	row: &PgRow,
 	label: &'static str,
@@ -516,9 +606,8 @@ pub(in crate::queue) fn decode_dead_letter_row(
 	let task_name = TaskName::new(task_name_raw)
 		.map_err(|_| ParanoidError::invalid_state("stored dead-letter task_name is invalid"))?;
 	let Bytea(payload_bytes): Bytea = col(row, 4, label, statement)?;
-	let payload_json = String::from_utf8(payload_bytes).map_err(|_| {
-		ParanoidError::invalid_state("stored dead-letter payload is not valid UTF-8")
-	})?;
+	let (payload, priority, dead_letters) =
+		decode_payload(row, 14, payload_bytes, label, statement)?;
 	let dedupe_key_raw: Option<String> = col(row, 5, label, statement)?;
 	let dedupe_key = dedupe_key_raw
 		.map(|text| {
@@ -531,7 +620,11 @@ pub(in crate::queue) fn decode_dead_letter_row(
 	let max_retries = decode_non_negative_u32(col(row, 7, label, statement)?, "max_retries")?;
 	let timeout_kind: i16 = col(row, 8, label, statement)?;
 	let timeout_micros: Option<i64> = col(row, 9, label, statement)?;
-	let timeout = JobTimeout::from_columns(timeout_kind, timeout_micros).ok_or_else(|| {
+	let timeout = JobTimeout::from_columns(JobTimeoutColumns {
+		kind: timeout_kind,
+		micros: timeout_micros,
+	})
+	.ok_or_else(|| {
 		ParanoidError::invalid_state(format!(
 			"stored dead-letter timeout ({timeout_kind}, {timeout_micros:?}) is invalid"
 		))
@@ -552,7 +645,9 @@ pub(in crate::queue) fn decode_dead_letter_row(
 		id,
 		original_job_id,
 		task_name,
-		payload_json,
+		payload,
+		priority,
+		dead_letters,
 		last_error_msg: last_error_msg.unwrap_or_default(),
 		retry_count,
 		max_retries,

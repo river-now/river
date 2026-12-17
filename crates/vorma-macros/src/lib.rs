@@ -15,10 +15,169 @@ use quote::quote;
 use syn::parse::{Parse, ParseStream};
 use syn::punctuated::Punctuated;
 use syn::{Attribute, Ident, LitStr, Token, Type, Visibility, braced, parse_macro_input};
+use vorma_contract::contract::CARGO_MANIFEST_DIR_ENV;
 use vorma_contract::{compile_api_pattern, compile_view_pattern};
 
 const SEARCH_OPTION_KEYWORD: &str = "search";
 const SPLAT_FIELD_NAME: &str = "splat_values";
+
+struct PublicAssetDeclaration {
+	visibility: Visibility,
+	name: Ident,
+	root: LitStr,
+	files: Vec<(Ident, LitStr)>,
+}
+
+impl Parse for PublicAssetDeclaration {
+	fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
+		let visibility = input.parse()?;
+		input.parse::<Token![struct]>()?;
+		let name = input.parse()?;
+		input.parse::<Token![=]>()?;
+		let root = input.parse()?;
+		let entries;
+		braced!(entries in input);
+		let mut files = Vec::new();
+		while !entries.is_empty() {
+			let item = entries.parse()?;
+			entries.parse::<Token![=]>()?;
+			files.push((item, entries.parse()?));
+			if !entries.is_empty() {
+				entries.parse::<Token![,]>()?;
+			}
+		}
+		if files.is_empty() {
+			return Err(input.error("declare one or more public asset references"));
+		}
+		Ok(Self {
+			visibility,
+			name,
+			root,
+			files,
+		})
+	}
+}
+
+/// Declare references relative to a public directory in the server's package.
+/// The directory resolves from `CARGO_MANIFEST_DIR`. Register the group on
+/// the app with `.public_assets(Icons)` and resolve individual references
+/// with `ctx.static_public_assets.url(Icons::FAVICON)`.
+///
+/// ```text
+/// vorma::public_assets! {
+///     pub struct Icons = "../public" {
+///         FAVICON = "favicon.svg",
+///         ADD = "icons/add.svg",
+///     }
+/// }
+/// ```
+#[proc_macro]
+pub fn public_assets(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
+	let declaration = parse_macro_input!(input as PublicAssetDeclaration);
+	expand_public_assets(declaration)
+		.unwrap_or_else(syn::Error::into_compile_error)
+		.into()
+}
+
+fn expand_public_assets(
+	declaration: PublicAssetDeclaration,
+) -> syn::Result<proc_macro2::TokenStream> {
+	let PublicAssetDeclaration {
+		visibility,
+		name,
+		root,
+		files,
+	} = declaration;
+	let root_path = std::path::PathBuf::from(root.value());
+	if root_path.as_os_str().is_empty() || root_path.is_absolute() {
+		return Err(syn::Error::new(
+			root.span(),
+			"expected a directory relative to the Cargo manifest",
+		));
+	}
+	let manifest = std::env::var_os(CARGO_MANIFEST_DIR_ENV)
+		.ok_or_else(|| syn::Error::new(root.span(), "Cargo manifest directory is missing"))?;
+	let directory = std::path::PathBuf::from(manifest)
+		.join(&root_path)
+		.canonicalize()
+		.map_err(|error| {
+			syn::Error::new(
+				root.span(),
+				format!("invalid public asset directory: {error}"),
+			)
+		})?;
+	let count = files.len();
+	let mut constants = Vec::new();
+	let mut checks = Vec::new();
+	let mut names = Vec::new();
+	for (item, path) in files {
+		let source = path.value();
+		if !vorma_contract::contract::is_valid_published_file_name(&source)
+			|| source
+				.split('/')
+				.any(|component| !vorma_contract::contract::is_public_asset_component(component))
+		{
+			return Err(syn::Error::new(
+				path.span(),
+				"invalid relative public asset name",
+			));
+		}
+		let invalid = |error: std::io::Error| {
+			syn::Error::new(
+				path.span(),
+				format!("cannot read public asset {source:?}: {error}"),
+			)
+		};
+		let file = directory.join(&source).canonicalize().map_err(invalid)?;
+		if !file.strip_prefix(&directory).is_ok_and(|relative| {
+			relative.iter().all(|part| {
+				part.to_str()
+					.is_some_and(vorma_contract::contract::is_public_asset_component)
+			})
+		}) {
+			return Err(syn::Error::new(
+				path.span(),
+				"asset resolves outside the public directory or to a private file",
+			));
+		}
+		if !std::fs::metadata(&file).map_err(invalid)?.is_file() {
+			return Err(syn::Error::new(
+				path.span(),
+				format!("expected a regular public asset file at {source:?}"),
+			));
+		}
+		let digest =
+			vorma_contract::contract::public_asset_digest(&std::fs::read(file).map_err(invalid)?);
+		// A procedural macro read alone produces no Cargo dependency edge.
+		// Ask rustc for the length so that its depfile tracks edits and deletions
+		// without retaining asset bytes in the runtime executable.
+		checks.push(quote! {
+			const _: ::core::primitive::usize = ::core::include_bytes!(
+				::core::concat!(::core::env!(#CARGO_MANIFEST_DIR_ENV), "/", #root, "/", #path)
+			).len();
+		});
+		constants.push(quote! {
+			#[doc = ::core::concat!("Required public asset ", #path)]
+			pub const #item: ::vorma::PublicAsset = ::vorma::__internal::checked_public_asset(
+				#path, ::vorma::__internal::PublicAssetDigest(#digest),
+			);
+		});
+		names.push(item);
+	}
+	Ok(quote! {
+		#(#checks)*
+		#[doc = ::core::concat!("Required public asset references under ", #root)]
+		#visibility struct #name;
+		impl #name { #(#constants)* }
+		impl ::std::iter::IntoIterator for #name{
+			type Item=::vorma::PublicAsset;
+			type IntoIter=::std::array::IntoIter<Self::Item,#count>;
+			fn into_iter(self)->Self::IntoIter{
+				::std::iter::IntoIterator::into_iter([#(Self::#names),*])
+			}
+		}
+	})
+}
 
 struct TypedParamField {
 	name: Ident,

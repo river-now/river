@@ -1,21 +1,20 @@
-//! Request preparation and payload JSON size/depth validation for Queue enqueue.
+//! Validate policy and encode a job exactly once before entering a transaction.
 
-use primitives_rs::serialization::json;
-use primitives_rs::serialization::json::{JsonError, JsonFormat, JsonLimits, SerializeOptions};
-use serde::Serialize;
+use crate::{error::ParanoidError, records::state_schema::StateRepresentationFormat};
+use primitives_rs::serialization::json::{self, JsonLimits};
 
-use crate::error::ParanoidError;
-
-use super::constants::MAX_PAYLOAD_JSON_CONTAINER_DEPTH;
-use super::job_model::{EnqueueOptions, JobId, JobRunAtOrAfter};
-use super::names::{DedupeKey, TaskName};
-use super::task_def::{JobTimeout, TaskDef};
+use super::{
+	DedupeKey, EnqueueOptions, JobId, JobPayload, JobPriority, JobRunAtOrAfter, JobTimeout,
+	MAX_PAYLOAD_JSON_CONTAINER_DEPTH, QueueDeadLetterPolicy, StateWriteError, TaskDef, TaskName,
+};
 
 /// Validated enqueue request ready to persist in V2 `paranoid_queue_jobs` or legacy v1 storage.
 pub(crate) struct PreparedEnqueueRequest {
 	pub(crate) job_id: JobId,
 	pub(crate) task_name: TaskName,
-	pub(crate) payload_json: String,
+	pub(crate) payload: JobPayload,
+	pub(crate) priority: JobPriority,
+	pub(crate) dead_letters: QueueDeadLetterPolicy,
 	pub(crate) run_at_or_after: Option<JobRunAtOrAfter>,
 	pub(crate) max_retries: u32,
 	pub(crate) timeout: JobTimeout,
@@ -23,14 +22,55 @@ pub(crate) struct PreparedEnqueueRequest {
 }
 
 /// Validates a task's policy and serializes its payload with strict size and depth bounds.
-pub(crate) fn prepare_enqueue_request<T: Serialize>(
-	def: &TaskDef<T>,
+pub(crate) fn prepare_enqueue_request<T, E: std::error::Error + Send + Sync + 'static>(
+	def: &TaskDef<T, E>,
 	payload: &T,
 	options: EnqueueOptions,
-	payload_json_size_limit: usize,
+	payload_size_limit: usize,
 ) -> Result<PreparedEnqueueRequest, ParanoidError> {
-	def.policy().require_storable()?;
-	let payload_json = serialize_payload_json(payload, payload_json_size_limit)?;
+	let schema_version = def.writer.version();
+	let format = def
+		.schema
+		.capabilities()
+		.representation(schema_version)
+		.expect("validated writer")
+		.format;
+	let bytes = def
+		.schema
+		.encode_checked(schema_version, payload, |bytes| {
+			if bytes.len() > payload_size_limit {
+				return Err(ParanoidError::invalid_input(
+					"payload",
+					format!(
+						"queue payload is {} bytes, maximum is {payload_size_limit}",
+						bytes.len()
+					),
+				));
+			}
+			if format == StateRepresentationFormat::Json {
+				std::str::from_utf8(bytes).map_err(|_| {
+					ParanoidError::invalid_input("payload", "queue JSON must be UTF-8")
+				})?;
+				json::deserialize_slice::<serde::de::IgnoredAny>(
+					bytes,
+					JsonLimits {
+						max_size: payload_size_limit,
+						max_depth: MAX_PAYLOAD_JSON_CONTAINER_DEPTH,
+					},
+				)
+				.map_err(|_| {
+					ParanoidError::invalid_input(
+						"payload",
+						"queue encoder produced invalid or excessively nested JSON",
+					)
+				})?;
+			}
+			Ok(())
+		})
+		.map_err(|error| match error {
+			StateWriteError::Schema(error) => ParanoidError::codec(error, None, None, None),
+			StateWriteError::Rejected(error) => error,
+		})?;
 	let job_id = JobId::generate().map_err(|error| {
 		ParanoidError::internal_with_source("queue job id generation failed", error)
 	})?;
@@ -38,39 +78,17 @@ pub(crate) fn prepare_enqueue_request<T: Serialize>(
 	Ok(PreparedEnqueueRequest {
 		job_id,
 		task_name: def.name().clone(),
-		payload_json,
+		payload: JobPayload {
+			schema_identifier: def.schema.identifier().into(),
+			schema_version,
+			format,
+			bytes,
+		},
+		priority: options.priority,
+		dead_letters: policy.dead_letters,
 		run_at_or_after: options.run_at_or_after,
 		max_retries: policy.max_retries,
 		timeout: policy.timeout,
 		dedupe_key: options.dedupe_key,
 	})
-}
-
-fn serialize_payload_json<T: Serialize + ?Sized>(
-	payload: &T,
-	payload_json_size_limit: usize,
-) -> Result<String, ParanoidError> {
-	match json::serialize_to_string(
-		payload,
-		SerializeOptions {
-			limits: JsonLimits {
-				max_size: payload_json_size_limit,
-				max_depth: MAX_PAYLOAD_JSON_CONTAINER_DEPTH,
-			},
-			format: JsonFormat::Compact,
-		},
-	) {
-		Ok(text) => Ok(text),
-		Err(JsonError::TooLarge {
-			actual_minimum,
-			max,
-		}) => Err(ParanoidError::invalid_input(
-			"payload",
-			format!("queue payload JSON is at least {actual_minimum} bytes, maximum is {max}"),
-		)),
-		Err(_) => Err(ParanoidError::invalid_input(
-			"payload",
-			"queue payload could not be encoded as JSON",
-		)),
-	}
 }

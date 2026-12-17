@@ -76,8 +76,11 @@ type ClientLoaderRoute<App extends AppContract> = {
  * request. Interruption cannot undo a request that the client loader sent.
  *
  * An immediate transition keeps the mounted pack shell and its ancestors,
- * including their server and client loader outputs and resources. `getServerOutput` reads that
- * same snapshot for these positions. Within the pack, a local sibling change
+ * including their server and client loader outputs and resources. With
+ * coherence enabled, Vorma verifies the shell with the server and replaces
+ * the whole chain when its server data requires a fresh read. Without
+ * coherence, `getServerOutput` reads the mounted snapshot for these positions.
+ * Within the pack, a local sibling change
  * can keep a settled layout's server output while running its client loader
  * for the new destination. Use `forceServerPreparation` or revalidation to
  * refresh the whole page.
@@ -187,6 +190,8 @@ type ViewRetention = {
 	 * (path and query). Revisits keep the original expiration time. A blocking
 	 * revisit can skip the server request while every matched layer is fresh.
 	 * Immediate transitions check each entering layer independently.
+	 * A kept prefetch is available for one navigation even after this time.
+	 * That navigation keeps the original expiration time for later revisits.
 	 *
 	 * Client loaders can read the full href, history state, and all matched
 	 * server outputs. A change to any of these inputs can require a new run.
@@ -316,6 +321,55 @@ const ERROR_VIEW_MARKER: unique symbol = Symbol(CLIENT_SYMBOL_KEYS.errorView);
 export type BrandedErrorView = {
 	readonly [ERROR_VIEW_MARKER]: true;
 };
+
+// Retain tuple positions so two exports with the same pattern and brand
+// cannot collapse into one type. Index once even for a large shared module.
+type ViewExportPositions<Items extends ReadonlyArray<unknown>, Brand> = {
+	readonly [
+		Position in keyof Items &
+			`${number}` as Items[Position] extends Brand & {
+			readonly pattern: infer Pattern extends string;
+		}
+			? Pattern
+			: never
+	]: Position;
+};
+
+type UniquePosition<Position, All = Position> = Position extends unknown
+	? [All] extends [Position]
+		? Position
+		: never
+	: never;
+
+type SelectedItem<
+	Items extends ReadonlyArray<unknown>,
+	Pattern extends string,
+	Positions,
+> = number extends Items["length"]
+	? never
+	: Pattern extends keyof Positions
+		? [UniquePosition<Positions[Pattern]>] extends [never]
+			? never
+			: Items[Positions[Pattern] & keyof Items]
+		: never;
+
+/** A generated check and its loader inference must select the same single export. */
+export type SelectViewExport<
+	Definition,
+	Pattern extends string,
+	Brand,
+	Selected = [Definition] extends [ReadonlyArray<unknown>]
+		? SelectedItem<
+				Definition,
+				Pattern,
+				ViewExportPositions<Definition, Brand>
+			>
+		: Definition,
+> = 0 extends 1 & Selected
+	? never
+	: [Selected] extends [Brand & { readonly pattern: Pattern }]
+		? Selected
+		: never;
 
 /** Defines an error module independently of a route's successful view. */
 export function defineErrorView<

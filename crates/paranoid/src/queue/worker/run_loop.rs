@@ -10,8 +10,7 @@ use crate::error::ParanoidError;
 
 use super::job::{
 	JoinedJob, WorkerHeartbeatTask, WorkerJobs, abort_and_collect_in_flight_jobs,
-	combine_worker_heartbeat_and_cleanup_results, return_claimed_jobs_after_worker_task_failure,
-	start_worker_heartbeat_task,
+	combine_worker_heartbeat_and_cleanup_results, start_worker_heartbeat_task,
 	worker_runtime_error_after_in_flight_abort_and_claimed_job_cleanup,
 	worker_runtime_shutdown_timeout_result_after_in_flight_abort_and_claimed_job_cleanup,
 };
@@ -20,8 +19,11 @@ use super::model::{
 	WorkerShutdownOutcome,
 };
 use crate::queue::job_model::ClaimedJob;
-use crate::queue::names::{TaskName, WorkerOwnerId};
-use crate::queue::runtime_helpers::claim_available_jobs_for_worker;
+use crate::queue::runtime_helpers::{
+	claim_available_jobs_for_worker, return_available_owned_jobs_to_pending_batch,
+};
+use crate::queue::storage::ReturnPendingFilter;
+use crate::queue::{TaskClaim, WorkerOwnerId};
 
 pub(super) async fn run_queue_worker_loop(
 	runtime: WorkerRuntime,
@@ -116,7 +118,12 @@ async fn run_claims(
 	jobs: &mut WorkerJobs,
 	summary: &mut WorkerRunLoopSummary,
 ) -> Result<(), ParanoidError> {
-	let names = runtime.task_registry.registered_task_names();
+	let registrations: Vec<_> = runtime
+		.task_registry
+		.tasks
+		.values()
+		.map(|task| task.claim.clone())
+		.collect();
 	let mut schedule = ClaimSchedule::Poll;
 	while !runtime.worker_shutdown_signal.is_cancellation_requested() {
 		let running_count = jobs.running_count();
@@ -126,7 +133,7 @@ async fn run_claims(
 			.saturating_sub(u32::try_from(running_count).expect("worker concurrency fits u32"));
 		let batch_limit = capacity.min(runtime.config.claim_batch_size);
 		let mut fill_immediately = false;
-		match claim_up_to_batch(runtime, &names, batch_limit).await {
+		match claim_up_to_batch(runtime, &registrations, batch_limit).await {
 			Ok(claims) => {
 				let claimed_len = claims.len();
 				jobs.accept(runtime, summary, claims)?;
@@ -153,16 +160,16 @@ async fn run_claims(
 
 async fn claim_up_to_batch(
 	runtime: &WorkerRuntime,
-	names: &[TaskName],
+	registrations: &[TaskClaim],
 	batch_limit: u32,
 ) -> Result<Vec<ClaimedJob>, ParanoidError> {
-	if batch_limit == 0 || names.is_empty() {
+	if batch_limit == 0 || registrations.is_empty() {
 		return Ok(Vec::new());
 	}
 	let owner = WorkerOwnerId::generate(&runtime.worker_name)?;
 	claim_available_jobs_for_worker(
 		&runtime.ctx,
-		names,
+		registrations,
 		batch_limit,
 		&owner,
 		runtime.config.database_operation_timeout,
@@ -245,12 +252,7 @@ pub(super) async fn handle_queue_worker_runtime_error(
 	if let Err(heartbeat_error) = heartbeat.stop_and_await().await {
 		aborted.errors.push(heartbeat_error);
 	}
-	let cleanup_result = return_claimed_jobs_after_worker_task_failure(
-		&runtime.ctx,
-		in_flight_jobs.unsettled(),
-		runtime.config.database_operation_timeout,
-	)
-	.await;
+	let cleanup_result = in_flight_jobs.return_unsettled(runtime).await;
 	(aborted.errors, cleanup_result)
 }
 
@@ -260,11 +262,23 @@ pub(super) async fn finish_queue_worker_shutdown(
 	mut heartbeat: WorkerHeartbeatTask,
 	mut summary: WorkerRunLoopSummary,
 ) -> Result<WorkerRunLoopSummary, ParanoidError> {
+	let unspawned = in_flight_jobs.take_unspawned();
+	let mut return_result = None;
 	let drain = async {
+		// A row lock can delay this return beyond the grace period. Keep polling
+		// the heartbeat and handlers, and stop this attempt when the drain ends.
+		let early_return = return_available_owned_jobs_to_pending_batch(
+			&runtime.ctx,
+			&unspawned,
+			ReturnPendingFilter::Unstarted,
+			runtime.config.database_operation_timeout,
+		);
+		tokio::pin!(early_return);
 		while in_flight_jobs.running_count() > 0 {
 			tokio::select! {
 				biased;
 				heartbeat_error = heartbeat.wait_unexpected_exit() => return Err(heartbeat_error),
+				result = &mut early_return, if return_result.is_none() => return_result = Some(result),
 				Some(joined) = in_flight_jobs.join_next() => {
 					record_joined_job_outcome(&mut summary, joined)?;
 				}
@@ -273,7 +287,9 @@ pub(super) async fn finish_queue_worker_shutdown(
 		Ok::<(), ParanoidError>(())
 	};
 
-	match tokio::time::timeout(runtime.config.shutdown_grace_period, drain).await {
+	let drained = tokio::time::timeout(runtime.config.shutdown_grace_period, drain).await;
+	in_flight_jobs.record_unspawned_return(unspawned, return_result);
+	match drained {
 		Ok(Ok(())) => {}
 		Ok(Err(worker_error)) => {
 			let (in_flight_errors, cleanup_result) =
@@ -296,12 +312,7 @@ pub(super) async fn finish_queue_worker_shutdown(
 			if let Err(heartbeat_error) = heartbeat.stop_and_await().await {
 				aborted.errors.push(heartbeat_error);
 			}
-			let cleanup_result = return_claimed_jobs_after_worker_task_failure(
-				&runtime.ctx,
-				in_flight_jobs.unsettled(),
-				runtime.config.database_operation_timeout,
-			)
-			.await;
+			let cleanup_result = in_flight_jobs.return_unsettled(&runtime).await;
 			return worker_runtime_shutdown_timeout_result_after_in_flight_abort_and_claimed_job_cleanup(
 				summary,
 				aborted.errors,
@@ -311,11 +322,6 @@ pub(super) async fn finish_queue_worker_shutdown(
 	};
 
 	let heartbeat_result = heartbeat.stop_and_await().await;
-	let cleanup_result = return_claimed_jobs_after_worker_task_failure(
-		&runtime.ctx,
-		in_flight_jobs.unsettled(),
-		runtime.config.database_operation_timeout,
-	)
-	.await;
+	let cleanup_result = in_flight_jobs.return_unsettled(&runtime).await;
 	combine_worker_heartbeat_and_cleanup_results(summary, heartbeat_result, cleanup_result)
 }

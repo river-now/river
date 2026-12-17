@@ -2,8 +2,10 @@
 //! portable file watching, and loopback SSE live updates.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::fs;
-use std::net::{SocketAddr, TcpListener as StdTcpListener};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener as StdTcpListener};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
@@ -14,39 +16,32 @@ mod watch;
 use watch::{DevWatcher, WatchSets};
 
 use primitives_rs::processes::child_processes::{
-	ChildProcess, LoopbackHttpProbe, ReadinessError, ReadinessOptions, wait_for_readiness,
+	ChildProcess, LoopbackHttpProbe, ProcessError, ReadinessError, ReadinessOptions,
+	wait_for_readiness,
 };
-use primitives_rs::processes::shutdown_signals::{
-	ShutdownEvent, ShutdownSignal, ShutdownSignalListener,
-};
-use serde::Serialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::broadcast;
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 
 use crate::build::{
-	BuildPassInput, BuildPassOutput, DevMetadataReuse, LiveUpdate, run_build_into_dir,
+	BuildPassInput, BuildPassOutput, DevMetadataReuse, LiveUpdate, run_incremental_build_into_dir,
 };
-use crate::config::{
-	DevAction, DevConfig, DevOnChangeRule, ResolvedLayout, VormaBuildConfig, resolve_path,
-};
+use crate::config::{DevAction, DevConfig, DevOnChangeRule, ResolvedLayout, VormaBuildConfig};
 use crate::contract::{
-	CLIENT_BUILD_ID_HEADER_NAME, CSS_FILE_SUFFIX, CSS_MODULE_FILE_SUFFIX, DEFAULT_DEV_PORT,
-	DEV_DIST_DIR_ENV_VAR, DEV_EVENTS_PATH, DEV_LOCK_FILE_NAME, DEV_READINESS_PATH,
-	DEV_READY_STDOUT_PREFIX, DEV_SERVER_PORT_ENV_VAR, DEV_SNAPSHOT_EVENT, DevCspMetadata,
-	RuntimeMode,
+	CARGO_MANIFEST_FILE, CLIENT_BUILD_ID_HEADER_NAME, CSS_FILE_SUFFIX, CSS_MODULE_FILE_SUFFIX,
+	DEFAULT_DEV_PORT, DEV_DIST_DIR_ENV_VAR, DEV_EVENTS_PATH, DEV_LOCK_FILE_NAME,
+	DEV_READINESS_PATH, DEV_READY_STDOUT_PREFIX, DEV_SERVER_PORT_ENV_VAR, DevCspMetadata, DevEvent,
+	HTTP_FORBIDDEN, HTTP_OK, HTTP_UNAUTHORIZED, RuntimeMode, dev_http,
 };
 use crate::css::bundle_critical_css;
-use crate::declaration_contract::{
-	DeclarationContractFile, parse_contract_json, read_contract_via_command_until_cancelled,
-};
+use crate::declaration_contract::{DeclarationContractFile, read_contract_from_executable};
 use crate::error::BuildError;
 use crate::metadata::{DevMetadataExtras, ServerBuildMetadata, write_metadata_atomically};
 use crate::process::{
-	CommandOutcome, ProcessStreamCapture, ServerExecutable, cargo_build_binary,
+	CargoProject, CommandOutcome, ProcessStreamCapture, ServerExecutable, cargo_build_binary,
 	discover_fallback_server_watch_roots, read_server_source_files,
-	run_pre_build_hooks_until_cancelled, spawn_in_process_group, terminate_child,
+	run_pre_build_hooks_until_cancelled, server_command, spawn_in_process_group, terminate_child,
 };
 use crate::publication::{hash_staged_public_files, lock_output, publish_build};
 use primitives_rs::processes::local_locks::ProcessLock;
@@ -61,7 +56,7 @@ const MAX_SSE_REQUEST_HEADER_BYTES: usize = 4096;
 enum DevProcessState {
 	/// No application server process is running.
 	Idle,
-	/// Application server is running and answered `/.vorma/healthz` with HTTP 200.
+	/// The server answered the readiness probe with HTTP 200 and the expected build ID.
 	Ready {
 		child: ChildProcess,
 		_executable: Arc<ServerExecutable>,
@@ -146,28 +141,6 @@ fn current_watch_sets<'a>(
 	}
 }
 
-/// Messages broadcast over Server-Sent Events (SSE) to connected development browsers.
-#[derive(Clone, Debug, Serialize)]
-#[serde(tag = "kind", rename_all = "kebab-case")]
-enum DevEvent {
-	Rebuilding,
-	Reload,
-	Revalidate,
-	Css,
-	CssLinks { replacements: Vec<(String, String)> },
-	Error { msg: String },
-	Ready,
-}
-
-#[cfg(unix)]
-const DEV_SHUTDOWN_SIGNALS: &[ShutdownSignal] = &[
-	ShutdownSignal::Interrupt,
-	ShutdownSignal::Terminate,
-	ShutdownSignal::Hangup,
-];
-#[cfg(not(unix))]
-const DEV_SHUTDOWN_SIGNALS: &[ShutdownSignal] = &[ShutdownSignal::Interrupt];
-
 /// Runs the Vorma development loop until `Ctrl+C` (SIGINT), SIGTERM, or SIGHUP.
 ///
 /// Compiles and supervises the Rust application server, bundles client modules
@@ -180,23 +153,7 @@ const DEV_SHUTDOWN_SIGNALS: &[ShutdownSignal] = &[ShutdownSignal::Interrupt];
 /// saves a fix. If the process supervisor cannot confirm a child process's
 /// exit, the session stops and reports the error, including during shutdown.
 pub async fn dev(config: &VormaBuildConfig) -> Result<(), BuildError> {
-	let shutdown_token = CancellationToken::new();
-	let _shutdown_watcher = match ShutdownSignalListener::new(DEV_SHUTDOWN_SIGNALS) {
-		Ok(mut listener) => {
-			let token = shutdown_token.clone();
-			Some(AbortOnDropHandle::new(tokio::spawn(async move {
-				if matches!(listener.recv(&token).await, Ok(ShutdownEvent::Signal(_))) {
-					token.cancel();
-				}
-			})))
-		}
-		Err(err) => {
-			eprintln!("[vorma dev] warning: could not register shutdown signal handlers: {err}");
-			None
-		}
-	};
-
-	dev_until_cancelled(config, shutdown_token).await
+	crate::process::with_shutdown_signals(|cancel| dev_until_cancelled(config, cancel)).await
 }
 
 async fn dev_until_cancelled(
@@ -222,20 +179,20 @@ async fn dev_until_cancelled(
 		&mut process_state,
 	)
 	.await;
-	finish_dev_session(result, process_state.stop().await)
+	finish_dev_session(result, process_state.stop().await.err())
 }
 
 fn finish_dev_session(
 	result: Result<(), BuildError>,
-	cleanup: Result<(), BuildError>,
+	cleanup_error: Option<BuildError>,
 ) -> Result<(), BuildError> {
-	match (result, cleanup) {
-		(Err(cause), Err(cleanup)) => Err(BuildError::DevCleanup {
+	match (result, cleanup_error) {
+		(Err(cause), Some(cleanup)) => Err(BuildError::DevCleanup {
 			cause: Box::new(cause),
 			cleanup: Box::new(cleanup),
 		}),
-		(result, Ok(())) => result,
-		(Ok(()), cleanup) => cleanup,
+		(result, None) => result,
+		(Ok(()), Some(cleanup)) => Err(cleanup),
 	}
 }
 
@@ -254,11 +211,13 @@ async fn run_dev_loop(
 	let initial_revision = event_tx.allocate_revision();
 	let dev_extras = build_dev_metadata_extras(&events_origin, initial_revision);
 
-	let mut manifest_file = resolve_path(&layout.root_dir, &dev_config.server.cargo_manifest_file);
+	let mut manifest_file = layout.resolve_path(&dev_config.server.cargo_manifest_file);
 	let CommandOutcome::Completed(initial_fallback_roots) = discover_fallback_server_watch_roots(
-		&manifest_file,
-		&dev_config.server.cargo_args,
-		&layout.root_dir,
+		CargoProject {
+			manifest_file: &manifest_file,
+			cargo_args: &dev_config.server.cargo_args,
+			cwd: &layout.root_dir,
+		},
 		&shutdown_token,
 	)
 	.await?
@@ -301,6 +260,7 @@ async fn run_dev_loop(
 		shutdown_token: &shutdown_token,
 		event_tx: &event_tx,
 		live_update_candidate: ClientRebuildKind::None,
+		edits: &[],
 		watcher: &mut watcher,
 		snapshot: &mut snapshot,
 		pending: &mut pending,
@@ -359,10 +319,8 @@ async fn run_dev_loop(
 						let next_dev = next.dev.as_ref().ok_or_else(|| {
 							BuildError::InvalidConfig("missing dev configuration".into())
 						})?;
-						let next_manifest = resolve_path(
-							&next_layout.root_dir,
-							&next_dev.server.cargo_manifest_file,
-						);
+						let next_manifest =
+							next_layout.resolve_path(&next_dev.server.cargo_manifest_file);
 						let next_lock = if layout.dist_dir != next_layout.dist_dir {
 							fs::create_dir_all(&next_layout.dist_dir)
 								.map_err(|err| BuildError::io(&next_layout.dist_dir, err))?;
@@ -528,9 +486,14 @@ async fn run_dev_loop(
 					app_port: &app_port,
 					shutdown_token: &shutdown_token,
 					event_tx: &event_tx,
+					edits: if !recovering && classification.no_other_actions() {
+						&classification.edits
+					} else {
+						&[]
+					},
 					live_update_candidate: if plain_css_hot_swap {
 						ClientRebuildKind::PlainCssOnly
-					} else if dev_config.live_view_updates
+					} else if layout.refresh_renderer.is_some()
 						&& !recovering
 						&& classification.no_other_actions()
 						&& matches!(process_state, DevProcessState::Ready { .. })
@@ -598,6 +561,7 @@ struct ExecuteStepsInput<'a> {
 	shutdown_token: &'a CancellationToken,
 	event_tx: &'a DevEvents,
 	live_update_candidate: ClientRebuildKind,
+	edits: &'a [PathBuf],
 	watcher: &'a mut DevWatcher,
 	snapshot: &'a mut BTreeMap<PathBuf, watch::FileStamp>,
 	pending: &'a mut BTreeSet<DevBuildStep>,
@@ -605,6 +569,34 @@ struct ExecuteStepsInput<'a> {
 	client_state: &'a mut ClientBuildState,
 	announced_port: &'a mut AnnouncedPort,
 	process_state: &'a mut DevProcessState,
+}
+
+async fn run_dev_hooks(
+	config: &VormaBuildConfig,
+	root_dir: &Path,
+	shutdown_token: &CancellationToken,
+	events: &DevEvents,
+	terminate_fn: impl AsyncFn(&ChildProcess) -> Result<(), ProcessError>,
+) -> Result<ControlFlow<PipelineOutcome>, BuildError> {
+	match run_pre_build_hooks_until_cancelled(
+		&config.pre_build_hooks,
+		root_dir,
+		shutdown_token,
+		terminate_fn,
+	)
+	.await
+	{
+		Ok(CommandOutcome::Cancelled) => Ok(ControlFlow::Break(PipelineOutcome::Cancelled)),
+		Ok(CommandOutcome::Completed(())) => Ok(ControlFlow::Continue(())),
+		Err(err @ BuildError::ProcessSupervision(_)) => Err(err),
+		Err(err) => {
+			eprintln!("[vorma dev] pre-build hook failed: {err}");
+			events.send(DevEvent::Error {
+				msg: err.to_string(),
+			});
+			Ok(ControlFlow::Break(PipelineOutcome::Failed))
+		}
+	}
 }
 
 async fn execute_pending_steps(
@@ -621,6 +613,7 @@ async fn execute_pending_steps(
 		shutdown_token,
 		event_tx,
 		live_update_candidate,
+		edits,
 		watcher,
 		snapshot,
 		pending,
@@ -635,25 +628,18 @@ async fn execute_pending_steps(
 	}
 
 	if pending.contains(&DevBuildStep::RunHooks) {
-		match run_pre_build_hooks_until_cancelled(
-			&config.pre_build_hooks,
+		if let ControlFlow::Break(outcome) = run_dev_hooks(
+			config,
 			&layout.root_dir,
 			shutdown_token,
+			event_tx,
+			terminate_child,
 		)
-		.await
+		.await?
 		{
-			Ok(CommandOutcome::Cancelled) => return Ok(PipelineOutcome::Cancelled),
-			Ok(CommandOutcome::Completed(())) => {}
-			Err(err @ BuildError::ProcessSupervision(_)) => return Err(err),
-			Err(err) => {
-				eprintln!("[vorma dev] pre-build hook failed: {err}");
-				event_tx.send(DevEvent::Error {
-					msg: err.to_string(),
-				});
-				return Ok(PipelineOutcome::Failed);
-			}
+			return Ok(outcome);
 		}
-		// Absorb files written by pre-build hooks before bundling so hook outputs
+		// Absorb files written by pre-build hooks before bundling so that hook outputs
 		// do not retrigger another rebuild or infinite loop, while keeping pre-hook
 		// server source stamps whenever the server is not being rebuilt in this pass.
 		let mut post_hook_snapshot = watcher.snapshot(
@@ -673,9 +659,13 @@ async fn execute_pending_steps(
 			}
 		}
 		// A hook may have read an older input before an editor saved it.
-		// Ignore rewrites with identical contents so a hook can safely
+		// Ignore rewrites with identical contents so that a hook can safely
 		// regenerate a file inside a watched directory.
-		let mut edits = watch::diff_snapshots(snapshot, &post_hook_snapshot);
+		let mut edits = watch::SnapshotDiff {
+			before: snapshot,
+			after: &post_hook_snapshot,
+		}
+		.changed_paths();
 		edits.retain(|file| {
 			!matches!((snapshot.get(file), post_hook_snapshot.get(file)),
 				(Some(before), Some(after)) if before.content.is_ok() && before.content == after.content && before.canonical_path == after.canonical_path)
@@ -686,8 +676,7 @@ async fn execute_pending_steps(
 			dev_config,
 			layout,
 			&current_watch_sets(server_state, client_state),
-			false,
-			false,
+			BuildRecovery::default(),
 		);
 		if changed.reload_config
 			|| changed.run_hooks
@@ -707,18 +696,15 @@ async fn execute_pending_steps(
 	}
 
 	if pending.contains(&DevBuildStep::BuildServer) {
-		match cargo_build_binary(
+		let project = CargoProject {
 			manifest_file,
-			&dev_config.server.cargo_bin,
-			&dev_config.server.cargo_args,
-			&layout.root_dir,
-			shutdown_token,
-		)
-		.await
-		{
+			cargo_args: &dev_config.server.cargo_args,
+			cwd: &layout.root_dir,
+		};
+		match cargo_build_binary(project, &dev_config.server.cargo_bin, shutdown_token).await {
 			Ok(CommandOutcome::Cancelled) => return Ok(PipelineOutcome::Cancelled),
 			Ok(CommandOutcome::Completed(new_exe)) => {
-				let mut new_sources = match read_server_source_files(&new_exe.path, manifest_file) {
+				let mut new_sources = match read_server_source_files(&new_exe, manifest_file) {
 					Ok(sources) => sources,
 					Err(err) => {
 						eprintln!("[vorma dev] could not read server build inputs: {err}");
@@ -730,25 +716,19 @@ async fn execute_pending_steps(
 				};
 				// Cargo's depfile lists source inputs but omits local package manifests.
 				let CommandOutcome::Completed(fallback_roots) =
-					discover_fallback_server_watch_roots(
-						manifest_file,
-						&dev_config.server.cargo_args,
-						&layout.root_dir,
-						shutdown_token,
-					)
-					.await?
+					discover_fallback_server_watch_roots(project, shutdown_token).await?
 				else {
 					return Ok(PipelineOutcome::Cancelled);
 				};
 				for root in fallback_roots {
 					if root.is_dir() {
-						new_sources.insert(root.join("Cargo.toml"));
+						new_sources.insert(root.join(CARGO_MANIFEST_FILE));
 					} else {
 						new_sources.insert(root);
 					}
 				}
 				match read_contract_from_executable(
-					&new_exe.path,
+					&new_exe,
 					&dev_config.server.export_contract_args,
 					&layout.root_dir,
 					&dev_config.server.env,
@@ -840,6 +820,18 @@ async fn execute_pending_steps(
 		let ServerBuildState::Built { contract, .. } = &*server_state else {
 			return Ok(PipelineOutcome::Failed);
 		};
+		// Move the graph out of the previous publication. Failed and stale
+		// passes must leave no mutated graph available to the next build.
+		let (previous, previous_revisions) = match client_state {
+			ClientBuildState::Built(pass) => (
+				pass.graph
+					.take()
+					.filter(|_| !edits.is_empty())
+					.map(|graph| (graph, edits)),
+				Arc::clone(&pass.module_revisions),
+			),
+			ClientBuildState::Unbuilt => (None, Default::default()),
+		};
 		let metadata_reuse = match (&*client_state, live_update_candidate) {
 			(ClientBuildState::Built(pass), ClientRebuildKind::Full) => {
 				DevMetadataReuse::PreserveIfOnlyViewsChanged(&pass.metadata)
@@ -859,16 +851,20 @@ async fn execute_pending_steps(
 				&layout.dist_dir,
 				crate::contract::DEV_STAGING_DIR_PREFIX,
 			)?;
-			let mut pass = run_build_into_dir(BuildPassInput {
-				config,
-				layout,
-				contract,
-				mode: RuntimeMode::Dev,
-				target_build_dir: stage.path(),
-				dev_extras: dev_extras.clone(),
-				metadata_reuse,
-				started: Instant::now(),
-			})
+			let mut pass = run_incremental_build_into_dir(
+				BuildPassInput {
+					config,
+					layout,
+					contract,
+					mode: RuntimeMode::Dev,
+					target_build_dir: stage.path(),
+					dev_extras: dev_extras.clone(),
+					metadata_reuse,
+					started: Instant::now(),
+				},
+				previous,
+				previous_revisions,
+			)
 			.await?;
 			let hashes = hash_staged_public_files(stage.path(), &pass.metadata)?;
 			if shutdown_token.is_cancelled() {
@@ -889,6 +885,7 @@ async fn execute_pending_steps(
 				&layout.build_dir,
 				&pass.metadata,
 				&hashes,
+				None,
 			)?;
 			pass.summary.build_dir = layout.build_dir.clone();
 			Ok::<_, BuildError>(StagedClientBuild::Published(Box::new(pass)))
@@ -1015,18 +1012,19 @@ async fn execute_pending_steps(
 		match result {
 			Ok(port) => {
 				pending.remove(&DevBuildStep::RestartServer);
+				let origin = dev_http::origin(port);
 				if matches!(*announced_port, AnnouncedPort::Unannounced { .. }) {
 					*announced_port = AnnouncedPort::Announced { port };
 					just_announced = true;
-					println!("{DEV_READY_STDOUT_PREFIX}http://127.0.0.1:{port}");
+					println!("{DEV_READY_STDOUT_PREFIX}{origin}");
 					eprintln!(
-						"[vorma dev] ready at http://127.0.0.1:{port} (build {}, {} views, {} ms)",
+						"[vorma dev] ready at {origin} (build {}, {} views, {} ms)",
 						build_pass.summary.client_build_id,
 						build_pass.summary.view_count,
 						build_pass.summary.duration_millis,
 					);
 				} else {
-					eprintln!("[vorma dev] server restarted on http://127.0.0.1:{port}");
+					eprintln!("[vorma dev] server restarted on {origin}");
 				}
 			}
 			Err(err) => {
@@ -1082,9 +1080,11 @@ async fn refresh_server_recovery_roots(
 		cancel,
 	} = input;
 	let CommandOutcome::Completed(refreshed) = discover_fallback_server_watch_roots(
-		manifest_file,
-		&dev_config.server.cargo_args,
-		&layout.root_dir,
+		CargoProject {
+			manifest_file,
+			cargo_args: &dev_config.server.cargo_args,
+			cwd: &layout.root_dir,
+		},
 		cancel,
 	)
 	.await?
@@ -1143,30 +1143,6 @@ fn select_post_build_dev_event(
 	}
 }
 
-fn build_export_contract_command(
-	executable: &Path,
-	export_contract_args: &[String],
-) -> Vec<String> {
-	let mut cmd = Vec::with_capacity(1 + export_contract_args.len());
-	cmd.push(executable.to_string_lossy().into_owned());
-	cmd.extend(export_contract_args.iter().cloned());
-	cmd
-}
-
-async fn read_contract_from_executable(
-	executable: &Path,
-	export_contract_args: &[String],
-	cwd: &Path,
-	extra_env: &BTreeMap<String, String>,
-	cancel: &CancellationToken,
-) -> Result<CommandOutcome<DeclarationContractFile>, BuildError> {
-	let cmd = build_export_contract_command(executable, export_contract_args);
-	match read_contract_via_command_until_cancelled(&cmd, cwd, extra_env, cancel).await? {
-		CommandOutcome::Cancelled => Ok(CommandOutcome::Cancelled),
-		CommandOutcome::Completed(raw) => parse_contract_json(&raw).map(CommandOutcome::Completed),
-	}
-}
-
 /// The runner can choose a new port until it announces the application URL.
 #[derive(Clone, Copy)]
 enum ServerPort {
@@ -1184,6 +1160,47 @@ struct StartServerInput<'a> {
 	cancel: &'a CancellationToken,
 }
 
+struct ReadinessResponse {
+	status: u16,
+	client_build_id: Option<String>,
+}
+
+impl ReadinessResponse {
+	fn confirms_build(&self, expected_build: &str) -> bool {
+		self.status == HTTP_OK && self.client_build_id.as_deref() == Some(expected_build)
+	}
+
+	fn diagnostic(&self) -> String {
+		let hint = match self.status {
+			HTTP_UNAUTHORIZED | HTTP_FORBIDDEN => {
+				" The development runner sends no credentials. Put application authentication inside the mount closure passed to LoadedApp::service or LoadedApp::service_with_coherence."
+			}
+			_ => "",
+		};
+		format!(
+			" (last probe returned HTTP {}, {CLIENT_BUILD_ID_HEADER_NAME}: {:?}){hint}",
+			self.status, self.client_build_id
+		)
+	}
+}
+
+fn dev_server_environment(
+	dev_config: &DevConfig,
+	layout: &ResolvedLayout,
+) -> BTreeMap<String, OsString> {
+	let mut env: BTreeMap<_, _> = dev_config
+		.server
+		.env
+		.iter()
+		.map(|(key, value)| (key.clone(), OsString::from(value)))
+		.collect();
+	env.insert(
+		DEV_DIST_DIR_ENV_VAR.to_owned(),
+		layout.dist_dir.as_os_str().to_owned(),
+	);
+	env
+}
+
 async fn start_and_await_server(
 	state: &mut DevProcessState,
 	input: StartServerInput<'_>,
@@ -1198,15 +1215,8 @@ async fn start_and_await_server(
 		cancel,
 	} = input;
 	state.stop().await?;
-	let mut cmd = Vec::with_capacity(1 + dev_config.server.bin_args.len());
-	cmd.push(executable.path.to_string_lossy().into_owned());
-	cmd.extend(dev_config.server.bin_args.iter().cloned());
-
-	let mut env = dev_config.server.env.clone();
-	env.insert(
-		DEV_DIST_DIR_ENV_VAR.to_owned(),
-		layout.dist_dir.to_string_lossy().into_owned(),
-	);
+	let cmd = server_command(&executable.path, &dev_config.server.bin_args);
+	let mut env = dev_server_environment(dev_config, layout);
 	let mut port = match selection {
 		ServerPort::Preferred(preferred) => select_free_port(preferred)?,
 		ServerPort::Fixed(port) => port,
@@ -1224,15 +1234,15 @@ async fn start_and_await_server(
 				"server startup on port {port} exceeded {HEALTH_TIMEOUT:?}"
 			)));
 		};
-		env.insert(DEV_SERVER_PORT_ENV_VAR.to_owned(), port.to_string());
-		// Publish the candidate port before spawning the child so browser tabs
+		env.insert(DEV_SERVER_PORT_ENV_VAR.to_owned(), port.to_string().into());
+		// Publish the candidate port before spawning the child so that browser tabs
 		// connecting to the SSE stream as soon as the server binds never get a
 		// fatal 403 Forbidden response.
 		app_port.store(port, Ordering::Release);
 
-		let probe = LoopbackHttpProbe::new(([127, 0, 0, 1], port).into(), DEV_READINESS_PATH)
+		let probe = LoopbackHttpProbe::new((Ipv4Addr::LOCALHOST, port).into(), DEV_READINESS_PATH)
 			.map_err(|err| BuildError::Dev(err.to_string()))?;
-		let last_probe: Mutex<Option<(u16, Option<String>)>> = Mutex::new(None);
+		let last_probe = Mutex::new(None);
 		let child = spawn_in_process_group(
 			&cmd,
 			&layout.root_dir,
@@ -1249,14 +1259,16 @@ async fn start_and_await_server(
 			cancel,
 			|| {
 				probe.probe_with(|status, headers| {
-					let observed_id = headers
-						.get(CLIENT_BUILD_ID_HEADER_NAME)
-						.and_then(|value| value.to_str().ok())
-						.map(str::to_owned);
-					if let Ok(mut guard) = last_probe.lock() {
-						*guard = Some((status.as_u16(), observed_id.clone()));
-					}
-					status.as_u16() == 200 && observed_id.as_deref() == Some(expected_build)
+					let response = ReadinessResponse {
+						status: status.as_u16(),
+						client_build_id: headers
+							.get(CLIENT_BUILD_ID_HEADER_NAME)
+							.and_then(|value| value.to_str().ok())
+							.map(str::to_owned),
+					};
+					let confirmed = response.confirms_build(expected_build);
+					*last_probe.lock().expect("last readiness response") = Some(response);
+					confirmed
 				})
 			},
 		)
@@ -1267,7 +1279,7 @@ async fn start_and_await_server(
 				&& matches!(err, ReadinessError::ProcessExited(_))
 				&& !cancel.is_cancelled()
 				&& Instant::now() < deadline
-				&& StdTcpListener::bind(("127.0.0.1", port))
+				&& StdTcpListener::bind((Ipv4Addr::LOCALHOST, port))
 					.is_err_and(|bind_err| bind_err.kind() == std::io::ErrorKind::AddrInUse)
 			{
 				let next = select_free_port(port)?;
@@ -1281,17 +1293,13 @@ async fn start_and_await_server(
 				app_port.store(0, Ordering::Release);
 			}
 			let probe_detail = last_probe
-				.lock()
-				.ok()
-				.and_then(|guard| guard.clone())
-				.map(|(status, observed_id)| {
-					format!(
-						" (last probe returned HTTP {status}, {CLIENT_BUILD_ID_HEADER_NAME}: {observed_id:?})"
-					)
-				})
+				.into_inner()
+				.expect("last readiness response")
+				.map(|response| response.diagnostic())
 				.unwrap_or_default();
 			return Err(BuildError::Dev(format!(
-				"waiting for build {expected_build} on 127.0.0.1:{port}{DEV_READINESS_PATH}: {err}{probe_detail}"
+				"waiting for build {expected_build} on {}{DEV_READINESS_PATH}: {err}{probe_detail}",
+				dev_http::origin(port)
 			)));
 		}
 		*state = DevProcessState::Ready {
@@ -1312,11 +1320,11 @@ fn select_free_port(preferred: u16) -> Result<u16, BuildError> {
 		let Some(candidate) = start.checked_add(offset) else {
 			break;
 		};
-		if StdTcpListener::bind(("127.0.0.1", candidate)).is_ok() {
+		if StdTcpListener::bind((Ipv4Addr::LOCALHOST, candidate)).is_ok() {
 			return Ok(candidate);
 		}
 	}
-	let listener = StdTcpListener::bind(("127.0.0.1", 0))
+	let listener = StdTcpListener::bind((Ipv4Addr::LOCALHOST, 0))
 		.map_err(|err| BuildError::Dev(format!("could not allocate local port: {err}")))?;
 	let port = listener
 		.local_addr()
@@ -1395,14 +1403,14 @@ async fn start_dev_events_server(
 	app_port: Arc<AtomicU16>,
 ) -> Result<(String, DevEvents, AbortOnDropHandle<()>), BuildError> {
 	let sender = DevEvents::new();
-	let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+	let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
 		.await
 		.map_err(|err| BuildError::Dev(format!("failed to bind dev events server: {err}")))?;
 	let addr: SocketAddr = listener
 		.local_addr()
 		.map_err(|err| BuildError::Dev(format!("failed to read dev events address: {err}")))?;
 	let sse_port = addr.port();
-	let origin = format!("http://127.0.0.1:{sse_port}");
+	let origin = dev_http::origin(sse_port);
 	let accept_tx = sender.clone();
 	let handle = tokio::spawn(async move {
 		let mut connections = tokio::task::JoinSet::new();
@@ -1413,9 +1421,7 @@ async fn start_dev_events_server(
 					while connections.try_join_next().is_some() {}
 					if connections.len() >= crate::contract::MAX_DEV_SSE_CONNECTIONS {
 						let _ = stream
-							.write_all(
-								b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-							)
+							.write_all(dev_http::UNAVAILABLE)
 							.await;
 						continue;
 					}
@@ -1441,7 +1447,9 @@ fn is_allowed_loopback_host(host: &str, expected_port: u16) -> bool {
 	let Some((name, port_str)) = host.rsplit_once(':') else {
 		return false;
 	};
-	(name == "127.0.0.1" || name == "[::1]" || name.eq_ignore_ascii_case("localhost"))
+	(name == dev_http::IPV4_LOOPBACK_HOST
+		|| name == dev_http::IPV6_LOOPBACK_HOST
+		|| name.eq_ignore_ascii_case(dev_http::LOCALHOST))
 		&& port_str == expected_port.to_string()
 }
 
@@ -1449,7 +1457,7 @@ fn is_allowed_loopback_origin(origin: &str, allowed_port: u16) -> bool {
 	if allowed_port == 0 {
 		return false;
 	}
-	let Some(rest) = origin.strip_prefix("http://") else {
+	let Some(rest) = origin.strip_prefix(dev_http::HTTP_PREFIX) else {
 		return false;
 	};
 	is_allowed_loopback_host(rest, allowed_port)
@@ -1474,53 +1482,35 @@ async fn handle_dev_sse_connection(
 			return Ok(());
 		}
 		request_header_bytes.extend_from_slice(&chunk[..read]);
-		if let Some(pos) = request_header_bytes
-			.windows(4)
-			.position(|w| w == b"\r\n\r\n")
+		if let Some(offset) = request_header_bytes
+			.windows(dev_http::HEADER_END.len())
+			.position(|window| window == dev_http::HEADER_END)
 		{
-			header_end = Some(pos);
+			header_end = Some(offset);
 			break;
 		}
 	}
 	let Some(header_end) = header_end else {
-		let _ = stream
-			.write_all(
-				b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-			)
-			.await;
+		let _ = stream.write_all(dev_http::HEADERS_TOO_LARGE).await;
 		return Ok(());
 	};
 	let head = String::from_utf8_lossy(&request_header_bytes[..header_end]);
-	let mut lines = head.split("\r\n");
+	let mut lines = head.split(dev_http::LINE_END);
 	let Some(request_line) = lines.next() else {
-		let _ = stream
-			.write_all(
-				b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-			)
-			.await;
+		let _ = stream.write_all(dev_http::BAD_REQUEST).await;
 		return Ok(());
 	};
 	let mut parts = request_line.split_whitespace();
 	let (Some(method), Some(path)) = (parts.next(), parts.next()) else {
-		let _ = stream
-			.write_all(
-				b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-			)
-			.await;
+		let _ = stream.write_all(dev_http::BAD_REQUEST).await;
 		return Ok(());
 	};
-	if method != "GET" {
-		let _ = stream
-			.write_all(
-				b"HTTP/1.1 405 Method Not Allowed\r\nAllow: GET\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-			)
-			.await;
+	if method != dev_http::GET {
+		let _ = stream.write_all(dev_http::METHOD_NOT_ALLOWED).await;
 		return Ok(());
 	}
 	if path != DEV_EVENTS_PATH {
-		let _ = stream
-			.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-			.await;
+		let _ = stream.write_all(dev_http::NOT_FOUND).await;
 		return Ok(());
 	}
 
@@ -1528,72 +1518,46 @@ async fn handle_dev_sse_connection(
 	let mut origin_header: Option<&str> = None;
 	for line in lines {
 		let Some((name, value)) = line.split_once(':') else {
-			let _ = stream
-				.write_all(
-					b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-				)
-				.await;
+			let _ = stream.write_all(dev_http::BAD_REQUEST).await;
 			return Ok(());
 		};
 		let trimmed = value.trim();
-		if name.eq_ignore_ascii_case("host") {
+		if name.eq_ignore_ascii_case(dev_http::HOST) {
 			if host_header.replace(trimmed).is_some() {
-				let _ = stream
-					.write_all(
-						b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-					)
-					.await;
+				let _ = stream.write_all(dev_http::BAD_REQUEST).await;
 				return Ok(());
 			}
-		} else if name.eq_ignore_ascii_case("origin") && origin_header.replace(trimmed).is_some() {
-			let _ = stream
-				.write_all(
-					b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-				)
-				.await;
+		} else if name.eq_ignore_ascii_case(dev_http::ORIGIN)
+			&& origin_header.replace(trimmed).is_some()
+		{
+			let _ = stream.write_all(dev_http::BAD_REQUEST).await;
 			return Ok(());
 		}
 	}
 	let Some(host) = host_header else {
-		let _ = stream
-			.write_all(
-				b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-			)
-			.await;
+		let _ = stream.write_all(dev_http::BAD_REQUEST).await;
 		return Ok(());
 	};
 	if !is_allowed_loopback_host(host, sse_port) {
-		stream
-			.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-			.await?;
+		stream.write_all(dev_http::FORBIDDEN).await?;
 		return Ok(());
 	}
 	let allowed_port = app_port.load(Ordering::Acquire);
 	let Some(origin) =
 		origin_header.filter(|origin| is_allowed_loopback_origin(origin, allowed_port))
 	else {
-		stream
-			.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-			.await?;
+		stream.write_all(dev_http::FORBIDDEN).await?;
 		return Ok(());
 	};
-	let cors = format!("Access-Control-Allow-Origin: {origin}\r\nVary: Origin\r\n");
 	stream
-		.write_all(
-			format!(
-				"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-cache, no-transform\r\nConnection: keep-alive\r\n{cors}\r\n: connected\n\n"
-			)
-			.as_bytes(),
-		)
+		.write_all(dev_http::event_stream_head(origin).as_bytes())
 		.await?;
 
 	let DevSubscription { snapshot, mut rx } = subscription;
 	if let Some((revision, status)) = snapshot {
 		let data = serde_json::to_string(&status).expect("dev state serializes");
 		stream
-			.write_all(
-				format!("event: {DEV_SNAPSHOT_EVENT}\nid: {revision}\ndata: {data}\n\n").as_bytes(),
-			)
+			.write_all(dev_http::snapshot(revision, &data).as_bytes())
 			.await?;
 	}
 	let mut keepalive = tokio::time::interval(Duration::from_secs(20));
@@ -1608,22 +1572,22 @@ async fn handle_dev_sse_connection(
 			}
 			received = rx.recv() => {
 				match received {
-					Ok((revision,ev)) => {
-						let json = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".to_owned());
-						stream.write_all(format!("id: {revision}\ndata: {json}\n\n").as_bytes()).await?;
+					Ok((revision, event)) => {
+						let json = serde_json::to_string(&event).expect("development event serializes");
+						stream.write_all(dev_http::update(revision, &json).as_bytes()).await?;
 					}
 					Err(broadcast::error::RecvError::Lagged(_)) => {
 						let json = serde_json::to_string(&DevEvent::Reload)
 							.expect("reload event serializes");
-						// Reset the SSE id so the browser cannot mistake this reload
+						// Reset the SSE id so that the browser cannot mistake this reload
 						// for an update that the current document already includes.
-						stream.write_all(format!("id:\ndata: {json}\n\n").as_bytes()).await?;
+						stream.write_all(dev_http::reset(&json).as_bytes()).await?;
 					}
 					Err(broadcast::error::RecvError::Closed) => break,
 				}
 			}
 			_ = keepalive.tick() => {
-				stream.write_all(b": keepalive\n\n").await?;
+				stream.write_all(dev_http::KEEPALIVE).await?;
 			}
 		}
 	}
@@ -1633,6 +1597,7 @@ async fn handle_dev_sse_connection(
 fn build_dev_metadata_extras(events_origin: &str, revision: u64) -> DevMetadataExtras {
 	let events_url = format!("{events_origin}{DEV_EVENTS_PATH}");
 	DevMetadataExtras {
+		revision,
 		dev_head_html: Some(browser::head_html()),
 		dev_body_html: Some(browser::body_html(&events_url, revision)),
 		dev_csp: Some(DevCspMetadata {
@@ -1732,6 +1697,7 @@ impl ClientRebuildKind {
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct ChangeClassification {
+	edits: Vec<PathBuf>,
 	reload_config: bool,
 	run_hooks: bool,
 	rebuild_server: bool,
@@ -1839,7 +1805,11 @@ impl WatchDebounceState {
 	where
 		F: FnMut(&[PathBuf]) -> ChangeClassification,
 	{
-		let all_changed = watch::diff_snapshots(baseline, &next_snapshot);
+		let all_changed = watch::SnapshotDiff {
+			before: baseline,
+			after: &next_snapshot,
+		}
+		.changed_paths();
 		if all_changed.is_empty() {
 			*self = Self::Idle;
 			return DebounceSnapshotOutcome::Idle;
@@ -1864,7 +1834,11 @@ impl WatchDebounceState {
 				classification,
 				deadline,
 			} => {
-				let incremental_changed = watch::diff_snapshots(latest_snapshot, &next_snapshot);
+				let incremental_changed = watch::SnapshotDiff {
+					before: latest_snapshot,
+					after: &next_snapshot,
+				}
+				.changed_paths();
 				if incremental_changed.is_empty() {
 					return DebounceSnapshotOutcome::UnchangedDeadline;
 				}
@@ -1975,8 +1949,11 @@ async fn wait_for_next_dev_event(
 	let css_hot_swap_eligible = pending.is_empty()
 		&& matches!(process_state, DevProcessState::Ready { .. })
 		&& matches!(client_state, ClientBuildState::Built(_));
-	let client_dir_fallback = matches!(client_state, ClientBuildState::Unbuilt)
-		|| pending.contains(&DevBuildStep::BuildClient);
+	let recovery = BuildRecovery {
+		client_dir_fallback: matches!(client_state, ClientBuildState::Unbuilt)
+			|| pending.contains(&DevBuildStep::BuildClient),
+		critical_css_failed,
+	};
 	let watch_sets = current_watch_sets(server_state, client_state);
 
 	enum LoopWake {
@@ -1991,6 +1968,7 @@ async fn wait_for_next_dev_event(
 			!layout.metadata_path.is_file()
 				|| !pass.summary.client_module_out_file.is_file()
 				|| !pass.summary.asset_module_out_file.is_file()
+				|| !pass.summary.check_module_out_file.is_file()
 				|| !layout.dist_dir.join(DEV_LOCK_FILE_NAME).is_file()
 				|| pass
 					.metadata
@@ -2004,8 +1982,13 @@ async fn wait_for_next_dev_event(
 
 	loop {
 		// Server startup may consume notifications while checking source edits.
-		// Generated files do not appear in source snapshots.
-		if pending.is_empty()
+		// Generated files do not appear in source snapshots. A failed start
+		// can itself be caused by a removed manifest, so restart-only work
+		// must repair missing output too. Pending build failures still wait
+		// for a new edit instead of retrying invalid input indefinitely.
+		if pending
+			.iter()
+			.all(|step| matches!(step, DevBuildStep::RestartServer))
 			&& matches!(debounce, WatchDebounceState::Idle)
 			&& needs_output_repair()
 		{
@@ -2048,15 +2031,7 @@ async fn wait_for_next_dev_event(
 					tokio::time::Instant::now(),
 					css_hot_swap_eligible,
 					|paths| {
-						classify_changes(
-							paths,
-							config,
-							dev_config,
-							layout,
-							&watch_sets,
-							client_dir_fallback,
-							critical_css_failed,
-						)
+						classify_changes(paths, config, dev_config, layout, &watch_sets, recovery)
 					},
 				);
 			}
@@ -2071,15 +2046,7 @@ async fn wait_for_next_dev_event(
 					tokio::time::Instant::now(),
 					css_hot_swap_eligible,
 					|paths| {
-						classify_changes(
-							paths,
-							config,
-							dev_config,
-							layout,
-							&watch_sets,
-							client_dir_fallback,
-							critical_css_failed,
-						)
+						classify_changes(paths, config, dev_config, layout, &watch_sets, recovery)
 					},
 				) {
 					if !pending.contains(&DevBuildStep::BuildClient) && needs_output_repair() {
@@ -2100,14 +2067,19 @@ fn is_plain_css_file(path: &Path) -> bool {
 		})
 }
 
+#[derive(Clone, Copy, Default)]
+struct BuildRecovery {
+	client_dir_fallback: bool,
+	critical_css_failed: bool,
+}
+
 fn classify_changes(
 	changed_paths: &[PathBuf],
 	config: &VormaBuildConfig,
 	dev_config: &DevConfig,
 	layout: &ResolvedLayout,
 	sets: &WatchSets<'_>,
-	client_dir_fallback: bool,
-	critical_css_failed: bool,
+	recovery: BuildRecovery,
 ) -> ChangeClassification {
 	let mut out = ChangeClassification::default();
 	for path in changed_paths {
@@ -2116,7 +2088,7 @@ fn classify_changes(
 		}
 		for hook in &config.pre_build_hooks {
 			if hook.watch_paths.iter().any(|watch| {
-				let resolved = resolve_path(&layout.root_dir, watch);
+				let resolved = layout.resolve_path(watch);
 				path == &resolved || path.starts_with(&resolved)
 			}) {
 				out.run_hooks = true;
@@ -2142,17 +2114,18 @@ fn classify_changes(
 			.entry_file
 			.parent()
 			.is_some_and(|dir| path.starts_with(dir));
-		let is_critical_recovery_css = critical_css_failed
+		let is_critical_recovery_css = recovery.critical_css_failed
 			&& in_client_dir
 			&& is_plain_css_file(path)
 			&& !sets.client_watched.contains(path)
 			&& !is_static_asset;
 		let is_client_file = is_static_asset
 			|| sets.client_watched.contains(path)
-			|| (client_dir_fallback && in_client_dir);
+			|| (recovery.client_dir_fallback && in_client_dir);
 		if (is_critical_source || is_critical_recovery_css) && !sets.client_watched.contains(path) {
 			out.client_rebuild.merge(ClientRebuildKind::CriticalCssOnly);
 		} else if is_client_file || is_critical_source {
+			out.edits.push(path.to_owned());
 			if !is_critical_source && is_plain_css_file(path) && !is_static_asset {
 				out.client_rebuild.merge(ClientRebuildKind::PlainCssOnly);
 			} else {
@@ -2160,8 +2133,14 @@ fn classify_changes(
 			}
 		}
 
+		if dev_config.on_change.is_empty() {
+			continue;
+		}
+		let Ok(relative_path) = path.strip_prefix(&layout.root_dir) else {
+			continue;
+		};
 		for rule in &dev_config.on_change {
-			if matches_on_change_rule(rule, &layout.root_dir, path) {
+			if matches_on_change_rule(rule, relative_path) {
 				for action in &rule.actions {
 					match action {
 						DevAction::RevalidateClientData => out.revalidate_client = true,
@@ -2176,28 +2155,23 @@ fn classify_changes(
 	out
 }
 
-fn matches_on_change_rule(rule: &DevOnChangeRule, root_dir: &Path, path: &Path) -> bool {
-	let Ok(rel) = path.strip_prefix(root_dir) else {
-		return false;
+fn matches_on_change_rule(rule: &DevOnChangeRule, relative_path: &Path) -> bool {
+	// The glob matcher already recognizes the platform's separators. A backslash
+	// is an ordinary filename byte on Unix.
+	let relative_path = relative_path.as_os_str().as_encoded_bytes();
+	let matches_glob_fn = |pattern: &str| {
+		let normalized = pattern.trim_start_matches("./");
+		normalized.is_empty() || fast_glob::glob_match(normalized, relative_path)
 	};
-	let rel_posix = rel.to_string_lossy().replace('\\', "/");
 	let mut matched = false;
 	for trigger in &rule.triggers {
 		if let Some(negated) = trigger.strip_prefix('!') {
-			if glob_matches(negated, &rel_posix) {
+			if matches_glob_fn(negated) {
 				matched = false;
 			}
-		} else if glob_matches(trigger, &rel_posix) {
+		} else if matches_glob_fn(trigger) {
 			matched = true;
 		}
 	}
 	matched
-}
-
-fn glob_matches(pattern: &str, rel_posix: &str) -> bool {
-	let normalized = pattern.trim_start_matches("./");
-	if normalized.is_empty() {
-		return true;
-	}
-	fast_glob::glob_match(normalized, rel_posix)
 }

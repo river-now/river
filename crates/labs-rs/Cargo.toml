@@ -1,6 +1,6 @@
 [package]
 name = "labs-rs"
-version = "0.0.1-pre.6"
+version = "0.0.1-pre.7"
 edition = "2024"
 rust-version = "1.94"
 license = "MIT OR Apache-2.0"
@@ -34,7 +34,7 @@ local-env-vault-cli = [
 inquire = { version = "0.9.4", optional = true, default-features = false, features = [
 	"crossterm",
 ] }
-primitives-rs = { version = "0.0.1-pre.17", optional = true, default-features = false }
+primitives-rs = { version = "0.0.1-pre.18", optional = true, default-features = false }
 serde = { version = "1.0.228", optional = true, features = ["derive"] }
 tokio = { version = "1.54.2", optional = true, default-features = false, features = [
 	"macros",

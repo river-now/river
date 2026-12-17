@@ -4,9 +4,6 @@
 use std::fmt;
 use std::sync::Arc;
 
-use primitives_rs::serialization::json::JsonDecodeFailureSummary;
-use serde::de::DeserializeOwned;
-
 use crate::db::{Pool, Write};
 use crate::error::{ParanoidError, ParanoidErrorKind};
 use crate::invalid_input::InvalidInputError;
@@ -20,7 +17,7 @@ use crate::queue::names::{TaskName, WorkerOwnerId};
 use crate::queue::runtime_helpers::{
 	touch_owned_running_job_execution_heartbeat, validate_queue_retry_policy,
 };
-use crate::queue::task_def::TaskDef;
+use crate::queue::task_def::TaskReader;
 
 impl JobFailure {
 	pub(in crate::queue) fn diagnostic(&self) -> std::borrow::Cow<'_, str> {
@@ -196,16 +193,17 @@ impl TaskRegistry {
 	/// Registers a task handler and retry policy for `def`.
 	///
 	/// Payloads that cannot be decoded as `T` fail permanently without invoking `handler`, and
-	/// the stored error message summarizes only the decode kind and position without quoting the
+	/// the stored error message identifies the representation without quoting the
 	/// payload.
-	pub fn register<T, F, Fut>(
+	pub fn register<T, E, F, Fut>(
 		&mut self,
-		def: &TaskDef<T>,
+		def: &TaskReader<T, E>,
 		retry_policy: RetryPolicy,
 		handler: F,
 	) -> Result<(), InvalidInputError>
 	where
-		T: DeserializeOwned + Send + 'static,
+		T: Send + 'static,
+		E: 'static,
 		F: Fn(JobExecutionCtx, T) -> Fut + Send + Sync + 'static,
 		Fut: Future<Output = Result<(), JobFailure>> + Send + 'static,
 	{
@@ -222,9 +220,9 @@ impl TaskRegistry {
 	/// timeout. A finalizer error rolls back both changes and follows the
 	/// task's failure policy. A retry runs the handler again, so external
 	/// effects in the handler must be safe to repeat.
-	pub fn register_with_finalizer<T, F, Fut, O>(
+	pub fn register_with_finalizer<T, E, F, Fut, O>(
 		&mut self,
-		def: &TaskDef<T>,
+		def: &TaskReader<T, E>,
 		retry_policy: RetryPolicy,
 		handler: F,
 		finalize_fn: impl for<'a, 'tx> Fn(
@@ -237,7 +235,8 @@ impl TaskRegistry {
 		+ 'static,
 	) -> Result<(), InvalidInputError>
 	where
-		T: DeserializeOwned + Send + 'static,
+		T: Send + 'static,
+		E: 'static,
 		F: Fn(JobExecutionCtx, T) -> Fut + Send + Sync + 'static,
 		Fut: Future<Output = Result<O, JobFailure>> + Send + 'static,
 		O: Send + 'static,
@@ -249,20 +248,19 @@ impl TaskRegistry {
 		})
 	}
 
-	fn register_task<T, F, Fut, O>(
+	fn register_task<T, E, F, Fut, O>(
 		&mut self,
-		def: &TaskDef<T>,
+		def: &TaskReader<T, E>,
 		retry_policy: RetryPolicy,
 		handler: F,
 		completion_fn: impl Fn(O) -> JobCompletion + Send + Sync + 'static,
 	) -> Result<(), InvalidInputError>
 	where
-		T: DeserializeOwned + Send + 'static,
+		T: Send + 'static,
+		E: 'static,
 		F: Fn(JobExecutionCtx, T) -> Fut + Send + Sync + 'static,
 		Fut: Future<Output = Result<O, JobFailure>> + Send + 'static,
 	{
-		let policy = def.policy();
-		policy.require_storable()?;
 		validate_queue_retry_policy(&retry_policy)?;
 		if self.tasks.contains_key(def.name()) {
 			return Err(InvalidInputError::new(
@@ -272,17 +270,20 @@ impl TaskRegistry {
 		}
 
 		let task = Arc::new((handler, completion_fn));
+		let def = def.clone();
 		Arc::make_mut(&mut self.tasks).insert(
 			def.name().clone(),
 			RegisteredTask {
+				claim: def.claim(),
 				handler: Arc::new(move |ctx| {
 					let task = Arc::clone(&task);
+					let def = def.clone();
 					Box::pin(async move {
-						let json = &ctx.claimed_job.job().payload_json;
-						let payload = serde_json::from_str::<T>(json).map_err(|source| {
-							let summary = JsonDecodeFailureSummary::from(&source);
+						let stored = &ctx.claimed_job.job().payload;
+						let payload = stored.decode(&def.schema).map_err(|_| {
 							JobFailure::permanent(format!(
-								"queue payload could not be decoded: {summary}"
+								"queue payload could not be decoded (version {}, {:?})",
+								stored.schema_version, stored.format
 							))
 						})?;
 						let (handler, completion_fn) = &*task;

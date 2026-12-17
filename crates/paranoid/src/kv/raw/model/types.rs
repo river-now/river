@@ -7,13 +7,13 @@ use std::time::Duration;
 use primitives_rs::id::time_sortable::SortableId;
 
 use crate::invalid_input::InvalidInputError;
-use crate::kv::raw::model::encryption::Namespace;
+
 use crate::kv::{
 	KeyLifetime, KeyPrefix, MAX_ACQUIRE_SLOT_CANDIDATES, MAX_DELETE_BATCH_SIZE, MAX_PAGE_LIMIT,
 	StateTimestampMicros, Ttl,
 };
 use crate::records::{
-	MAX_MANY_RECORD_ENTRIES, RawExpiredCleanupCommitted, RecordKey, RecordMetadata,
+	MAX_MANY_RECORD_ENTRIES, RecordExpiredCleanupCommitted, RecordKey, RecordMetadata,
 	RecordNamespace, check_many_record_keys,
 };
 
@@ -58,21 +58,21 @@ impl fmt::Debug for ObservedRawValue {
 	}
 }
 
-/// Result of reading one Raw record: its live value, if any, and the database clock reading of
+/// Result of reading one record: its live value, if any, and the database clock reading of
 /// the statement.
 #[derive(Debug)]
-pub struct RawValueObservation {
-	value: Option<ObservedRawValue>,
+pub struct RecordObservation<V> {
+	value: Option<V>,
 	observed_at: StateTimestampMicros,
 }
 
-impl RawValueObservation {
-	pub(crate) fn new(value: Option<ObservedRawValue>, observed_at: StateTimestampMicros) -> Self {
+impl<V> RecordObservation<V> {
+	pub(crate) fn new(value: Option<V>, observed_at: StateTimestampMicros) -> Self {
 		Self { value, observed_at }
 	}
 
 	/// Returns the live value, or `None` when the record is absent or expired.
-	pub fn value(&self) -> Option<&ObservedRawValue> {
+	pub fn value(&self) -> Option<&V> {
 		self.value.as_ref()
 	}
 
@@ -82,19 +82,19 @@ impl RawValueObservation {
 	}
 
 	/// Consumes this observation into its optional live value and database clock reading.
-	pub fn into_parts(self) -> (Option<ObservedRawValue>, StateTimestampMicros) {
+	pub fn into_parts(self) -> (Option<V>, StateTimestampMicros) {
 		(self.value, self.observed_at)
 	}
 }
 
-/// Result of a Raw write: the database clock reading and stored metadata.
+/// Result of a record write: the database clock reading and stored metadata.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct RawWriteResult {
+pub struct RecordWriteResult {
 	observed_at: StateTimestampMicros,
 	metadata: RecordMetadata,
 }
 
-impl RawWriteResult {
+impl RecordWriteResult {
 	pub(crate) fn new(observed_at: StateTimestampMicros, metadata: RecordMetadata) -> Self {
 		Self {
 			observed_at,
@@ -115,9 +115,9 @@ impl RawWriteResult {
 
 /// Result of a conditional write that writes only when a record is absent or expired.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ConditionalRawWriteResult {
+pub enum ConditionalRecordWriteResult {
 	/// The record was absent or expired, so Paranoid wrote the supplied value.
-	Created(RawWriteResult),
+	Created(RecordWriteResult),
 	/// A live record already existed, so Paranoid kept it unchanged.
 	Existing {
 		/// Database clock reading at which the record was live.
@@ -183,20 +183,20 @@ pub(crate) fn compute_lifetime(
 // Many-record requests and results
 // ---------------------------------------------------------------------------
 
-/// One entry of a many-record Raw write.
-pub struct RawSetEntry {
+/// One entry of a many-record write.
+pub struct RecordSetEntry<V> {
 	/// Record key.
 	pub key: RecordKey,
-	/// Replacement value bytes.
-	pub value: Vec<u8>,
+	/// Replacement value.
+	pub value: V,
 }
 
-/// Validated request that reads multiple Raw records in one statement.
-pub struct RawManyReadRequest {
+/// Validated request that reads multiple records in one statement.
+pub struct RecordManyReadRequest {
 	keys: Vec<RecordKey>,
 }
 
-impl RawManyReadRequest {
+impl RecordManyReadRequest {
 	/// Validates key uniqueness and batch size without database work.
 	pub fn new(keys: Vec<RecordKey>) -> Result<Self, InvalidInputError> {
 		check_many_record_keys(&keys, MAX_MANY_RECORD_ENTRIES)?;
@@ -214,24 +214,27 @@ impl RawManyReadRequest {
 	}
 }
 
-/// Result of [`PgRaw::get_many`](crate::kv::PgRaw::get_many).
+/// Result of a batched record read.
 #[derive(Debug)]
-pub enum RawManyReadResult {
+pub enum RecordManyReadResult<V> {
 	/// The request had no keys, so Paranoid performed no database work.
 	Empty,
 	/// Paranoid read every requested key at one database time.
-	Observed(RawManyObservation),
+	Observed(RecordManyObservation<V>),
 }
 
-/// Records returned by [`PgRaw::get_many`](crate::kv::PgRaw::get_many) in caller request order.
+/// Records observed in caller request order.
 #[derive(Debug)]
-pub struct RawManyObservation {
-	entries: Vec<RawManyReadEntry>,
+pub struct RecordManyObservation<V> {
+	entries: Vec<RecordManyReadEntry<V>>,
 	observed_at: StateTimestampMicros,
 }
 
-impl RawManyObservation {
-	pub(crate) fn new(entries: Vec<RawManyReadEntry>, observed_at: StateTimestampMicros) -> Self {
+impl<V> RecordManyObservation<V> {
+	pub(crate) fn new(
+		entries: Vec<RecordManyReadEntry<V>>,
+		observed_at: StateTimestampMicros,
+	) -> Self {
 		Self {
 			entries,
 			observed_at,
@@ -239,7 +242,7 @@ impl RawManyObservation {
 	}
 
 	/// Returns one entry per requested key in caller request order.
-	pub fn entries(&self) -> &[RawManyReadEntry] {
+	pub fn entries(&self) -> &[RecordManyReadEntry<V>] {
 		&self.entries
 	}
 
@@ -249,19 +252,19 @@ impl RawManyObservation {
 	}
 
 	/// Consumes this observation into its entries and database timestamp.
-	pub fn into_parts(self) -> (Vec<RawManyReadEntry>, StateTimestampMicros) {
+	pub fn into_parts(self) -> (Vec<RecordManyReadEntry<V>>, StateTimestampMicros) {
 		(self.entries, self.observed_at)
 	}
 }
 
-/// One requested key and its live Raw value, if any.
-pub struct RawManyReadEntry {
+/// One requested key and its live value, if any.
+pub struct RecordManyReadEntry<V> {
 	key: RecordKey,
-	value: Option<ObservedRawValue>,
+	value: Option<V>,
 }
 
-impl RawManyReadEntry {
-	pub(crate) fn new(key: RecordKey, value: Option<ObservedRawValue>) -> Self {
+impl<V> RecordManyReadEntry<V> {
+	pub(crate) fn new(key: RecordKey, value: Option<V>) -> Self {
 		Self { key, value }
 	}
 
@@ -271,36 +274,36 @@ impl RawManyReadEntry {
 	}
 
 	/// Returns the live value, or `None` when absent or expired.
-	pub fn value(&self) -> Option<&ObservedRawValue> {
+	pub fn value(&self) -> Option<&V> {
 		self.value.as_ref()
 	}
 
 	/// Consumes this entry into its key and optional live value.
-	pub fn into_parts(self) -> (RecordKey, Option<ObservedRawValue>) {
+	pub fn into_parts(self) -> (RecordKey, Option<V>) {
 		(self.key, self.value)
 	}
 }
 
-impl fmt::Debug for RawManyReadEntry {
+impl<V> fmt::Debug for RecordManyReadEntry<V> {
 	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
 		formatter
-			.debug_struct("RawManyReadEntry")
+			.debug_struct("RecordManyReadEntry")
 			.field("key", &self.key)
-			.field("value", &self.value)
+			.field("present", &self.value.is_some())
 			.finish()
 	}
 }
 
-/// Validated request that writes multiple Raw records in one set-based statement.
-pub struct RawManySetRequest {
+/// Validated request that writes multiple records in one set-based statement.
+pub struct RecordManySetRequest<V> {
 	keys: Vec<RecordKey>,
-	values: Vec<Vec<u8>>,
+	values: Vec<V>,
 	ttl: Ttl,
 }
 
-impl RawManySetRequest {
+impl<V> RecordManySetRequest<V> {
 	/// Validates key uniqueness and batch size without database work.
-	pub fn new(entries: Vec<RawSetEntry>, ttl: Ttl) -> Result<Self, InvalidInputError> {
+	pub fn new(entries: Vec<RecordSetEntry<V>>, ttl: Ttl) -> Result<Self, InvalidInputError> {
 		let (keys, values): (Vec<_>, Vec<_>) = entries
 			.into_iter()
 			.map(|entry| (entry.key, entry.value))
@@ -324,14 +327,14 @@ impl RawManySetRequest {
 		self.ttl
 	}
 
-	pub(crate) fn into_parts(self) -> (Vec<RecordKey>, Vec<Vec<u8>>, Ttl) {
+	pub(crate) fn into_parts(self) -> (Vec<RecordKey>, Vec<V>, Ttl) {
 		(self.keys, self.values, self.ttl)
 	}
 }
 
-/// Result of [`PgRaw::set_many`](crate::kv::PgRaw::set_many).
+/// Result of a batched record write.
 #[derive(Debug)]
-pub enum RawManyWriteResult {
+pub enum RecordManyWriteResult {
 	/// The request had no entries, so Paranoid performed no database work.
 	Empty,
 	/// Paranoid wrote every entry in one statement.
@@ -339,7 +342,7 @@ pub enum RawManyWriteResult {
 		/// Number of written records.
 		count: usize,
 		/// Database clock reading and metadata shared by every written entry.
-		outcome: RawWriteResult,
+		outcome: RecordWriteResult,
 	},
 }
 
@@ -453,7 +456,9 @@ pub enum RecordPageVisibility {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum RecordDomain {
-	Raw(Namespace),
+	Raw(RecordNamespace),
+	EncryptedRaw(RecordNamespace),
+	EncryptedDocument(RecordNamespace),
 	Document(RecordNamespace),
 }
 
@@ -491,10 +496,11 @@ impl fmt::Debug for RecordPageCursor {
 	}
 }
 
-/// Validated request for one page of keys or raw values.
+/// Validated request for one page of keys or values.
 ///
 /// The candidate limit counts keys before the visibility filter. The payload
-/// budget counts the bytes in returned keys and, for value pages, their values.
+/// budget counts stored key and value bytes, including document headers and
+/// encryption overhead. Key-only pages charge only the key bytes.
 /// Metadata, cursor bytes, database work, and allocation overhead are separate.
 /// A zero budget permits empty payloads. Either limit can change between pages.
 /// Follow the cursor even on an empty page. Each page uses a new snapshot.
@@ -601,47 +607,18 @@ impl RecordPageRequest {
 	}
 }
 
-/// A raw record with its key, bytes, and metadata.
-pub struct RawValuePageEntry {
-	key: RecordKey,
-	bytes: Vec<u8>,
-	metadata: RecordMetadata,
+/// One record with its key, value and metadata.
+pub struct RecordValuePageEntry<V> {
+	/// The record key.
+	pub key: RecordKey,
+	/// The value and its metadata.
+	pub value: V,
 }
 
-impl RawValuePageEntry {
-	pub(crate) fn new(key: RecordKey, bytes: Vec<u8>, metadata: RecordMetadata) -> Self {
-		Self {
-			key,
-			bytes,
-			metadata,
-		}
-	}
-
-	/// Returns the record key.
-	pub fn key(&self) -> &RecordKey {
-		&self.key
-	}
-
-	/// Returns the stored bytes.
-	pub fn bytes(&self) -> &[u8] {
-		&self.bytes
-	}
-
-	/// Returns the record metadata.
-	pub fn metadata(&self) -> RecordMetadata {
-		self.metadata
-	}
-
-	/// Consumes this entry into its key, bytes, and metadata.
-	pub fn into_parts(self) -> (RecordKey, Vec<u8>, RecordMetadata) {
-		(self.key, self.bytes, self.metadata)
-	}
-}
-
-impl fmt::Debug for RawValuePageEntry {
+impl<V> fmt::Debug for RecordValuePageEntry<V> {
 	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
 		formatter
-			.debug_struct("RawValuePageEntry")
+			.debug_struct("RecordValuePageEntry")
 			.field("key", &self.key)
 			.finish_non_exhaustive()
 	}
@@ -744,13 +721,13 @@ impl<T> RecordPage<T> {
 // ---------------------------------------------------------------------------
 
 /// Validated candidate keys (canonical byte order) and expiring TTL for slot acquisition.
-pub struct RawSlotSelectionRequest {
+pub(crate) struct SlotSelection {
 	sorted_keys: Vec<RecordKey>,
 	input_indexes: Vec<usize>,
 	ttl: Ttl,
 }
 
-impl RawSlotSelectionRequest {
+impl SlotSelection {
 	/// Validates candidate uniqueness, count limit, and positive expiring TTL without database
 	/// work.
 	pub fn new(candidates: Vec<RecordKey>, ttl: Ttl) -> Result<Self, InvalidInputError> {
@@ -789,20 +766,16 @@ impl RawSlotSelectionRequest {
 	}
 }
 
-/// Validated Raw slot acquisition request.
-pub struct RawSlotRequest {
-	selection: RawSlotSelectionRequest,
-	value: Vec<u8>,
+/// Validated record slot acquisition request.
+pub struct RecordSlotRequest<V> {
+	selection: SlotSelection,
+	value: V,
 }
 
-impl RawSlotRequest {
+impl<V> RecordSlotRequest<V> {
 	/// Validates candidates and expiring TTL without database work.
-	pub fn new(
-		candidates: Vec<RecordKey>,
-		value: Vec<u8>,
-		ttl: Ttl,
-	) -> Result<Self, InvalidInputError> {
-		let selection = RawSlotSelectionRequest::new(candidates, ttl)?;
+	pub fn new(candidates: Vec<RecordKey>, value: V, ttl: Ttl) -> Result<Self, InvalidInputError> {
+		let selection = SlotSelection::new(candidates, ttl)?;
 		Ok(Self { selection, value })
 	}
 
@@ -811,14 +784,14 @@ impl RawSlotRequest {
 		self.selection.is_empty()
 	}
 
-	pub(crate) fn into_parts(self) -> (RawSlotSelectionRequest, Vec<u8>) {
+	pub(crate) fn into_parts(self) -> (SlotSelection, V) {
 		(self.selection, self.value)
 	}
 }
 
-/// Result of acquiring a bounded Raw slot.
+/// Result of acquiring a bounded record slot.
 #[derive(Debug)]
-pub enum RawSlotResult {
+pub enum RecordSlotResult {
 	/// The request had no candidates, so Paranoid performed no database work.
 	Empty,
 	/// Every candidate held a live record or was locked by another transaction.
@@ -831,7 +804,7 @@ pub enum RawSlotResult {
 		/// The selected key.
 		key: RecordKey,
 		/// Database time and stored metadata of the write.
-		outcome: RawWriteResult,
+		outcome: RecordWriteResult,
 	},
 }
 
@@ -1041,12 +1014,12 @@ impl RecordSelectionDeleteResult {
 
 /// Validated request for a paced multi-batch expired-record cleanup run on a pool.
 #[derive(Clone, Debug)]
-pub struct RawExpiredCleanupRunRequest {
+pub struct RecordExpiredCleanupRunRequest {
 	batch: RecordDeleteBatchRequest,
 	delay_between_full_batches: Duration,
 }
 
-impl RawExpiredCleanupRunRequest {
+impl RecordExpiredCleanupRunRequest {
 	/// Validates batch size without database work.
 	pub fn new(
 		selection: RecordKeySelection,
@@ -1074,14 +1047,14 @@ impl RawExpiredCleanupRunRequest {
 
 /// Result of a completed paced expired-record cleanup run.
 #[derive(Debug)]
-pub struct RawExpiredCleanupRunResult {
-	committed: RawExpiredCleanupCommitted,
+pub struct RecordExpiredCleanupRunResult {
+	committed: RecordExpiredCleanupCommitted,
 	last_batch: RecordDeleteBatchResult,
 }
 
-impl RawExpiredCleanupRunResult {
+impl RecordExpiredCleanupRunResult {
 	pub(crate) fn new(
-		committed: RawExpiredCleanupCommitted,
+		committed: RecordExpiredCleanupCommitted,
 		last_batch: RecordDeleteBatchResult,
 	) -> Self {
 		Self {
@@ -1091,7 +1064,7 @@ impl RawExpiredCleanupRunResult {
 	}
 
 	/// Returns the cumulative totals across all committed batches.
-	pub fn committed(&self) -> RawExpiredCleanupCommitted {
+	pub fn committed(&self) -> RecordExpiredCleanupCommitted {
 		self.committed
 	}
 

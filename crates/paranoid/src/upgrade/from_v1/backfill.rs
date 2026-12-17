@@ -222,8 +222,8 @@ async fn backfill_core_batch(
 			insert_migrated_kv_row(
 				tx,
 				ctx,
-				c::KV_DOMAIN_CORE_RAW,
-				b"",
+				c::KV_DOMAIN_RAW,
+				c::CORE_RAW_NAMESPACE,
 				&key,
 				None,
 				None,

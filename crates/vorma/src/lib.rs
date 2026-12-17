@@ -4,20 +4,25 @@
 //!
 //! An application creates its [`App`] from declarations and calls
 //! [`App::load`] to read the build directory when its server starts.
-//! In production, the build never changes; in development, Vorma reads the
-//! build's metadata again for each request. The application creates a
-//! [`memoized_tasks::TaskRuntime`] that holds its state, creates an
-//! [`AppService`] with [`LoadedApp::service`], and mounts that Tower service
-//! on its own server, together with the layer from
-//! [`LoadedApp::static_public_assets_layer`] unless another file server
-//! serves the static public assets. Code outside Vorma's requests, such as host
-//! routes and background jobs, creates task contexts from the same runtime.
+//! Vorma keeps that build in production. In development it reads the build
+//! metadata again on each Vorma request.
+//!
+//! Call [`LoadedApp::service`] with the application's [`memoized_tasks::TaskRuntime`]
+//! and a function that mounts Vorma's [`AppService`]. Use
+//! [`std::convert::identity`] to serve Vorma's routes directly, or assemble
+//! host routes and middleware such as authentication inside the function.
+//! Serve the resulting [`MountedApp`] on the HTTP server. It answers
+//! development readiness probes directly and sends all other requests to
+//! the host service.
+//! Use [`LoadedApp::static_public_assets_layer`] unless another file server
+//! serves the static public assets. Host routes and background jobs can
+//! create task contexts from the same runtime.
 //!
 //! An application depends only on `vorma`. The task API is [`memoized_tasks`], and
 //! TypeScript generation is [`tsgen`] with the [`TsGen`] derive.
 //!
 //! Every handler returns `Result<Success, TerminalOutcome<DeclaredError>>`. The
-//! success value is a builder: [`Render`] for a server view loader,
+//! success value for a reusable data loader is the data itself. Other handlers use [`Render`] for a server view loader,
 //! [`ApiEndpointResult`] for an API endpoint (from [`Respond`],
 //! [`ApiEndpointRedirect`], or [`NotModified`], with `.into()`), and [`Continue`]
 //! for task middleware. A [`Redirect`] or a [`Failure`] ends a handler through
@@ -33,6 +38,11 @@
 //!   [`View::immediate`] for routes that can render pending loader
 //!   results. [`AppBuilder::immediate_pack`] lets the client resolve a bounded
 //!   set of destinations locally once the shell's pack is ready.
+//! - **Verified data reuse:** The optional `coherence` feature makes
+//!   successful data-only loaders eligible for conditional reuse. Applications
+//!   bind each request after middleware and record every mutable dependency.
+//!   Active views and queries can also follow committed writes through a
+//!   single live subscription. Ordinary loaders always execute.
 //! - **Typed URL search parameters:** Top-level search fields use three
 //!   value-disjoint forms: plain single values for non-nullable scalars and
 //!   `Option<Scalar>`, repeated plain keys (`?tag=a&tag=b`) for `Vec<Scalar>`,
@@ -58,11 +68,14 @@
 
 mod app;
 mod build_output;
+#[cfg(feature = "coherence")]
+pub mod coherence;
 mod csp;
 mod ctx;
 mod declarations;
 mod declarations_export;
 mod document;
+mod event_stream;
 mod execution;
 mod finalize;
 mod form;
@@ -75,13 +88,17 @@ mod result;
 mod search;
 mod service;
 mod static_public_asset;
+#[cfg(feature = "request-testing")]
+pub mod testing;
 mod theme;
 
 pub use app::{
 	ApiApp, ApiAppBuilder, App, AppBuilder, LoadedApiApp, LoadedApp, StartupError,
 	StartupErrorKind, is_dev, server_port_from_env,
 };
-pub use build_output::{CspSources, StaticPublicAssets, TestBuild};
+pub use build_output::{
+	CspSources, MissingPublicAsset, PublicAsset, StaticPublicAssets, TestBuild,
+};
 pub use csp::{CspPolicy, CspPolicyError, DefaultCsp};
 pub use ctx::{
 	ApiEndpointCtx, MatchedApiEndpoint, MatchedPage, PageRenderMode, PageRequestMode, PatternMatch,
@@ -94,6 +111,7 @@ pub use declarations::{
 pub use document::{
 	AttrMatch, AttrValue, HeadChild, HeadDedupeRule, HeadElement, HeadItem, HeadReplacement,
 };
+pub use event_stream::{EventProducer, EventSender, EventStreamError, EventStreamFailure};
 pub use finalize::VormaBody;
 pub use form::{FormInput, UploadedFile};
 pub use href::{HrefError, PageHrefs};
@@ -104,20 +122,22 @@ pub use primitives_rs::http::cross_origin_protection::{
 	OriginSchemePolicy, TrustedOrigin, TrustedOriginError,
 };
 pub use result::{
-	ApiEndpointRedirect, ApiEndpointResult, ApiEndpointTarget, Continue, Failure,
+	ApiEndpointRedirect, ApiEndpointResult, ApiEndpointTarget, Continue, EventStream, Failure,
 	InvalidResultError, NoDeclaredError, NotModified, PageTarget, Redirect, RedirectStatus,
 	RedirectTarget, Render, RequestRejected, Respond, TerminalOutcome,
 };
 pub use service::{
-	AppService, NotFound, NotFoundPageService, StaticPublicAssetsLayer, StaticPublicAssetsService,
+	AppService, MountedApp, NotFound, NotFoundPageService, StaticPublicAssetsLayer,
+	StaticPublicAssetsService,
 };
 pub use static_public_asset::StaticPublicAssetBody;
 pub use theme::{ThemeConfig, ThemeMetaContent, ThemePreference};
 pub use tsgen::TsGen;
 pub use vorma_contract::contract::{
-	DEV_SERVER_PORT_ENV_VAR, DeclarationContract, EXPORT_CONTRACT_ARG, TransitionMode,
+	ApiEndpointResponseKind, DEFAULT_DEV_PORT, DEFAULT_DIST_DIR, DEV_SERVER_PORT_ENV_VAR,
+	DeclarationContract, EXPORT_CONTRACT_ARG, TransitionMode, VERIFY_BUILD_ARG,
 };
-pub use vorma_macros::{api_pattern, view_pattern};
+pub use vorma_macros::{api_pattern, public_assets, view_pattern};
 
 /// TypeScript generation: the [`TsGen`](trait@tsgen::TsGen) trait that
 /// declared inputs, outputs, and errors implement, the types that describe
@@ -126,7 +146,8 @@ pub use vorma_macros::{api_pattern, view_pattern};
 pub mod tsgen {
 	pub use primitives_rs::tsgen::declarations::TsGen;
 	pub use primitives_rs::tsgen::{
-		Error, FieldDef, FieldPresence, IntegerString, ModuleError, PhaseNaming, RawTsPart,
+		Error, Exported, ExportedField, ExportedTypeDef, ExportedTypeRef, FieldDef, FieldPresence,
+		IntegerDomain, IntegerString, IntegerStringDomain, ModuleError, PhaseNaming, RawTsPart,
 		RecordType, Result, TypeDef, TypeGraph, TypeIdentity, TypeModule, TypePhase, TypeRef,
 		TypeRegistry, WideInteger, declarations, render,
 	};
@@ -138,6 +159,7 @@ pub mod tsgen {
 /// Vorma's stable application API.
 #[doc(hidden)]
 pub mod __internal {
+	pub use crate::build_output::{PublicAssetDigest, checked_public_asset};
 	pub use crate::declarations::{ApiEndpointInputKind, ApiEndpointInputSource, InputError};
 	pub use crate::form::FormBody;
 	pub use crate::pattern::DecodedMatch;

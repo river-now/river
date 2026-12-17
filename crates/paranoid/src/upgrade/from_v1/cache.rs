@@ -3,6 +3,7 @@
 use crate::contract::constants as c;
 use crate::db::audited_sql::PgStatementMicrosSql;
 use crate::db::{AccessMode, Tx, Write, owned_portable_query};
+use crate::fleet::acquisition_capability::RenewalTokens;
 use crate::fleet::cache::CacheWrite;
 use crate::installation::context::RuntimeContext;
 use crate::installation::layout::V1LegacyLayout;
@@ -475,7 +476,13 @@ pub(crate) async fn try_acquire_cache_in_v1(
 				&& let Some(Some(entry)) =
 					fetch_cache_in_v1(tx, ctx, cache_key, key_parts, reader).await?
 			{
-				release_lease_in_v1_pinned(tx, ctx, &lease_key, lease_token).await?;
+				release_lease_in_v1_pinned(
+					tx,
+					ctx,
+					&lease_key,
+					RenewalTokens::Confirmed(lease_token),
+				)
+				.await?;
 				return Ok(Some(V1CacheAcquireOutcome::Fresh(entry)));
 			}
 			V1CacheAcquireOutcome::Acquired {
@@ -536,7 +543,9 @@ pub(crate) async fn publish_cache_and_release_in_v1(
 		super::codec::legacy_cache_lease_key(namespace, lease_key).ok_or_else(|| {
 			V1BridgeError::precondition_failed("V1 cannot represent this cache lease")
 		})?;
-	if !release_lease_in_v1_pinned(tx, ctx, &lease_key, lease_token).await? {
+	if !release_lease_in_v1_pinned(tx, ctx, &lease_key, RenewalTokens::Confirmed(lease_token))
+		.await?
+	{
 		return Ok(None);
 	}
 	if read_v1_cache_epoch_for_migrating(tx, &ctx.v1_layout, cache_key)

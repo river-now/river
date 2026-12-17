@@ -1,8 +1,7 @@
-use super::connection::{GuardedPoolConnection, TransactionConnection};
 use super::statement_state::StatementInterruption;
+use super::{connection::TransactionConnection, reservoir::Reservoir};
 use crate::contract::constants::{
-	DB_BEGIN_TRANSACTION_LABEL as BEGIN_TRANSACTION_LABEL,
-	DB_SET_LOCAL_CLIENT_CONNECTION_CHECK_INTERVAL_PREFIX_SQL, DB_TX_COMMIT_LABEL as COMMIT_LABEL,
+	DB_BEGIN_TRANSACTION_LABEL as BEGIN_TRANSACTION_LABEL, DB_TX_COMMIT_LABEL as COMMIT_LABEL,
 	DB_TX_COMMIT_PROBE_LABEL as COMMIT_PROBE_LABEL, DB_TX_COMMIT_PROBE_SQL,
 	DB_TX_ROLLBACK_LABEL as ROLLBACK_LABEL,
 };
@@ -11,10 +10,9 @@ use crate::db::transaction_ending::{
 };
 use crate::db::{
 	DatabaseError, DatabaseOperationKind, DatabaseOperationObserver, TransactionPhase,
-	raw_simple_sql,
+	wire::Request,
 };
-use sqlx::{Database, PgPool, Postgres, SqlSafeStr};
-use sqlx_core::transaction::TransactionManager;
+
 use std::fmt;
 use std::sync::Arc;
 
@@ -27,16 +25,12 @@ use std::sync::Arc;
 /// that statement, so it never returns to the pool as usable, and the pool opens a replacement
 /// for later operations. PostgreSQL rolls back a transaction after its connection closes.
 ///
-/// A transaction-control statement that Paranoid has started (`BEGIN`, `COMMIT`, `ROLLBACK`)
-/// is the exception to that interruptibility. It runs in a task of its own, so a caller that
-/// drops its future after Paranoid sent the statement does not stop it: the task reads the
-/// statement's answer and then returns the connection to the pool, or closes it when the
-/// answer shows that the connection is not safe to reuse. A pooler between Paranoid and
-/// PostgreSQL then sees the statement end instead of a client that disconnects while the
-/// statement is in flight, so the transaction's fate does not depend on whether a pooler is
-/// present. A dropped future yields no result.
+/// Once started, transaction control runs to completion. A caller that
+/// leaves while waiting transfers the exchange and its retained resources
+/// to the pool runtime. No result is delivered after abandonment.
 pub(super) struct OwnedTransaction {
 	connection: TransactionConnection,
+	commit_observers: Vec<Box<dyn FnOnce(bool) + Send>>,
 	/// Retained by the background ending task, including when the commit caller cancels.
 	retained_resources: Vec<Box<dyn std::any::Any + Send + Sync>>,
 }
@@ -57,7 +51,6 @@ impl Drop for UndeliveredTransaction {
 	fn drop(&mut self) {
 		if let Some(transaction) = self.0.take() {
 			let runtime = transaction.connection.runtime_handle().clone();
-			let _enter = runtime.enter();
 			runtime.spawn(async move {
 				transaction.abandon_begun_transaction().await;
 			});
@@ -74,7 +67,7 @@ enum EndingStatement {
 		attempted: CommitAttemptMarker,
 	},
 	Rollback {
-		recorded: Result<(), sqlx::Error>,
+		recorded: Result<(), crate::db::DriverError>,
 	},
 }
 
@@ -110,12 +103,12 @@ fn requested_ending_error(
 
 /// Driver causes retained until the consuming transaction publishes its typed failure.
 struct TransactionEndingFailure {
-	primary: Arc<sqlx::Error>,
+	primary: Arc<crate::db::DriverError>,
 	rollback: Option<Box<Self>>,
 }
 
-impl From<sqlx::Error> for TransactionEndingFailure {
-	fn from(primary: sqlx::Error) -> Self {
+impl From<crate::db::DriverError> for TransactionEndingFailure {
+	fn from(primary: crate::db::DriverError) -> Self {
 		Self {
 			primary: Arc::new(primary),
 			rollback: None,
@@ -124,7 +117,7 @@ impl From<sqlx::Error> for TransactionEndingFailure {
 }
 
 impl TransactionEndingFailure {
-	fn with_rollback(primary: Arc<sqlx::Error>, rollback: Result<(), Self>) -> Self {
+	fn with_rollback(primary: Arc<crate::db::DriverError>, rollback: Result<(), Self>) -> Self {
 		Self {
 			primary,
 			rollback: rollback.err().map(Box::new),
@@ -154,7 +147,7 @@ pub(super) fn record_transaction_control(
 	kind: DatabaseOperationKind,
 	label: &'static str,
 	statement: Option<&str>,
-) -> Result<(), sqlx::Error> {
+) -> Result<(), crate::db::DriverError> {
 	match operation_observer {
 		Some(operation_observer) => operation_observer.record_operation(kind, label, statement),
 		None => Ok(()),
@@ -162,16 +155,57 @@ pub(super) fn record_transaction_control(
 }
 
 pub(super) struct BeginOwnedTransactionInput<'a> {
-	pub(super) pool: &'a PgPool,
-	pub(super) runtime: tokio::runtime::Handle,
+	pub(super) pool: &'a Reservoir,
 	pub(super) begin_statement: &'static str,
 	pub(super) client_connection_check_interval_millis: u32,
 	pub(super) interrupted_statement: Arc<StatementInterruption>,
 }
 
 impl OwnedTransaction {
+	pub(super) fn after_point(connection: TransactionConnection) -> Self {
+		let mut transaction = Self {
+			connection,
+			retained_resources: Vec::new(),
+			commit_observers: Vec::new(),
+		};
+		transaction.connection.confirm_begin();
+		transaction
+	}
+
 	pub(super) fn connection_mut(&mut self) -> &mut TransactionConnection {
 		&mut self.connection
+	}
+
+	/// Transfer the entire lease and its retained resources together. If a
+	/// savepoint caller abandons the operation, its interrupted transaction
+	/// cannot resume. The detached control reads through Sync and discards
+	/// the still-active session before releasing those resources.
+	pub(super) async fn savepoint(
+		&mut self,
+		request: Request,
+	) -> Result<Result<crate::db::wire::Response, crate::db::DriverError>, crate::db::DriverError>
+	{
+		let mut lease = self.connection.take_active_lease();
+		let resources = std::mem::take(&mut self.retained_resources);
+		let (lease, resources, result) =
+			super::control::finish(self.connection.runtime_handle(), async move {
+				let result = async {
+					let connection = lease.connection_mut();
+					let mut response = connection.start(request)?;
+					if response.next(connection).await?.is_some() {
+						return Err(crate::db::DriverError::Protocol(
+							"unexpected data in a savepoint exchange",
+						));
+					}
+					Ok(response)
+				}
+				.await;
+				(lease, resources, result)
+			})
+			.await?;
+		self.connection.finish_savepoint(lease);
+		self.retained_resources = resources;
+		Ok(result)
 	}
 
 	pub(super) fn retained<T: std::any::Any>(&self) -> impl Iterator<Item = &T> {
@@ -182,6 +216,10 @@ impl OwnedTransaction {
 
 	pub(super) fn retain_resource(&mut self, resource: Box<dyn std::any::Any + Send + Sync>) {
 		self.retained_resources.push(resource);
+	}
+
+	pub(super) fn on_commit_result(&mut self, observer_fn: impl FnOnce(bool) + Send + 'static) {
+		self.commit_observers.push(Box::new(observer_fn));
 	}
 
 	pub(super) fn note_statement_failure(&self) {
@@ -204,38 +242,46 @@ impl OwnedTransaction {
 	) -> Result<Self, DatabaseError> {
 		let BeginOwnedTransactionInput {
 			pool,
-			runtime,
 			begin_statement,
 			client_connection_check_interval_millis,
 			interrupted_statement,
 		} = input;
-		let guarded = GuardedPoolConnection::acquire(pool, runtime.clone())
-			.await
-			.map_err(|driver_error| Self::begin_error(begin_statement, driver_error))?;
-		// The transaction exists before BEGIN is sent, so a transaction that the task cannot
-		// finish closes the connection.
-		let transaction = OwnedTransaction {
-			connection: TransactionConnection::new_beginning(guarded, interrupted_statement),
-			retained_resources: Vec::new(),
-		};
-		let task = {
-			let _enter = runtime.enter();
-			runtime.spawn(async move {
+		let start = async || {
+			let guarded = pool
+				.acquire()
+				.await
+				.map_err(|driver_error| Self::begin_error(begin_statement, driver_error))?;
+			// The transaction exists before BEGIN is sent, so a transaction that the task cannot
+			// finish closes the connection.
+			let transaction = OwnedTransaction {
+				commit_observers: Vec::new(),
+				connection: TransactionConnection::new_beginning(
+					guarded,
+					interrupted_statement.clone(),
+				),
+				retained_resources: Vec::new(),
+			};
+			let begun = super::control::finish(pool.runtime(), async move {
 				transaction
 					.run_begin(begin_statement, client_connection_check_interval_millis)
 					.await
 					.map(|begun| UndeliveredTransaction(Some(begun)))
 			})
-		};
-		let begun = task
 			.await
-			.map_err(|_| Self::begin_error(begin_statement, sqlx::Error::WorkerCrashed))??;
-		Ok(begun.deliver())
+			.map_err(|error| Self::begin_error(begin_statement, error))??;
+			Ok::<_, DatabaseError>(begun.deliver())
+		};
+		// A disconnected BEGIN can never contain application work. On a
+		// checkout race replace the socket once before invoking any caller.
+		match start().await {
+			Err(error) if error.driver_error().disconnected() => start().await,
+			result => result,
+		}
 	}
 
 	pub(super) fn begin_error(
 		begin_statement: &'static str,
-		driver_error: sqlx::Error,
+		driver_error: crate::db::DriverError,
 	) -> DatabaseError {
 		DatabaseError::for_transaction(
 			BEGIN_TRANSACTION_LABEL,
@@ -250,23 +296,13 @@ impl OwnedTransaction {
 		begin_statement: &'static str,
 		client_connection_check_interval_millis: u32,
 	) -> Result<Self, DatabaseError> {
-		let begun = <Postgres as Database>::TransactionManager::begin(
-			self.connection.connection_mut(),
-			Some(
-				sqlx::AssertSqlSafe(format!(
-					"{begin_statement}; {DB_SET_LOCAL_CLIENT_CONNECTION_CHECK_INTERVAL_PREFIX_SQL}{client_connection_check_interval_millis}"
-				))
-				.into_sql_str(),
-			),
-		)
-		.await;
-		if let Err(driver_error) = begun {
-			// The driver counts no transaction after a failed `BEGIN`, so it would queue no
-			// rollback, but the session can still be inside the transaction block that the
-			// `BEGIN` opened. The connection stays `Beginning`, and dropping the transaction
-			// closes it.
-			return Err(Self::begin_error(begin_statement, driver_error));
-		}
+		let request = Request::begin(begin_statement, client_connection_check_interval_millis)
+			.map_err(|error| Self::begin_error(begin_statement, error))?;
+		self.connection
+			.connection_mut()
+			.control(request)
+			.await
+			.map_err(|error| Self::begin_error(begin_statement, error))?;
 		self.connection.confirm_begin();
 		Ok(self)
 	}
@@ -294,7 +330,7 @@ impl OwnedTransaction {
 	pub(super) async fn rollback(
 		self,
 		request: PendingTransactionEnding,
-		recorded: Result<(), sqlx::Error>,
+		recorded: Result<(), crate::db::DriverError>,
 	) -> Result<(), DatabaseError> {
 		self.end(EndingStatement::Rollback { recorded }, request)
 			.await
@@ -308,14 +344,9 @@ impl OwnedTransaction {
 		self.connection.start_ending();
 		let pending = request.shared();
 		let runtime = self.connection.runtime_handle().clone();
-		let task = {
-			let _enter = runtime.enter();
-			runtime.spawn(async move { self.run_ending_statement(statement, request).await })
-		};
-		match task.await {
-			Ok(result) => result,
-			Err(_) => Err(pending.abandoned_error(sqlx::Error::WorkerCrashed)),
-		}
+		super::control::finish(&runtime, self.run_ending_statement(statement, request))
+			.await
+			.map_err(|error| pending.abandoned_error(error))?
 	}
 
 	async fn run_ending_statement(
@@ -339,15 +370,24 @@ impl OwnedTransaction {
 					});
 					match fault {
 						Some(fault) => Err(self.connection.fail_statement(fault).await),
-						None => raw_simple_sql(DB_TX_COMMIT_PROBE_SQL)
-							.execute(self.connection.connection_mut())
-							.await
-							.map(|_| ()),
+						None => {
+							self.connection
+								.connection_mut()
+								.control(
+									Request::single(DB_TX_COMMIT_PROBE_SQL).expect("probe SQL"),
+								)
+								.await
+						}
 					}
 				} else {
 					Ok(())
 				};
 				if let Err(primary) = probe {
+					if self.connection.connection_mut().session()
+						== crate::db::wire::Session::Unconfirmed
+					{
+						return Err(ending_error(&request, primary.into()));
+					}
 					let primary = Arc::new(primary);
 					let recorded = record_transaction_control(
 						observer.as_ref(),
@@ -363,10 +403,14 @@ impl OwnedTransaction {
 					Err(error)
 				} else {
 					attempted.mark_attempted();
-					let committed = <Postgres as Database>::TransactionManager::commit(
-						self.connection.connection_mut(),
-					)
-					.await;
+					let committed = self
+						.connection
+						.connection_mut()
+						.control(Request::commit().expect("commit SQL"))
+						.await;
+					for observer_fn in self.commit_observers {
+						observer_fn(committed.is_ok());
+					}
 					self.connection
 						.finish(committed)
 						.map_err(|failure| ending_error(&request, failure.into()))
@@ -386,14 +430,14 @@ impl OwnedTransaction {
 
 	async fn perform_rollback(
 		mut self,
-		recorded: Result<(), sqlx::Error>,
+		recorded: Result<(), crate::db::DriverError>,
 	) -> Result<(), TransactionEndingFailure> {
 		let rolled_back = match recorded {
 			Ok(()) => {
-				<Postgres as Database>::TransactionManager::rollback(
-					self.connection.connection_mut(),
-				)
-				.await
+				self.connection
+					.connection_mut()
+					.control(Request::rollback().expect("rollback SQL"))
+					.await
 			}
 			Err(error) => Err(error),
 		};

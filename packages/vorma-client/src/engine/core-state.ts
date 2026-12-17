@@ -30,6 +30,8 @@ export type RouteEntry = {
 	readonly match: AnyPatternMatch<RuntimeApp>;
 	/** The view's client definition; undefined for a view without one. */
 	readonly view: RendererNeutralViewDef | undefined;
+	/** A pending or settled client loader owns this output slot, even when the result is undefined. */
+	readonly hasClientLoader: boolean;
 	/** Route-scoped Effect `Scope` and `retainResource` ownership for this mounted layer. */
 	readonly layerResources: LayerResources;
 };

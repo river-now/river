@@ -9,7 +9,7 @@ use crate::error::ParanoidError;
 use crate::installation::format_fence::check_row_format_version;
 use crate::installation::mode::RuntimeMode;
 use crate::kv::raw::model::types::{DeleteBound, DeleteCursor};
-use crate::kv::scan::append_prefix_bounds;
+use crate::kv::scan::{append_prefix_bounds, exclude_native_locks};
 use crate::kv::{
 	RecordDeleteBatchRequest, RecordDeleteBatchResult, RecordDeleteContention, RecordDeleteKind,
 	RecordKey, StateTimestampMicros,
@@ -67,31 +67,38 @@ impl Entries {
 		if migrating {
 			// Both arms use the same statement snapshot. A key moves atomically
 			// from V1 to V2 and occupies one position in this ordered stream.
-			sql.push_text("(SELECT key,expires_at FROM ");
+			sql.push_text("(SELECT l.key, l.expires_at FROM ");
 			sql.push_argument(table);
-			sql.push_text(" WHERE namespace OPERATOR(pg_catalog.=) $1 AND body IS NOT NULL UNION ALL SELECT key,expires_at FROM ");
+			sql.push_text(" l WHERE l.namespace OPERATOR(pg_catalog.=) $1 AND l.body IS NOT NULL UNION ALL SELECT r.key, r.expires_at FROM ");
 			sql.push_argument(&self.ctx.layout.kv);
-			sql.push_text(" WHERE domain OPERATOR(pg_catalog.=) ");
+			sql.push_text(" r WHERE r.domain OPERATOR(pg_catalog.=) ");
 			sql.push_argument(&self.domain().as_i16());
-			sql.push_text(" AND namespace OPERATOR(pg_catalog.=) ");
+			sql.push_text(" AND r.namespace OPERATOR(pg_catalog.=) ");
 			sql.push_argument(self.namespace_bytes());
+			exclude_native_locks(&mut sql);
 			sql.push_text(") r WHERE TRUE");
 		} else {
 			sql.push_argument(table);
 			sql.push_text(" r WHERE r.namespace OPERATOR(pg_catalog.=) $1");
+			if legacy {
+				sql.push_text(" AND r.body IS NOT NULL");
+			} else if !indexed_expiry {
+				exclude_native_locks(&mut sql);
+			}
 		}
 		let mut param = 2;
 		if !legacy {
 			sql.push_text(" AND r.domain OPERATOR(pg_catalog.=) $2");
 			param += 1;
 		}
-		let bounds = append_prefix_bounds(&mut sql, "r", request.selection(), &mut param);
+		let bounds = append_prefix_bounds(&mut sql, request.selection(), &mut param);
 		if indexed_expiry {
-			if legacy && !migrating {
-				sql.push_text(" AND r.body IS NOT NULL");
+			sql.push_text(" AND r.expires_at IS NOT NULL");
+			if !legacy {
+				// Keep this lower bound directly usable by the expiry index.
+				sql.push_text(" AND r.expires_at OPERATOR(pg_catalog.>) ");
+				sql.push_argument(&c::ABSENT_LOCK_PLACEHOLDER_EXPIRES_AT);
 			}
-			sql.push_text(" AND r.expires_at IS NOT NULL AND r.expires_at OPERATOR(pg_catalog.>) ");
-			sql.push_argument(&c::ABSENT_LOCK_PLACEHOLDER_EXPIRES_AT);
 			sql.push_text(
 				" AND r.expires_at OPERATOR(pg_catalog.<=) (SELECT now_micros FROM observation)",
 			);
@@ -136,9 +143,8 @@ impl Entries {
 		if legacy {
 			sql.push_text(" AND r.body IS NOT NULL");
 		} else {
-			sql.push_text(" AND r.domain OPERATOR(pg_catalog.=) $2 AND (r.expires_at IS NULL OR r.expires_at OPERATOR(pg_catalog.<>) ");
-			sql.push_argument(&c::ABSENT_LOCK_PLACEHOLDER_EXPIRES_AT);
-			sql.push_text(")");
+			sql.push_text(" AND r.domain OPERATOR(pg_catalog.=) $2");
+			exclude_native_locks(&mut sql);
 		}
 		if expired {
 			sql.push_text(
@@ -254,20 +260,18 @@ impl Entries {
 	) -> Result<(), ParanoidError> {
 		let table = &self.ctx.layout.kv;
 		let mut sql = AuditedSqlBuilder::new();
-		sql.push_text("WITH locked AS MATERIALIZED (SELECT key,format_version FROM ");
+		sql.push_text("WITH locked AS MATERIALIZED (SELECT r.key, r.format_version FROM ");
 		sql.push_argument(table);
 		sql.push_text(
-			" WHERE domain OPERATOR(pg_catalog.=) $1 AND namespace OPERATOR(pg_catalog.=) $2 \
-			AND key OPERATOR(pg_catalog.=) ANY($3::pg_catalog.bytea[]) \
-			AND (expires_at IS NULL OR expires_at OPERATOR(pg_catalog.<>) ",
+			" r WHERE r.domain OPERATOR(pg_catalog.=) $1 AND r.namespace OPERATOR(pg_catalog.=) $2 \
+			 AND r.key OPERATOR(pg_catalog.=) ANY($3::pg_catalog.bytea[])",
 		);
-		sql.push_argument(&c::ABSENT_LOCK_PLACEHOLDER_EXPIRES_AT);
-		sql.push_text(")");
+		exclude_native_locks(&mut sql);
 		if request.kind() == RecordDeleteKind::Expired {
-			sql.push_text(" AND expires_at OPERATOR(pg_catalog.<=) ");
+			sql.push_text(" AND r.expires_at OPERATOR(pg_catalog.<=) ");
 			sql.push_argument(&observed_at.as_i64());
 		}
-		sql.push_text(" ORDER BY key USING OPERATOR(pg_catalog.<) FOR UPDATE");
+		sql.push_text(" ORDER BY r.key USING OPERATOR(pg_catalog.<) FOR UPDATE OF r");
 		if request.contention() == RecordDeleteContention::SkipLocked {
 			sql.push_text(" SKIP LOCKED");
 		}

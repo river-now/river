@@ -10,7 +10,7 @@
 //! trait in this module produces these values, and [`crate::tsgen::render`]
 //! renders them as TypeScript source text.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::{TypePhase, TypeRegistry};
 
@@ -75,6 +75,128 @@ pub struct TypeIdentity<'a> {
 	pub export_name: &'a str,
 }
 
+/// A local expression can distinguish several definitions with the same
+/// name. A resolved module has one definition per name and no such keys.
+pub type TypeRef = TypeExpression<String>;
+/// Definition before module resolution.
+pub type TypeDef = TypeDeclaration<String>;
+/// Object field before module resolution.
+pub type FieldDef = ObjectField<String>;
+/// Record before module resolution.
+pub type RecordType = RecordExpression<String>;
+/// Trusted expression part before module resolution.
+pub type RawTsPart = RawTypeScriptPart<String>;
+
+/// A resolved reference carries only the exported name. Registry keys
+/// include application-internal identities and never cross this boundary.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize)]
+pub struct Exported;
+
+impl<'de> Deserialize<'de> for Exported {
+	fn deserialize<D: serde::Deserializer<'de>>(_: D) -> Result<Self, D::Error> {
+		Err(serde::de::Error::custom(
+			"a resolved type must not include a registry key",
+		))
+	}
+}
+
+trait RegistryKey: Serialize {
+	fn omit_key(&self) -> bool;
+}
+impl RegistryKey for String {
+	fn omit_key(&self) -> bool {
+		false
+	}
+}
+impl RegistryKey for Exported {
+	fn omit_key(&self) -> bool {
+		true
+	}
+}
+
+/// A resolved expression containing only public names.
+pub type ExportedTypeRef = TypeExpression<Exported>;
+/// A resolved declaration containing only public names.
+pub type ExportedTypeDef = TypeDeclaration<Exported>;
+/// An object field containing only public names.
+pub type ExportedField = ObjectField<Exported>;
+
+/// A range of integers representable exactly as JavaScript numbers.
+/// Unsigned nonzero domains start at one. Only signed domains spanning
+/// zero need an explicit exclusion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct IntegerDomain {
+	/// Lowest accepted value, inclusive.
+	pub minimum: i64,
+	/// Highest accepted value, inclusive.
+	pub maximum: i64,
+	/// Whether zero is absent from a range containing both signs.
+	pub exclude_zero: bool,
+}
+
+impl IntegerDomain {
+	/// The complete safe signed integer range.
+	pub const SAFE: Self = Self {
+		minimum: -((1i64 << 53) - 1),
+		maximum: (1i64 << 53) - 1,
+		exclude_zero: false,
+	};
+
+	/// Report whether both bounds are safe and the encoding is canonical.
+	pub fn is_valid(self) -> bool {
+		self.minimum >= Self::SAFE.minimum
+			&& self.maximum <= Self::SAFE.maximum
+			&& self.minimum <= self.maximum
+			&& (!self.exclude_zero || self.minimum < 0 && self.maximum > 0)
+	}
+
+	/// Reports whether the declared range includes this value.
+	pub fn contains(self, value: i64) -> bool {
+		self.is_valid()
+			&& (self.minimum..=self.maximum).contains(&value)
+			&& (!self.exclude_zero || value != 0)
+	}
+}
+
+/// The domain of an integer represented as decimal text, including values
+/// outside JavaScript's exact numeric range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct IntegerStringDomain {
+	/// Width in bits, including the sign bit for a signed domain.
+	pub bits: u32,
+	/// Whether negative values are representable.
+	pub signed: bool,
+	/// Whether the value zero is excluded.
+	pub nonzero: bool,
+}
+
+impl IntegerStringDomain {
+	/// Supported integer widths.
+	pub fn is_valid(self) -> bool {
+		matches!(self.bits, 8 | 16 | 32 | 64 | 128)
+	}
+
+	/// Test decimal text against the same range and grammar as the integer's
+	/// string parser, including its treatment of signs and leading zeroes.
+	pub fn accepts(self, text: &str) -> bool {
+		if !self.is_valid() {
+			return false;
+		}
+		if self.signed {
+			let limit = i128::MAX >> (128 - self.bits);
+			text.parse::<i128>().is_ok_and(|value| {
+				(-limit - 1..=limit).contains(&value) && (!self.nonzero || value != 0)
+			})
+		} else {
+			let limit = u128::MAX >> (128 - self.bits);
+			text.parse::<u128>()
+				.is_ok_and(|value| value <= limit && (!self.nonzero || value != 0))
+		}
+	}
+}
+
 /// TypeScript type expression.
 ///
 /// A `TypeRef` describes a Rust type's TypeScript shape where the type is
@@ -86,8 +208,16 @@ pub struct TypeIdentity<'a> {
 /// The `TsGen` derive generates expressions for derived types. Hand-written
 /// [`crate::tsgen::TsGen`] implementations can build them from the variants
 /// and the constructor methods below.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-pub enum TypeRef {
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(
+	deny_unknown_fields,
+	bound(
+		serialize = "K: RegistryKey",
+		deserialize = "K: Default + Deserialize<'de>"
+	)
+)]
+#[serde(rename_all_fields = "camelCase")]
+pub enum TypeExpression<K> {
 	/// `undefined`.
 	Undefined,
 	/// `null`.
@@ -98,17 +228,14 @@ pub enum TypeRef {
 	Bool,
 	/// `string`.
 	String,
-	/// `number`.
+	/// Finite binary64 floating point number.
 	Number,
-	/// Integer-like Rust number, rendered as TypeScript `number`.
-	///
-	/// Use this variant only for Rust types with integer values that a
-	/// JavaScript `number` represents exactly: `i8`, `i16`, `i32`, `u8`,
-	/// `u16`, `u32`, their `std::num::NonZero` forms, and
-	/// `primitives_rs::serialization::json::JsSafeU64` and
-	/// `primitives_rs::serialization::json::JsSafeI64`, which reject values
-	/// outside JavaScript's safe integer range.
-	Integer,
+	/// Finite binary32 floating point number.
+	Float32,
+	/// An exact integer range within JavaScript's safe domain.
+	Integer(IntegerDomain),
+	/// The textual representation of an integer.
+	IntegerString(IntegerStringDomain),
 	/// Rust integer type with a range that a JavaScript `number` cannot
 	/// represent exactly.
 	///
@@ -129,7 +256,8 @@ pub enum TypeRef {
 		/// derive builds the key from the Rust type's module path, the Rust
 		/// type name, and the phase, so two Rust types with the same `name`
 		/// have different keys.
-		key: String,
+		#[serde(default, skip_serializing_if = "RegistryKey::omit_key")]
+		key: K,
 		/// TypeScript type name that rendering writes into generated
 		/// TypeScript.
 		///
@@ -137,8 +265,8 @@ pub enum TypeRef {
 		/// [`TypeDef::merge_shared_name_with`].
 		name: String,
 		/// Arguments supplied to the referenced generic declaration.
-		#[serde(skip_serializing_if = "Vec::is_empty")]
-		type_args: Vec<TypeRef>,
+		#[serde(default, skip_serializing_if = "Vec::is_empty")]
+		type_args: Vec<TypeExpression<K>>,
 	},
 	/// A parameter declared by the enclosing generic type.
 	Parameter(String),
@@ -147,31 +275,38 @@ pub enum TypeRef {
 		/// JSDoc text.
 		docs: String,
 		/// The documented expression.
-		type_ref: Box<TypeRef>,
+		type_ref: Box<TypeExpression<K>>,
 	},
 	/// `Array<T>`.
-	Array(Box<TypeRef>),
+	Array(Box<TypeExpression<K>>),
+	/// Exactly the specified number of elements of the given type.
+	FixedArray {
+		/// Number of elements, independent of the item type.
+		length: usize,
+		/// Shared element type.
+		item: Box<TypeExpression<K>>,
+	},
 	/// `Record<K, V>`.
-	Record(Box<RecordType>),
+	Record(Box<RecordExpression<K>>),
 	/// Platform `FormData`.
 	FormData,
 	/// Platform `Blob`.
 	Blob,
 	/// `T | null`.
-	Nullable(Box<TypeRef>),
+	Nullable(Box<TypeExpression<K>>),
 	/// `A | B | ...`. An empty union renders as `never`.
-	Union(Vec<TypeRef>),
+	Union(Vec<TypeExpression<K>>),
 	/// `A & B & ...`. An empty intersection renders as `unknown`.
 	///
 	/// The `TsGen` derive uses an intersection for a struct with
 	/// `#[serde(flatten)]` fields and for a newtype variant of an internally
 	/// tagged enum.
-	Intersection(Vec<TypeRef>),
+	Intersection(Vec<TypeExpression<K>>),
 	/// Object type, `{ name: T; other?: U }`. An object without fields
 	/// renders as `Record<never, never>`.
-	Object(Vec<FieldDef>),
+	Object(Vec<ObjectField<K>>),
 	/// Tuple type, `[A, B, ...]`.
-	Tuple(Vec<TypeRef>),
+	Tuple(Vec<TypeExpression<K>>),
 	/// String literal type.
 	StringLiteral(String),
 	/// Trusted raw TypeScript type expression.
@@ -181,30 +316,55 @@ pub enum TypeRef {
 	/// escaping them, so the text must be TypeScript source that the
 	/// application author controls. The text must never contain end-user or
 	/// request data.
-	Raw(Vec<RawTsPart>),
+	#[serde(rename = "RawTypeScript")]
+	Raw(Vec<RawTypeScriptPart<K>>),
 }
 
 /// Key and value types for a TypeScript `Record<K, V>`.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct RecordType {
+pub struct RecordExpression<K> {
 	/// The type of the record keys.
-	pub key: TypeRef,
+	pub key: TypeExpression<K>,
 	/// The type of the record values.
-	pub value: TypeRef,
+	pub value: TypeExpression<K>,
 }
 
-impl Serialize for RecordType {
+impl<K: RegistryKey> Serialize for RecordExpression<K> {
 	fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
 		(&self.key, &self.value).serialize(serializer)
 	}
 }
 
-impl TypeRef {
-	/// Create a record with the given key and value types.
-	pub fn record(fields: RecordType) -> Self {
-		Self::Record(Box::new(fields))
+impl<'de, K: Default + Deserialize<'de>> Deserialize<'de> for RecordExpression<K> {
+	fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		let (key, value) = Deserialize::deserialize(deserializer)?;
+		Ok(Self { key, value })
+	}
+}
+impl<K> TypeExpression<K> {
+	/// Declare the exact inclusive bounds of a safe integer.
+	pub fn integer(range: std::ops::RangeInclusive<i64>) -> Self {
+		Self::Integer(IntegerDomain {
+			minimum: *range.start(),
+			maximum: *range.end(),
+			exclude_zero: false,
+		})
 	}
 
+	/// Declare a fixed-size homogeneous collection without expanding its elements.
+	pub fn fixed_array(item: Self, length: usize) -> Self {
+		Self::FixedArray {
+			length,
+			item: Box::new(item),
+		}
+	}
+
+	/// Create a record with the given key and value types.
+	pub fn record(fields: RecordExpression<K>) -> Self {
+		Self::Record(Box::new(fields))
+	}
+}
+impl TypeRef {
 	/// Create a named type reference that uses `name` as both its key and its
 	/// name.
 	pub fn named(name: impl Into<String>) -> Self {
@@ -233,9 +393,10 @@ impl TypeRef {
 			type_args,
 		}
 	}
-
+}
+impl<K> TypeExpression<K> {
 	/// Create an expression that documents `type_ref` with JSDoc text.
-	pub fn documented(type_ref: TypeRef, docs: impl Into<String>) -> Self {
+	pub fn documented(type_ref: TypeExpression<K>, docs: impl Into<String>) -> Self {
 		Self::Documented {
 			docs: docs.into(),
 			type_ref: Box::new(type_ref),
@@ -243,12 +404,12 @@ impl TypeRef {
 	}
 
 	/// Create an array type reference.
-	pub fn array(inner: TypeRef) -> Self {
+	pub fn array(inner: TypeExpression<K>) -> Self {
 		Self::Array(Box::new(inner))
 	}
 
 	/// Create a nullable type reference.
-	pub fn nullable(inner: TypeRef) -> Self {
+	pub fn nullable(inner: TypeExpression<K>) -> Self {
 		Self::Nullable(Box::new(inner))
 	}
 
@@ -259,7 +420,7 @@ impl TypeRef {
 
 	/// Create a trusted raw TypeScript type expression.
 	pub fn raw(ts: impl Into<String>) -> Self {
-		Self::Raw(vec![RawTsPart::Text(ts.into())])
+		Self::Raw(vec![RawTypeScriptPart::Text(ts.into())])
 	}
 }
 
@@ -270,12 +431,19 @@ impl TypeRef {
 /// references with the same validation as other references, so a raw
 /// expression can refer to a declared type without spelling that type's name
 /// as text.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-pub enum RawTsPart {
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(
+	deny_unknown_fields,
+	bound(
+		serialize = "K: RegistryKey",
+		deserialize = "K: Default + Deserialize<'de>"
+	)
+)]
+pub enum RawTypeScriptPart<K> {
 	/// Literal TypeScript text.
 	Text(String),
 	/// Nested type reference, rendered and validated like any other reference.
-	TypeRef(TypeRef),
+	TypeRef(TypeExpression<K>),
 }
 
 /// Named TypeScript type definition, `type {name} = {type_ref};`.
@@ -284,13 +452,22 @@ pub enum RawTsPart {
 /// named type's shape once. A consumer that collects `TypeDef`s should
 /// reject two different definitions with the same key. Two definitions with
 /// different keys and the same exported name also conflict, unless
-/// [`Self::merge_shared_name_with`] merges them into one definition.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-pub struct TypeDef {
-	key: String,
+/// [`TypeDef::merge_shared_name_with`] merges them into one definition.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(
+	deny_unknown_fields,
+	bound(
+		serialize = "K: RegistryKey",
+		deserialize = "K: Default + Deserialize<'de>"
+	)
+)]
+#[serde(rename_all = "camelCase")]
+pub struct TypeDeclaration<K> {
+	#[serde(default, skip_serializing_if = "RegistryKey::omit_key")]
+	key: K,
 	name: String,
-	type_ref: TypeRef,
-	#[serde(skip_serializing_if = "Vec::is_empty")]
+	type_ref: TypeExpression<K>,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	type_params: Vec<String>,
 	/// Documentation text, rendered as a JSDoc comment.
 	#[serde(skip_serializing_if = "Option::is_none")]
@@ -338,18 +515,46 @@ impl TypeDef {
 			docs: self.docs.clone(),
 		}
 	}
-
+}
+impl<K> TypeDeclaration<K> {
 	/// Set the ordered type parameters that this declaration binds.
 	pub fn set_type_params(mut self, type_params: Vec<String>) -> Self {
 		self.type_params = type_params;
 		self
 	}
 
+	/// The referenced key and name when this declaration simply forwards
+	/// every parameter in order. Such aliases require no substitution.
+	pub fn forwarding_alias(&self) -> Option<(&K, &str)> {
+		fn transparent<K>(mut item: &TypeExpression<K>) -> &TypeExpression<K> {
+			while let TypeExpression::Documented { type_ref, .. } = item {
+				item = type_ref;
+			}
+			item
+		}
+		let TypeExpression::Named {
+			key,
+			name,
+			type_args,
+		} = transparent(&self.type_ref)
+		else {
+			return None;
+		};
+		if type_args.len() != self.type_params.len()
+			|| !type_args.iter().zip(&self.type_params).all(
+				|(arg, param)| matches!(transparent(arg), TypeExpression::Parameter(name) if param == name),
+			) {
+			return None;
+		}
+		Some((key, name))
+	}
+
 	/// Return the ordered parameter names.
 	pub fn type_params(&self) -> &[String] {
 		&self.type_params
 	}
-
+}
+impl TypeDef {
 	/// Substitute concrete arguments into this definition's body.
 	pub fn instantiate(&self, type_args: &[TypeRef]) -> crate::tsgen::Result<TypeRef> {
 		if type_args.len() != self.type_params.len() {
@@ -377,15 +582,16 @@ impl TypeDef {
 			}))
 	}
 
+	/// Returns this definition's stable identity key.
+	pub fn key(&self) -> &str {
+		&self.key
+	}
+}
+impl<K> TypeDeclaration<K> {
 	/// Set this definition's documentation text, replacing any prior value.
 	pub fn set_docs(mut self, docs: impl Into<String>) -> Self {
 		self.docs = Some(docs.into());
 		self
-	}
-
-	/// Returns this definition's stable identity key.
-	pub fn key(&self) -> &str {
-		&self.key
 	}
 
 	/// Returns this definition's exported TypeScript name.
@@ -394,7 +600,7 @@ impl TypeDef {
 	}
 
 	/// Returns the type expression that this definition names.
-	pub fn type_ref(&self) -> &TypeRef {
+	pub fn type_ref(&self) -> &TypeExpression<K> {
 		&self.type_ref
 	}
 
@@ -407,7 +613,8 @@ impl TypeDef {
 	pub fn docs(&self) -> Option<&str> {
 		self.docs.as_deref()
 	}
-
+}
+impl TypeDef {
 	/// Merge two definitions that export the same TypeScript name into one
 	/// definition that describes both, or report why one definition cannot
 	/// describe both.
@@ -703,7 +910,10 @@ pub mod __internal {
 				| TypeRef::Bool
 				| TypeRef::String
 				| TypeRef::Number
-				| TypeRef::Integer
+				| TypeRef::Float32
+				| TypeRef::Integer(_)
+				| TypeRef::IntegerString(_)
+				| TypeRef::FixedArray { .. }
 				| TypeRef::WideInteger { .. }
 				| TypeRef::Array(_)
 				| TypeRef::Tuple(_)
@@ -791,6 +1001,19 @@ fn merge_phase_type_refs(
 		(TypeRef::Array(serialize_type), TypeRef::Array(deserialize_type)) => {
 			TypeRef::array(merge_phase_type_refs(serialize_type, deserialize_type)?)
 		}
+		(
+			TypeRef::FixedArray {
+				length,
+				item: serialize_type,
+			},
+			TypeRef::FixedArray {
+				length: other,
+				item: deserialize_type,
+			},
+		) if length == other => TypeRef::fixed_array(
+			merge_phase_type_refs(serialize_type, deserialize_type)?,
+			*length,
+		),
 		(TypeRef::Nullable(serialize_type), TypeRef::Nullable(deserialize_type)) => {
 			TypeRef::nullable(merge_phase_type_refs(serialize_type, deserialize_type)?)
 		}
@@ -931,7 +1154,7 @@ fn merge_phase_fields(
 }
 
 /// Whether an object field must be present.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum FieldPresence {
 	/// The field is always present, `name: T`.
 	Required,
@@ -943,17 +1166,25 @@ pub enum FieldPresence {
 ///
 /// One property of a [`TypeRef::Object`]: the property's name, its
 /// TypeScript type, and its [`FieldPresence`].
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-pub struct FieldDef {
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(
+	deny_unknown_fields,
+	bound(
+		serialize = "K: RegistryKey",
+		deserialize = "K: Default + Deserialize<'de>"
+	)
+)]
+#[serde(rename_all = "camelCase")]
+pub struct ObjectField<K> {
 	name: String,
-	type_ref: TypeRef,
+	type_ref: TypeExpression<K>,
 	presence: FieldPresence,
 	/// Documentation text, rendered as a JSDoc comment.
 	#[serde(skip_serializing_if = "Option::is_none")]
 	docs: Option<String>,
 }
 
-impl FieldDef {
+impl<K> ObjectField<K> {
 	/// Create a field with a type reference and a presence.
 	///
 	/// A hand-written [`TsGen`] implementation can take a field type's
@@ -971,7 +1202,11 @@ impl FieldDef {
 	/// assert_eq!(field.name(), "name");
 	/// assert_eq!(field.presence(), FieldPresence::Required);
 	/// ```
-	pub fn new(name: impl Into<String>, type_ref: TypeRef, presence: FieldPresence) -> Self {
+	pub fn new(
+		name: impl Into<String>,
+		type_ref: TypeExpression<K>,
+		presence: FieldPresence,
+	) -> Self {
 		Self {
 			name: name.into(),
 			type_ref,
@@ -992,7 +1227,7 @@ impl FieldDef {
 	}
 
 	/// Returns the field's type reference.
-	pub fn type_ref(&self) -> &TypeRef {
+	pub fn type_ref(&self) -> &TypeExpression<K> {
 		&self.type_ref
 	}
 
@@ -1010,37 +1245,43 @@ impl FieldDef {
 	}
 }
 
-impl TypeRef {
+impl<K> TypeExpression<K> {
 	/// Visit this expression and every nested expression in declaration order.
-	pub fn visit(&self, visit_fn: &mut impl FnMut(&TypeRef)) {
+	pub fn visit(&self, visit_fn: &mut impl FnMut(&TypeExpression<K>)) {
 		visit_fn(self);
+		self.visit_children(&mut |child| child.visit(visit_fn));
+	}
+
+	/// Visit each immediate child, including arguments and embedded expressions.
+	pub fn visit_children<'a>(&'a self, visit_fn: &mut impl FnMut(&'a Self)) {
 		match self {
 			Self::Named { type_args, .. }
 			| Self::Union(type_args)
 			| Self::Intersection(type_args)
 			| Self::Tuple(type_args) => {
 				for arg in type_args {
-					arg.visit(visit_fn);
+					visit_fn(arg);
 				}
 			}
 			Self::Array(inner)
+			| Self::FixedArray { item: inner, .. }
 			| Self::Nullable(inner)
 			| Self::Documented {
 				type_ref: inner, ..
-			} => inner.visit(visit_fn),
+			} => visit_fn(inner),
 			Self::Record(record) => {
-				record.key.visit(visit_fn);
-				record.value.visit(visit_fn);
+				visit_fn(&record.key);
+				visit_fn(&record.value);
 			}
 			Self::Object(fields) => {
 				for field in fields {
-					field.type_ref.visit(visit_fn);
+					visit_fn(&field.type_ref);
 				}
 			}
 			Self::Raw(parts) => {
 				for part in parts {
-					if let RawTsPart::TypeRef(inner) = part {
-						inner.visit(visit_fn);
+					if let RawTypeScriptPart::TypeRef(inner) = part {
+						visit_fn(inner);
 					}
 				}
 			}
@@ -1058,9 +1299,74 @@ impl TypeRef {
 		});
 		names
 	}
+}
+impl ExportedTypeRef {
+	/// Bind each referenced declaration to its public name in a fresh registry.
+	pub fn with_public_name_keys(&self) -> TypeRef {
+		self.try_map_expression(&|_, name| name.to_owned(), &mut |nested| {
+			Ok::<_, std::convert::Infallible>(nested.with_public_name_keys())
+		})
+		.unwrap()
+	}
 
+	/// Reference a declaration in the exported module by name.
+	pub fn named(name: impl Into<String>) -> Self {
+		Self::Named {
+			key: Exported,
+			name: name.into(),
+			type_args: Vec::new(),
+		}
+	}
+}
+impl ExportedTypeDef {
+	/// Reconstruct an exported declaration in a registry keyed by public names.
+	pub fn with_public_name_keys(&self) -> TypeDef {
+		TypeDeclaration {
+			key: self.name.clone(),
+			name: self.name.clone(),
+			type_ref: self.type_ref.with_public_name_keys(),
+			type_params: self.type_params.clone(),
+			docs: self.docs.clone(),
+		}
+	}
+
+	/// Declare a name in a resolved module.
+	pub fn new(name: impl Into<String>, type_ref: ExportedTypeRef) -> Self {
+		Self {
+			key: Exported,
+			name: name.into(),
+			type_ref,
+			type_params: Vec::new(),
+			docs: None,
+		}
+	}
+}
+
+impl TypeDef {
+	/// Remove private registry identities after reference resolution.
+	pub fn exported(&self) -> ExportedTypeDef {
+		TypeDeclaration {
+			key: Exported,
+			name: self.name.clone(),
+			type_ref: self.type_ref.exported(),
+			type_params: self.type_params.clone(),
+			docs: self.docs.clone(),
+		}
+	}
+}
+
+impl TypeRef {
+	/// Remove private identities after resolving names with a TypeModule.
+	pub fn exported(&self) -> ExportedTypeRef {
+		self.try_map_expression(&|_, _| Exported, &mut |nested| {
+			Ok::<_, std::convert::Infallible>(nested.exported())
+		})
+		.unwrap()
+	}
+}
+impl<K: Clone> TypeExpression<K> {
 	/// Replace matching expressions and recursively transform unmatched expressions.
-	pub fn map_type_refs(&self, replace_fn: &mut impl FnMut(&TypeRef) -> Option<TypeRef>) -> Self {
+	pub fn map_type_refs(&self, replace_fn: &mut impl FnMut(&Self) -> Option<Self>) -> Self {
 		if let Some(replacement) = replace_fn(self) {
 			return replacement;
 		}
@@ -1073,55 +1379,66 @@ impl TypeRef {
 	}
 
 	/// Transforms immediate children in declaration order, stopping at the first failure.
-	pub(crate) fn try_map_children<E>(
+	pub fn try_map_children<E>(
 		&self,
-		map_fn: &mut impl FnMut(&TypeRef) -> std::result::Result<TypeRef, E>,
+		map_fn: &mut impl FnMut(&Self) -> std::result::Result<Self, E>,
 	) -> std::result::Result<Self, E> {
+		self.try_map_expression(&|key, _| key.clone(), map_fn)
+	}
+
+	fn try_map_expression<T, E>(
+		&self,
+		key_fn: &impl Fn(&K, &str) -> T,
+		map_fn: &mut impl FnMut(&Self) -> Result<TypeExpression<T>, E>,
+	) -> Result<TypeExpression<T>, E> {
 		Ok(match self {
 			Self::Named {
 				key,
 				name,
 				type_args,
-			} => Self::generic(
-				TypeIdentity {
-					registry_key: key,
-					export_name: name,
-				},
-				type_args
+			} => TypeExpression::Named {
+				key: key_fn(key, name),
+				name: name.clone(),
+				type_args: type_args
 					.iter()
 					.map(&mut *map_fn)
-					.collect::<std::result::Result<_, _>>()?,
-			),
-			Self::Array(inner) => Self::array(map_fn(inner)?),
-			Self::Nullable(inner) => Self::nullable(map_fn(inner)?),
-			Self::Documented { docs, type_ref } => Self::documented(map_fn(type_ref)?, docs),
-			Self::Record(record) => Self::record(RecordType {
+					.collect::<Result<_, _>>()?,
+			},
+			Self::Array(inner) => TypeExpression::array(map_fn(inner)?),
+			Self::FixedArray { item, length } => {
+				TypeExpression::fixed_array(map_fn(item)?, *length)
+			}
+			Self::Nullable(inner) => TypeExpression::nullable(map_fn(inner)?),
+			Self::Documented { docs, type_ref } => {
+				TypeExpression::documented(map_fn(type_ref)?, docs)
+			}
+			Self::Record(record) => TypeExpression::record(RecordExpression {
 				key: map_fn(&record.key)?,
 				value: map_fn(&record.value)?,
 			}),
-			Self::Union(members) => Self::Union(
+			Self::Union(members) => TypeExpression::Union(
 				members
 					.iter()
 					.map(&mut *map_fn)
 					.collect::<std::result::Result<_, _>>()?,
 			),
-			Self::Intersection(members) => Self::Intersection(
+			Self::Intersection(members) => TypeExpression::Intersection(
 				members
 					.iter()
 					.map(&mut *map_fn)
 					.collect::<std::result::Result<_, _>>()?,
 			),
-			Self::Tuple(members) => Self::Tuple(
+			Self::Tuple(members) => TypeExpression::Tuple(
 				members
 					.iter()
 					.map(&mut *map_fn)
 					.collect::<std::result::Result<_, _>>()?,
 			),
-			Self::Object(fields) => Self::Object(
+			Self::Object(fields) => TypeExpression::Object(
 				fields
 					.iter()
 					.map(|field| {
-						Ok(FieldDef {
+						Ok(ObjectField {
 							name: field.name.clone(),
 							type_ref: map_fn(&field.type_ref)?,
 							presence: field.presence,
@@ -1130,18 +1447,35 @@ impl TypeRef {
 					})
 					.collect::<std::result::Result<_, _>>()?,
 			),
-			Self::Raw(parts) => Self::Raw(
+			Self::Raw(parts) => TypeExpression::Raw(
 				parts
 					.iter()
 					.map(|part| {
 						Ok(match part {
-							RawTsPart::Text(text) => RawTsPart::Text(text.clone()),
-							RawTsPart::TypeRef(inner) => RawTsPart::TypeRef(map_fn(inner)?),
+							RawTypeScriptPart::Text(text) => RawTypeScriptPart::Text(text.clone()),
+							RawTypeScriptPart::TypeRef(inner) => {
+								RawTypeScriptPart::TypeRef(map_fn(inner)?)
+							}
 						})
 					})
 					.collect::<std::result::Result<_, _>>()?,
 			),
-			_ => self.clone(),
+			Self::Unknown => TypeExpression::Unknown,
+			Self::Undefined => TypeExpression::Undefined,
+			Self::Null => TypeExpression::Null,
+			Self::Bool => TypeExpression::Bool,
+			Self::String => TypeExpression::String,
+			Self::Number => TypeExpression::Number,
+			Self::Float32 => TypeExpression::Float32,
+			Self::Integer(domain) => TypeExpression::Integer(*domain),
+			Self::IntegerString(domain) => TypeExpression::IntegerString(*domain),
+			Self::WideInteger { rust_type } => TypeExpression::WideInteger {
+				rust_type: rust_type.clone(),
+			},
+			Self::StringLiteral(value) => TypeExpression::StringLiteral(value.clone()),
+			Self::Parameter(name) => TypeExpression::Parameter(name.clone()),
+			Self::FormData => TypeExpression::FormData,
+			Self::Blob => TypeExpression::Blob,
 		})
 	}
 }

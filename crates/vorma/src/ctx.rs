@@ -205,6 +205,10 @@ impl MatchedPage {
 /// The API endpoint that Vorma matched for a request.
 #[derive(Clone, Debug)]
 pub struct MatchedApiEndpoint {
+	/// How the endpoint returns its output.
+	pub response_kind: crate::ApiEndpointResponseKind,
+	/// An untrusted replay cursor supplied by a stream consumer, if present.
+	pub last_event_id: Option<String>,
 	/// How the browser treats a call to the endpoint.
 	pub kind: ApiEndpointKind,
 	/// The endpoint's declared method. A `HEAD` request has the method `GET`.
@@ -227,6 +231,8 @@ impl MatchedApiEndpoint {
 		splat_values: Vec<String>,
 	) -> Self {
 		Self {
+			response_kind: crate::ApiEndpointResponseKind::Json,
+			last_event_id: None,
 			kind,
 			method,
 			pattern,
@@ -390,6 +396,8 @@ impl<State> ServerNotFoundLoaderCtx<State> {
 
 /// What an API endpoint receives.
 pub struct ApiEndpointCtx<State, Params, Input> {
+	/// Untrusted replay cursor on a stream request. Validate its meaning and authority before use.
+	pub last_event_id: Option<String>,
 	/// The state of the task runtime that the application gave to
 	/// [`crate::LoadedApp::service`].
 	pub state: Arc<State>,
@@ -523,6 +531,10 @@ impl RequestFacts {
 		handler_facts: HandlerFacts<State, Params, Input>,
 	) -> ApiEndpointCtx<State, Params, Input> {
 		ApiEndpointCtx {
+			last_event_id: match &self.kind {
+				RequestKind::ApiEndpoint { matched, .. } => matched.last_event_id.clone(),
+				_ => unreachable!("endpoint context requires an endpoint request"),
+			},
 			state: handler_facts.state,
 			params: handler_facts.params,
 			input: handler_facts.input,

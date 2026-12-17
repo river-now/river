@@ -20,7 +20,7 @@ pub(crate) struct StaticPublicAsset {
 	pub(crate) source_key: String,
 	/// Published file name inside `<build_dir>/public/`.
 	pub(crate) file_name: String,
-	/// Published percent-encoded URL path under `serve_url_path_prefix`.
+	/// Published percent-encoded URL path under `asset_base_url`.
 	pub(crate) url: String,
 	/// Full 64-character lowercase hex BLAKE3 digest of the published bytes.
 	pub(crate) hash_hex: String,
@@ -34,35 +34,63 @@ pub(crate) struct StaticPublicAssetProjection {
 	pub(crate) urls_by_key: BTreeMap<String, String>,
 }
 
-/// Returns `true` when an entry name in the public directory is ignored
-/// automatically (only macOS `.DS_Store` metadata files, in any letter case).
-pub(crate) fn is_ignored_public_asset_name(name: &str) -> bool {
-	name.eq_ignore_ascii_case(".ds_store")
+use crate::contract::{is_forbidden_public_asset_name, is_ignored_public_asset_name};
+
+impl StaticPublicAssetProjection {
+	pub(crate) fn verify_references(
+		&self,
+		required: &BTreeMap<String, String>,
+	) -> Result<(), BuildError> {
+		if required.is_empty() {
+			return Ok(());
+		}
+		let inventory: BTreeMap<&str, &str> = self
+			.assets
+			.iter()
+			.map(|asset| (asset.source_key.as_str(), asset.hash_hex.as_str()))
+			.collect();
+		for (name, digest) in required {
+			match inventory.get(name.as_str()) {
+				Some(found) if *found == digest => {}
+				Some(_) => {
+					return Err(BuildError::Contract(format!(
+						"Rust asset {name:?} differs from the configured browser file"
+					)));
+				}
+				None => {
+					return Err(BuildError::Contract(format!(
+						"Rust asset {name:?} is absent from the browser inventory"
+					)));
+				}
+			}
+		}
+		Ok(())
+	}
 }
 
-/// Returns `true` when an entry name in the public directory is an environment
-/// file (`.env` or `.env.*` in any letter case). Environment files must fail
-/// the build instead of being silently skipped or published.
-pub(crate) fn is_forbidden_public_asset_name(name: &str) -> bool {
-	let lower = name.to_ascii_lowercase();
-	lower == ".env" || lower.starts_with(".env.")
-}
-
-/// Scans static public asset keys without hashing or copying bytes (used by `tsgen`).
+/// Scans asset keys, hashing only compiler-checked references during `tsgen`.
 pub(crate) fn scan_static_public_assets_for_tsgen(
 	src_dir: &Path,
 	boundary: &AssetBoundary,
+	required: &BTreeMap<String, String>,
 ) -> Result<StaticPublicAssetProjection, BuildError> {
 	let files = collect_source_files(src_dir, boundary)?;
 	let mut projection = StaticPublicAssetProjection::default();
 
-	for (source_path, _) in &files {
+	for (source_path, read_path) in &files {
 		let source_key = source_key_for(src_dir, source_path)?;
+		let hash_hex = if required.contains_key(&source_key) {
+			crate::contract::public_asset_digest(
+				&fs::read(read_path).map_err(|error| BuildError::io(source_path, error))?,
+			)
+		} else {
+			String::new()
+		};
 		projection.assets.push(StaticPublicAsset {
 			source_key,
 			file_name: String::new(),
 			url: String::new(),
-			hash_hex: String::new(),
+			hash_hex,
 		});
 	}
 
@@ -75,7 +103,7 @@ pub(crate) fn collect_and_publish_static_public_assets(
 	src_dir: &Path,
 	boundary: &AssetBoundary,
 	dest_public_dir: &Path,
-	serve_url_path_prefix: &str,
+	asset_base_url: &str,
 ) -> Result<StaticPublicAssetProjection, BuildError> {
 	fs::create_dir_all(dest_public_dir).map_err(|err| BuildError::io(dest_public_dir, err))?;
 	let files = collect_source_files(src_dir, boundary)?;
@@ -107,7 +135,7 @@ pub(crate) fn collect_and_publish_static_public_assets(
 			BuildError::Publication,
 		)?;
 
-		let url = to_published_file_url(serve_url_path_prefix, &file_name);
+		let url = to_published_file_url(asset_base_url, &file_name);
 		projection
 			.urls_by_key
 			.insert(source_key.clone(), url.clone());
@@ -337,11 +365,11 @@ fn is_unpublishable_file_name_char(ch: char) -> bool {
 		|| (0x7F..=0x9F).contains(&code)
 }
 
-/// Joins `serve_url_path_prefix` and a POSIX relative `file_name` using RFC 3986
+/// Joins `asset_base_url` and a POSIX relative `file_name` using RFC 3986
 /// path-segment percent-encoding (matching JS `encodeURI` for path segments).
-pub(crate) fn to_published_file_url(serve_url_path_prefix: &str, file_name: &str) -> String {
-	let mut encoded = String::with_capacity(serve_url_path_prefix.len() + file_name.len());
-	encoded.push_str(serve_url_path_prefix);
+pub(crate) fn to_published_file_url(asset_base_url: &str, file_name: &str) -> String {
+	let mut encoded = String::with_capacity(asset_base_url.len() + file_name.len());
+	encoded.push_str(asset_base_url);
 	for (index, segment) in file_name.split('/').enumerate() {
 		if index > 0 {
 			encoded.push('/');

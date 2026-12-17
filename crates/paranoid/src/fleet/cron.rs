@@ -16,7 +16,7 @@ use crate::fleet::namespace_keys::cron_lease_key;
 use crate::fleet::supervisor::{
 	ActiveClaimGuard, ClaimContext, TaskSupervisor, WaitingAcquireOutcome,
 };
-use crate::fleet::{CronKey, LeaseKey, generate_jittered_acquire_retry_delay};
+use crate::fleet::{CronKey, LeaseKey};
 use crate::installation::context::RuntimeContext;
 
 /// Configuration for [`PgCron`].
@@ -128,6 +128,8 @@ impl PgCron {
 			Arc::clone(&self.ctx.lifecycle),
 		);
 
+		let initial = self.config.acquire_wait_options.wait_policy();
+		let mut transient_backoff = initial;
 		loop {
 			if *shutdown_rx.borrow() {
 				return Ok(());
@@ -139,7 +141,7 @@ impl PgCron {
 				)
 				.await;
 
-			match acquired {
+			let delay = match acquired {
 				Ok(WaitingAcquireOutcome::Acquired(guard)) => {
 					match self
 						.run_tenure(
@@ -155,20 +157,21 @@ impl PgCron {
 						TenureEnd::TaskStopped { error, release } => {
 							return Err(TaskError::task_with_release(error, release));
 						}
-						TenureEnd::Ended => {}
+						TenureEnd::Ended => {
+							transient_backoff = initial;
+							self.config
+								.acquire_wait_options
+								.wait_policy()
+								.retry_delay(None)?
+						}
 					}
 				}
 				Ok(WaitingAcquireOutcome::Stopped) => return Ok(()),
 				Ok(WaitingAcquireOutcome::Rejected(never)) => match never {},
 				Err(error) if error.kind() == ParanoidErrorKind::RuntimeStopped => return Ok(()),
-				Err(error) if error.is_transient() => {}
+				Err(error) if error.is_transient() => transient_backoff.retry_delay(None)?,
 				Err(error) => return Err(TaskError::Paranoid(error)),
-			}
-
-			let delay = generate_jittered_acquire_retry_delay(
-				self.config.acquire_wait_options.initial().as_duration(),
-				Some(self.config.acquire_wait_options.max_interval()),
-			)?;
+			};
 
 			tokio::select! {
 				biased;

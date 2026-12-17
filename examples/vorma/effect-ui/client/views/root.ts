@@ -5,7 +5,7 @@ import * as Schema from "effect/Schema";
 import * as Html from "effect/ui/html/Html";
 import { navigationFailureMessage } from "../../../contract.ts";
 import { RenderCounter } from "../counter.ts";
-import { createView, Link } from "../vorma.gen.ts";
+import { createView, Link } from "../vorma.gen.app.ts";
 
 const NavigationFeedback = Html.component({
 	name: "NavigationFeedback",
@@ -37,19 +37,19 @@ export default createView({
 			h.nav(
 				Link(h, {
 					key: "home",
-					props: { pattern: "/" },
+					props: { to: { pattern: "/" } },
 					view: (link) => link.anchor(h.a).children("Home"),
 				}),
 				" ",
 				Link(h, {
 					key: "about",
-					props: { pattern: "/about" },
+					props: { to: { pattern: "/about" } },
 					view: (link) => link.anchor(h.a).children("About"),
 				}),
 				" ",
 				Link(h, {
 					key: "workspace",
-					props: { pattern: "/workspace" },
+					props: { to: { pattern: "/workspace" } },
 					view: (link) => link.anchor(h.a).children("Workspace"),
 				}),
 			),

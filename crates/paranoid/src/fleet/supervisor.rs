@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::db::{Pool, Tx, Write, run_transaction_write};
-use crate::installation::lifecycle::return_after_claim_transaction;
+use crate::installation::pending_grant::{PendingGrant, ReleaseOnAbandonment};
 use primitives_rs::time::sleep_for;
 use tokio::sync::{Mutex, oneshot, watch};
 use tokio::time::{Instant, sleep_until};
@@ -137,6 +137,12 @@ pub(crate) trait OwnedClaim: Send + Sync + 'static {
 	/// Local monotonic instant until which the claim is known to be live, or `None` when
 	/// the claim has no expiring reservation (such as a rate-only throttler permit).
 	fn usable_until(&self) -> Option<Instant>;
+
+	/// The deadline of the renewable capability. A separate fixed permit
+	/// can expire sooner and still ends the claim at its own deadline.
+	fn renewal_deadline(&self) -> Option<Instant> {
+		self.usable_until()
+	}
 }
 
 /// Outcome of one [`ClaimBackend::try_acquire`] attempt.
@@ -178,25 +184,56 @@ pub(crate) enum ClaimRenewalPolicy {
 	NoRenewal,
 	/// Periodic renewal every `heartbeat_interval`, giving up once `max_consecutive_failures`
 	/// consecutive retryable failures before `COMMIT` occur.
-	Renew {
-		heartbeat_interval: Duration,
-		max_consecutive_failures: NonZeroU32,
-	},
+	Renew(RenewalSchedule),
+}
+
+/// Immutable for the lifetime of a grant, including replacement capabilities.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct RenewalSchedule {
+	pub window: Duration,
+	pub heartbeat_interval: Duration,
+	pub max_consecutive_failures: NonZeroU32,
 }
 
 /// Retry schedule while [`TaskSupervisor`] waits for a busy resource.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum AcquireWaitPolicy {
-	/// Exponential backoff starting at `initial`, doubling up to `max`, with symmetric jitter.
-	ExponentialJittered { initial: Duration, max: Duration },
+	/// Exponential backoff doubling the next base delay up to `max`, with symmetric jitter.
+	ExponentialJittered { next: Duration, max: Duration },
 	/// Fixed retry interval, honoring a backend `retry_after_hint` when present.
 	FixedWithHint { interval: PgAcquireRetryInterval },
+}
+
+impl AcquireWaitPolicy {
+	fn retry_base(&mut self) -> (Duration, Option<Duration>) {
+		match self {
+			Self::ExponentialJittered { next, max } => {
+				let base = *next;
+				*next = base.saturating_mul(2).min(*max);
+				(base, Some(*max))
+			}
+			Self::FixedWithHint { interval } => (interval.as_duration(), None),
+		}
+	}
+
+	pub(super) fn retry_delay(
+		&mut self,
+		retry_after_hint: Option<Duration>,
+	) -> Result<Duration, ParanoidError> {
+		if matches!(self, Self::FixedWithHint { .. })
+			&& let Some(hint) = retry_after_hint
+		{
+			return Ok(hint);
+		}
+		let (base, max) = self.retry_base();
+		generate_jittered_acquire_retry_delay(base, max)
+	}
 }
 
 /// Typed acquisition outcome for a [`ClaimBackend`].
 pub(crate) type BackendAcquireResult<B> = Result<
 	AcquireAttempt<
-		<B as ClaimBackend>::Claim,
+		PendingClaim<B>,
 		<B as ClaimBackend>::BusyDetail,
 		<B as ClaimBackend>::RejectReason,
 	>,
@@ -204,7 +241,7 @@ pub(crate) type BackendAcquireResult<B> = Result<
 >;
 
 /// Storage backend plugged into [`TaskSupervisor`].
-pub(crate) trait ClaimBackend: Send + Sync + 'static {
+pub(crate) trait ClaimBackend: Sized + Send + Sync + 'static {
 	/// Live claim capability returned on acquisition and updated on renewal.
 	type Claim: OwnedClaim;
 	/// Backend-specific detail attached to [`AcquireAttempt::Busy`].
@@ -224,18 +261,18 @@ pub(crate) trait ClaimBackend: Send + Sync + 'static {
 		error.is_transient()
 	}
 
-	/// The supervisor owns the acquisition transaction through commit.
-	fn acquisition(&self) -> (&Pool<Write>, &'static str);
-
+	/// Successful acquisitions must be registered on the granting transaction
+	/// before its commit. Busy and rejected attempts have no cleanup obligation.
 	fn try_acquire(
 		&self,
-		tx: &mut Tx<'_, Write>,
+		registration: ClaimRegistration<Self>,
 	) -> impl Future<Output = BackendAcquireResult<Self>> + Send;
 
-	/// Attempts to renew `claim`. Returning `Ok(None)` indicates the claim was lost.
+	/// Attempts to renew `claim`. On an uncertain commit, retain both possible
+	/// tokens on the claim for settlement. Return `Ok(None)` on confirmed loss.
 	fn try_renew(
 		&self,
-		claim: &Self::Claim,
+		claim: &mut Self::Claim,
 	) -> impl Future<Output = Result<Option<Self::Claim>, ParanoidError>> + Send;
 
 	/// Releases `claim`. Returning `Ok(false)` indicates the claim was no longer held.
@@ -261,6 +298,9 @@ pub(crate) struct ClaimLossSignal {
 }
 
 impl ClaimLossSignal {
+	pub(super) fn new(rx: watch::Receiver<ClaimStatus>, shutdown: watch::Receiver<bool>) -> Self {
+		Self { rx, shutdown }
+	}
 	/// Observes current local authority without database work.
 	pub(crate) fn observe(&self) -> ClaimStatus {
 		if *self.shutdown.borrow() || self.rx.has_changed().is_err() {
@@ -473,17 +513,11 @@ pub(crate) struct ActiveClaimGuard<B: ClaimBackend> {
 	authority_tx: watch::Sender<ClaimStatus>,
 	shutdown_rx: watch::Receiver<bool>,
 	guard_state: ActiveGuardState,
-	tokio_handle: tokio::runtime::Handle,
 }
 
 impl<B: ClaimBackend> ActiveClaimGuard<B> {
-	fn start(
-		backend: Arc<B>,
-		claim: B::Claim,
-		work_guard: RuntimeWorkGuard,
-		lifecycle_runtime: &RuntimeLifecycle,
-		tokio_handle: tokio::runtime::Handle,
-	) -> Self {
+	fn start(backend: Arc<B>, claim: B::Claim, work_guard: RuntimeWorkGuard) -> Self {
+		let lifecycle_runtime = work_guard.lifecycle();
 		let policy = backend.renewal_policy(&claim);
 		let usable_until = claim.usable_until();
 		// Subscribe to shutdown before inspecting running state so a concurrent shutdown cannot
@@ -510,19 +544,15 @@ impl<B: ClaimBackend> ActiveClaimGuard<B> {
 		});
 
 		let renewal_task = match policy {
-			ClaimRenewalPolicy::Renew {
-				heartbeat_interval,
-				max_consecutive_failures,
-			} if !already_lost => {
+			ClaimRenewalPolicy::Renew(schedule) if !already_lost => {
 				let (stop, stop_rx) = oneshot::channel();
-				let task = tokio_handle.spawn(run_background_monitor(
+				let task = lifecycle_runtime.executor().spawn(run_background_monitor(
 					Arc::clone(&backend),
 					Arc::clone(&shared),
 					authority_tx.clone(),
 					stop_rx,
 					shutdown_rx.clone(),
-					heartbeat_interval,
-					max_consecutive_failures,
+					schedule,
 				));
 				Some(RenewalTask { stop, task })
 			}
@@ -538,16 +568,12 @@ impl<B: ClaimBackend> ActiveClaimGuard<B> {
 				renewal_task,
 				work_guard,
 			},
-			tokio_handle,
 		}
 	}
 
 	/// Observes claim authority without database access.
 	pub(crate) fn loss_signal(&self) -> ClaimLossSignal {
-		ClaimLossSignal {
-			rx: self.authority_tx.subscribe(),
-			shutdown: self.shutdown_rx.clone(),
-		}
+		ClaimLossSignal::new(self.authority_tx.subscribe(), self.shutdown_rx.clone())
 	}
 
 	/// Builds a [`ClaimContext`] carrying `snapshot_fn(claim)` and this guard's loss signal.
@@ -742,7 +768,7 @@ impl<B: ClaimBackend> Drop for ActiveClaimGuard<B> {
 		self.authority_tx.send_replace(ClaimStatus::Lost);
 		let backend = Arc::clone(&self.backend);
 		let shared = Arc::clone(&self.shared);
-		self.tokio_handle.spawn(async move {
+		work_guard.spawn(async move {
 			if let Some(task) = renewal_task {
 				task.stop().await;
 			}
@@ -753,7 +779,6 @@ impl<B: ClaimBackend> Drop for ActiveClaimGuard<B> {
 			if let Some(claim) = claim {
 				let _ = backend.release(&claim).await;
 			}
-			drop(work_guard);
 		});
 	}
 }
@@ -764,8 +789,7 @@ async fn run_background_monitor<B: ClaimBackend>(
 	authority_tx: watch::Sender<ClaimStatus>,
 	mut stop_rx: oneshot::Receiver<()>,
 	mut shutdown_rx: watch::Receiver<bool>,
-	heartbeat_interval: Duration,
-	max_consecutive_failures: NonZeroU32,
+	schedule: RenewalSchedule,
 ) {
 	let mark_lost = async |shared: &Arc<SharedLifecycle<B::Claim>>,
 	                       authority_tx: &watch::Sender<ClaimStatus>| {
@@ -783,11 +807,13 @@ async fn run_background_monitor<B: ClaimBackend>(
 			mark_lost(&shared, &authority_tx).await;
 			return;
 		}
-		let usable_until = {
+		let deadlines = {
 			let state = shared.state.lock().await;
-			state.active_claim().and_then(OwnedClaim::usable_until)
+			state
+				.active_claim()
+				.and_then(|claim| claim.usable_until().zip(claim.renewal_deadline()))
 		};
-		let Some(until) = usable_until else {
+		let Some((until, renewal_deadline)) = deadlines else {
 			return;
 		};
 		let now = Instant::now();
@@ -795,9 +821,17 @@ async fn run_background_monitor<B: ClaimBackend>(
 			mark_lost(&shared, &authority_tx).await;
 			return;
 		}
-		let next_renew = now
-			.checked_add(heartbeat_interval)
-			.map_or(until, |target| target.min(until));
+		// Schedule from the conservative start of the grant or renewal.
+		// Time spent waiting for its commit already consumed the window.
+		// Retryable failures have no new grant and wait a fresh interval.
+		let next_renew = if consecutive_failures == 0 {
+			renewal_deadline
+				.checked_sub(schedule.window - schedule.heartbeat_interval)
+				.unwrap_or(now)
+		} else {
+			now.checked_add(schedule.heartbeat_interval)
+				.unwrap_or(until)
+		};
 
 		tokio::select! {
 			biased;
@@ -824,7 +858,7 @@ async fn run_background_monitor<B: ClaimBackend>(
 		}
 
 		let mut state = shared.state.lock().await;
-		let Some(claim) = state.active_claim() else {
+		let DriverLifecycle::Active { claim } = &mut *state else {
 			return;
 		};
 		match backend.try_renew(claim).await {
@@ -863,7 +897,7 @@ async fn run_background_monitor<B: ClaimBackend>(
 					.and_then(OwnedClaim::usable_until)
 					.is_none_or(|u| Instant::now() < u);
 				if !can_retry
-					|| consecutive_failures >= max_consecutive_failures.get()
+					|| consecutive_failures >= schedule.max_consecutive_failures.get()
 					|| !still_usable
 				{
 					state.mark_lost();
@@ -875,28 +909,71 @@ async fn run_background_monitor<B: ClaimBackend>(
 	}
 }
 
-/// Until delivery, the caller can drop the transaction future even after
-/// PostgreSQL has committed. Release by private capability in that case.
-struct PendingClaim<B: ClaimBackend> {
+/// A single-use handoff from the caller to the granting transaction.
+pub(crate) struct ClaimRegistration<B: ClaimBackend> {
 	backend: Arc<B>,
-	executor: tokio::runtime::Handle,
-	pending: Option<(B::Claim, RuntimeWorkGuard, oneshot::Receiver<()>)>,
+	work: RuntimeWorkGuard,
 }
 
-impl<B: ClaimBackend> Drop for PendingClaim<B> {
-	fn drop(&mut self) {
-		let Some((claim, work, ended)) = self.pending.take() else {
-			return;
-		};
-		let backend = Arc::clone(&self.backend);
-		self.executor.spawn(async move {
-			return_after_claim_transaction(ended, || async {
-				let _ = backend.release(&claim).await;
-			})
-			.await;
-			drop(work);
-		});
+impl<B: ClaimBackend> ClaimRegistration<B> {
+	pub(crate) fn register(
+		self,
+		tx: &mut Tx<'_, Write>,
+		attempt: AcquireAttempt<B::Claim, B::BusyDetail, B::RejectReason>,
+	) -> AcquireAttempt<PendingClaim<B>, B::BusyDetail, B::RejectReason> {
+		attempt.map_claim(|claim| {
+			PendingGrant::arm(
+				tx,
+				self.work,
+				ManagedClaim {
+					backend: self.backend,
+					claim,
+				},
+			)
+		})
 	}
+
+	pub(crate) async fn in_transaction(
+		self,
+		pool: &Pool<Write>,
+		label: &'static str,
+		acquire: impl AsyncFnOnce(
+			&mut Tx<'_, Write>,
+		) -> Result<
+			AcquireAttempt<B::Claim, B::BusyDetail, B::RejectReason>,
+			ParanoidError,
+		>,
+	) -> BackendAcquireResult<B> {
+		run_transaction_write(pool, label, async |tx| {
+			let attempt = acquire(tx).await?;
+			Ok(self.register(tx, attempt))
+		})
+		.await
+	}
+}
+
+type PendingClaim<B> = PendingGrant<ManagedClaim<B>>;
+
+pub(crate) struct ManagedClaim<B: ClaimBackend> {
+	backend: Arc<B>,
+	claim: B::Claim,
+}
+
+impl<B: ClaimBackend> ReleaseOnAbandonment for ManagedClaim<B> {
+	async fn release_if_undelivered(&self) {
+		let _ = self.backend.release(&self.claim).await;
+	}
+}
+
+pub(super) fn require_claim_runtime() -> Result<(), ParanoidError> {
+	tokio::runtime::Handle::try_current()
+		.map(|_| ())
+		.map_err(|error| {
+			ParanoidError::internal_with_source(
+				"managed claim execution requires an active Tokio runtime",
+				error,
+			)
+		})
 }
 
 /// Unified owned-claim supervisor parameterized by a [`ClaimBackend`].
@@ -916,10 +993,7 @@ impl<B: ClaimBackend> TaskSupervisor<B> {
 
 	/// Attempts to acquire the claim once without waiting.
 	pub(crate) async fn acquire_once(&self) -> Result<SingleAcquireOutcome<B>, ParanoidError> {
-		let tokio_handle = tokio::runtime::Handle::try_current().map_err(|_| {
-			ParanoidError::internal("managed claim execution requires an active Tokio runtime")
-		})?;
-		match self.guarded_attempt(&tokio_handle).await {
+		match self.guarded_attempt().await {
 			Ok(AcquireAttempt::Acquired(guard)) => Ok(SingleAcquireOutcome::Acquired(guard)),
 			Ok(AcquireAttempt::Busy { detail, .. }) => Ok(SingleAcquireOutcome::Busy { detail }),
 			Ok(AcquireAttempt::Rejected(reason)) => Ok(SingleAcquireOutcome::Rejected(reason)),
@@ -933,29 +1007,21 @@ impl<B: ClaimBackend> TaskSupervisor<B> {
 	/// any claim acquired by that abandoned attempt is immediately released in the background.
 	pub(crate) async fn acquire_until_stopped<StopSignal>(
 		&self,
-		wait_policy: AcquireWaitPolicy,
+		mut wait_policy: AcquireWaitPolicy,
 		stop_signal: StopSignal,
 	) -> Result<WaitingAcquireOutcome<B>, ParanoidError>
 	where
 		StopSignal: Future<Output = ()>,
 	{
-		let tokio_handle = tokio::runtime::Handle::try_current().map_err(|_| {
-			ParanoidError::internal("managed claim execution requires an active Tokio runtime")
-		})?;
 		let mut shutdown_rx = self.lifecycle.subscribe_shutdown();
 		if *shutdown_rx.borrow() {
 			return Err(ParanoidError::runtime_stopped());
 		}
 		tokio::pin!(stop_signal);
 
-		let mut current_delay = match wait_policy {
-			AcquireWaitPolicy::ExponentialJittered { initial, .. } => initial,
-			AcquireWaitPolicy::FixedWithHint { interval } => interval.as_duration(),
-		};
-
 		loop {
 			let attempt_result = self
-				.run_cancellable_attempt(&tokio_handle, &mut stop_signal, &mut shutdown_rx)
+				.run_cancellable_attempt(&mut stop_signal, &mut shutdown_rx)
 				.await?;
 			let Some(attempt) = attempt_result else {
 				return Ok(WaitingAcquireOutcome::Stopped);
@@ -972,17 +1038,7 @@ impl<B: ClaimBackend> TaskSupervisor<B> {
 				} => retry_after_hint,
 			};
 
-			let sleep_delay = match wait_policy {
-				AcquireWaitPolicy::ExponentialJittered { max, .. } => {
-					let delay = generate_jittered_acquire_retry_delay(current_delay, Some(max))?;
-					current_delay = current_delay.saturating_mul(2).min(max);
-					delay
-				}
-				AcquireWaitPolicy::FixedWithHint { .. } => match retry_after_hint {
-					Some(hint) => hint,
-					None => generate_jittered_acquire_retry_delay(current_delay, None)?,
-				},
-			};
+			let sleep_delay = wait_policy.retry_delay(retry_after_hint)?;
 
 			tokio::select! {
 				biased;
@@ -1010,46 +1066,30 @@ impl<B: ClaimBackend> TaskSupervisor<B> {
 	// transfer ownership to the monitor only after PostgreSQL confirms it.
 	async fn guarded_attempt(
 		&self,
-		tokio_handle: &tokio::runtime::Handle,
 	) -> Result<AcquireAttempt<ActiveClaimGuard<B>, B::BusyDetail, B::RejectReason>, ParanoidError>
 	{
+		// Foreground retries and loss waits use the caller's timer. Validate
+		// the context here without retaining it for renewal or cleanup.
+		require_claim_runtime()?;
 		let work = self
 			.lifecycle
 			.enter_work()
 			.ok_or_else(ParanoidError::runtime_stopped)?;
-		let (pool, label) = self.backend.acquisition();
-		let attempt = run_transaction_write(pool, label, async |tx| {
-			self.backend.try_acquire(tx).await.map(|attempt| {
-				attempt.map_claim(|claim| {
-					let (until_end, ended) = oneshot::channel();
-					tx.retain_resource(until_end);
-					PendingClaim {
-						backend: Arc::clone(&self.backend),
-						executor: tokio_handle.clone(),
-						pending: Some((claim, work, ended)),
-					}
-				})
-			})
-		})
-		.await?;
-		Ok(attempt.map_claim(|mut pending| {
-			let (claim, work, _) = pending
-				.pending
-				.take()
-				.expect("committed claim awaits delivery");
-			ActiveClaimGuard::start(
-				Arc::clone(&self.backend),
-				claim,
+		let attempt = self
+			.backend
+			.try_acquire(ClaimRegistration {
+				backend: Arc::clone(&self.backend),
 				work,
-				&self.lifecycle,
-				tokio_handle.clone(),
-			)
+			})
+			.await?;
+		Ok(attempt.map_claim(|pending| {
+			let (grant, work) = pending.disarm();
+			ActiveClaimGuard::start(grant.backend, grant.claim, work)
 		}))
 	}
 
 	async fn run_cancellable_attempt<StopSignal>(
 		&self,
-		tokio_handle: &tokio::runtime::Handle,
 		stop_signal: &mut std::pin::Pin<&mut StopSignal>,
 		shutdown_rx: &mut watch::Receiver<bool>,
 	) -> Result<
@@ -1069,7 +1109,7 @@ impl<B: ClaimBackend> TaskSupervisor<B> {
 		{
 			return Ok(None);
 		}
-		let attempt = self.guarded_attempt(tokio_handle);
+		let attempt = self.guarded_attempt();
 		tokio::pin!(attempt);
 		loop {
 			tokio::select! {

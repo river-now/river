@@ -64,31 +64,31 @@
 //!
 //! # Sensitive headers and logging
 //!
-//! Use Tower HTTP's `sensitive-headers` feature directly with
-//! [`CREDENTIAL_HEADER_NAMES`]. It marks every repeated value without changing
-//! the header bytes. Add application-specific secret headers explicitly:
+//! Start with [`CREDENTIAL_HEADER_NAMES`] and add any other headers that carry
+//! application secrets. This application sends signed download URLs in
+//! `Location` headers.
 //!
 //! ```
-//! use http::HeaderName;
+//! use http::header::{HeaderName, AUTHORIZATION, LOCATION, SET_COOKIE};
 //! use primitives_rs::http::security_headers::CREDENTIAL_HEADER_NAMES;
 //! use std::sync::Arc;
-//! use tower_http::sensitive_headers::{
-//!     SetSensitiveRequestHeadersLayer, SetSensitiveResponseHeadersLayer,
-//! };
 //!
 //! let names: Arc<[HeaderName]> = CREDENTIAL_HEADER_NAMES.into_iter()
-//!     .chain([HeaderName::from_static("x-api-key")])
-//!     .collect::<Vec<_>>().into();
-//! let request_marks = SetSensitiveRequestHeadersLayer::from_shared(names.clone());
-//! let response_marks = SetSensitiveResponseHeadersLayer::from_shared(names);
-//! # let _ = (request_marks, response_marks);
+//!     .chain([LOCATION])
+//!     .collect();
+//! assert!(names.contains(&AUTHORIZATION));
+//! assert!(names.contains(&SET_COOKIE));
+//! assert!(names.contains(&LOCATION));
 //! ```
 //!
-//! In a Tower `ServiceBuilder`, add `request_marks`, logging, and `response_marks`
-//! in that order, before the application. This places request marking before
-//! request logging and response marking before response logging. Put response
-//! producers inside the response marker. Without intervening logging,
-//! `SetSensitiveHeadersLayer` marks both directions in one layer.
+//! Enable the `sensitive-headers` feature of `tower-http` and import the layers
+//! from `tower_http::sensitive_headers`. In a Tower `ServiceBuilder`, add
+//! `SetSensitiveRequestHeadersLayer::from_shared(Arc::clone(&names))` first,
+//! the logging layer next, and `SetSensitiveResponseHeadersLayer::from_shared(names)`
+//! last. Put all response producers inside the response layer. Requests travel
+//! inward and responses travel outward, so each layer marks every repeated
+//! value before logging without changing its bytes. Without intervening
+//! logging, `SetSensitiveHeadersLayer` marks both directions in one layer.
 //!
 //! Sensitivity flags redact `HeaderValue`'s debug output and inform transports
 //! that honor the flag. They do not redact code that explicitly reads header

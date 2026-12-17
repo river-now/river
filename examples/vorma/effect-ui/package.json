@@ -3,12 +3,12 @@
 	"private": true,
 	"type": "module",
 	"scripts": {
-		"tsgen": "cargo run --manifest-path ../build/Cargo.toml -- effect-ui tsgen",
-		"dev": "cargo run --manifest-path ../build/Cargo.toml -- effect-ui dev",
-		"build": "pnpm run tsgen && tsc -p client/tsconfig.json && cargo run --manifest-path ../build/Cargo.toml -- effect-ui build"
+		"tsgen": "vorma tsgen",
+		"dev": "vorma dev",
+		"build": "pnpm run tsgen && tsc -p client/tsconfig.json && vorma build"
 	},
 	"devDependencies": {
-		"@vorma/client": "0.86.0-pre.17",
+		"@vorma/client": "0.86.0-pre.18",
 		"effect": "^4.2.1",
 		"typescript": "^7.0.2"
 	}

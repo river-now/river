@@ -2,39 +2,44 @@ use super::portable_query::IntoOwnedSql;
 use super::transaction_ending::PendingTransactionEnding;
 use super::{
 	DatabaseError, DatabaseOperationKind, DatabaseOperationObserver, TransactionError,
-	TransactionPhase, raw_simple_sql,
+	TransactionPhase,
+};
+use super::{
+	DriverError, FromRow, PgQueryResult, PgRow,
+	wire::{Request, Statement},
 };
 use crate::contract::constants::{
 	DB_BEGIN_READ_ONLY_SQL as BEGIN_READ_ONLY_SQL,
 	DB_BEGIN_TRANSACTION_LABEL as BEGIN_TRANSACTION_LABEL,
 	DB_BEGIN_WRITE_POOL_SQL as BEGIN_WRITE_POOL_SQL, DB_CONNECT_LABEL as CONNECT_LABEL,
-	DB_EXECUTOR_EXECUTE_LABEL, DB_EXECUTOR_FETCH_ALL_LABEL, DB_EXECUTOR_FETCH_ONE_LABEL,
-	DB_EXECUTOR_FETCH_OPTIONAL_LABEL, DB_TX_COMMIT_LABEL as COMMIT_LABEL,
+	DB_TX_COMMIT_LABEL as COMMIT_LABEL,
 	DB_TX_DISCARD_INTERRUPTED_STATEMENT_LABEL as DISCARD_INTERRUPTED_STATEMENT_LABEL,
 	DB_TX_ROLLBACK_LABEL as ROLLBACK_LABEL,
 };
+pub(super) use application_executor::{Collected, QueryStream};
 use futures_core::future::BoxFuture;
-use sqlx::postgres::{PgQueryResult, PgRow};
-use sqlx::{Decode, FromRow, PgConnection, PgPool, Postgres, RawSql, Row, SqlStr, Type};
+use reservoir::Reservoir;
 use std::any::Any;
 use std::fmt;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
 mod application_executor;
+mod dedicated;
+pub use dedicated::{PgBouncerAdmin, PgSession};
 mod config;
 mod connection;
+mod control;
 mod owned_transaction;
+mod point;
+mod reservoir;
 mod statement_state;
 
 pub use config::{DatabaseTls, PoolConfig};
-use config::{
-	client_connection_check_interval_millis, pg_pool_options_from_validated,
-	validate_and_build_connect_options,
-};
-use connection::{GuardedPoolConnection, should_note_statement_failure};
+use config::{client_connection_check_interval_millis, validate_and_build_connect_options};
+
 use owned_transaction::{BeginOwnedTransactionInput, OwnedTransaction, record_transaction_control};
-use statement_state::{InterruptedStatementDiscardError, StatementInterruption};
+use statement_state::StatementInterruption;
 pub(crate) use statement_state::{StatementInterruptionGuard, StatementInterruptionMarker};
 
 /// Marker type for read-only pools, transactions, and database operations.
@@ -60,9 +65,19 @@ impl AccessMode for Write {}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct StatementDeadlineElapsed;
 
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum BeforeCommitPhase {
+	FinalizeWrites,
+	ObserveWrites,
+}
+
 /// Crate-internal cleanup or finalization hook executed on a [`Tx<'_, Write>`] immediately before
 /// `COMMIT`.
 pub(crate) trait BeforeCommitHook: Any + Send {
+	fn phase(&self) -> BeforeCommitPhase {
+		BeforeCommitPhase::FinalizeWrites
+	}
+
 	/// Returns a type-erased mutable reference so callers can inspect or update a registered hook
 	/// in place without exposing domain types to `db`.
 	fn as_any_mut(&mut self) -> &mut dyn Any;
@@ -82,7 +97,7 @@ type Admission = Option<Box<dyn Any + Send + Sync>>;
 
 mod sealed {
 	use super::{
-		BeforeCommitHook, DatabaseOperationObserver, OwnedTransaction, PgPool, Pool, Read,
+		BeforeCommitHook, DatabaseOperationObserver, OwnedTransaction, Pool, Read, Reservoir,
 		StatementInterruption, Tx, Write,
 	};
 	use std::marker::PhantomData;
@@ -90,9 +105,8 @@ mod sealed {
 
 	#[derive(Clone)]
 	pub struct PoolInner {
-		pub(super) inner: PgPool,
+		pub(super) inner: Reservoir,
 		pub(super) capacity_identity: Arc<()>,
-		pub(super) runtime: tokio::runtime::Handle,
 		pub(super) client_connection_check_interval_millis: u32,
 		pub(super) operation_observer: Option<DatabaseOperationObserver>,
 	}
@@ -204,20 +218,23 @@ mod sealed {
 	}
 }
 
-use sealed::{PoolInner, TxInner, WriteTxStorage};
+pub(crate) use sealed::PoolInner;
+use sealed::{TxInner, WriteTxStorage};
 
-/// Paranoid-owned, SQLx-backed Postgres pool parameterized by its access mode ([`Read`] or
+/// Paranoid-owned, PostgreSQL pool parameterized by its access mode ([`Read`] or
 /// [`Write`]).
 ///
 /// Construct a read-only handle with [`Pool::connect_read`] or a read-write handle with
 /// [`Pool::connect_write`]. The mode marker is a Rust API marker over the credentials used to
 /// connect; it does not inspect, reduce, or enforce Postgres privileges.
 ///
+/// Keep the Tokio runtime that opens the pool running through [`Pool::close`]. It drives
+/// acquisition deadlines and pooled sockets and completes abandoned transaction control,
+/// even when callers use the pool from other Tokio runtimes.
+///
 /// A `&Pool<M>` implements [`PortableExecutor`](super::PortableExecutor), so applications run
-/// pooler-safe simple-protocol [`PortableQuery`](super::PortableQuery) statements directly on the
-/// pool (one statement per pooled connection, outside any transaction). Extended-protocol
-/// `sqlx::query` statements require an owned transaction ([`Tx`]), which implements
-/// [`sqlx::Executor`].
+/// pooler-safe [`PortableQuery`](super::PortableQuery) statements directly on the
+/// pool. Each exchange uses an unnamed statement with binary parameters.
 ///
 /// If an application drops a query future after it sends a statement on a bare pool, PostgreSQL
 /// can finish the statement and commit its writes. The statement can occupy a pool connection
@@ -247,12 +264,11 @@ impl<M: AccessMode> Clone for Pool<M> {
 	}
 }
 
-/// Paranoid-owned, SQLx-backed Postgres transaction parameterized by its access mode ([`Read`] or
+/// Paranoid-owned, PostgreSQL transaction parameterized by its access mode ([`Read`] or
 /// [`Write`]).
 ///
-/// A `&mut Tx<'_, M>` implements both [`PortableExecutor`](super::PortableExecutor) and
-/// [`sqlx::Executor`], so applications run app-owned SQL in the transaction, where it commits or
-/// rolls back with Paranoid-owned operations.
+/// A mutable borrow implements [`PortableExecutor`](super::PortableExecutor).
+/// Application SQL commits or rolls back with Paranoid-owned operations.
 ///
 /// A [`Tx<'_, Read>`] runs inside a `READ COMMITTED`, `READ ONLY` transaction and exposes
 /// [`rollback`](Tx::rollback) only. A [`Tx<'_, Write>`] runs inside a `READ COMMITTED`
@@ -270,11 +286,11 @@ impl<M: AccessMode> Clone for Pool<M> {
 /// abandoned transaction ends within that interval, not at once. Application SQL that runs on a
 /// bare `&Pool` outside a transaction is not covered.
 ///
-/// The `COMMIT` or `ROLLBACK` that [`commit`](Tx::commit) or [`rollback`](Tx::rollback) sends is
-/// the exception: once Paranoid has sent it, it runs to its end even when the caller drops the
-/// future, and only then does the connection return to the pool. A pooler between Paranoid and
-/// PostgreSQL therefore never sees the client disconnect while the statement is in flight. The
-/// caller of a dropped future learns nothing about the outcome.
+/// [`commit`](Tx::commit) and [`rollback`](Tx::rollback) are exceptions. Once Paranoid sends
+/// `COMMIT` or `ROLLBACK`, the statement runs to completion even if the caller drops the future.
+/// Only then can the connection return to the pool. Dropping the future does not disconnect
+/// the client from a pooler while the statement is in flight. The caller that drops the future
+/// learns nothing about the outcome.
 ///
 /// Use this handle's consuming `commit` and `rollback` methods for whole-transaction completion.
 /// Application SQL may use savepoints but must not start, end, chain, or prepare the owned
@@ -290,77 +306,42 @@ pub struct Tx<'tx, M: AccessMode = Read> {
 	storage: M::TxStorage<'tx>,
 }
 
-fn pool_query_result_preserves_connection<T>(result: &Result<T, sqlx::Error>) -> bool {
-	match result {
-		Ok(_) => true,
-		Err(sqlx::Error::RowNotFound) => true,
-		Err(error) => error.as_database_error().is_some(),
-	}
-}
-
-/// Wire/transport errors (such as `COPY ... FROM STDIN` triggering `sqlx::Error::Protocol`
-/// while PostgreSQL blocks in COPY-IN mode) leave the connection protocol state unknown.
-/// Leaving the statement interruption guard armed ensures `Tx::commit`/`rollback` discards
-/// and closes the socket instead of deadlocking in `wait_until_ready()`.
-pub(super) fn statement_error_preserves_transaction_connection(error: &sqlx::Error) -> bool {
-	!matches!(
-		error,
-		sqlx::Error::Io(_)
-			| sqlx::Error::Protocol(_)
-			| sqlx::Error::Tls(_)
-			| sqlx::Error::WorkerCrashed
-			| sqlx::Error::PoolClosed
-			| sqlx::Error::PoolTimedOut
-	)
-}
-
-trait RawSqlOp: Sized {
+trait StatementOperation {
 	type Output;
 	const KIND: DatabaseOperationKind;
-
-	fn run(
-		conn: &mut PgConnection,
-		raw: RawSql,
-	) -> impl Future<Output = Result<Self::Output, sqlx::Error>> + Send;
+	fn extract(results: Collected) -> Result<Self::Output, DriverError>;
 }
 
 struct OpExecute;
-impl RawSqlOp for OpExecute {
+impl StatementOperation for OpExecute {
 	type Output = PgQueryResult;
 	const KIND: DatabaseOperationKind = DatabaseOperationKind::Execute;
-
-	async fn run(conn: &mut PgConnection, raw: RawSql) -> Result<Self::Output, sqlx::Error> {
-		raw.execute(conn).await
+	fn extract(results: Collected) -> Result<Self::Output, DriverError> {
+		Ok(results.result)
 	}
 }
-
 struct OpFetchOne;
-impl RawSqlOp for OpFetchOne {
+impl StatementOperation for OpFetchOne {
 	type Output = PgRow;
 	const KIND: DatabaseOperationKind = DatabaseOperationKind::FetchOne;
-
-	async fn run(conn: &mut PgConnection, raw: RawSql) -> Result<Self::Output, sqlx::Error> {
-		raw.fetch_one(conn).await
+	fn extract(mut results: Collected) -> Result<Self::Output, DriverError> {
+		results.rows.pop().ok_or(DriverError::RowNotFound)
 	}
 }
-
 struct OpFetchAll;
-impl RawSqlOp for OpFetchAll {
+impl StatementOperation for OpFetchAll {
 	type Output = Vec<PgRow>;
 	const KIND: DatabaseOperationKind = DatabaseOperationKind::FetchAll;
-
-	async fn run(conn: &mut PgConnection, raw: RawSql) -> Result<Self::Output, sqlx::Error> {
-		raw.fetch_all(conn).await
+	fn extract(results: Collected) -> Result<Self::Output, DriverError> {
+		Ok(results.rows)
 	}
 }
-
 struct OpFetchOptional;
-impl RawSqlOp for OpFetchOptional {
+impl StatementOperation for OpFetchOptional {
 	type Output = Option<PgRow>;
 	const KIND: DatabaseOperationKind = DatabaseOperationKind::FetchOptional;
-
-	async fn run(conn: &mut PgConnection, raw: RawSql) -> Result<Self::Output, sqlx::Error> {
-		raw.fetch_optional(conn).await
+	fn extract(mut results: Collected) -> Result<Self::Output, DriverError> {
+		Ok(results.rows.pop())
 	}
 }
 
@@ -369,21 +350,18 @@ impl PoolInner {
 		let connect_options = validate_and_build_connect_options(&config).map_err(|error| {
 			DatabaseError::for_connection(
 				CONNECT_LABEL,
-				sqlx::Error::Configuration(Box::new(error)),
+				DriverError::Configuration(Box::new(error)),
 			)
 		})?;
-		let pool_options = pg_pool_options_from_validated(&config);
+
 		let client_connection_check_interval_millis =
 			client_connection_check_interval_millis(&config);
-		let runtime = tokio::runtime::Handle::current();
-		let inner = pool_options
-			.connect_with(connect_options)
+		let inner = Reservoir::open(&config, connect_options)
 			.await
 			.map_err(|error| DatabaseError::for_connection(CONNECT_LABEL, error))?;
 		Ok(Self {
 			inner,
 			capacity_identity: Arc::new(()),
-			runtime,
 			client_connection_check_interval_millis,
 			operation_observer: None,
 		})
@@ -416,7 +394,6 @@ impl PoolInner {
 			Ok(()) => {
 				OwnedTransaction::begin(BeginOwnedTransactionInput {
 					pool: &self.inner,
-					runtime: self.runtime.clone(),
 					begin_statement,
 					client_connection_check_interval_millis: self
 						.client_connection_check_interval_millis,
@@ -437,33 +414,14 @@ impl PoolInner {
 			interrupted_statement,
 		})
 	}
-
-	async fn run_portable<Op: RawSqlOp>(
-		&self,
-		label: &'static str,
-		template: &str,
-		rendered_sql: SqlStr,
-	) -> Result<Op::Output, sqlx::Error> {
-		super::transaction_sql::check_transaction_lifetime(rendered_sql.as_str())
-			.map_err(|error| sqlx::Error::Configuration(Box::new(error)))?;
-		if let Some(observer) = &self.operation_observer {
-			observer.record_operation(Op::KIND, label, Some(template))?;
-		}
-		let mut conn = GuardedPoolConnection::acquire(&self.inner, self.runtime.clone()).await?;
-		let result = Op::run(conn.connection_mut(), raw_simple_sql(rendered_sql)).await;
-		if pool_query_result_preserves_connection(&result) {
-			conn.return_to_pool();
-		}
-		result
-	}
 }
 
 impl<M: AccessMode> Pool<M> {
-	fn pool_inner(&self) -> &PoolInner {
+	pub(super) fn pool_inner(&self) -> &PoolInner {
 		M::pool_inner(&self.storage)
 	}
 
-	/// Closes the underlying connection pool, as `sqlx`'s `close` does: it stops the pool from
+	/// Closes the underlying connection pool, which stops the pool from
 	/// handing out connections, waits for every checked-out connection to be returned, and then
 	/// closes every connection. Clones of this pool share the same underlying pool and are
 	/// closed with it.
@@ -542,50 +500,6 @@ impl<M: AccessMode> Pool<M> {
 			}
 			Err(error) => Err(rollback_failed_user_transaction(tx, error).await),
 		}
-	}
-
-	pub(super) async fn execute_portable(
-		&self,
-		template: &str,
-		rendered_sql: SqlStr,
-	) -> Result<PgQueryResult, sqlx::Error> {
-		self.pool_inner()
-			.run_portable::<OpExecute>(DB_EXECUTOR_EXECUTE_LABEL, template, rendered_sql)
-			.await
-	}
-
-	pub(super) async fn fetch_one_portable(
-		&self,
-		template: &str,
-		rendered_sql: SqlStr,
-	) -> Result<PgRow, sqlx::Error> {
-		self.pool_inner()
-			.run_portable::<OpFetchOne>(DB_EXECUTOR_FETCH_ONE_LABEL, template, rendered_sql)
-			.await
-	}
-
-	pub(super) async fn fetch_all_portable(
-		&self,
-		template: &str,
-		rendered_sql: SqlStr,
-	) -> Result<Vec<PgRow>, sqlx::Error> {
-		self.pool_inner()
-			.run_portable::<OpFetchAll>(DB_EXECUTOR_FETCH_ALL_LABEL, template, rendered_sql)
-			.await
-	}
-
-	pub(super) async fn fetch_optional_portable(
-		&self,
-		template: &str,
-		rendered_sql: SqlStr,
-	) -> Result<Option<PgRow>, sqlx::Error> {
-		self.pool_inner()
-			.run_portable::<OpFetchOptional>(
-				DB_EXECUTOR_FETCH_OPTIONAL_LABEL,
-				template,
-				rendered_sql,
-			)
-			.await
 	}
 }
 
@@ -722,7 +636,7 @@ impl TxInner<'_> {
 			DISCARD_INTERRUPTED_STATEMENT_LABEL,
 			phase,
 			None,
-			sqlx::Error::Configuration(Box::new(InterruptedStatementDiscardError)),
+			DriverError::Interrupted,
 		);
 		match phase {
 			// The discard sends no `COMMIT`.
@@ -731,63 +645,29 @@ impl TxInner<'_> {
 		}
 	}
 
-	/// Single statement-execution choke point for internal queries and transaction `PortableQuery`
-	/// execution: verifies readiness, records the redacted template via the observer, applies any
-	/// injected fault directly, executes against the underlying connection while tracking
-	/// interruption and statement failures, and disarms the interruption guard on completion.
-	async fn run_statement<Op: RawSqlOp>(
+	async fn run_statement<Op: StatementOperation>(
 		&mut self,
 		label: &'static str,
 		template: &str,
-		raw_sql: RawSql,
-	) -> Result<Op::Output, sqlx::Error> {
-		self.inner.connection_mut().check_ready_for_statement()?;
-		let fault = self
-			.operation_observer
-			.as_ref()
-			.and_then(|observer| observer.observe(Op::KIND, label, Some(template)));
-		let mut interruption = self.track_statement_interruption();
-		let result = match fault {
-			Some(fault) => Err(self.inner.connection_mut().fail_statement(fault).await),
-			None => {
-				let (connection, statement_failed) =
-					self.inner.connection_mut().connection_and_failure_tracker();
-				let result = Op::run(connection, raw_sql).await;
-				if let Err(error) = &result
-					&& should_note_statement_failure(error)
-				{
-					statement_failed.note_failure();
-				}
-				result
-			}
-		};
-		if result
-			.as_ref()
-			.err()
-			.is_none_or(statement_error_preserves_transaction_connection)
-		{
-			interruption.complete();
+		statement: Statement,
+	) -> Result<Op::Output, DriverError> {
+		let parts = if statement.sql.contains(';') {
+			super::transaction_sql::inspect(&statement.sql)
+				.map_err(|error| DriverError::Configuration(Box::new(error)))?
+				.1
 		} else {
-			interruption.mark_interrupted();
-		}
-		result
-	}
-
-	async fn run_portable<Op: RawSqlOp>(
-		&mut self,
-		label: &'static str,
-		template: &str,
-		rendered_sql: SqlStr,
-	) -> Result<Op::Output, sqlx::Error> {
-		self.inner.connection_mut().check_ready_for_statement()?;
-		if super::transaction_sql::check_transaction_lifetime(rendered_sql.as_str())
-			.map_err(|error| sqlx::Error::Configuration(Box::new(error)))?
-			== super::transaction_sql::LockEffect::MayRelease
-		{
-			self.admission = None;
-		}
-		self.run_statement::<Op>(label, template, raw_simple_sql(rendered_sql))
-			.await
+			Vec::new()
+		};
+		let query = self
+			.start_statement(
+				Op::KIND,
+				label,
+				template,
+				Request::query(&statement, &parts)?,
+				super::transaction_sql::Batch::Work,
+			)
+			.await?;
+		Op::extract(query.collect(Op::KIND).await?)
 	}
 
 	async fn commit(self) -> Result<(), DatabaseError> {
@@ -905,7 +785,7 @@ impl<'tx, M: AccessMode> Tx<'tx, M> {
 		if self.statement_was_interrupted() {
 			return Err(DatabaseError::for_connection(
 				operation_label,
-				sqlx::Error::Configuration(Box::new(InterruptedStatementDiscardError)),
+				DriverError::Interrupted,
 			));
 		}
 		Ok(())
@@ -954,12 +834,24 @@ impl<'tx, M: AccessMode> Tx<'tx, M> {
 		query: impl IntoOwnedSql,
 	) -> Result<PgQueryResult, DatabaseError> {
 		let (template, raw_sql) = query.into_owned_portable_query().into_owned_parts();
-		self.tx_inner_mut()
-			.run_statement::<OpExecute>(label, template.as_str(), raw_sql)
-			.await
-			.map_err(|error| {
-				DatabaseError::for_transaction(label, phase, Some(template.as_str()), error)
-			})
+		async {
+			let request = Request::query(&raw_sql, &[])?;
+			let exchange = self
+				.tx_inner_mut()
+				.start_statement(
+					DatabaseOperationKind::Execute,
+					label,
+					template.as_str(),
+					request,
+					super::transaction_sql::Batch::Savepoints,
+				)
+				.await?;
+			OpExecute::extract(exchange.collect(DatabaseOperationKind::Execute).await?)
+		}
+		.await
+		.map_err(|error| {
+			DatabaseError::for_transaction(label, phase, Some(template.as_str()), error)
+		})
 	}
 
 	/// Executes an internal Paranoid query bounded by `deadline`, marking the transaction
@@ -978,19 +870,6 @@ impl<'tx, M: AccessMode> Tx<'tx, M> {
 				Err(StatementDeadlineElapsed)
 			}
 		}
-	}
-
-	/// Fetches exactly one raw row for an internal Paranoid query.
-	pub(crate) async fn fetch_one(
-		&mut self,
-		label: &'static str,
-		query: impl IntoOwnedSql,
-	) -> Result<PgRow, DatabaseError> {
-		let (template, raw_sql) = query.into_owned_portable_query().into_owned_parts();
-		self.tx_inner_mut()
-			.run_statement::<OpFetchOne>(label, template.as_str(), raw_sql)
-			.await
-			.map_err(|error| DatabaseError::for_statement(label, template.as_str(), error))
 	}
 
 	/// Fetches at most one raw row for an internal Paranoid query.
@@ -1019,11 +898,26 @@ impl<'tx, M: AccessMode> Tx<'tx, M> {
 			.map_err(|error| DatabaseError::for_statement(label, template.as_str(), error))
 	}
 
+	pub(crate) async fn fetch_point_as<O: FromRow>(
+		&mut self,
+		label: &'static str,
+		statement: Statement,
+	) -> Result<O, DatabaseError> {
+		let template = statement.sql.clone();
+		let report = |error| DatabaseError::for_statement(label, &template, error);
+		let row = self
+			.tx_inner_mut()
+			.run_statement::<OpFetchOne>(label, &template, statement)
+			.await
+			.map_err(report)?;
+		O::from_row(&row).map_err(report)
+	}
+
 	pub(crate) async fn fetch_one_mapped<O>(
 		&mut self,
 		label: &'static str,
 		query: impl IntoOwnedSql,
-		decode: impl FnOnce(&PgRow) -> Result<O, sqlx::Error>,
+		decode_fn: impl FnOnce(&PgRow) -> Result<O, DriverError>,
 	) -> Result<O, DatabaseError> {
 		let (template, raw_sql) = query.into_owned_portable_query().into_owned_parts();
 		let row = self
@@ -1031,14 +925,15 @@ impl<'tx, M: AccessMode> Tx<'tx, M> {
 			.run_statement::<OpFetchOne>(label, template.as_str(), raw_sql)
 			.await
 			.map_err(|error| DatabaseError::for_statement(label, template.as_str(), error))?;
-		decode(&row).map_err(|error| DatabaseError::for_statement(label, template.as_str(), error))
+		decode_fn(&row)
+			.map_err(|error| DatabaseError::for_statement(label, template.as_str(), error))
 	}
 
 	async fn fetch_optional_mapped<O>(
 		&mut self,
 		label: &'static str,
 		query: impl IntoOwnedSql,
-		decode: impl FnOnce(&PgRow) -> Result<O, sqlx::Error>,
+		decode_fn: impl FnOnce(&PgRow) -> Result<O, DriverError>,
 	) -> Result<Option<O>, DatabaseError> {
 		let (template, raw_sql) = query.into_owned_portable_query().into_owned_parts();
 		let row = self
@@ -1046,7 +941,7 @@ impl<'tx, M: AccessMode> Tx<'tx, M> {
 			.run_statement::<OpFetchOptional>(label, template.as_str(), raw_sql)
 			.await
 			.map_err(|error| DatabaseError::for_statement(label, template.as_str(), error))?;
-		row.map(|row| decode(&row))
+		row.map(|row| decode_fn(&row))
 			.transpose()
 			.map_err(|error| DatabaseError::for_statement(label, template.as_str(), error))
 	}
@@ -1055,7 +950,7 @@ impl<'tx, M: AccessMode> Tx<'tx, M> {
 		&mut self,
 		label: &'static str,
 		query: impl IntoOwnedSql,
-		mut decode: impl FnMut(&PgRow) -> Result<O, sqlx::Error>,
+		mut decode_fn: impl FnMut(&PgRow) -> Result<O, DriverError>,
 	) -> Result<Vec<O>, DatabaseError> {
 		let (template, raw_sql) = query.into_owned_portable_query().into_owned_parts();
 		let rows = self
@@ -1064,7 +959,7 @@ impl<'tx, M: AccessMode> Tx<'tx, M> {
 			.await
 			.map_err(|error| DatabaseError::for_statement(label, template.as_str(), error))?;
 		rows.iter()
-			.map(&mut decode)
+			.map(&mut decode_fn)
 			.collect::<Result<_, _>>()
 			.map_err(|error| DatabaseError::for_statement(label, template.as_str(), error))
 	}
@@ -1076,7 +971,7 @@ impl<'tx, M: AccessMode> Tx<'tx, M> {
 		query: impl IntoOwnedSql,
 	) -> Result<O, DatabaseError>
 	where
-		O: for<'r> FromRow<'r, PgRow>,
+		O: FromRow,
 	{
 		self.fetch_one_mapped(label, query, |row| O::from_row(row))
 			.await
@@ -1089,7 +984,7 @@ impl<'tx, M: AccessMode> Tx<'tx, M> {
 		query: impl IntoOwnedSql,
 	) -> Result<Option<O>, DatabaseError>
 	where
-		O: for<'r> FromRow<'r, PgRow>,
+		O: FromRow,
 	{
 		self.fetch_optional_mapped(label, query, |row| O::from_row(row))
 			.await
@@ -1102,7 +997,7 @@ impl<'tx, M: AccessMode> Tx<'tx, M> {
 		query: impl IntoOwnedSql,
 	) -> Result<Vec<O>, DatabaseError>
 	where
-		O: for<'r> FromRow<'r, PgRow>,
+		O: FromRow,
 	{
 		self.fetch_all_mapped(label, query, |row| O::from_row(row))
 			.await
@@ -1115,7 +1010,7 @@ impl<'tx, M: AccessMode> Tx<'tx, M> {
 		query: impl IntoOwnedSql,
 	) -> Result<O, DatabaseError>
 	where
-		O: for<'r> Decode<'r, Postgres> + Type<Postgres>,
+		O: postgres_types::FromSqlOwned,
 	{
 		self.fetch_one_mapped(label, query, |row| row.try_get(0))
 			.await
@@ -1128,58 +1023,20 @@ impl<'tx, M: AccessMode> Tx<'tx, M> {
 		query: impl IntoOwnedSql,
 	) -> Result<Option<O>, DatabaseError>
 	where
-		O: for<'r> Decode<'r, Postgres> + Type<Postgres>,
+		O: postgres_types::FromSqlOwned,
 	{
 		self.fetch_optional_mapped(label, query, |row| row.try_get(0))
-			.await
-	}
-
-	pub(super) async fn execute_portable(
-		&mut self,
-		template: &str,
-		rendered_sql: SqlStr,
-	) -> Result<PgQueryResult, sqlx::Error> {
-		self.tx_inner_mut()
-			.run_portable::<OpExecute>(DB_EXECUTOR_EXECUTE_LABEL, template, rendered_sql)
-			.await
-	}
-
-	pub(super) async fn fetch_one_portable(
-		&mut self,
-		template: &str,
-		rendered_sql: SqlStr,
-	) -> Result<PgRow, sqlx::Error> {
-		self.tx_inner_mut()
-			.run_portable::<OpFetchOne>(DB_EXECUTOR_FETCH_ONE_LABEL, template, rendered_sql)
-			.await
-	}
-
-	pub(super) async fn fetch_all_portable(
-		&mut self,
-		template: &str,
-		rendered_sql: SqlStr,
-	) -> Result<Vec<PgRow>, sqlx::Error> {
-		self.tx_inner_mut()
-			.run_portable::<OpFetchAll>(DB_EXECUTOR_FETCH_ALL_LABEL, template, rendered_sql)
-			.await
-	}
-
-	pub(super) async fn fetch_optional_portable(
-		&mut self,
-		template: &str,
-		rendered_sql: SqlStr,
-	) -> Result<Option<PgRow>, sqlx::Error> {
-		self.tx_inner_mut()
-			.run_portable::<OpFetchOptional>(
-				DB_EXECUTOR_FETCH_OPTIONAL_LABEL,
-				template,
-				rendered_sql,
-			)
 			.await
 	}
 }
 
 impl<'tx> Tx<'tx, Write> {
+	/// If the driver attempts a commit, it reports whether PostgreSQL confirmed
+	/// the commit even if the caller stopped waiting.
+	pub(crate) fn on_commit_result(&mut self, observer_fn: impl FnOnce(bool) + Send + 'static) {
+		self.tx_inner_mut().inner.on_commit_result(observer_fn);
+	}
+
 	/// Borrows this write transaction as a read transaction handle.
 	pub fn as_read(&self) -> &Tx<'tx, Read> {
 		&self.storage.read
@@ -1249,30 +1106,38 @@ impl<'tx> Tx<'tx, Write> {
 	/// the connection. A query that finds no row has not failed. After a recorded failure, this
 	/// method runs an observed `db.tx.commit_probe` statement before it sends `COMMIT`. The probe
 	/// succeeds when a savepoint rollback restored the transaction, and the transaction then
-	/// commits. A failed probe requests an observed rollback and returns the probe failure in the
-	/// [`TransactionPhase::Commit`] phase, preserving any rollback failure, so this method does
-	/// not report a commit of a transaction that a failed statement aborted.
+	/// commits. A failed probe requests an observed rollback if the session is still usable.
+	/// It returns the probe failure in the [`TransactionPhase::Commit`] phase, preserving any
+	/// rollback failure, so this method does not report a commit of an aborted transaction.
 	pub async fn commit(mut self) -> Result<(), DatabaseError> {
-		if !self.storage.before_commit.is_empty() && !self.statement_was_interrupted() {
-			let hooks = std::mem::take(&mut self.storage.before_commit);
-			for hook in hooks {
-				if let Err(primary) = hook.run(&mut self).await {
-					self.note_statement_failure();
-					let rollback = record_transaction_control(
-						self.tx_inner().operation_observer.as_ref(),
-						DatabaseOperationKind::RollbackTransaction,
-						ROLLBACK_LABEL,
-						None,
-					);
+		// Finalizers can still affect the transaction's visible write set.
+		self.storage.before_commit.sort_by_key(|hook| hook.phase());
+		for hook in std::mem::take(&mut self.storage.before_commit) {
+			if self.statement_was_interrupted() {
+				break;
+			}
+			if let Err(primary) = hook.run(&mut self).await {
+				// A lost exchange has no confirmed session on which to roll back.
+				if self.statement_was_interrupted() {
 					return self
 						.into_tx_inner()
 						.inner
-						.rollback(
-							PendingTransactionEnding::rejected_commit_database_error(primary),
-							rollback,
-						)
-						.await;
+						.discard(primary.into_commit_phase(false));
 				}
+				let rollback = record_transaction_control(
+					self.tx_inner().operation_observer.as_ref(),
+					DatabaseOperationKind::RollbackTransaction,
+					ROLLBACK_LABEL,
+					None,
+				);
+				return self
+					.into_tx_inner()
+					.inner
+					.rollback(
+						PendingTransactionEnding::rejected_commit_database_error(primary),
+						rollback,
+					)
+					.await;
 			}
 		}
 		self.into_tx_inner().commit().await

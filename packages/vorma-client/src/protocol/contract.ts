@@ -4,11 +4,49 @@ Canonical protocol, DOM, header, query-key, and browser-state names for
 `crates/vorma-contract/src/contract.rs` and `crates/vorma-contract/src/lib.rs`.
 */
 
+const PROTOCOL_VERSION_HEADER = "x-vorma-protocol-version";
+const API_VERSION_HEADER = "x-vorma-api-version";
+const CONTRACT_VERSION_HEADER = "x-vorma-contract-version";
+const RUNTIME_VERSION_HEADER = "x-vorma-runtime-version";
 const CLIENT_BUILD_ID_HEADER = "x-vorma-client-build-id";
 const CONTENT_TYPE_HEADER = "content-type";
 
 /** Request and response vocabulary shared by the browser and the server. */
 export const HTTP_PROTOCOL = {
+	version: "4",
+	coherence: {
+		fields: {
+			page: "coherence",
+			livePath: "livePath",
+			token: "coherenceToken",
+			unchanged: "unchanged",
+		},
+		maxTokenBytes: 4096,
+		maxHeaderTokens: 32,
+		maxHeaderBytes: 6144,
+		live: {
+			path: "/.vorma/coherence",
+			method: "POST",
+			header: "live",
+			maxTokens: 128,
+			maxBytes: 262144,
+			maxFrameBytes: 4096,
+			invalidate: "invalidate",
+			reset: "reset",
+		},
+	},
+	fetch: {
+		redirect: { error: "error", manual: "manual" },
+		opaqueRedirect: "opaqueredirect",
+	},
+	bundledRuntime: "bundled",
+	eventStream: {
+		data: "data",
+		error: "declared-error",
+		end: "end",
+		defaultFrameSize: 1_048_576,
+		minFrameSize: 23,
+	},
 	/** The query keys of Vorma's page transport, which applications cannot use as search parameters. */
 	queryKeys: {
 		viewPayload: "vorma-json",
@@ -23,15 +61,27 @@ export const HTTP_PROTOCOL = {
 	},
 	redirectStatuses: [302, 303, 307, 308] as const,
 	requestHeaders: {
+		coherence: "x-vorma-coherence",
 		accept: "accept",
 		contentType: CONTENT_TYPE_HEADER,
 		clientBuildId: CLIENT_BUILD_ID_HEADER,
+		contractVersion: CONTRACT_VERSION_HEADER,
+		runtimeVersion: RUNTIME_VERSION_HEADER,
+		apiVersion: API_VERSION_HEADER,
+		protocolVersion: PROTOCOL_VERSION_HEADER,
 		clientAcceptsRedirect: "x-vorma-accepts-client-redirect",
 	},
 	responseHeaders: {
+		coherenceToken: "x-vorma-coherence-token",
+		invalidated: "x-vorma-invalidated",
 		contentType: CONTENT_TYPE_HEADER,
 		clientBuildId: CLIENT_BUILD_ID_HEADER,
-		contractVersion: "x-vorma-contract-version",
+		contractVersion: CONTRACT_VERSION_HEADER,
+		runtimeVersion: RUNTIME_VERSION_HEADER,
+		apiVersion: API_VERSION_HEADER,
+		protocolVersion: PROTOCOL_VERSION_HEADER,
+
+		apiVersionRejected: "x-vorma-api-version-rejected",
 		buildSkew: "x-vorma-build-skew",
 		clientRedirect: "x-vorma-redirect",
 		clientRedirectStatus: "x-vorma-redirect-status",
@@ -40,8 +90,61 @@ export const HTTP_PROTOCOL = {
 	},
 } as const;
 
+/** Default base URL for relative links outside an active host. */
+export const DEFAULT_BASE_HREF = "http://localhost/";
+
+export const URL_SCHEMES = {
+	http: "http:",
+	https: "https:",
+	mailto: "mailto:",
+	tel: "tel:",
+} as const;
+
 /** The server reserves one container for the enclosing query object. */
 export const MAX_JSON_FIELD_DEPTH = 126;
+
+/** Numeric type and array constraints in search declarations. */
+export const SEARCH_PROTOCOL = {
+	integer: "integer",
+	integerString: "integer-string",
+	float32: "float32",
+	fixedArray: "fixed-array",
+	integerWidths: [8, 16, 32, 64, 128],
+	maxArrayLength: 0xffff_ffff,
+} as const;
+
+/** Subsystem that reported an unhandled or observational client failure. */
+export type FailureSource =
+	| "live-invalidation"
+	| "theme"
+	| "boot"
+	| "nav"
+	| "revalidation"
+	| "client-loader"
+	| "error-view"
+	| "client-output-cleanup"
+	| "pattern-matching"
+	| "immediate-pack"
+	| "render"
+	| "link"
+	| "listener";
+
+/** Automatic reports identify the subsystem without disclosing the cause. */
+export function reportedFailureMessage(source: FailureSource) {
+	return `Vorma reported a failure (${source}).`;
+}
+
+export const THEME_FAILURE_MESSAGES = {
+	install: "Theme installation failed.",
+	storage: "Theme preference storage failed.",
+} as const;
+
+export function invalidImmediateViewMessage(pattern: string) {
+	return `Invalid view for ${JSON.stringify(pattern)}.`;
+}
+
+/** A fixed deployment diagnostic safe to publish without any underlying failure data. */
+export const BUILD_REFUSAL_MSG = "The server refused this build.";
 
 /** The query keys of Vorma's page transport. */
 export const TRANSPORT_QUERY_KEYS: ReadonlyArray<string> = Object.values(
@@ -71,8 +174,54 @@ export const FONT_LOADING_DONE_EVENT = "loadingdone";
 /** The browser event that reports a change to the window's scroll position. */
 export const SCROLL_EVENT = "scroll";
 
+/** Pointer devices with distinct gesture handling for navigation and scrolling. */
+export const POINTER_TYPES = {
+	mouse: "mouse",
+	pen: "pen",
+	touch: "touch",
+} as const;
+
+/** Browser events used to distinguish link navigation and prefetch gestures. */
+export const LINK_INTERACTION_EVENTS = {
+	click: "click",
+	pointerDown: SCROLL_RESTORATION_STOP_EVENTS.pointerdown,
+	pointerMove: "pointermove",
+	keyDown: SCROLL_RESTORATION_STOP_EVENTS.keydown,
+	dragStart: "dragstart",
+	pointerEnter: "pointerenter",
+	pointerLeave: "pointerleave",
+	focus: "focus",
+	blur: "blur",
+	touchStart: SCROLL_RESTORATION_STOP_EVENTS.touchstart,
+	pointerCancel: "pointercancel",
+	touchCancel: "touchcancel",
+} as const;
+
+/** Browser asset requests use automatic or low priority. */
+export const ASSET_REQUEST_PRIORITY = { auto: "auto", low: "low" } as const;
+export type AssetRequestPriority =
+	(typeof ASSET_REQUEST_PRIORITY)[keyof typeof ASSET_REQUEST_PRIORITY];
+
+const TARGET_ATTR = "target";
+const STYLE = "style";
+
 /** Reserved markup names shared by the server's document and browser reconciliation. */
 export const DOCUMENT_PROTOCOL = {
+	selfTarget: "_self",
+	topFragment: "top",
+	baseTargetSelector: `base[${TARGET_ATTR}]`,
+	elements: {
+		a: "a",
+		link: "link",
+		template: "template",
+		div: "div",
+		style: STYLE,
+	},
+	styleDestination: STYLE,
+	programmaticFocusIndex: "-1",
+	manualScrollRestoration: "manual",
+	visibility: { visible: "visible" },
+	assetCrossOrigin: "anonymous",
 	linkRelations: {
 		modulePreload: "modulepreload",
 		stylesheet: "stylesheet",
@@ -84,6 +233,14 @@ export const DOCUMENT_PROTOCOL = {
 		criticalCss: "vorma-critical-css",
 	},
 	attrs: {
+		href: "href",
+		download: "download",
+		rel: "rel",
+		style: STYLE,
+		tabIndex: "tabindex",
+		media: "media",
+		content: "content",
+		target: TARGET_ATTR,
 		ariaCurrent: "aria-current",
 		/** Vorma manages the individual class names of `html`, `head`, and `body`. */
 		class: "class",
@@ -97,7 +254,13 @@ export const DOCUMENT_PROTOCOL = {
 		linkPendingAncestor: "data-vorma-pending-ancestor",
 	},
 	ariaCurrentValues: {
+		true: "true",
+		false: "false",
 		page: "page",
+		step: "step",
+		location: "location",
+		date: "date",
+		time: "time",
 	},
 	/** A media query that matches no medium, so that a loaded stylesheet does not apply before commit. */
 	unappliedMedia: "not all",
@@ -121,21 +284,32 @@ export const DOCUMENT_PROTOCOL = {
 	},
 } as const;
 
+export const MODULE_PRELOAD_SELECTOR = `${DOCUMENT_PROTOCOL.elements.link}[${DOCUMENT_PROTOCOL.attrs.rel}="${DOCUMENT_PROTOCOL.linkRelations.modulePreload}"]`;
+export const HEAD_MARKER_SELECTOR = `meta[name="${DOCUMENT_PROTOCOL.headMarkers.name}"]`;
+
 /** Global `Symbol.for(...)` registry key for optional hooks registered by an active `NavigationHost`. */
 export const HOST_HOOKS_SYMBOL_KEY = "@vorma/client/hostHooks";
 
-/** Global symbol under which an active `NavigationHost` registers lazy stylesheet and dev-mode hooks on `globalThis`. */
+/** Browser hosts expose the module loader on `globalThis` and register development hooks on `document` under the same symbol. */
 export const HOST_HOOKS_SYMBOL = Symbol.for(HOST_HOOKS_SYMBOL_KEY);
+
+/** The development module resolves imports and hands CSS to each browser host. */
+export const DEV_CSS_HANDOFF_SYMBOL_KEY = "@vorma/client/devCssHandoff";
+export const DEV_CSS_HANDOFF_SYMBOL = Symbol.for(DEV_CSS_HANDOFF_SYMBOL_KEY);
 
 /** Global `Symbol.for(...)` registry keys shared between `vorma-build`'s lazy stylesheet loader and `@vorma/client`. */
 export const STYLESHEET_LINK_SYMBOL_KEYS = {
 	lazyStylesheet: "@vorma/client/lazyStylesheet",
+	requestedStylesheet: "@vorma/client/requestedStylesheet",
 	applyPreparedStylesheet: "@vorma/client/applyPreparedStylesheet",
 } as const;
 
 /** Global symbols attached to managed `<link>` elements to coordinate lazy imports and prepared stylesheets without enumerable string expandos. */
 export const STYLESHEET_LINK_SYMBOLS = {
 	lazyStylesheet: Symbol.for(STYLESHEET_LINK_SYMBOL_KEYS.lazyStylesheet),
+	requestedStylesheet: Symbol.for(
+		STYLESHEET_LINK_SYMBOL_KEYS.requestedStylesheet,
+	),
 	applyPreparedStylesheet: Symbol.for(
 		STYLESHEET_LINK_SYMBOL_KEYS.applyPreparedStylesheet,
 	),
@@ -214,7 +388,9 @@ export const CLIENT_SYMBOL_KEYS = {
 export const IMMEDIATE_PACK_PROTOCOL = {
 	viewsExportName: "views",
 	routesExportName: "routes",
-	getEndpointsExportName: "getEndpoints",
+	pathGuards: "pathGuards",
+	serverCheck: "serverCheck",
+	styles: "styles",
 	resolution: {
 		local: "local",
 		server: "server",
@@ -266,6 +442,10 @@ export const THEME_DARK_MEDIA_QUERY = "(prefers-color-scheme: dark)";
 
 export const DOM_EVENT_CHANGE = "change";
 
+export const DOM_EVENT_POPSTATE = "popstate";
+export const DOM_EVENT_PAGEHIDE = "pagehide";
+export const DOM_EVENT_ERROR = "error";
+export const DOM_EVENT_LOAD = SCROLL_RESTORATION_LAYOUT_EVENTS.load;
 export const DOM_EVENT_PAGESHOW = "pageshow";
 
 export const DOM_EVENT_STORAGE = "storage";
@@ -273,4 +453,12 @@ export const DOM_EVENT_STORAGE = "storage";
 export const THEME_CONFIG_ATTR = "data-vorma-theme";
 export const THEME_META_LIGHT_ATTR = "data-vorma-theme-light";
 export const THEME_META_DARK_ATTR = "data-vorma-theme-dark";
+export const THEME_SCRIPT_SELECTOR = `script[${THEME_CONFIG_ATTR}]`;
 export const THEME_META_SELECTOR = `meta[name][${THEME_META_LIGHT_ATTR}][${THEME_META_DARK_ATTR}]`;
+
+/** Compiled away for applications without opt-in live view updates. */
+declare const VORMA_LIVE_VIEW_UPDATES: boolean;
+export const LIVE_VIEWS =
+	typeof VORMA_LIVE_VIEW_UPDATES !== "undefined" && VORMA_LIVE_VIEW_UPDATES;
+export const REFRESH_COLLECTOR = "__vormaRefreshFamilies";
+export const REFRESH_HOOK = "@vorma/client/refresh";

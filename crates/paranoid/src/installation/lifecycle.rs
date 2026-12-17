@@ -76,6 +76,12 @@ impl RuntimeLifecycle {
 		})
 	}
 
+	/// Background activity stays on the executor that owns this lifecycle,
+	/// even when the operation initiating it runs on a temporary runtime.
+	pub(crate) fn executor(&self) -> &Handle {
+		&self.executor
+	}
+
 	/// Registers the single runtime-owned background supervisor task so graceful shutdown awaits
 	/// its exit.
 	pub(crate) fn set_supervisor_task(&self, task: tokio::task::JoinHandle<()>) {
@@ -255,6 +261,24 @@ pub(crate) struct RuntimeWorkGuard {
 }
 
 impl RuntimeWorkGuard {
+	pub(crate) fn lifecycle(&self) -> &RuntimeLifecycle {
+		&self.lifecycle
+	}
+
+	/// Transfer the guard together with the work so shutdown cannot finish
+	/// before this task or its cancellation has released all resources.
+	pub(crate) fn spawn<F>(self, work: F) -> tokio::task::JoinHandle<F::Output>
+	where
+		F: Future + Send + 'static,
+		F::Output: Send,
+	{
+		let executor = self.lifecycle.executor().clone();
+		executor.spawn(async move {
+			let _guard = self;
+			work.await
+		})
+	}
+
 	pub(super) fn belongs_to(&self, lifecycle: &Arc<RuntimeLifecycle>) -> bool {
 		Arc::ptr_eq(&self.lifecycle, lifecycle)
 	}

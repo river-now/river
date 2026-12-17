@@ -18,6 +18,9 @@ export function preloadAssetsEffect(
 	input: { readonly url: URL },
 ): Effect.Effect<void, AssetPreloadError> {
 	return Effect.gen(function* () {
+		if (ctx.host.moduleDelivery === "bundled") {
+			return;
+		}
 		const scope = ctx.generation.scope;
 		const read = yield* Effect.acquireUseRelease(
 			Effect.forkIn(readAssetPreload(ctx, input), scope),
@@ -36,6 +39,7 @@ export function preloadAssetsEffect(
 				return;
 			case "build-skew":
 				recordBuildSkewAndRetire(ctx, read.skew);
+				ctx.replacePendingPageReads();
 				return yield* new AssetPreloadError({
 					reason: "failed",
 					msg: "The server runs another build.",

@@ -1,4 +1,4 @@
-import { createView, Link } from "../vorma.gen.ts";
+import { createView, Link } from "../vorma.gen.app.ts";
 
 export default createView({
 	pattern: "/workspace",
@@ -10,8 +10,10 @@ export default createView({
 				Link(h, {
 					key: "inbox",
 					props: {
-						pattern: "/workspace/:section",
-						params: { section: "inbox" },
+						to: {
+							pattern: "/workspace/:section",
+							params: { section: "inbox" },
+						},
 					},
 					view: (link) => link.anchor(h.a).children("Inbox"),
 				}),
@@ -19,15 +21,17 @@ export default createView({
 				Link(h, {
 					key: "tasks",
 					props: {
-						pattern: "/workspace/:section",
-						params: { section: "tasks" },
+						to: {
+							pattern: "/workspace/:section",
+							params: { section: "tasks" },
+						},
 					},
 					view: (link) => link.anchor(h.a).children("Tasks"),
 				}),
 				" ",
 				Link(h, {
 					key: "notes",
-					props: { pattern: "/workspace/notes" },
+					props: { to: { pattern: "/workspace/notes" } },
 					view: (link) => link.anchor(h.a).children("Notes"),
 				}),
 			),

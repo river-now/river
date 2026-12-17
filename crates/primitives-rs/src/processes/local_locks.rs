@@ -1,16 +1,21 @@
 //! Cooperative local process locks with persistent files and diagnostic records.
 //!
 //! On Unix and Windows, acquisition attempts an exclusive OS file lock once and
-//! returns [`LockError::Contended`] if another handle holds that lock. A
-//! returned [`ProcessLock`] retains ownership until its last duplicate closes.
-//! Process suspension does not release ownership. Process termination closes
-//! its handles; inherited handles in other processes can retain ownership.
+//! returns [`LockError::Contended`] if another handle holds that lock.
+//! The acquiring process releases the lock when it drops its last guard,
+//! even during a concurrent child spawn. After a fork, a child must acquire
+//! its own locks. Inherited guards fail validation and dropping them cannot
+//! unlock the parent's handles.
 //!
-//! Every participant must use the same dedicated lock file. This module never
+//! Process suspension retains ownership. If the owner exits without running
+//! destructors or the OS rejects an explicit unlock, the lock can persist
+//! until the last open handle closes, including handles inherited by children.
+//!
+//! Every [`ProcessLock`] participant must use the same dedicated lock file. This module never
 //! deletes or atomically replaces that file: replacement would let participants
 //! lock different files at the same path. Applications must keep the lock file and
 //! its ancestor directories stable throughout every participant's lifetime. The
-//! directory must not permit hostile modifications. Acquisition refuses symbolic
+//! directory must not permit hostile modifications. [`ProcessLock`] refuses symbolic
 //! links, multiple hard links, special files, and observed identity changes.
 //!
 //! The OS lock determines ownership. The file's PID record can be stale, partial,
@@ -47,13 +52,15 @@ use std::fmt;
 use std::fs::{File, TryLockError};
 use std::io::{self, Seek, Write};
 use std::path::Path;
+use std::sync::Arc;
 
 use cap_fs_ext::{FollowSymlinks, MetadataExt, OpenOptionsFollowExt, OpenOptionsSyncExt};
-use cap_std::fs::{Dir as CapDir, OpenOptions};
+use cap_std::fs::{Dir as CapDir, Metadata, OpenOptions};
 
 use crate::contract::PROCESS_LOCK_RECORD_PREFIX as RECORD_PREFIX;
 use crate::fs::{
 	Dir, DirIdentity, Permissions, RelativePath, apply_permissions, clear_nonblocking,
+	path_does_not_resolve,
 };
 use crate::io::bounded_reads::{ReadError, ReadOptions, read_to_end};
 
@@ -110,7 +117,7 @@ pub struct LockOptions {
 	pub existing_permissions: ExistingLockPermissions,
 }
 
-/// A failure to acquire a local process lock.
+/// A failure to acquire or validate a local process lock.
 #[derive(Debug)]
 pub enum LockError {
 	/// Another open handle held the OS lock when acquisition was attempted.
@@ -121,12 +128,15 @@ pub enum LockError {
 		/// which case this field is `None`.
 		recorded_process_id: Option<u32>,
 	},
-	/// The entry is not a regular file with exactly one hard link.
+	/// The entry is not a regular file or has multiple hard links.
 	InvalidFile,
 	/// The file contains unrelated, malformed, or oversized data.
 	InvalidRecord,
-	/// The opened file no longer matches its directory entry.
+	/// A previously observed file or directory disappeared or was replaced,
+	/// or a component of its path no longer resolves.
 	PathChanged,
+	/// The guard was inherited from another process and cannot authorize work here.
+	InheritedGuard,
 	/// This platform does not provide the supported handle-owned lock semantics.
 	UnsupportedPlatform,
 	/// Opening, inspecting, locking, or writing the file failed.
@@ -145,8 +155,9 @@ impl fmt::Display for LockError {
 			Self::InvalidFile => f.write_str("process lock requires a singly linked regular file"),
 			Self::InvalidRecord => f.write_str("process lock file contains an unrecognized record"),
 			Self::PathChanged => {
-				f.write_str("process lock file identity changed during acquisition")
+				f.write_str("process lock path no longer names the observed file or directory")
 			}
+			Self::InheritedGuard => f.write_str("process lock belongs to another process"),
 			Self::UnsupportedPlatform => {
 				f.write_str("handle-owned process locks are unsupported on this platform")
 			}
@@ -170,15 +181,55 @@ impl From<io::Error> for LockError {
 	}
 }
 
-/// An acquired exclusive OS lock on a persistent local file.
-///
-/// Dropping a guard closes its handle without explicitly unlocking or removing
-/// the file. All duplicated or inherited handles must close before ownership ends.
-/// The file handle is private so that callers cannot unlock through a duplicate.
 #[derive(Debug)]
+struct ExclusiveLock {
+	file: File,
+	acquiring_process_id: u32,
+}
+
+impl ExclusiveLock {
+	fn try_acquire(
+		mut file: File,
+		read_recorded_process_id_fn: impl FnOnce(&mut File) -> Option<u32>,
+	) -> Result<Self, LockError> {
+		match file.try_lock() {
+			Ok(()) => Ok(Self {
+				file,
+				acquiring_process_id: std::process::id(),
+			}),
+			Err(TryLockError::WouldBlock) => Err(LockError::Contended {
+				recorded_process_id: read_recorded_process_id_fn(&mut file),
+			}),
+			Err(TryLockError::Error(error)) => Err(error.into()),
+		}
+	}
+
+	fn validate_owner(&self) -> Result<(), LockError> {
+		if self.acquiring_process_id != std::process::id() {
+			return Err(LockError::InheritedGuard);
+		}
+		Ok(())
+	}
+}
+
+impl Drop for ExclusiveLock {
+	fn drop(&mut self) {
+		// A concurrent fork can keep the open file description alive until exec.
+		// Only its original owner may unlock it. Closing remains the OS backstop.
+		if self.validate_owner().is_ok() {
+			let _ = self.file.unlock();
+		}
+	}
+}
+
+/// An exclusive OS lock on a persistent local file.
+///
+/// Clones share one private handle. The last guard dropped in the acquiring
+/// process releases the lock and leaves the file in place.
+#[derive(Clone, Debug)]
 #[must_use = "retain the guard throughout the coordinated operation"]
 pub struct ProcessLock {
-	file: File,
+	lock: Arc<ExclusiveLock>,
 	existing_permissions: ExistingLockPermissions,
 }
 
@@ -215,57 +266,46 @@ impl ProcessLock {
 			}
 		}
 		let (parent, name) = dir.open_parent_dir(path)?;
-		let mut file = open_lock_file(&parent, name, options)?;
+		let file = open_lock_file(&parent, name, options)?;
 		validate_lock_path(dir, path, &file, options.existing_permissions)?;
-		match file.try_lock() {
-			Ok(()) => {}
-			Err(TryLockError::WouldBlock) => {
-				return Err(LockError::Contended {
-					recorded_process_id: read_record(&mut file)
-						.ok()
-						.and_then(|record| parse_process_id(&record)),
-				});
-			}
-			Err(TryLockError::Error(error)) => return Err(error.into()),
-		}
-		validate_lock_path(dir, path, &file, options.existing_permissions)?;
-		let record = read_record(&mut file)?;
+		let mut lock = ExclusiveLock::try_acquire(file, |file| {
+			read_record(file)
+				.ok()
+				.and_then(|record| parse_process_id(&record))
+		})?;
+		validate_lock_path(dir, path, &lock.file, options.existing_permissions)?;
+		let record = read_record(&mut lock.file)?;
 		if !is_complete_or_partial_record(&record) {
 			return Err(LockError::InvalidRecord);
 		}
 		let mut serialized = Vec::with_capacity(MAX_RECORD_SIZE);
 		serialized.extend_from_slice(RECORD_PREFIX);
-		writeln!(&mut serialized, "{}", std::process::id())
+		writeln!(&mut serialized, "{}", lock.acquiring_process_id)
 			.expect("writing a PID into a Vec does not fail");
-		file.set_len(0)?;
-		file.rewind()?;
-		file.write_all(&serialized)?;
-		validate_lock_path(dir, path, &file, options.existing_permissions)?;
+		lock.file.set_len(0)?;
+		lock.file.rewind()?;
+		lock.file.write_all(&serialized)?;
+		validate_lock_path(dir, path, &lock.file, options.existing_permissions)?;
 		Ok(Self {
-			file,
+			lock: Arc::new(lock),
 			existing_permissions: options.existing_permissions,
 		})
 	}
 
-	/// Checks that the supplied directory entry still names this locked file.
+	/// Checks that this process owns the guard and the entry still names the locked file.
 	/// The check does not prevent a subsequent rename. Coordinate writes
 	/// through the same open directory and keep external writers out.
 	pub fn validate_at(&self, dir: &Dir, path: &RelativePath) -> Result<(), LockError> {
-		validate_lock_path(dir, path, &self.file, self.existing_permissions)
-	}
-
-	/// Duplicates this guard's handle to retain the same acquired lock.
-	/// Dropping either guard leaves the lock held until every duplicate closes.
-	pub fn try_clone(&self) -> io::Result<Self> {
-		Ok(Self {
-			file: self.file.try_clone()?,
-			existing_permissions: self.existing_permissions,
-		})
+		self.lock.validate_owner()?;
+		validate_lock_path(dir, path, &self.lock.file, self.existing_permissions)
 	}
 }
 
-/// An exclusive OS lock on an existing directory. The last open handle
-/// retains ownership until it closes.
+/// An exclusive OS lock on an existing directory. Dropping the guard
+/// in the acquiring process releases the lock.
+///
+/// Acquisition and validation follow links in the supplied trusted path.
+/// Aliases resolving to the same directory refer to the same lock.
 ///
 /// On Unix the lock applies to the directory descriptor. On Windows it
 /// applies to a dedicated named data stream on the directory. Windows
@@ -277,7 +317,7 @@ impl ProcessLock {
 pub struct DirLock {
 	dir: Dir,
 	identity: DirIdentity,
-	_lock_file: File,
+	lock: ExclusiveLock,
 }
 
 #[cfg(unix)]
@@ -311,48 +351,34 @@ impl DirLock {
 		ensure_supported_platform()?;
 		let dir = Dir::open(path)?;
 		let identity = dir.identity()?;
-		let lock_file = open_dir_lock(path)?;
-		let lock_meta = cap_std::fs::Metadata::from_file(&lock_file)?;
-		if identity.parts() != (lock_meta.dev(), lock_meta.ino()) {
+		let lock_file = open_dir_lock(path).map_err(|error| {
+			classify_open_error(
+				error,
+				DirIdentity::read(path).map(|current| current == identity),
+			)
+		})?;
+		let lock_meta = Metadata::from_file(&lock_file)?;
+		if identity.parts() != file_identity(&lock_meta) {
 			return Err(LockError::PathChanged);
-		}
-		match lock_file.try_lock() {
-			Ok(()) => {}
-			Err(TryLockError::WouldBlock) => {
-				return Err(LockError::Contended {
-					recorded_process_id: None,
-				});
-			}
-			Err(TryLockError::Error(error)) => return Err(error.into()),
 		}
 		let guard = Self {
 			dir,
 			identity,
-			_lock_file: lock_file,
+			lock: ExclusiveLock::try_acquire(lock_file, |_| None)?,
 		};
 		guard.validate_at(path)?;
 		Ok(guard)
 	}
 
-	/// Returns the open locked dir handle so callers can perform coordinated
-	/// operations relative to the locked dir identity.
-	pub fn dir(&self) -> &Dir {
-		&self.dir
-	}
-
-	/// Checks that `path` still resolves to this locked dir's identity.
-	pub fn validate_at(&self, path: &Path) -> Result<(), LockError> {
-		let observed = match DirIdentity::read(path) {
-			Ok(observed) => observed,
-			Err(error) if error.kind() == io::ErrorKind::NotFound => {
-				return Err(LockError::PathChanged);
-			}
-			Err(error) => return Err(error.into()),
-		};
+	/// Returns the open locked directory after checking that this process owns
+	/// the guard and that `path` still resolves to the locked directory.
+	pub fn validate_at(&self, path: &Path) -> Result<&Dir, LockError> {
+		self.lock.validate_owner()?;
+		let observed = DirIdentity::read(path).map_err(recheck_path_error)?;
 		if observed != self.identity {
 			return Err(LockError::PathChanged);
 		}
-		Ok(())
+		Ok(&self.dir)
 	}
 }
 
@@ -369,14 +395,43 @@ fn ensure_supported_platform() -> Result<(), LockError> {
 	}
 }
 
-fn open_lock_file(parent: &CapDir, name: &OsStr, policy: LockOptions) -> Result<File, LockError> {
+// Only use after the path has been observed. An initially missing parent
+// is an ordinary lookup error.
+fn recheck_path_error(error: io::Error) -> LockError {
+	if path_does_not_resolve(&error) {
+		LockError::PathChanged
+	} else {
+		LockError::Io(error)
+	}
+}
+
+// Opening a replacement can fail before we get a handle to compare. Preserve
+// the open error unless we have evidence that the observed entry changed.
+fn classify_open_error(error: io::Error, still_matches: io::Result<bool>) -> LockError {
+	match still_matches {
+		Ok(false) => LockError::PathChanged,
+		Err(lookup_error) if path_does_not_resolve(&lookup_error) => LockError::PathChanged,
+		_ => recheck_path_error(error),
+	}
+}
+
+fn file_identity(metadata: &Metadata) -> (u64, u64) {
+	(metadata.dev(), metadata.ino())
+}
+
+fn lock_file_options() -> OpenOptions {
 	let mut options = OpenOptions::new();
 	options
 		.read(true)
 		.write(true)
-		.create_new(true)
 		.follow(FollowSymlinks::No)
 		.nonblock(true);
+	options
+}
+
+fn open_lock_file(parent: &CapDir, name: &OsStr, policy: LockOptions) -> Result<File, LockError> {
+	let mut options = lock_file_options();
+	options.create_new(true);
 	#[cfg(unix)]
 	if let Permissions::Unix(mode) = policy.permissions {
 		use cap_std::fs::OpenOptionsExt;
@@ -390,38 +445,56 @@ fn open_lock_file(parent: &CapDir, name: &OsStr, policy: LockOptions) -> Result<
 			file
 		}
 		Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-			let metadata = match parent.symlink_metadata(name) {
-				Ok(metadata) => metadata,
-				Err(error) if error.kind() == io::ErrorKind::NotFound => {
-					return Err(LockError::PathChanged);
-				}
-				Err(error) => return Err(error.into()),
-			};
-			validate_file_metadata(&metadata, policy.existing_permissions)?;
-			options.create_new(false);
-			let file = match parent.open_with(name, &options) {
-				Ok(file) => file.into_std(),
-				Err(error) if error.kind() == io::ErrorKind::NotFound => {
-					return Err(LockError::PathChanged);
-				}
-				Err(error) => return Err(error.into()),
-			};
-			let opened = cap_std::fs::Metadata::from_file(&file)?;
-			validate_file_metadata(&opened, policy.existing_permissions)?;
-			clear_nonblocking(&file)?;
-			file
+			let observed = parent.symlink_metadata(name).map_err(recheck_path_error)?;
+			open_existing_lock_file(parent, name, &observed, policy.existing_permissions)?
 		}
-		Err(error) => return Err(error.into()),
+		// On Unix the open parent may have been unlinked. Windows pins the
+		// parent and can reject a reserved device name as an initial NotFound.
+		#[cfg(unix)]
+		Err(error) => return Err(recheck_path_error(error)),
+		#[cfg(not(unix))]
+		Err(error) => return Err(LockError::Io(error)),
 	};
 	Ok(file)
 }
 
+fn open_existing_lock_file(
+	parent: &CapDir,
+	name: &OsStr,
+	observed: &Metadata,
+	existing_permissions: ExistingLockPermissions,
+) -> Result<File, LockError> {
+	validate_file_metadata(observed, existing_permissions)?;
+	let file = parent
+		.open_with(name, &lock_file_options())
+		.map_err(|error| {
+			if error.kind() == io::ErrorKind::IsADirectory {
+				return LockError::PathChanged;
+			}
+			let still_matches = parent
+				.symlink_metadata(name)
+				.map(|current| file_identity(&current) == file_identity(observed));
+			classify_open_error(error, still_matches)
+		})?
+		.into_std();
+	let opened = Metadata::from_file(&file)?;
+	if file_identity(&opened) != file_identity(observed) {
+		return Err(LockError::PathChanged);
+	}
+	validate_file_metadata(&opened, existing_permissions)?;
+	clear_nonblocking(&file)?;
+	Ok(file)
+}
+
 fn validate_file_metadata(
-	metadata: &cap_std::fs::Metadata,
+	metadata: &Metadata,
 	existing_permissions: ExistingLockPermissions,
 ) -> Result<(), LockError> {
-	if !metadata.is_file() || metadata.nlink() != 1 {
+	if !metadata.is_file() || metadata.nlink() > 1 {
 		return Err(LockError::InvalidFile);
+	}
+	if metadata.nlink() == 0 {
+		return Err(LockError::PathChanged);
 	}
 	if existing_permissions == ExistingLockPermissions::RequireOwnerOnly {
 		#[cfg(unix)]
@@ -453,22 +526,15 @@ fn validate_lock_path(
 	file: &File,
 	existing_permissions: ExistingLockPermissions,
 ) -> Result<(), LockError> {
-	let opened = cap_std::fs::Metadata::from_file(file)?;
-	validate_file_metadata(&opened, existing_permissions)?;
+	let opened = Metadata::from_file(file)?;
 	// Resolve from the root again to detect replacement of a parent directory.
-	let (parent, name) = dir.open_parent_dir(path)?;
-	let current = match parent.symlink_metadata(name) {
-		Err(error) if error.kind() == io::ErrorKind::NotFound => {
-			return Err(LockError::PathChanged);
-		}
-		result => result?,
-	};
-	validate_file_metadata(&current, existing_permissions)?;
-	if opened.dev() == current.dev() && opened.ino() == current.ino() {
-		Ok(())
-	} else {
-		Err(LockError::PathChanged)
+	let (parent, name) = dir.open_parent_dir(path).map_err(recheck_path_error)?;
+	let current = parent.symlink_metadata(name).map_err(recheck_path_error)?;
+	if file_identity(&opened) != file_identity(&current) {
+		return Err(LockError::PathChanged);
 	}
+	validate_file_metadata(&opened, existing_permissions)?;
+	validate_file_metadata(&current, existing_permissions)
 }
 
 fn read_record(file: &mut File) -> Result<Vec<u8>, LockError> {

@@ -12,7 +12,40 @@ use super::{
 	WriteMode, WriteOptions, WriteOutcome,
 };
 
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+mod exchange;
+
 impl Dir {
+	/// Check whether this directory can publish a new file at `path` before
+	/// starting work with external effects. This checks that the destination
+	/// is absent and uses an empty temporary sibling to test permissions and
+	/// atomic no-replace rename support on this filesystem.
+	///
+	/// The check does not reserve the destination. Publish with
+	/// [`WriteMode::CreateNew`] and handle competing writers and I/O failures.
+	pub fn check_new_file_publication(
+		&self,
+		path: &RelativePath,
+		permissions: Permissions,
+	) -> io::Result<()> {
+		permissions.check_supported()?;
+		WriteMode::CreateNew.check_supported()?;
+		let (parent, name) = self.open_parent_dir(path)?;
+		inspect_write_destination(&parent, name, WriteMode::CreateNew)?;
+		let mut probe = TemporaryFile::create(&parent, permissions)?;
+		probe.apply_permissions(permissions)?;
+		if !path_matches_open_file(&parent, &probe.entry.name, &probe.file, permissions)? {
+			return Err(super::invalid_entry());
+		}
+		let renamed_probe = temporary_file_name()?;
+		rename_file_no_replace(&parent, &probe.entry.name, &parent, &renamed_probe)?;
+		probe.entry.name = renamed_probe;
+		drop(probe.file);
+		parent.remove_file(&probe.entry.name)?;
+		probe.entry.remove_on_drop = false;
+		Ok(())
+	}
+
 	/// Publishes complete bytes by renaming a newly created sibling file.
 	///
 	/// Parent directories must exist. Replacement destinations must be regular files
@@ -204,15 +237,7 @@ impl Dir {
 			return Err(super::invalid_entry().into());
 		}
 		let (parent, name) = self.open_parent_dir(destination)?;
-		let source_parent_metadata = source_parent.dir_metadata()?;
-		let destination_parent_metadata = parent.dir_metadata()?;
-		if source_parent_metadata.dev() != destination_parent_metadata.dev() {
-			return Err(io::Error::new(
-				io::ErrorKind::CrossesDevices,
-				"move source and destination are on different filesystems",
-			)
-			.into());
-		}
+		let parents = RenameParents::new([&parent, &source_parent])?;
 		let existing = inspect_write_destination(&parent, name, options.mode)?;
 		if let Some(metadata) = existing {
 			if metadata.dev() == source_metadata.dev() && metadata.ino() == source_metadata.ino() {
@@ -264,12 +289,44 @@ impl Dir {
 			source_parent.rename(source_name, &parent, name)?;
 		}
 		if options.durability == Durability::FileAndDir {
-			sync_dir(&parent).map_err(WriteError::PublishedButNotDurable)?;
-			if source_parent_metadata.ino() != destination_parent_metadata.ino() {
-				sync_dir(&source_parent).map_err(WriteError::PublishedButNotDurable)?;
-			}
+			parents.sync().map_err(WriteError::PublishedButNotDurable)?;
 		}
 		Ok(WriteOutcome::Published)
+	}
+
+	/// Atomically exchanges two existing regular files beneath this dir. Each
+	/// file retains its identity, permissions and open handles. Both files must
+	/// be readable, on the same filesystem, distinct and singly linked. This
+	/// requires native exchange support on Linux, Android or Apple platforms.
+	/// Unsupported platforms and filesystems return `Unsupported` without copying.
+	///
+	/// The exchange keeps both entries present at the instant of the swap. A
+	/// concurrent atomic save can therefore appear at the opposite path. Inspect
+	/// both files before discarding either. Callers must exclude hostile changes
+	/// to the directories, in-place writes and changes to the kinds of entries.
+	///
+	/// `File` and `FileAndDir` synchronize both files before the exchange and
+	/// any observed replacement afterwards. `FileAndDir` also synchronizes both
+	/// parent dirs afterwards. [`WriteError::PublishedButNotDurable`] means the
+	/// exchange occurred but synchronization failed. Do not blindly retry it.
+	pub fn exchange_files_atomically(
+		&self,
+		paths: [&RelativePath; 2],
+		durability: Durability,
+	) -> Result<(), WriteError> {
+		#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+		{
+			exchange::FileExchange::prepare(self, paths, durability)?.publish()
+		}
+		#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+		{
+			let _ = (paths, durability);
+			Err(io::Error::new(
+				io::ErrorKind::Unsupported,
+				"atomic file exchange is unavailable on this platform",
+			)
+			.into())
+		}
 	}
 
 	pub(super) fn copy_open_file_in_parent(
@@ -307,6 +364,37 @@ impl Dir {
 		publish_file(parent, name, options, |file| {
 			copy_bounded(source, file, max_size, None)
 		})
+	}
+}
+
+struct RenameParents<'a> {
+	first: &'a CapDir,
+	other: Option<&'a CapDir>,
+}
+
+impl<'a> RenameParents<'a> {
+	fn new([first, second]: [&'a CapDir; 2]) -> io::Result<Self> {
+		let first_metadata = first.dir_metadata()?;
+		let second_metadata = second.dir_metadata()?;
+		if first_metadata.dev() != second_metadata.dev() {
+			return Err(io::Error::new(
+				io::ErrorKind::CrossesDevices,
+				"rename paths are on different filesystems",
+			));
+		}
+		Ok(Self {
+			first,
+			other: (first_metadata.ino() != second_metadata.ino()).then_some(second),
+		})
+	}
+
+	fn sync(&self) -> io::Result<()> {
+		let result = sync_dir(self.first);
+		// After publication try both dirs even when the first sync failed.
+		match self.other {
+			Some(other) => result.and(sync_dir(other)),
+			None => result,
+		}
 	}
 }
 
@@ -372,7 +460,6 @@ fn rename_file_no_replace(
 	destination: &OsStr,
 ) -> io::Result<()> {
 	use rustix::fs::{RenameFlags, renameat_with};
-	use rustix::io::Errno;
 
 	renameat_with(
 		source_parent,
@@ -381,13 +468,25 @@ fn rename_file_no_replace(
 		destination,
 		RenameFlags::NOREPLACE,
 	)
-	.map_err(|error| {
-		if matches!(error, Errno::NOSYS | Errno::INVAL | Errno::NOTSUP) {
-			io::Error::new(io::ErrorKind::Unsupported, error)
-		} else {
-			error.into()
-		}
-	})
+	.map_err(native_rename_error)
+}
+
+#[cfg(any(
+	target_os = "linux",
+	target_os = "android",
+	target_vendor = "apple",
+	target_os = "redox"
+))]
+fn native_rename_error(error: rustix::io::Errno) -> io::Error {
+	use rustix::io::Errno;
+	match error {
+		Errno::NOSYS | Errno::INVAL | Errno::OPNOTSUPP => {}
+		// Apple has separate errno values for ENOTSUP and EOPNOTSUPP.
+		#[cfg(target_vendor = "apple")]
+		Errno::NOTSUP => {}
+		_ => return error.into(),
+	}
+	io::Error::new(io::ErrorKind::Unsupported, error)
 }
 
 #[cfg(not(any(
@@ -533,6 +632,17 @@ pub(crate) fn probe_platform_default_mode(parent: &CapDir) -> io::Result<u32> {
 	Ok(probe_platform_default_permissions(parent)?.mode() & 0o777)
 }
 
+fn temporary_file_name() -> io::Result<OsString> {
+	let mut random = [0u8; 16];
+	crate::random::secure_bytes::fill_random_bytes(&mut random).map_err(io::Error::other)?;
+	Ok(OsString::from(format!(
+		"{}{:032x}{}",
+		crate::contract::ATOMIC_WRITE_TEMP_FILE_PREFIX,
+		u128::from_le_bytes(random),
+		crate::contract::ATOMIC_WRITE_TEMP_FILE_SUFFIX,
+	)))
+}
+
 impl<'a> TemporaryFile<'a> {
 	fn create(parent: &'a CapDir, permissions: Permissions) -> io::Result<Self> {
 		#[cfg(not(unix))]
@@ -561,15 +671,7 @@ impl<'a> TemporaryFile<'a> {
 		platform_default_permissions: Option<cap_std::fs::Permissions>,
 	) -> io::Result<Self> {
 		for _ in 0..32 {
-			let mut random = [0u8; 16];
-			crate::random::secure_bytes::fill_random_bytes(&mut random)
-				.map_err(io::Error::other)?;
-			let name = OsString::from(format!(
-				"{}{:032x}{}",
-				crate::contract::ATOMIC_WRITE_TEMP_FILE_PREFIX,
-				u128::from_le_bytes(random),
-				crate::contract::ATOMIC_WRITE_TEMP_FILE_SUFFIX,
-			));
+			let name = temporary_file_name()?;
 			match parent.open_with(&name, options) {
 				Ok(file) => {
 					return Ok(Self {
@@ -592,18 +694,22 @@ impl<'a> TemporaryFile<'a> {
 		))
 	}
 
+	fn apply_permissions(&mut self, permissions: Permissions) -> io::Result<()> {
+		if let Some(inherited) = self.platform_default_permissions.take() {
+			self.file.set_permissions(inherited)?;
+		}
+		apply_cap_permissions(&self.file, permissions)
+	}
+
 	fn publish(
-		self,
+		mut self,
 		destination: &OsStr,
 		options: WriteOptions,
 		operation: Option<IoOperation<'_>>,
 	) -> Result<WriteOutcome, WriteError> {
 		check_cancellation(operation.as_ref())?;
 		let parent = self.entry.parent;
-		if let Some(permissions) = self.platform_default_permissions {
-			self.file.set_permissions(permissions)?;
-		}
-		apply_cap_permissions(&self.file, options.permissions)?;
+		self.apply_permissions(options.permissions)?;
 		check_cancellation(operation.as_ref())?;
 		if options.durability != Durability::None {
 			self.file.sync_all()?;

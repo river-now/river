@@ -318,8 +318,9 @@ pub enum DefaultCsp {
 	/// served as external same-origin modules.
 	#[default]
 	Strict,
-	/// Emit the [`CspPolicy`] returned by the callback for each HTML document
-	/// response's [`CspSources`].
+	/// Vorma checks the callback's [`CspPolicy`] against each build's
+	/// [`CspSources`] before accepting that build. It calls the callback
+	/// again with each HTML document's sources to produce the default header.
 	///
 	/// Prefer extending `sources.strict_policy()` (for example with
 	/// [`CspPolicy::add_sources`]) so that Vorma's build-derived asset

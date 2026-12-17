@@ -50,7 +50,9 @@ export function planDocumentAttrs(input: {
 			[document.head, "head"],
 			[document.body, "body"],
 		] as const;
-		const validator = document.createElement("div");
+		const validator = document.createElement(
+			DOCUMENT_PROTOCOL.elements.div,
+		);
 		const operations: Array<ElementAttrPlan> = [];
 		for (const [element, section] of elements) {
 			const previous = input.previous[section];

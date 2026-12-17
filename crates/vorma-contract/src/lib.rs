@@ -14,9 +14,18 @@
 #![forbid(unsafe_code)]
 
 pub mod contract;
+mod declaration_types;
+mod declaration_validation;
+pub use declaration_validation::{
+	ClientContractError, endpoint_form_input, endpoint_value_input, validate_endpoint_method,
+	view_param_conflict,
+};
 pub mod dev_assets;
+pub mod form;
+pub mod middleware;
 pub mod packs;
 pub mod search;
+pub mod testing;
 pub mod wire;
 
 use std::borrow::Cow;

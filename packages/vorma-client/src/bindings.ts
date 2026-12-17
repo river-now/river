@@ -5,14 +5,17 @@ import type * as AsyncResult from "effect/reactivity/AsyncResult";
 import type * as Atom from "effect/reactivity/Atom";
 import type * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import type * as Result from "effect/Result";
-import type { AppContract } from "./engine/generated-types.ts";
+import type { StreamEndpointOperation } from "./engine/endpoint-stream.ts";
 import type {
-	AnyApiEndpointCall,
+	AppContract,
+	CheckedApiEndpointCall,
+	ApiEndpointSelector,
+} from "./engine/generated-types.ts";
+import type {
 	ClientServices,
 	NavTarget,
+	PagePattern,
 	PatternMatch,
-	QueryApiEndpointCall,
-	RejectUndeclaredOptions,
 	ViewPattern,
 	VormaClient,
 	AssetPreloadError,
@@ -42,8 +45,8 @@ export type ClientBindings<App extends AppContract> = {
 	readonly clientStateAtom: Atom.Atom<Option.Option<ClientState<App>>>;
 	/** Tracks selection and navigation state for a link. */
 	readonly getLinkStateAtom: {
-		(
-			target: NavTarget<App>,
+		<const Pattern extends PagePattern<App> = never>(
+			target: NavTarget<App, Pattern>,
 			rules?: LinkStateRules,
 		): Result.Result<Atom.Atom<LinkState>, InvalidTargetError>;
 	};
@@ -55,10 +58,12 @@ export type ClientBindings<App extends AppContract> = {
 	};
 	/** Latest committed page state in the active atom registry. */
 	readonly pageStateAtom: Atom.Atom<Option.Option<PageState<App>>>;
+	/** Consume one event stream, with no automatic reconnection. */
+	readonly streamApiEndpoint: StreamEndpointOperation<App, VormaClient>;
 	/** Calls a declared query or mutation and returns its typed response. */
 	readonly callApiEndpoint: {
-		<const Call extends AnyApiEndpointCall<App>>(
-			call: Call & RejectUndeclaredOptions<App, Call>,
+		<const Call extends ApiEndpointSelector>(
+			call: CheckedApiEndpointCall<App, Call>,
 		): Effect.Effect<
 			ApiEndpointSuccess<App, Call>,
 			ApiEndpointError<App, Call>,
@@ -72,20 +77,20 @@ export type ClientBindings<App extends AppContract> = {
 	>;
 	/** Navigates to a page target or href. */
 	readonly navigate: {
-		(
-			target: NavTarget<App> & NavOptions,
+		<const Pattern extends PagePattern<App> = never>(
+			target: NavTarget<App, Pattern> & NavOptions,
 		): Effect.Effect<NavResult, NavError, VormaClient>;
 	};
 	/** Prepares page data and code without committing a navigation. */
 	readonly prefetch: {
-		(
-			target: NavTarget<App>,
+		<const Pattern extends PagePattern<App> = never>(
+			target: NavTarget<App, Pattern>,
 		): Effect.Effect<PrefetchResult, PrefetchError, VormaClient>;
 	};
 	/** Downloads matched assets without running server or client loaders. */
 	readonly preloadAssets: {
-		(
-			target: NavTarget<App>,
+		<const Pattern extends PagePattern<App> = never>(
+			target: NavTarget<App, Pattern>,
 		): Effect.Effect<void, AssetPreloadError, VormaClient>;
 	};
 	/** Synchronizes application state with the current URL. */
@@ -96,13 +101,15 @@ export type ClientBindings<App extends AppContract> = {
 	};
 	/** Builds an href from a typed target. */
 	readonly toHref: {
-		(target: NavTarget<App>): Result.Result<string, InvalidTargetError>;
+		<const Pattern extends PagePattern<App> = never>(
+			target: NavTarget<App, Pattern>,
+		): Result.Result<string, InvalidTargetError>;
 	};
 	/** Returns the current selection and navigation state for a link. */
 	readonly getLinkState: {
-		(
+		<const Pattern extends PagePattern<App> = never>(
 			state: ClientState<App>,
-			target: NavTarget<App>,
+			target: NavTarget<App, Pattern>,
 			rules?: LinkStateRules,
 		): LinkState;
 	};
@@ -115,12 +122,10 @@ export type ClientBindings<App extends AppContract> = {
 	};
 	/** Creates a reactive query for a declared endpoint. */
 	readonly createQueryAtom: {
-		<const Call extends QueryApiEndpointCall<App>>(
+		<const Call extends ApiEndpointSelector & { readonly kind: "query" }>(
 			input:
-				| (Call & RejectUndeclaredOptions<App, Call>)
-				| Atom.Atom<
-						Option.Option<Call & RejectUndeclaredOptions<App, Call>>
-				  >,
+				| CheckedApiEndpointCall<App, Call>
+				| Atom.Atom<Option.Option<CheckedApiEndpointCall<App, Call>>>,
 			options?: QueryAtomOptions,
 		): Atom.Atom<
 			AsyncResult.AsyncResult<

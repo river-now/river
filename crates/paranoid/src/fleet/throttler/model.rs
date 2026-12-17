@@ -78,13 +78,6 @@ pub struct ThrottlerStatus {
 	pub(super) consecutive_failures: u32,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct ResolvedThrottlerRateLimit {
-	pub(super) capacity: u32,
-	pub(super) tokens_per_interval: u32,
-	pub(super) interval_micros: i64,
-}
-
 impl ThrottlerStatus {
 	/// Returns available rate-limit tokens (exact whole tokens plus fractional progress).
 	pub fn available_tokens(&self) -> f64 {
@@ -119,19 +112,5 @@ impl ThrottlerStatus {
 	/// Returns the current consecutive failure count.
 	pub fn consecutive_failures(&self) -> u32 {
 		self.consecutive_failures
-	}
-}
-
-impl ResolvedThrottlerRateLimit {
-	pub(crate) fn capacity(self) -> u32 {
-		self.capacity
-	}
-
-	pub(crate) fn tokens_per_interval(self) -> u32 {
-		self.tokens_per_interval
-	}
-
-	pub(crate) fn interval_micros(self) -> i64 {
-		self.interval_micros
 	}
 }

@@ -6,17 +6,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use primitives_rs::time::sleep_for;
-use tokio::runtime::Handle as TokioHandle;
 use tokio::sync::watch;
 
 use crate::contract::constants as c;
 use crate::db::run_bounded_write_transaction_or_stop;
 use crate::error::{ParanoidError, ParanoidErrorKind};
-use crate::fleet::LeaseKey;
 use crate::fleet::lease::LeaseClaimBackend;
-use crate::fleet::supervisor::{
-	AcquireWaitPolicy, ClaimRenewalPolicy, TaskSupervisor, WaitingAcquireOutcome,
-};
+use crate::fleet::supervisor::{AcquireWaitPolicy, TaskSupervisor, WaitingAcquireOutcome};
+use crate::fleet::{LeaseKey, PgLeaseRunOptions};
 use crate::installation::context::RuntimeContext;
 use crate::installation::lifecycle::RuntimeWorkGuard;
 
@@ -29,11 +26,10 @@ use super::model::{
 use crate::queue::handle::PgQueueCleanupResult;
 use crate::queue::names::WorkerName;
 
-/// Spawns the worker task on `tokio_handle`, holding `work_guard` until the worker and all
+/// Spawns the worker task on the Paranoid lifecycle runtime, holding `work_guard` until the worker and all
 /// maintenance tasks drain cleanly.
 pub(in crate::queue) fn spawn_worker(
 	ctx: Arc<RuntimeContext>,
-	tokio_handle: &TokioHandle,
 	work_guard: RuntimeWorkGuard,
 	worker_name: WorkerName,
 	task_registry: TaskRegistry,
@@ -49,8 +45,7 @@ pub(in crate::queue) fn spawn_worker(
 		worker_shutdown_signal: worker_shutdown_signal.clone(),
 		active_heartbeats: ActiveHeartbeats::new(),
 	};
-	let join_handle = tokio_handle.spawn(run_worker(
-		work_guard,
+	let join_handle = work_guard.spawn(run_worker(
 		runtime_shutdown_rx,
 		runtime,
 		config.reclaim,
@@ -63,7 +58,6 @@ pub(in crate::queue) fn spawn_worker(
 }
 
 async fn run_worker(
-	work_guard: RuntimeWorkGuard,
 	mut runtime_shutdown_rx: watch::Receiver<bool>,
 	runtime: WorkerRuntime,
 	reclaim: Option<ValidatedWorkerReclaim>,
@@ -78,7 +72,10 @@ async fn run_worker(
 		shutdown.request_cancellation();
 	}
 
-	let mut worker_task = tokio::spawn(super::run_loop::run_queue_worker_loop(runtime));
+	let mut worker_task = ctx
+		.lifecycle
+		.executor()
+		.spawn(super::run_loop::run_queue_worker_loop(runtime));
 
 	let recovery_fut = {
 		let ctx = Arc::clone(&ctx);
@@ -140,9 +137,6 @@ async fn run_worker(
 			}
 		}
 	};
-
-	// Drop the runtime work guard only after the worker loop and maintenance tasks have exited.
-	drop(work_guard);
 
 	let worker_result = queue_worker_run_loop_result_from_join_result(joined_worker);
 	match (worker_result, maintenance_result) {
@@ -219,10 +213,9 @@ async fn run_cleanup_loop(
 		.expect("queue cleanup lease key is valid");
 	let heartbeat_interval =
 		(cleanup.lease_duration.as_duration() / 2).max(Duration::from_micros(1));
-	let renewal_policy = ClaimRenewalPolicy::Renew {
-		heartbeat_interval,
-		max_consecutive_failures: NonZeroU32::new(1).expect("1 is non-zero"),
-	};
+	let renewal_policy =
+		PgLeaseRunOptions::new(cleanup.lease_duration, heartbeat_interval, NonZeroU32::MIN)?
+			.renewal_policy();
 	let supervisor = TaskSupervisor::new(
 		LeaseClaimBackend::new_on_background_pool(
 			Arc::clone(&ctx),

@@ -27,7 +27,9 @@ use crate::href::PageHrefs;
 use crate::plan::{
 	CurrentServingPlan, Declarations, ServingPlan, ServingPlanError, UnavailableBuildError,
 };
-use crate::service::{AppService, AppServiceInner, NotFoundPageService, StaticPublicAssetsLayer};
+use crate::service::{
+	AppService, AppServiceInner, MountedApp, NotFoundPageService, StaticPublicAssetsLayer,
+};
 use vorma_contract::contract::{
 	DEV_BUILD_DIR_NAME, DEV_DIST_DIR_ENV_VAR, DEV_SERVER_PORT_ENV_VAR, EXPORT_CONTRACT_ARG,
 	PROD_BUILD_DIR_NAME,
@@ -68,6 +70,8 @@ pub struct App<State> {
 	/// working directory. Under `vorma dev`, the server reads the build
 	/// directory `dev` in the dist directory that `vorma dev` names instead.
 	pub dist_dir: PathBuf,
+	/// Compiler-checked references that this app requires of the browser build.
+	pub required_public_assets: Vec<crate::PublicAsset>,
 	/// Task middleware, in the order in which its contributions apply.
 	///
 	/// The middleware that matches a request starts concurrently: no
@@ -159,6 +163,7 @@ impl<State> App<State> {
 				not_found_view: None,
 				immediate_packs: Vec::new(),
 				asset_preloading: false,
+				required_public_assets: Vec::new(),
 				theme: None,
 				api_endpoints: Vec::new(),
 				head_dedupe_rules: Vec::new(),
@@ -172,6 +177,14 @@ impl<State> App<State> {
 }
 
 impl<State> AppBuilder<State> {
+	/// Registers the assets defined by a [`crate::public_assets!`] invocation.
+	/// Both TypeScript generation and bundling check the required names and
+	/// digests against the configured public source directory.
+	pub fn public_assets(mut self, assets: impl IntoIterator<Item = crate::PublicAsset>) -> Self {
+		self.app.required_public_assets.extend(assets);
+		self
+	}
+
 	/// Registers one [`View`].
 	pub fn view(mut self, view: View<State>) -> Self {
 		self.app.views.push(view);
@@ -198,11 +211,17 @@ impl<State> AppBuilder<State> {
 	/// A pack makes its views available to everyone who loads the shell,
 	/// including when a child fails or the shell hosts the not-found view.
 	/// The browser can render those views before server checks finish. A
-	/// client-only transition can skip the request entirely. Use blocking
-	/// navigation when the server must approve a destination before display.
+	/// client-only transition can skip the request only when no task middleware
+	/// requires a server check and the shell has no server data to verify
+	/// under the page's coherence policy. Without a pending server output to
+	/// carry a possible error and retry, the client waits for that check
+	/// before commit.
+	/// Use blocking navigation when the server must approve every display.
 	/// Enforce access to protected operations on the server.
 	///
-	/// An immediate transition keeps the mounted shell and its ancestors as
+	/// With coherence enabled, Vorma confirms mounted data with the server
+	/// and replaces changed server and client outputs together. On other pages
+	/// an immediate transition keeps the mounted shell and its ancestors as
 	/// a unit, including both server and client outputs. A server response
 	/// updates the views below the shell. Rejections and redirects still apply
 	/// to the whole page. A local sibling change can keep a settled layout's
@@ -211,17 +230,13 @@ impl<State> AppBuilder<State> {
 	/// itself or request a full page preparation with `forceServerPreparation`.
 	///
 	/// Include each view between the shell and a listed destination. Each
-	/// member must opt into [`crate::TransitionMode::Immediate`]. The build
-	/// rejects local resolution if an unlisted outside view or GET endpoint
-	/// can take precedence. Declare those exceptions with
-	/// [`ImmediatePackDeclaration::server_views`] and
-	/// [`ImmediatePackDeclaration::server_get_endpoints`] to keep other paths
-	/// local. For example, a pack for `/area/:tab` can list `/area/admin` as
-	/// an exception so that `/area/settings` still resolves locally.
-	///
-	/// To delegate a whole member to the server, use
-	/// [`ImmediatePackDeclaration::resolve_on_server`]. Strict routes also
-	/// require the server when the browser encounters an unknown query key.
+	/// member must opt into [`crate::TransitionMode::Immediate`]. The framework
+	/// derives bounded routing tests from competing views and GET endpoints.
+	/// These tests are public and may reveal parts of competing paths.
+	/// A possible conflict or a strict route with unknown search keys always
+	/// goes to the server. Tests can conservatively delegate additional paths.
+	/// Use [`ImmediatePackDeclaration::server_member`] to delegate a member
+	/// with no local resolution, for example a layout shadowed by an index.
 	pub fn immediate_pack(mut self, pack: ImmediatePackDeclaration) -> Self {
 		self.app.immediate_packs.push(pack);
 		self
@@ -338,7 +353,9 @@ impl<State> AppBuilder<State> {
 	///
 	/// `policy_fn` receives each HTML document response's [`CspSources`], which
 	/// combines build-derived sources with SHA-512 hashes of surviving
-	/// framework-managed structured `<style>` head elements (`HeadElement`). Start
+	/// framework-managed structured `<style>` head elements (`HeadElement`).
+	/// Vorma also calls it once with the build's sources when validating
+	/// a build at startup or after a development rebuild. Start
 	/// from `sources.strict_policy()` and extend only the directives that your
 	/// application requires (for example `img-src` for external avatars or
 	/// `connect-src` for third-party APIs).
@@ -469,7 +486,15 @@ impl<State> ApiAppBuilder<State> {
 
 impl<State: Send + Sync + 'static> ApiApp<State> {
 	fn describe_declarations(&self) -> Result<DeclarationDescription, ContractError> {
-		describe(&[], None, &self.api_endpoints, &[], false)
+		describe(
+			&[],
+			None,
+			&self.api_endpoints,
+			&[],
+			false,
+			&[],
+			&self.task_middlewares,
+		)
 	}
 
 	/// Computes the BLAKE3 hash of this API application's client-visible
@@ -526,9 +551,7 @@ impl<State: Send + Sync + 'static> ApiApp<State> {
 	}
 
 	/// Validates the declarations and returns a [`LoadedApiApp`] ready to build
-	/// an [`AppService`]. Because an API-only application has no browser asset
-	/// build, its declarations hash serves as both the contract version and the
-	/// response build identifier; implementation-only edits preserve that ID.
+	/// an [`AppService`]. The API version depends only on the endpoint contract.
 	pub fn load(self) -> Result<LoadedApiApp<State>, StartupError> {
 		let app = App {
 			dist_dir: PathBuf::new(),
@@ -537,6 +560,7 @@ impl<State: Send + Sync + 'static> ApiApp<State> {
 			not_found_view: None,
 			immediate_packs: Vec::new(),
 			asset_preloading: false,
+			required_public_assets: Vec::new(),
 			theme: None,
 			api_endpoints: self.api_endpoints,
 			head_dedupe_rules: Vec::new(),
@@ -551,6 +575,7 @@ impl<State: Send + Sync + 'static> ApiApp<State> {
 		let description = description.map_err(|err| {
 			report_description_error(err, &declarations, Some(&Default::default()), None)
 		})?;
+		let client_contract = description.client_contract.clone();
 		let metadata =
 			crate::build_output::BuildMetadata::api_only(description.into_declarations_hash())
 				.map_err(|err| {
@@ -558,12 +583,12 @@ impl<State: Send + Sync + 'static> ApiApp<State> {
 				})?;
 		let snapshot = Arc::new(BuildSnapshot::new(metadata, None));
 		let build = BuildOutput::from_snapshot(Arc::clone(&snapshot));
-		let loaded = app.finish_load(declarations, build, snapshot)?;
+		let loaded = app.finish_load(declarations, build, snapshot, client_contract)?;
 		Ok(LoadedApiApp { loaded })
 	}
 }
 
-/// An [`ApiApp`] whose declarations and policies have been validated. It makes
+/// An [`ApiApp`] with validated declarations and policies. It makes
 /// the [`AppService`] that the host server mounts without exposing browser-only
 /// asset or page-href APIs.
 pub struct LoadedApiApp<State> {
@@ -573,13 +598,13 @@ pub struct LoadedApiApp<State> {
 impl<State: Send + Sync + 'static> LoadedApiApp<State> {
 	/// Returns the wire-contract version (the BLAKE3 hash of this API
 	/// application's client-visible declarations).
-	pub fn contract_version(&self) -> &str {
-		self.loaded.contract_version()
+	pub fn api_version(&self) -> &str {
+		self.loaded.api_version()
 	}
 
 	/// Makes the Tower [`AppService`] that the host application mounts.
 	pub fn service(&self, task_runtime: TaskRuntime<State>) -> AppService<State> {
-		self.loaded.service(task_runtime)
+		AppService::new(self.loaded.service_inner(task_runtime))
 	}
 }
 
@@ -683,6 +708,8 @@ impl<State: Send + Sync + 'static> App<State> {
 			&self.api_endpoints,
 			&self.immediate_packs,
 			self.theme.is_some(),
+			&self.required_public_assets,
+			&self.task_middlewares,
 		)
 	}
 
@@ -762,6 +789,37 @@ impl<State: Send + Sync + 'static> App<State> {
 		Ok(true)
 	}
 
+	/// Handles Vorma's declaration export and staged production verification.
+	/// Pass the arguments after the executable name. Return from the process
+	/// on `None`, or use the returned app to start serving.
+	pub async fn handle_build_command(
+		self,
+		args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+	) -> Result<Option<Self>, StartupError> {
+		use vorma_contract::contract::VERIFY_BUILD_ARG;
+		let mut args = args.into_iter();
+		let Some(command) = args.next() else {
+			return Ok(Some(self));
+		};
+		let command = command.as_ref();
+		if command != EXPORT_CONTRACT_ARG && command != VERIFY_BUILD_ARG {
+			return Ok(Some(self));
+		}
+		let (Some(path), None) = (args.next(), args.next()) else {
+			return Err(StartupError::from_message(
+				StartupErrorKind::Config,
+				format!("{} requires one path", command.to_string_lossy()),
+			));
+		};
+		let path = Path::new(path.as_ref());
+		if command == EXPORT_CONTRACT_ARG {
+			self.export_contract_to_file(path)?;
+		} else {
+			self.verify_build_dir(path).await?;
+		}
+		Ok(None)
+	}
+
 	/// Verifies a staged build directory against this app's declarations and
 	/// request plan without starting a server or ending the process.
 	pub async fn verify_build_dir(mut self, build_dir: &Path) -> Result<(), StartupError> {
@@ -799,12 +857,12 @@ impl<State: Send + Sync + 'static> App<State> {
 		Ok((self.dist_dir.join(PROD_BUILD_DIR_NAME), RuntimeMode::Prod))
 	}
 
-	/// Reads the build directory and returns the [`LoadedApp`] that makes the
-	/// service and the static public assets layer. A production app reads build
+	/// Reads the build directory and returns the [`LoadedApp`] that builds the
+	/// [`MountedApp`] and the static public assets layer. A production app reads build
 	/// metadata once and opens public assets from disk as requests arrive. Keep
 	/// that build directory intact while the app serves it. In development,
-	/// each request reads the latest build metadata and uses it until the request
-	/// ends. Vorma checks the declarations against each other, against
+	/// Vorma reads the latest build metadata for each request that it handles.
+	/// Vorma checks the declarations against each other, against
 	/// the client views of the build directory's build, and against the
 	/// declarations that the build directory was built for, and it reports
 	/// every problem.
@@ -889,7 +947,12 @@ impl<State: Send + Sync + 'static> App<State> {
 			}
 			_ => {}
 		}
-		if snapshot.metadata.declarations_hash.as_str() != description.declarations_hash() {
+		if snapshot.metadata.declarations_hash.as_str() != description.declarations_hash()
+			|| !snapshot
+				.metadata
+				.static_public_asset_urls
+				.agrees_with(&description.contract_file.contract.required_public_assets)
+		{
 			return Err(StartupError::from_message(
 				StartupErrorKind::DeclarationsMismatch,
 				format!(
@@ -898,7 +961,12 @@ impl<State: Send + Sync + 'static> App<State> {
 				),
 			));
 		}
-		self.finish_load(declarations, build, snapshot)
+		self.finish_load(
+			declarations,
+			build,
+			snapshot,
+			description.client_contract.clone(),
+		)
 	}
 
 	/// Loads the application for a test with a stand-in for the client build,
@@ -964,6 +1032,7 @@ impl<State: Send + Sync + 'static> App<State> {
 			.cloned()
 			.collect::<Vec<_>>();
 		let immediate_packs = TestBuild::immediate_packs(&description.contract_file.contract);
+		let client_contract = description.client_contract.clone();
 		let declarations_hash = DeclarationsHash::parse(description.into_declarations_hash())
 			.map_err(|problem| {
 				StartupError::from_message(
@@ -986,7 +1055,7 @@ impl<State: Send + Sync + 'static> App<State> {
 				.map(Arc::new),
 		));
 		let build = BuildOutput::from_snapshot(Arc::clone(&snapshot));
-		self.finish_load(declarations, build, snapshot)
+		self.finish_load(declarations, build, snapshot, client_contract)
 	}
 
 	/// Compiles the request plan for a build that matches the declarations.
@@ -995,31 +1064,29 @@ impl<State: Send + Sync + 'static> App<State> {
 		declarations: Declarations<State>,
 		build: BuildOutput,
 		snapshot: Arc<BuildSnapshot>,
+		client_contract: vorma_contract::contract::ClientContract,
 	) -> Result<LoadedApp<State>, StartupError> {
-		let contract_version = snapshot.metadata.declarations_hash.as_str().to_owned();
 		let has_not_found_view = declarations.not_found_view.is_some();
-		match &self.default_csp {
-			DefaultCsp::Strict => {
-				if let Err(error) = &snapshot.default_strict_csp_header {
-					return Err(StartupError::from_error(
-						StartupErrorKind::BuildOutput,
-						error.clone(),
-					));
-				}
-			}
-			DefaultCsp::Custom(policy_fn) => {
-				http::HeaderValue::try_from(policy_fn(&snapshot.page_csp_sources))
-					.map_err(|error| StartupError::from_error(StartupErrorKind::Config, error))?;
-			}
-			DefaultCsp::DangerousDisabled => {}
-		}
+		snapshot
+			.validate_default_csp(&self.default_csp)
+			.map_err(|error| {
+				let kind = if matches!(self.default_csp, DefaultCsp::Custom(_)) {
+					StartupErrorKind::Config
+				} else {
+					StartupErrorKind::BuildOutput
+				};
+				StartupError::from_error(kind, error)
+			})?;
 		let plan = ServingPlan::compile(&declarations, snapshot)
 			.map_err(|error| StartupError::from_error(StartupErrorKind::ServingPlan, error))?;
 		let cross_origin_protection =
 			CrossOriginProtection::new(self.cross_origin_scheme_policy, self.trusted_origins)
 				.map_err(|error| StartupError::from_error(StartupErrorKind::Config, error))?;
 		Ok(LoadedApp {
-			contract_version,
+			api_version: http::HeaderValue::try_from(client_contract.api_version)
+				.expect("hex API version is a valid header"),
+			contract_version: http::HeaderValue::try_from(client_contract.contract_version)
+				.expect("hex page version is a valid header"),
 			has_not_found_view,
 			asset_preloading: self.asset_preloading,
 			document_rules: Arc::new(
@@ -1050,6 +1117,11 @@ fn report_description_error<State: Send + Sync + 'static>(
 	});
 	let mut message = error.to_string();
 	if let Some(plan_error) = plan_error {
+		// The serving plan reports every routing conflict with its source
+		// location. Its diagnostics include the contract's first conflict.
+		if matches!(error, ContractError::Transport(_)) {
+			return StartupError::from_error(StartupErrorKind::ServingPlan, plan_error);
+		}
 		let unreported: Vec<String> = plan_error
 			.problems
 			.into_iter()
@@ -1072,10 +1144,11 @@ fn report_description_error<State: Send + Sync + 'static>(
 	}
 }
 
-/// An [`App`] that has read its build directory. It makes the service and the
-/// static public assets layer that the application mounts.
+/// An [`App`] that has loaded its build. Call [`Self::service`] to assemble
+/// the host application and Vorma's routes into one [`MountedApp`].
 pub struct LoadedApp<State> {
-	contract_version: String,
+	api_version: http::HeaderValue,
+	contract_version: http::HeaderValue,
 	has_not_found_view: bool,
 	asset_preloading: bool,
 	document_rules: Arc<DocumentRules>,
@@ -1087,14 +1160,22 @@ pub struct LoadedApp<State> {
 }
 
 impl<State: Send + Sync + 'static> LoadedApp<State> {
-	/// Returns the wire-contract version (the BLAKE3 hash of the server's
-	/// client-visible declarations), independent of browser asset rebuilds.
+	/// Page data contract, independent of browser assets and endpoint declarations.
 	pub fn contract_version(&self) -> &str {
-		&self.contract_version
+		self.contract_version.to_str().expect("hex page version")
+	}
+
+	/// Returns the contract version shared with standalone API clients.
+	pub fn api_version(&self) -> &str {
+		self.api_version.to_str().expect("hex API version")
 	}
 
 	fn service_inner(&self, task_runtime: TaskRuntime<State>) -> AppServiceInner<State> {
 		AppServiceInner {
+			#[cfg(feature = "coherence")]
+			coherence: None,
+			api_version: self.api_version.clone(),
+			contract_version: self.contract_version.clone(),
 			has_not_found_view: self.has_not_found_view,
 			asset_preloading: self.asset_preloading,
 			document_rules: Arc::clone(&self.document_rules),
@@ -1107,28 +1188,54 @@ impl<State: Send + Sync + 'static> LoadedApp<State> {
 		}
 	}
 
-	/// Makes the service that the application mounts. The service's state is
-	/// the state of `task_runtime`, and the service creates each request's
-	/// task context from `task_runtime`.
+	/// Builds the Tower service that receives requests from the HTTP server.
+	/// `mount_fn` takes Vorma's routes and returns a cloneable host service. Use
+	/// [`std::convert::identity`] to serve the routes directly. To add host
+	/// routes, a fallback, or middleware such as authentication, compose them
+	/// with the routes inside `mount_fn`.
 	///
-	/// The application creates `task_runtime` and passes a clone so that code
-	/// outside Vorma's requests, such as host routes and background jobs,
-	/// creates task contexts from the same runtime and can run and invalidate
+	/// In development, [`MountedApp`] answers readiness probes before the host
+	/// checks credentials. Middleware that must see every response, including
+	/// readiness, can wrap the returned service.
+	///
+	/// Vorma creates each request's task context from `task_runtime`.
+	///
+	/// Pass a clone so that host routes and background jobs can run and invalidate
 	/// the same shared tasks. Dropping the service does not close the runtime.
 	/// The runtime closes when every clone is dropped or when the application
 	/// calls [`TaskRuntime::close`].
-	pub fn service(&self, task_runtime: TaskRuntime<State>) -> AppService<State> {
-		AppService::new(self.service_inner(task_runtime))
+	pub fn service<Host: Clone>(
+		&self,
+		task_runtime: TaskRuntime<State>,
+		mount_fn: impl FnOnce(AppService<State>) -> Host,
+	) -> MountedApp<State, Host> {
+		MountedApp::new(self.service_inner(task_runtime), mount_fn)
+	}
+
+	/// Builds the same service as [`Self::service`] with proof-based reuse,
+	/// selective mutation invalidation, and optional live notifications.
+	/// The task runtime owns the source.
+	#[cfg(feature = "coherence")]
+	pub fn service_with_coherence<Host: Clone>(
+		&self,
+		task_runtime: TaskRuntime<State>,
+		config: crate::coherence::CoherenceConfig,
+		mount_fn: impl FnOnce(AppService<State>) -> Host,
+	) -> MountedApp<State, Host> {
+		let mut inner = self.service_inner(task_runtime);
+		inner.coherence = Some(Arc::new(config));
+		MountedApp::new(inner, mount_fn)
 	}
 
 	/// Makes the composable in-layout not-found Tower service when the
 	/// application declared [`App::not_found_view`], or returns `None` when no
 	/// not-found view was declared.
 	///
-	/// Mount the returned service explicitly at the bottom of the host server's
-	/// fallback chain (after host routes, API 404 handlers, and missing static
-	/// asset handling) so unmatched `GET` and `HEAD` requests render HTTP 404
-	/// documents and navigation payloads inside the root layout.
+	/// In the mount function that [`Self::service`] calls, place this service
+	/// after host routes, API 404 handlers, and missing static asset handling.
+	/// Unmatched `GET` and `HEAD` requests then render HTTP 404 documents and
+	/// navigation payloads inside the root layout. To share the routes' task
+	/// runtime and configuration, use [`AppService::not_found_service`].
 	pub fn not_found_service(
 		&self,
 		task_runtime: TaskRuntime<State>,
@@ -1156,7 +1263,8 @@ impl<State: Send + Sync + 'static> LoadedApp<State> {
 	}
 
 	/// Makes the layer that serves the build directory's static public assets
-	/// and Vorma's browser modules.
+	/// and Vorma's browser modules. Apply it to the host service inside the
+	/// mount function unless another file server serves those files.
 	pub fn static_public_assets_layer(&self) -> StaticPublicAssetsLayer {
 		StaticPublicAssetsLayer::new(Arc::clone(&self.build))
 	}

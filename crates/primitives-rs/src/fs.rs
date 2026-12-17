@@ -51,6 +51,38 @@ pub(crate) use publication::probe_platform_default_mode;
 #[cfg(feature = "fs-secret")]
 pub use secret::PermissionChangeOptions;
 
+pub(crate) fn path_does_not_resolve(error: &std::io::Error) -> bool {
+	use std::io::ErrorKind;
+	if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) {
+		return true;
+	}
+	// FilesystemLoop is unstable. No-follow opens can also report a distinct
+	// symlink error on BSD systems and Windows.
+	#[cfg(unix)]
+	{
+		use rustix::io::Errno;
+		let errno = Errno::from_io_error(error);
+		#[cfg(any(target_os = "freebsd", target_os = "dragonfly"))]
+		if errno == Some(Errno::MLINK) {
+			return true;
+		}
+		#[cfg(target_os = "netbsd")]
+		if errno == Some(Errno::FTYPE) {
+			return true;
+		}
+		errno == Some(Errno::LOOP)
+	}
+	#[cfg(windows)]
+	{
+		const ERROR_STOPPED_ON_SYMLINK: i32 = 681;
+		const ERROR_CANT_RESOLVE_FILENAME: i32 = 1921;
+		matches!(
+			error.raw_os_error(),
+			Some(ERROR_STOPPED_ON_SYMLINK | ERROR_CANT_RESOLVE_FILENAME)
+		)
+	}
+}
+
 pub(crate) fn invalid_entry() -> std::io::Error {
 	std::io::Error::new(
 		std::io::ErrorKind::InvalidInput,

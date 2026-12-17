@@ -1,4 +1,3 @@
-import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -22,12 +21,9 @@ function unmount(unmountFn: MountRootTeardown): Effect.Effect<void, unknown> {
 
 function closeMount(scope: Scope.Closeable): Effect.Effect<void> {
 	return Scope.close(scope, Exit.void).pipe(
-		Effect.catchCause((cause) => {
+		Effect.catchCause(() => {
 			return Effect.sync(() => {
-				console.error(
-					"The renderer could not unmount.",
-					Cause.squash(cause),
-				);
+				console.error("The renderer could not unmount.");
 			});
 		}),
 	);

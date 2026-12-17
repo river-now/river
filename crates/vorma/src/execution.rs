@@ -29,6 +29,10 @@ pub(crate) enum Committed<PositionKey> {
 		position_key: PositionKey,
 		output: Option<Box<RawValue>>,
 	},
+	/// An endpoint produced a deferred stream.
+	EventStream {
+		pending: Box<crate::event_stream::PendingEventStream>,
+	},
 	/// The endpoint answered 304 without a body.
 	NotModified { position_key: PositionKey },
 	/// The position has no handler.
@@ -179,6 +183,13 @@ pub(crate) async fn run_phase<PositionKey>(
 						position_key,
 						output,
 					});
+				}
+				Some(Outcome::EventStream {
+					contribution: later,
+					pending,
+				}) => {
+					contribution.merge(later);
+					committed.push(Committed::EventStream { pending });
 				}
 				Some(Outcome::NotModified {
 					contribution: later,

@@ -13,8 +13,6 @@ use std::fmt;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
-use sqlx::Row;
-
 use crate::InvalidInputError;
 use crate::contract::constants as c;
 use crate::db::audited_sql::{PgClockMicrosSql, PgStatementMicrosSql};
@@ -175,18 +173,24 @@ impl<T, C> PgTopic<T, C> {
 		let ctx = &self.ctx;
 		let key = &self.key;
 
-		ctx.write(database, c::TOPIC_PUBLISH_LABEL, async |tx| {
-			crate::upgrade::from_v1::detect::require_v2_storage(tx)?;
-			publish_event_v2(
-				tx,
-				&ctx.layout,
-				key,
-				self.writer_version.stored(),
-				&payload,
-				ttl_micros,
-			)
-			.await
-		})
+		ctx.write_single(
+			database,
+			c::TOPIC_PUBLISH_LABEL,
+			async |tx| {
+				tx.storage_mode().require_v2_storage()?;
+				Ok(None)
+			},
+			|| {
+				publish_event_query(
+					&ctx.layout,
+					key,
+					self.writer_version.stored(),
+					&payload,
+					ttl_micros,
+				)
+			},
+			async |tx, row| validate_publication(tx, &ctx.layout, key, row).await,
+		)
 		.await
 	}
 
@@ -203,21 +207,17 @@ impl<T, C> PgTopic<T, C> {
 			.enter_work()
 			.ok_or_else(ParanoidError::runtime_stopped)?;
 		let label = c::TOPIC_CLEANUP_EXPIRED_LABEL;
-		ctx.write(database, label, async |tx| {
-			crate::upgrade::from_v1::detect::require_v2_storage(tx)?;
-			Ok(u64::from(
-				expire_scoped(
-					tx,
-					ctx,
-					ExpiryScope::Events(self.key.as_str()),
-					limit,
-					label,
-				)
-				.await?
-				.deleted,
-			))
-		})
-		.await
+		Ok(u64::from(
+			expire_scoped(
+				database,
+				ctx,
+				ExpiryScope::Events(self.key.as_str()),
+				limit,
+				label,
+			)
+			.await?
+			.deleted,
+		))
 	}
 
 	/// Builds an owned subscription handle for this Topic without database work.
@@ -290,8 +290,21 @@ impl<T, C> PgTopicSubscription<T, C> {
 		let ctx = &self.ctx;
 		let topic_key = &self.topic_key;
 		let sub_key = &self.key;
+		if let Some(pool) = ctx.native_pool(&database) {
+			let row = ctx
+				.mode
+				.read_optional_native_point(
+					&ctx.layout,
+					pool,
+					c::TOPIC_CURSOR_LABEL,
+					None,
+					cursor_query(&ctx.layout, topic_key, sub_key),
+				)
+				.await?;
+			return Ok(decode_cursor(row)?.unwrap_or(0));
+		}
 		ctx.read(database, c::TOPIC_CURSOR_LABEL, async |tx| {
-			crate::upgrade::from_v1::detect::require_v2_storage(tx)?;
+			tx.storage_mode().require_v2_storage()?;
 			Ok(
 				fetch_cursor_v2_optional(tx, &ctx.layout, topic_key, sub_key)
 					.await?
@@ -342,10 +355,21 @@ impl<T, C> PgTopicSubscription<T, C> {
 		let ctx = &self.ctx;
 		let topic_key = &self.topic_key;
 		let sub_key = &self.key;
-		ctx.write(database, c::TOPIC_CURSOR_LABEL, async |tx| {
-			crate::upgrade::from_v1::detect::require_v2_storage(tx)?;
-			upsert_cursor_v2(tx, &ctx.layout, topic_key, sub_key, sequence, change).await
-		})
+		ctx.write_single(
+			database,
+			c::TOPIC_CURSOR_LABEL,
+			async |tx| {
+				tx.storage_mode().require_v2_storage()?;
+				Ok(None)
+			},
+			|| upsert_cursor_query(&ctx.layout, topic_key, sub_key, sequence, change),
+			async |_, (existing, stored): (Option<i16>, Option<i64>)| {
+				if let Some(found) = existing {
+					check_row_format_version(found)?;
+				}
+				stored.ok_or_else(ParanoidError::fenced_by_newer_format_version)
+			},
+		)
 		.await
 	}
 
@@ -396,7 +420,7 @@ impl<T, C> PgTopicSubscription<T, C> {
 		let limit_i64 = i64::from(options.limit.get());
 		let raw = ctx
 			.read(database, c::TOPIC_READ_EVENTS_LABEL, async |tx| {
-				crate::upgrade::from_v1::detect::require_v2_storage(tx)?;
+				tx.storage_mode().require_v2_storage()?;
 				read_events_v2(tx, &ctx.layout, topic_key, sub_key, after, limit_i64).await
 			})
 			.await?;
@@ -430,7 +454,7 @@ impl<T, C> PgTopicSubscription<T, C> {
 			));
 		}
 		ctx.write(database, c::TOPIC_CURSOR_LABEL, async |tx| {
-			crate::upgrade::from_v1::detect::require_v2_storage(tx)?;
+			tx.storage_mode().require_v2_storage()?;
 			let (cursor, now) = lock_or_init_cursor_v2(tx, &ctx.layout, topic_key, sub_key).await?;
 			if cursor != progress.after {
 				return Err(ParanoidError::conflict(
@@ -474,7 +498,7 @@ impl<T, C> PgTopicSubscription<T, C> {
 		let limit_i64 = i64::from(limit.get());
 
 		ctx.write(database, c::TOPIC_READ_EVENTS_LABEL, async |tx| {
-			crate::upgrade::from_v1::detect::require_v2_storage(tx)?;
+			tx.storage_mode().require_v2_storage()?;
 
 			let (cursor_seq, now_micros) =
 				lock_or_init_cursor_v2(tx, &ctx.layout, topic_key, sub_key).await?;
@@ -564,14 +588,13 @@ pub(crate) fn topic_cursor_counter_key(topic_key: &str, subscription_key: &str) 
 	format!("{}:{topic_key}:{subscription_key}", topic_key.len())
 }
 
-async fn publish_event_v2(
-	tx: &mut Tx<'_, Write>,
+fn publish_event_query(
 	layout: &PgLayout,
 	key: &TopicKey,
 	schema_version: i32,
 	payload: &[u8],
 	ttl_micros: Option<i64>,
-) -> Result<PgTopicPublication, ParanoidError> {
+) -> crate::db::PortableQuery {
 	let format_version = write_format_version();
 	let max_format_version = c::MAX_SUPPORTED_FORMAT_VERSION;
 	let domain = c::COUNTER_DOMAIN_TOPIC_HEAD;
@@ -579,7 +602,7 @@ async fn publish_event_v2(
 	// The sequence allocation can wait behind an uncommitted publisher. Start
 	// the event's lifetime in RETURNING, once the sequence belongs to this write.
 	let sql = audited_sql!(
-		"WITH db_clock AS MATERIALIZED (SELECT {clock} AS now_micros), \
+		"db_clock AS MATERIALIZED (SELECT {clock} AS now_micros FROM eligible), \
 		 existing AS MATERIALIZED ( \
 			SELECT format_version, value FROM {counters_t} \
 			WHERE domain OPERATOR(pg_catalog.=) {domain} \
@@ -622,8 +645,8 @@ async fn publish_event_v2(
 		 SELECT \
 			(SELECT format_version FROM existing), \
 			inserted.sequence, \
-			inserted.published_at \
-		 FROM (SELECT 1) AS _one \
+			inserted.published_at, admission.* \
+		 FROM admission \
 		 LEFT JOIN inserted ON TRUE",
 		counters_t = &layout.counters,
 		domain = &domain,
@@ -634,16 +657,19 @@ async fn publish_event_v2(
 		max_format_version = &max_format_version,
 		max_i64 = &max_i64,
 	);
-	let (existing_format_version, sequence, published_at) = tx
-		.fetch_one_as::<(Option<i16>, Option<i64>, Option<i64>)>(
-			c::TOPIC_PUBLISH_LABEL,
-			owned_portable_query(sql)
-				.bind_validated(key.as_str())
-				.bind_validated(schema_version)
-				.bind_validated(payload)
-				.bind_validated(ttl_micros),
-		)
-		.await?;
+	owned_portable_query(sql)
+		.bind_validated(key.as_str())
+		.bind_validated(schema_version)
+		.bind_validated(payload)
+		.bind_validated(ttl_micros)
+}
+
+async fn validate_publication(
+	tx: &mut Tx<'_, Write>,
+	layout: &PgLayout,
+	key: &TopicKey,
+	(existing_format_version, sequence, published_at): (Option<i16>, Option<i64>, Option<i64>),
+) -> Result<PgTopicPublication, ParanoidError> {
 	if let Some(found) = existing_format_version {
 		check_row_format_version(found)?;
 	}
@@ -690,6 +716,20 @@ async fn fetch_cursor_v2_optional(
 	topic_key: &TopicKey,
 	sub_key: &SubscriptionKey,
 ) -> Result<Option<i64>, ParanoidError> {
+	decode_cursor(
+		tx.fetch_optional_as(
+			c::TOPIC_CURSOR_LABEL,
+			cursor_query(layout, topic_key, sub_key),
+		)
+		.await?,
+	)
+}
+
+fn cursor_query(
+	layout: &PgLayout,
+	topic_key: &TopicKey,
+	sub_key: &SubscriptionKey,
+) -> crate::db::PortableQuery {
 	let domain = c::COUNTER_DOMAIN_TOPIC_CURSOR;
 	let cursor_key = topic_cursor_counter_key(topic_key.as_str(), sub_key.as_str());
 	let sql = audited_sql!(
@@ -700,13 +740,11 @@ async fn fetch_cursor_v2_optional(
 		table = &layout.counters,
 		domain = &domain,
 	);
-	let Some((format_version, seq)) = tx
-		.fetch_optional_as::<(i16, i64)>(
-			c::TOPIC_CURSOR_LABEL,
-			owned_portable_query(sql).bind_validated(cursor_key.as_str()),
-		)
-		.await?
-	else {
+	owned_portable_query(sql).bind_validated(cursor_key.as_str())
+}
+
+fn decode_cursor(row: Option<(i16, i64)>) -> Result<Option<i64>, ParanoidError> {
+	let Some((format_version, seq)) = row else {
 		return Ok(None);
 	};
 	check_row_format_version(format_version)?;
@@ -718,25 +756,25 @@ async fn fetch_cursor_v2_optional(
 	Ok(Some(seq))
 }
 
+#[derive(Clone, Copy)]
 enum CursorChange {
 	Set,
 	Advance,
 }
 
-async fn upsert_cursor_v2(
-	tx: &mut Tx<'_, Write>,
+fn upsert_cursor_query(
 	layout: &PgLayout,
 	topic_key: &TopicKey,
 	sub_key: &SubscriptionKey,
 	sequence: i64,
 	change: CursorChange,
-) -> Result<i64, ParanoidError> {
+) -> crate::db::PortableQuery {
 	let format_version = write_format_version();
 	let max_format_version = c::MAX_SUPPORTED_FORMAT_VERSION;
 	let domain = c::COUNTER_DOMAIN_TOPIC_CURSOR;
 	let cursor_key = topic_cursor_counter_key(topic_key.as_str(), sub_key.as_str());
 	let sql = audited_sql!(
-		"WITH db_clock AS MATERIALIZED (SELECT {clock} AS now_micros), \
+		"db_clock AS MATERIALIZED (SELECT {clock} AS now_micros FROM eligible), \
 			 existing AS MATERIALIZED ( \
 				SELECT format_version FROM {table} \
 				WHERE domain OPERATOR(pg_catalog.=) {domain} \
@@ -764,8 +802,8 @@ async fn upsert_cursor_v2(
 				  AND tbl.format_version OPERATOR(pg_catalog.<=) {max_format_version} \
 				RETURNING value \
 			 ) \
-			 SELECT (SELECT format_version FROM existing), upserted.value \
-			 FROM (SELECT 1) AS _one \
+			 SELECT (SELECT format_version FROM existing), upserted.value, admission.* \
+			 FROM admission \
 			 LEFT JOIN upserted ON TRUE",
 		table = &layout.counters,
 		domain = &domain,
@@ -773,19 +811,10 @@ async fn upsert_cursor_v2(
 		format_version = &format_version,
 		max_format_version = &max_format_version,
 	);
-	let (existing_format_version, stored) = tx
-		.fetch_one_as::<(Option<i16>, Option<i64>)>(
-			c::TOPIC_CURSOR_LABEL,
-			owned_portable_query(sql)
-				.bind_validated(cursor_key.as_str())
-				.bind_validated(sequence)
-				.bind_validated(matches!(change, CursorChange::Advance)),
-		)
-		.await?;
-	if let Some(found) = existing_format_version {
-		check_row_format_version(found)?;
-	}
-	stored.ok_or_else(ParanoidError::fenced_by_newer_format_version)
+	owned_portable_query(sql)
+		.bind_validated(cursor_key.as_str())
+		.bind_validated(sequence)
+		.bind_validated(matches!(change, CursorChange::Advance))
 }
 
 async fn read_events_v2(
@@ -1042,6 +1071,6 @@ fn validate_cursor_sequence(sequence: i64) -> Result<(), ParanoidError> {
 	Ok(())
 }
 
-fn decode_error(label: &'static str, sql: &str, error: sqlx::Error) -> ParanoidError {
+fn decode_error(label: &'static str, sql: &str, error: crate::db::DriverError) -> ParanoidError {
 	ParanoidError::database(DatabaseError::for_statement(label, sql, error))
 }

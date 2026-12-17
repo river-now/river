@@ -1,7 +1,7 @@
 import * as Schema from "effect/Schema";
 import * as Html from "effect/ui/html/Html";
 import * as UiSchema from "effect/ui/UiSchema";
-import { createView, urlSyncSubscription } from "../vorma.gen.ts";
+import { createView, urlSyncSubscription } from "../vorma.gen.app.ts";
 
 const AboutMessage = UiSchema.TaggedEnum({
 	ToggleDetails: {},

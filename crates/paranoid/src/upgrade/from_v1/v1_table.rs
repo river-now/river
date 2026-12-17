@@ -785,7 +785,7 @@ pub(crate) async fn insert_migrated_throttler_permits(
 		tx.exec(
 			c::DB_UPGRADE_BACKFILL_BATCH_LABEL,
 			owned_portable_query(&sql)
-				.bind_validated(gate_key)
+				.bind_validated(gate_key.as_bytes())
 				.bind_validated(slot.slot_index)
 				.bind_validated(slot.holder_id.as_str())
 				.bind_validated(token_hash.as_slice())

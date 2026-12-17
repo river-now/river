@@ -1,9 +1,9 @@
-//! Safe PostgreSQL literal encoding for [`PortableQuery`](super::PortableQuery) and
+//! Binary parameters and explicit PostgreSQL literal encoding for [`PortableQuery`](super::PortableQuery) and
 //! [`audited_sql!`](crate::audited_sql).
 //!
 //! # Injection safety
 //!
-//! Values are rendered as PostgreSQL literals, so encoding correctness guarantees injection safety.
+//! Ordinary values travel separately in Bind. The following rules apply to explicit literals.
 //! Every textual value uses PostgreSQL escape-string syntax (`E'...'`), writing `\` as `\\` and
 //! `'` as `''`, which is deterministic regardless of `standard_conforming_strings` and
 //! `backslash_quote`. Byte strings use `E'\\x<hex>'::pg_catalog.bytea` (`[0-9a-f]` only). Numerics
@@ -19,15 +19,17 @@ use std::fmt::Write as _;
 use primitives_rs::serialization::json;
 use primitives_rs::serialization::json::{JsonError, JsonFormat, JsonLimits, SerializeOptions};
 
-use super::AuditedSql;
+use super::wire::temporal::{DATE_JULIAN_DAYS, PgInstant};
+use super::{AuditedSql, Parameter};
 use crate::InvalidInputError;
 #[cfg(feature = "uuid")]
 use crate::contract::constants::PG_TYPE_UUID;
 use crate::contract::constants::{
-	PG_TYPE_BOOL, PG_TYPE_BYTEA, PG_TYPE_BYTEA_ARRAY, PG_TYPE_DATE, PG_TYPE_FLOAT8, PG_TYPE_INT2,
-	PG_TYPE_INT4, PG_TYPE_INT8, PG_TYPE_INT8_ARRAY, PG_TYPE_JSONB, PG_TYPE_TEXT_ARRAY,
-	PG_TYPE_TIMESTAMPTZ,
+	PG_TEMPORAL_BC_SUFFIX, PG_TYPE_BOOL, PG_TYPE_BYTEA, PG_TYPE_BYTEA_ARRAY, PG_TYPE_DATE,
+	PG_TYPE_FLOAT8, PG_TYPE_INT2, PG_TYPE_INT4, PG_TYPE_INT8, PG_TYPE_INT8_ARRAY, PG_TYPE_JSONB,
+	PG_TYPE_TEXT_ARRAY, PG_TYPE_TIMESTAMPTZ,
 };
+use postgres_types::Type;
 
 pub(crate) const MAX_PORTABLE_QUERY_JSON_CONTAINER_DEPTH: usize = 100;
 
@@ -126,7 +128,7 @@ pub(super) fn encode_array_literal<T>(
 	elements: &[T],
 	pg_type: &str,
 	append_array_brackets: bool,
-	encode_element: impl Fn(&T, &mut String) -> Result<(), InvalidInputError>,
+	encode_element_fn: impl Fn(&T, &mut String) -> Result<(), InvalidInputError>,
 	out: &mut String,
 ) -> Result<(), InvalidInputError> {
 	out.push_str("ARRAY[");
@@ -134,7 +136,7 @@ pub(super) fn encode_array_literal<T>(
 		if index > 0 {
 			out.push(',');
 		}
-		encode_element(element, out)?;
+		encode_element_fn(element, out)?;
 	}
 	out.push_str("]::");
 	out.push_str(pg_type);
@@ -216,25 +218,22 @@ pub(super) fn encode_bytea_literal(bytes: &[u8], out: &mut String) {
 	write!(out, "'::{PG_TYPE_BYTEA}").expect("write to String is infallible");
 }
 
-/// A Rust value that [`PortableQuery`](super::PortableQuery) can render as a safely-escaped
-/// Postgres literal in place of a `$n` bind placeholder.
+/// A value accepted by [`PortableQuery::bind`](super::PortableQuery::bind).
+/// Ordinary values and their `Option` forms are binary PostgreSQL parameters,
+/// including typed nulls. Text binds as `text`, so use an explicit SQL cast
+/// when the destination is an enum or domain. JSON values use `jsonb` with a
+/// maximum of 100 arrays or objects along any path.
+/// Binary parameters and literals encode [`time::OffsetDateTime`] and
+/// [`std::time::SystemTime`] as finite `timestamptz` values in whole microseconds
+/// from 2000-01-01 00:00:00 UTC, truncating toward that epoch.
+/// The PostgreSQL range applies to the instant after accounting for its offset.
 ///
-/// Encoding fails when a value has no supported PostgreSQL literal representation or
-/// exceeds its encoding limits. A failed encoding prevents query execution.
+/// [`PgLiteral`] and [`PortableQuery::bind_literal`](super::PortableQuery::bind_literal)
+/// explicitly request safe literal expressions. The resulting SQL can expose
+/// the value in PostgreSQL logs. For a custom binary codec use
+/// [`PortableQuery::dangerous_bind_with_codec`](super::PortableQuery::dangerous_bind_with_codec).
+/// Encoding errors prevent execution. This trait is sealed.
 ///
-/// A [`serde_json::Value`] is rendered as a `jsonb` literal and has at most 100 arrays or objects
-/// along any path. A value with 101 or more fails to encode, which means that acceptance does not
-/// depend on PostgreSQL's configurable stack depth.
-///
-/// An [`Option`] renders `None` as a `NULL` with the type that the same type's `Some` rendering
-/// has: `NULL::pg_catalog.int8` for `i64`, with values rendered as `(n)::pg_catalog.int8`;
-/// `NULL::pg_catalog.bool` for `bool`, with values rendered as `(TRUE)` and
-/// `(FALSE)`; and an untyped `NULL` for text, with values rendered as untyped string constants. A
-/// `None` is therefore valid wherever a `Some` of the same type is, such as text bound to an
-/// enum column.
-///
-/// Applications cannot implement this trait, so every rendering keeps bound values out of the
-/// SQL structure:
 ///
 /// ```compile_fail
 /// struct Unchecked;
@@ -254,6 +253,12 @@ pub(super) fn encode_bytea_literal(bytes: &[u8], out: &mut String) {
 /// }
 /// ```
 pub trait PortableQueryArgument: sealed::Sealed {
+	#[doc(hidden)]
+	fn parameter_type() -> Option<Type>;
+
+	#[doc(hidden)]
+	fn binary_parameter(&self) -> Result<Option<Parameter>, InvalidInputError>;
+
 	/// Appends `self`, rendered as a Postgres literal, to `out`.
 	fn encode_portable_query_literal(&self, out: &mut String) -> Result<(), InvalidInputError>;
 
@@ -275,6 +280,7 @@ mod sealed {
 	impl Sealed for i64 {}
 	impl Sealed for f64 {}
 	impl Sealed for time::OffsetDateTime {}
+	impl Sealed for std::time::SystemTime {}
 	impl Sealed for time::Date {}
 	impl Sealed for serde_json::Value {}
 	#[cfg(feature = "uuid")]
@@ -299,6 +305,13 @@ impl<T> PortableQueryArgument for &T
 where
 	T: PortableQueryArgument + ?Sized,
 {
+	fn parameter_type() -> Option<Type> {
+		T::parameter_type()
+	}
+	fn binary_parameter(&self) -> Result<Option<Parameter>, InvalidInputError> {
+		(**self).binary_parameter()
+	}
+
 	fn encode_portable_query_literal(&self, out: &mut String) -> Result<(), InvalidInputError> {
 		(**self).encode_portable_query_literal(out)
 	}
@@ -312,6 +325,13 @@ impl<T> PortableQueryArgument for Vec<T>
 where
 	[T]: PortableQueryArgument,
 {
+	fn parameter_type() -> Option<Type> {
+		<[T]>::parameter_type()
+	}
+	fn binary_parameter(&self) -> Result<Option<Parameter>, InvalidInputError> {
+		self.as_slice().binary_parameter()
+	}
+
 	fn encode_portable_query_literal(&self, out: &mut String) -> Result<(), InvalidInputError> {
 		self.as_slice().encode_portable_query_literal(out)
 	}
@@ -322,6 +342,13 @@ where
 }
 
 impl PortableQueryArgument for PgLiteral<'_> {
+	fn parameter_type() -> Option<Type> {
+		None
+	}
+	fn binary_parameter(&self) -> Result<Option<Parameter>, InvalidInputError> {
+		Ok(None)
+	}
+
 	fn encode_portable_query_literal(&self, out: &mut String) -> Result<(), InvalidInputError> {
 		self.encode_into(out)
 	}
@@ -332,6 +359,13 @@ impl PortableQueryArgument for PgLiteral<'_> {
 }
 
 impl PortableQueryArgument for bool {
+	fn parameter_type() -> Option<Type> {
+		Some(Type::BOOL)
+	}
+	fn binary_parameter(&self) -> Result<Option<Parameter>, InvalidInputError> {
+		Parameter::encode(Type::BOOL, &self).map(Some)
+	}
+
 	fn encode_portable_query_literal(&self, out: &mut String) -> Result<(), InvalidInputError> {
 		encode_bool_literal(*self, out);
 		Ok(())
@@ -343,6 +377,13 @@ impl PortableQueryArgument for bool {
 }
 
 impl PortableQueryArgument for i16 {
+	fn parameter_type() -> Option<Type> {
+		Some(Type::INT2)
+	}
+	fn binary_parameter(&self) -> Result<Option<Parameter>, InvalidInputError> {
+		Parameter::encode(Type::INT2, &self).map(Some)
+	}
+
 	fn encode_portable_query_literal(&self, out: &mut String) -> Result<(), InvalidInputError> {
 		encode_i16_literal(*self, out);
 		Ok(())
@@ -354,6 +395,13 @@ impl PortableQueryArgument for i16 {
 }
 
 impl PortableQueryArgument for i32 {
+	fn parameter_type() -> Option<Type> {
+		Some(Type::INT4)
+	}
+	fn binary_parameter(&self) -> Result<Option<Parameter>, InvalidInputError> {
+		Parameter::encode(Type::INT4, &self).map(Some)
+	}
+
 	fn encode_portable_query_literal(&self, out: &mut String) -> Result<(), InvalidInputError> {
 		encode_i32_literal(*self, out);
 		Ok(())
@@ -365,6 +413,13 @@ impl PortableQueryArgument for i32 {
 }
 
 impl PortableQueryArgument for i64 {
+	fn parameter_type() -> Option<Type> {
+		Some(Type::INT8)
+	}
+	fn binary_parameter(&self) -> Result<Option<Parameter>, InvalidInputError> {
+		Parameter::encode(Type::INT8, &self).map(Some)
+	}
+
 	fn encode_portable_query_literal(&self, out: &mut String) -> Result<(), InvalidInputError> {
 		encode_i64_literal(*self, out);
 		Ok(())
@@ -376,6 +431,13 @@ impl PortableQueryArgument for i64 {
 }
 
 impl PortableQueryArgument for f64 {
+	fn parameter_type() -> Option<Type> {
+		Some(Type::FLOAT8)
+	}
+	fn binary_parameter(&self) -> Result<Option<Parameter>, InvalidInputError> {
+		Parameter::encode(Type::FLOAT8, &self).map(Some)
+	}
+
 	fn encode_portable_query_literal(&self, out: &mut String) -> Result<(), InvalidInputError> {
 		encode_f64_literal(*self, out);
 		Ok(())
@@ -386,66 +448,73 @@ impl PortableQueryArgument for f64 {
 	}
 }
 
-// PostgreSQL's `date` and `timestamptz` lower bound is Julian day 0, which is
-// November 24, 4714 BC (astronomical year -4713) in the proleptic Gregorian calendar.
-const MIN_PG_CALENDAR_DATE: time::Date =
-	match time::Date::from_calendar_date(-4_713, time::Month::November, 24) {
-		Ok(date) => date,
-		Err(_) => unreachable!(),
-	};
+fn pg_year_and_era(year: i32) -> (i32, &'static str) {
+	if year <= 0 {
+		(1 - year, PG_TEMPORAL_BC_SUFFIX)
+	} else {
+		(year, "")
+	}
+}
+
+fn encode_timestamp_literal(instant: PgInstant, out: &mut String) {
+	let (year, month, day, time) = instant.utc_components();
+	let (pg_year, era) = pg_year_and_era(year);
+	let (hour, minute, second, micros) = time.as_hms_micro();
+	write!(
+		out,
+		"E'{pg_year:04}-{:02}-{day:02}T{hour:02}:{minute:02}:{second:02}",
+		u8::from(month),
+	)
+	.expect("write to String is infallible");
+	if micros != 0 {
+		write!(out, ".{micros:06}").expect("write to String is infallible");
+		out.truncate(out.trim_end_matches('0').len());
+	}
+	write!(out, "Z{era}'::{PG_TYPE_TIMESTAMPTZ}").expect("write to String is infallible");
+}
+
+fn check_pg_date(date: time::Date, field: &'static str) -> Result<(), InvalidInputError> {
+	if !DATE_JULIAN_DAYS.contains(&date.to_julian_day()) {
+		return Err(InvalidInputError::new(
+			field,
+			"time::Date is outside PostgreSQL date range",
+		));
+	}
+	Ok(())
+}
 
 impl PortableQueryArgument for time::OffsetDateTime {
+	fn parameter_type() -> Option<Type> {
+		Some(Type::TIMESTAMPTZ)
+	}
+	fn binary_parameter(&self) -> Result<Option<Parameter>, InvalidInputError> {
+		let instant = PgInstant::from_offset_date_time(*self, "portable_query.bind")?;
+		Ok(Some(Parameter::timestamptz(instant)))
+	}
+
 	fn encode_portable_query_literal(&self, out: &mut String) -> Result<(), InvalidInputError> {
-		const MAX_PG_TIMESTAMPTZ_YEAR: i32 = 294_276; // 294276 AD
-		let utc = self
-			.checked_to_offset(time::UtcOffset::UTC)
-			.ok_or_else(|| {
-				InvalidInputError::new(
-					"portable_query.literal",
-					"time::OffsetDateTime could not be converted to UTC",
-				)
-			})?;
-		let year = utc.year();
-		if utc.date() < MIN_PG_CALENDAR_DATE || year > MAX_PG_TIMESTAMPTZ_YEAR {
-			return Err(InvalidInputError::new(
-				"portable_query.literal",
-				"time::OffsetDateTime is outside PostgreSQL timestamptz range",
-			));
-		}
-		let (pg_year, era) = if year <= 0 {
-			(1 - year, " BC")
-		} else {
-			(year, "")
-		};
-		let mut formatted = String::with_capacity(40);
-		let _ = write!(
-			formatted,
-			"{pg_year:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
-			u8::from(utc.month()),
-			utc.day(),
-			utc.hour(),
-			utc.minute(),
-			utc.second(),
-		);
-		let nanos = utc.nanosecond();
-		if nanos != 0 {
-			let mut frac = [0_u8; 9];
-			let mut value = nanos;
-			for slot in frac.iter_mut().rev() {
-				*slot = b'0' + (value % 10) as u8;
-				value /= 10;
-			}
-			let frac_str = std::str::from_utf8(&frac)
-				.expect("ASCII digits")
-				.trim_end_matches('0');
-			formatted.push('.');
-			formatted.push_str(frac_str);
-		}
-		formatted.push('Z');
-		formatted.push_str(era);
-		encode_text_literal(&formatted, out)?;
-		out.push_str("::");
-		out.push_str(PG_TYPE_TIMESTAMPTZ);
+		let instant = PgInstant::from_offset_date_time(*self, "portable_query.literal")?;
+		encode_timestamp_literal(instant, out);
+		Ok(())
+	}
+
+	fn encode_portable_query_null(out: &mut String) {
+		encode_typed_null(PG_TYPE_TIMESTAMPTZ, out);
+	}
+}
+
+impl PortableQueryArgument for std::time::SystemTime {
+	fn parameter_type() -> Option<Type> {
+		Some(Type::TIMESTAMPTZ)
+	}
+	fn binary_parameter(&self) -> Result<Option<Parameter>, InvalidInputError> {
+		let instant = PgInstant::from_system_time(*self, "portable_query.bind")?;
+		Ok(Some(Parameter::timestamptz(instant)))
+	}
+
+	fn encode_portable_query_literal(&self, out: &mut String) -> Result<(), InvalidInputError> {
+		let instant = PgInstant::from_system_time(*self, "portable_query.literal")?;
+		encode_timestamp_literal(instant, out);
 		Ok(())
 	}
 
@@ -455,20 +524,17 @@ impl PortableQueryArgument for time::OffsetDateTime {
 }
 
 impl PortableQueryArgument for time::Date {
+	fn parameter_type() -> Option<Type> {
+		Some(Type::DATE)
+	}
+	fn binary_parameter(&self) -> Result<Option<Parameter>, InvalidInputError> {
+		check_pg_date(*self, "portable_query.bind")?;
+		Parameter::encode(Type::DATE, &self).map(Some)
+	}
+
 	fn encode_portable_query_literal(&self, out: &mut String) -> Result<(), InvalidInputError> {
-		const MAX_PG_DATE_YEAR: i32 = 5_874_897; // 5874897 AD
-		let year = self.year();
-		if *self < MIN_PG_CALENDAR_DATE || year > MAX_PG_DATE_YEAR {
-			return Err(InvalidInputError::new(
-				"portable_query.literal",
-				"time::Date is outside PostgreSQL date range",
-			));
-		}
-		let (pg_year, era) = if year <= 0 {
-			(1 - year, " BC")
-		} else {
-			(year, "")
-		};
+		check_pg_date(*self, "portable_query.literal")?;
+		let (pg_year, era) = pg_year_and_era(self.year());
 		let formatted = format!(
 			"{pg_year:04}-{:02}-{:02}{era}",
 			u8::from(self.month()),
@@ -485,30 +551,40 @@ impl PortableQueryArgument for time::Date {
 	}
 }
 
-impl PortableQueryArgument for serde_json::Value {
-	fn encode_portable_query_literal(&self, out: &mut String) -> Result<(), InvalidInputError> {
-		// PostgreSQL applies jsonb validation after serde_json escapes control
-		// characters in the text representation.
-		let formatted = json::serialize_to_vec(
-			self,
-			SerializeOptions {
-				limits: JsonLimits {
-					max_size: usize::MAX,
-					max_depth: MAX_PORTABLE_QUERY_JSON_CONTAINER_DEPTH,
-				},
-				format: JsonFormat::Compact,
+fn serialized_json(value: &serde_json::Value) -> Result<Vec<u8>, InvalidInputError> {
+	// PostgreSQL applies jsonb validation after serde_json escapes control
+	// characters in the text representation.
+	json::serialize_to_vec(
+		value,
+		SerializeOptions {
+			limits: JsonLimits {
+				max_size: usize::MAX,
+				max_depth: MAX_PORTABLE_QUERY_JSON_CONTAINER_DEPTH,
 			},
-		)
-		.map_err(|error| match error {
-			JsonError::TooDeep { .. } => InvalidInputError::new(
-				"portable_query.literal",
-				"serde_json::Value nests more than 100 arrays or objects along a path",
-			),
-			_ => InvalidInputError::new(
-				"portable_query.literal",
-				"serde_json::Value could not be serialized",
-			),
-		})?;
+			format: JsonFormat::Compact,
+		},
+	)
+	.map_err(|error| match error {
+		JsonError::TooDeep { .. } => InvalidInputError::new(
+			"portable_query.literal",
+			"serde_json::Value nests more than 100 arrays or objects along a path",
+		),
+		_ => InvalidInputError::new(
+			"portable_query.literal",
+			"serde_json::Value could not be serialized",
+		),
+	})
+}
+impl PortableQueryArgument for serde_json::Value {
+	fn parameter_type() -> Option<Type> {
+		Some(Type::JSONB)
+	}
+	fn binary_parameter(&self) -> Result<Option<Parameter>, InvalidInputError> {
+		Ok(Some(Parameter::jsonb(&serialized_json(self)?)))
+	}
+
+	fn encode_portable_query_literal(&self, out: &mut String) -> Result<(), InvalidInputError> {
+		let formatted = serialized_json(self)?;
 		let formatted = String::from_utf8(formatted).expect("serde_json writes UTF-8");
 		encode_text_literal(&formatted, out)?;
 		out.push_str("::");
@@ -523,6 +599,13 @@ impl PortableQueryArgument for serde_json::Value {
 
 #[cfg(feature = "uuid")]
 impl PortableQueryArgument for uuid::Uuid {
+	fn parameter_type() -> Option<Type> {
+		Some(Type::UUID)
+	}
+	fn binary_parameter(&self) -> Result<Option<Parameter>, InvalidInputError> {
+		Parameter::encode(Type::UUID, &self).map(Some)
+	}
+
 	fn encode_portable_query_literal(&self, out: &mut String) -> Result<(), InvalidInputError> {
 		encode_text_literal(&self.hyphenated().to_string(), out)?;
 		out.push_str("::");
@@ -536,6 +619,19 @@ impl PortableQueryArgument for uuid::Uuid {
 }
 
 impl PortableQueryArgument for str {
+	fn parameter_type() -> Option<Type> {
+		Some(Type::TEXT)
+	}
+	fn binary_parameter(&self) -> Result<Option<Parameter>, InvalidInputError> {
+		if self.contains('\0') {
+			return Err(InvalidInputError::new(
+				"portable_query.bind",
+				"text contains a NUL byte",
+			));
+		}
+		Parameter::encode(Type::TEXT, &self).map(Some)
+	}
+
 	fn encode_portable_query_literal(&self, out: &mut String) -> Result<(), InvalidInputError> {
 		encode_text_literal(self, out)
 	}
@@ -547,6 +643,19 @@ impl PortableQueryArgument for str {
 }
 
 impl PortableQueryArgument for String {
+	fn parameter_type() -> Option<Type> {
+		Some(Type::TEXT)
+	}
+	fn binary_parameter(&self) -> Result<Option<Parameter>, InvalidInputError> {
+		if self.contains('\0') {
+			return Err(InvalidInputError::new(
+				"portable_query.bind",
+				"text contains a NUL byte",
+			));
+		}
+		Parameter::encode(Type::TEXT, &self).map(Some)
+	}
+
 	fn encode_portable_query_literal(&self, out: &mut String) -> Result<(), InvalidInputError> {
 		self.as_str().encode_portable_query_literal(out)
 	}
@@ -557,6 +666,13 @@ impl PortableQueryArgument for String {
 }
 
 impl PortableQueryArgument for [u8] {
+	fn parameter_type() -> Option<Type> {
+		Some(Type::BYTEA)
+	}
+	fn binary_parameter(&self) -> Result<Option<Parameter>, InvalidInputError> {
+		Parameter::encode(Type::BYTEA, &self).map(Some)
+	}
+
 	fn encode_portable_query_literal(&self, out: &mut String) -> Result<(), InvalidInputError> {
 		encode_bytea_literal(self, out);
 		Ok(())
@@ -568,6 +684,13 @@ impl PortableQueryArgument for [u8] {
 }
 
 impl<const N: usize> PortableQueryArgument for [u8; N] {
+	fn parameter_type() -> Option<Type> {
+		Some(Type::BYTEA)
+	}
+	fn binary_parameter(&self) -> Result<Option<Parameter>, InvalidInputError> {
+		self.as_slice().binary_parameter()
+	}
+
 	fn encode_portable_query_literal(&self, out: &mut String) -> Result<(), InvalidInputError> {
 		self.as_slice().encode_portable_query_literal(out)
 	}
@@ -581,6 +704,16 @@ impl<T> PortableQueryArgument for Option<T>
 where
 	T: PortableQueryArgument,
 {
+	fn parameter_type() -> Option<Type> {
+		T::parameter_type()
+	}
+	fn binary_parameter(&self) -> Result<Option<Parameter>, InvalidInputError> {
+		match self {
+			Some(value) => value.binary_parameter(),
+			None => Ok(T::parameter_type().map(Parameter::null)),
+		}
+	}
+
 	fn encode_portable_query_literal(&self, out: &mut String) -> Result<(), InvalidInputError> {
 		match self {
 			Some(value) => value.encode_portable_query_literal(out),
@@ -597,6 +730,19 @@ where
 }
 
 impl PortableQueryArgument for [String] {
+	fn parameter_type() -> Option<Type> {
+		Some(Type::TEXT_ARRAY)
+	}
+	fn binary_parameter(&self) -> Result<Option<Parameter>, InvalidInputError> {
+		if self.iter().any(|value| value.contains('\0')) {
+			return Err(InvalidInputError::new(
+				"portable_query.bind",
+				"text contains a NUL byte",
+			));
+		}
+		Parameter::encode(Type::TEXT_ARRAY, &self).map(Some)
+	}
+
 	fn encode_portable_query_literal(&self, out: &mut String) -> Result<(), InvalidInputError> {
 		encode_array_literal(
 			self,
@@ -613,6 +759,13 @@ impl PortableQueryArgument for [String] {
 }
 
 impl PortableQueryArgument for [Vec<u8>] {
+	fn parameter_type() -> Option<Type> {
+		Some(Type::BYTEA_ARRAY)
+	}
+	fn binary_parameter(&self) -> Result<Option<Parameter>, InvalidInputError> {
+		Parameter::encode(Type::BYTEA_ARRAY, &self).map(Some)
+	}
+
 	fn encode_portable_query_literal(&self, out: &mut String) -> Result<(), InvalidInputError> {
 		encode_array_literal(
 			self,
@@ -629,6 +782,13 @@ impl PortableQueryArgument for [Vec<u8>] {
 }
 
 impl PortableQueryArgument for [i64] {
+	fn parameter_type() -> Option<Type> {
+		Some(Type::INT8_ARRAY)
+	}
+	fn binary_parameter(&self) -> Result<Option<Parameter>, InvalidInputError> {
+		Parameter::encode(Type::INT8_ARRAY, &self).map(Some)
+	}
+
 	fn encode_portable_query_literal(&self, out: &mut String) -> Result<(), InvalidInputError> {
 		encode_array_literal(
 			self,
@@ -645,6 +805,13 @@ impl PortableQueryArgument for [i64] {
 }
 
 impl PortableQueryArgument for [Option<i64>] {
+	fn parameter_type() -> Option<Type> {
+		Some(Type::INT8_ARRAY)
+	}
+	fn binary_parameter(&self) -> Result<Option<Parameter>, InvalidInputError> {
+		Parameter::encode(Type::INT8_ARRAY, &self).map(Some)
+	}
+
 	fn encode_portable_query_literal(&self, out: &mut String) -> Result<(), InvalidInputError> {
 		encode_array_literal(
 			self,

@@ -5,6 +5,41 @@
 //! one canonical definition for strings shared across Paranoid modules, sibling crates, and
 //! verification suites.
 
+/// This table tracks the coherence protocol version and event retention.
+pub const TABLE_COHERENCE_STATE: &str = "paranoid_coherence_state_v1";
+/// This table identifies the native collections that Paranoid tracks.
+pub const TABLE_COHERENCE_COLLECTIONS: &str = "paranoid_coherence_collections_v1";
+/// This table stores invalidations in the same transaction as the data changes.
+pub const TABLE_COHERENCE_EVENTS: &str = "paranoid_coherence_events_v1";
+pub(crate) const INDEX_COHERENCE_WRITER: &str = "paranoid_coherence_writer_v1";
+pub(crate) const FUNCTION_CAPTURE_RECORD: &str = "paranoid_capture_record_v1";
+pub(crate) const FUNCTION_CAPTURE_COUNTER: &str = "paranoid_capture_counter_v1";
+pub(crate) const FUNCTION_PRUNE_COHERENCE: &str = "paranoid_prune_coherence_v1";
+pub(crate) const FUNCTION_MAINTAIN_COHERENCE: &str = "paranoid_maintain_coherence_v1";
+pub(crate) const TRIGGER_CAPTURE: &str = "paranoid_capture_v1";
+pub(crate) const TRIGGER_MAINTAIN_COHERENCE: &str = "paranoid_maintain_coherence_v1";
+pub(crate) const COHERENCE_VERSION: i16 = 1;
+pub(crate) const COHERENCE_COUNTER: i16 = -1;
+pub(crate) const COHERENCE_SQL: i16 = -2;
+/// A complete snapshot delta or transaction report can contain at most this many events.
+pub const COHERENCE_EVENT_LIMIT: usize = 2_048;
+/// A maintenance pass deletes at most this many events.
+pub const COHERENCE_PRUNE_LIMIT: i32 = 1_024;
+/// This label identifies operations that install the optional coherence protocol.
+pub const COHERENCE_INSTALL_LABEL: &str = "coherence.install";
+/// This label identifies collection registration for automatic write tracking.
+pub const COHERENCE_REGISTER_LABEL: &str = "coherence.register";
+/// This label identifies the lock attempt that checks for active writers during registration.
+pub const COHERENCE_ACTIVATION_LABEL: &str = "coherence.activate";
+/// This label identifies reads of a snapshot and its changes.
+pub const COHERENCE_REFRESH_LABEL: &str = "coherence.refresh";
+/// This label identifies writes of application-defined invalidations.
+pub const COHERENCE_TOUCH_LABEL: &str = "coherence.touch";
+/// This label identifies reads of the transaction's write set.
+pub const COHERENCE_WRITES_LABEL: &str = "coherence.writes";
+/// This label identifies operations that prune old invalidations.
+pub const COHERENCE_PRUNE_LABEL: &str = "coherence.prune";
+
 // ---------------------------------------------------------------------------
 // Database deadlines
 // ---------------------------------------------------------------------------
@@ -79,12 +114,12 @@ pub const PG_TYPE_BYTEA_ARRAY: &str = "pg_catalog.bytea[]";
 /// PostgreSQL built-in `int8[]` array type name in `pg_catalog`.
 pub const PG_TYPE_INT8_ARRAY: &str = "pg_catalog.int8[]";
 
-/// PostgreSQL positive infinity `timestamptz` text token.
-pub const PG_TIMESTAMPTZ_INFINITY: &str = "infinity";
-/// PostgreSQL negative infinity `timestamptz` text token.
-pub const PG_TIMESTAMPTZ_NEG_INFINITY: &str = "-infinity";
-/// PostgreSQL `timestamptz` era suffix for years before 1 AD.
-pub const PG_TIMESTAMPTZ_BC_SUFFIX: &str = " BC";
+/// PostgreSQL positive infinity text for dates and timestamps.
+pub const PG_TEMPORAL_INFINITY: &str = "infinity";
+/// PostgreSQL negative infinity text for dates and timestamps.
+pub const PG_TEMPORAL_NEG_INFINITY: &str = "-infinity";
+/// PostgreSQL era suffix for dates and timestamps before 1 AD.
+pub const PG_TEMPORAL_BC_SUFFIX: &str = " BC";
 
 // ---------------------------------------------------------------------------
 // PostgreSQL SQLSTATE classes and codes
@@ -179,6 +214,8 @@ pub const PG_CLOCK_TIMESTAMP_UNIX_MICROS_SQL: &str = pg_clock_timestamp_unix_mic
 pub const PG_OBSERVE_TIME_SQL: &str = concat!("SELECT ", pg_clock_timestamp_unix_micros_sql!());
 /// A transaction snapshot that predates the installation lock can hide a protocol change.
 pub(crate) const PG_READ_COMMITTED_SQL: &str = "(pg_catalog.current_setting('transaction_isolation') COLLATE pg_catalog.\"C\" OPERATOR(pg_catalog.=) 'read committed'::pg_catalog.text)";
+/// This expression checks whether PostgreSQL runs on a standby before allowing read reuse.
+pub const PG_IN_RECOVERY_SQL: &str = "pg_catalog.pg_is_in_recovery()";
 pub(crate) const INSTALLATION_ISOLATION_ERROR: &str =
 	"Paranoid storage operations require READ COMMITTED isolation";
 
@@ -228,7 +265,7 @@ pub const PARANOID_PROTOCOL_VERSION_MIGRATING_FROM_V1: i32 = 2;
 /// First protocol with the dedicated native layout.
 pub const FIRST_NATIVE_PROTOCOL: i32 = 3;
 /// Current protocol version recorded in `paranoid_instances` for steady-state V2 runtimes.
-pub const PARANOID_PROTOCOL_VERSION: i32 = FIRST_NATIVE_PROTOCOL;
+pub const PARANOID_PROTOCOL_VERSION: i32 = 4;
 /// Storage compatibility epoch representing five-table v1 installations (`0.0.1-pre.0` through
 /// `0.0.1-pre.14`).
 pub const PARANOID_STORAGE_EPOCH_V1: i32 = 1;
@@ -263,6 +300,10 @@ pub const UPGRADE_PHASE_NATIVE_RETIRE: &str = "native_retire";
 pub const UPGRADE_STATE_FIELD_SOURCE_PROTOCOL: &str = "source_protocol";
 /// JSON field name carrying the upgrade phase in `paranoid_installation.upgrade_state`.
 pub const UPGRADE_STATE_FIELD_PHASE: &str = "phase";
+/// Database clock when the legacy storage fence took effect.
+pub const UPGRADE_STATE_FIELD_CUTOVER_MICROS: &str = "cutover_micros";
+/// Stale threshold and terminal disposition for remaining V1 jobs.
+pub const UPGRADE_STATE_FIELD_QUEUE_RECOVERY: &str = "queue_recovery";
 /// JSON field name carrying legacy `paranoid_app` scope descriptors in `paranoid_installation.upgrade_state`.
 pub const UPGRADE_STATE_FIELD_APP_SCOPES: &str = "app_scopes";
 /// JSON field name carrying retired `0.0.0-pre.10` table metadata in `paranoid_installation.upgrade_state`.
@@ -286,19 +327,57 @@ pub const TABLE_PARANOID_KV: &str = "paranoid_kv";
 pub const TABLE_PARANOID_COUNTERS: &str = "paranoid_counters";
 /// Fleet lease table (backing `PgLease`, `PgMutex`, `PgCron`, `PgOnce`, `PgCoalescingCache`, and Queue cleanup).
 pub const TABLE_PARANOID_LEASES: &str = "paranoid_leases";
-/// Fleet gate configuration and state table (backing `PgSemaphore` and `PgThrottler`).
-pub const TABLE_PARANOID_GATES: &str = "paranoid_gates";
-/// Fleet gate concurrency permit slot table (backing `PgSemaphore` and `PgThrottler`).
+/// The noncycling sequence orders new grants above all positive V1 tokens.
+pub const SEQUENCE_LEASE_FENCING: &str = "paranoid_lease_fencing";
+/// Acquires a coordination claim after serializing grants of its key.
+pub const FUNCTION_GRANT_LEASE: &str = "paranoid_grant_lease";
+/// Expired claims in installation cleanup order.
+pub const INDEX_PARANOID_LEASES_EXPIRY: &str = "paranoid_leases_expiry";
+/// Versioned settings shared by all keys using a policy.
+pub const TABLE_PARANOID_GATE_POLICIES: &str = "paranoid_gate_policies";
+/// One active version per policy.
+pub const INDEX_GATE_POLICY_ACTIVE: &str = "paranoid_gate_policy_active";
+/// Retired versions in cleanup order.
+pub const INDEX_GATE_POLICY_RETIRED: &str = "paranoid_gate_policy_retired";
+/// Activity that references an old policy.
+pub const INDEX_GATE_ACTIVITY_GENERATION: &str = "paranoid_gate_activity_generation";
+/// Throttlers and semaphores identify resources independently of the policy.
+pub const INDEX_GATE_RESOURCE: &str = "paranoid_gate_resource";
+/// A keyed limiter scopes each account to a single policy.
+pub const INDEX_GATE_ACCOUNT: &str = "paranoid_gate_account";
+/// Per-key activity for throttlers, semaphores, and keyed rate limiters.
+pub const TABLE_PARANOID_GATE_ACTIVITY: &str = "paranoid_gate_activity";
+/// In-flight closed-circuit decisions that may still affect the failure count.
+pub const TABLE_PARANOID_GATE_SETTLEMENTS: &str = "paranoid_gate_settlements";
+/// Order a runtime’s outstanding settlements for local reclamation.
+pub const INDEX_GATE_SETTLEMENT_OWNER: &str = "paranoid_gate_settlement_owner";
+/// Fleet gate concurrency permits.
 pub const TABLE_PARANOID_GATE_PERMITS: &str = "paranoid_gate_permits";
-/// Fleet keyed rate-limiter group configuration history table.
-pub const TABLE_PARANOID_RATE_LIMIT_GROUPS: &str = "paranoid_rate_limit_groups";
-/// Fleet keyed rate-limiter bucket table.
-pub const TABLE_PARANOID_RATE_LIMIT_BUCKETS: &str = "paranoid_rate_limit_buckets";
+/// Expired concurrency permits in installation cleanup order.
+pub const INDEX_PARANOID_GATE_PERMITS_EXPIRY: &str = "paranoid_gate_permits_expiry";
 /// Fleet topic event table.
 pub const TABLE_PARANOID_TOPIC_EVENTS: &str = "paranoid_topic_events";
 
 /// Unified Queue jobs table (active, completed, failed, and dead-letter jobs).
 pub const TABLE_PARANOID_QUEUE_JOBS: &str = "paranoid_queue_jobs";
+/// Terminal jobs and dead letters.
+pub const TABLE_PARANOID_QUEUE_HISTORY: &str = "paranoid_queue_history";
+/// Running claims. Heartbeat writes touch only this relation.
+pub const TABLE_PARANOID_QUEUE_CLAIMS: &str = "paranoid_queue_claims";
+/// Schema shared by the initial JSON representation of each task, including V1 jobs.
+pub const QUEUE_JSON_SCHEMA: &str = "paranoid.queue.json";
+/// Original JSON representation.
+pub const QUEUE_JSON_VERSION: u32 = 1;
+/// JSON payload.
+pub const STATE_FORMAT_JSON: i16 = 1;
+/// Binary payload.
+pub const STATE_FORMAT_BYTES: i16 = 2;
+/// Higher priority is sorted first.
+pub const QUEUE_PRIORITY_HIGH: i16 = 0;
+/// Default priority.
+pub const QUEUE_PRIORITY_NORMAL: i16 = 1;
+/// Lower priority is sorted last.
+pub const QUEUE_PRIORITY_LOW: i16 = 2;
 
 /// Index on `paranoid_instances(expires_at)`.
 pub const INDEX_PARANOID_INSTANCES_EXPIRES_AT: &str = "paranoid_instances_expires_at";
@@ -308,29 +387,29 @@ pub const INDEX_PARANOID_KV_CACHE_EPOCH: &str = "paranoid_kv_cache_epoch";
 pub const INDEX_PARANOID_KV_GLOBAL_EXPIRY: &str = "paranoid_kv_global_expiry";
 /// Expiration order across all scopes in the topic_events table.
 pub const INDEX_PARANOID_TOPIC_EVENTS_GLOBAL_EXPIRY: &str = "paranoid_topic_events_global_expiry";
-/// Expiration order across all scopes in the rate_limit_buckets table.
-pub const INDEX_PARANOID_RATE_LIMIT_BUCKETS_GLOBAL_EXPIRY: &str =
-	"paranoid_rate_limit_buckets_global_expiry";
+/// Expiration order across all scopes in the gate_activity table.
+pub const INDEX_PARANOID_GATE_ACTIVITY_GLOBAL_EXPIRY: &str = "paranoid_gate_activity_global_expiry";
 /// Only raw and document collections support scoped expiry cleanup.
 /// Partial expiry index on `paranoid_kv(domain, namespace, expires_at, key)`.
 pub const INDEX_PARANOID_KV_EXPIRES_AT: &str = "paranoid_kv_expires_at";
-/// Index on `paranoid_rate_limit_buckets(group_name, expires_at)`.
-pub const INDEX_PARANOID_RATE_LIMIT_BUCKETS_EXPIRES_AT: &str =
-	"paranoid_rate_limit_buckets_expires_at";
+/// Index on `paranoid_gate_activity(group_name, expires_at)`.
+pub const INDEX_PARANOID_GATE_ACTIVITY_EXPIRES_AT: &str = "paranoid_gate_activity_expires_at";
 /// Index on `paranoid_topic_events(topic_key, expires_at, sequence)`.
 pub const INDEX_PARANOID_TOPIC_EVENTS_EXPIRES_AT: &str = "paranoid_topic_events_expires_at";
-/// Partial unique index on `paranoid_queue_jobs(task_name, dedupe_key) WHERE dedupe_key IS NOT NULL AND status IN (0, 1)`.
+/// Active deduplication within a task.
 pub const INDEX_PARANOID_QUEUE_JOBS_ACTIVE_DEDUPE: &str = "paranoid_queue_jobs_active_dedupe";
-/// Partial index on `paranoid_queue_jobs(run_at_or_after, id) WHERE status = 0`.
-pub const INDEX_PARANOID_QUEUE_JOBS_PENDING_DUE: &str = "paranoid_queue_jobs_pending_due";
-/// Partial index on `paranoid_queue_jobs(task_name, run_at_or_after, id) WHERE status = 0`.
+/// Seek each eligible task representation and priority by due time and ID.
 pub const INDEX_PARANOID_QUEUE_JOBS_PENDING_TASK_DUE: &str = "paranoid_queue_jobs_pending_task_due";
-/// Partial index on `paranoid_queue_jobs(execution_heartbeat_at, id) WHERE status = 1`.
-pub const INDEX_PARANOID_QUEUE_JOBS_RUNNING_HEARTBEAT: &str =
-	"paranoid_queue_jobs_running_heartbeat";
-/// Partial index on `paranoid_queue_jobs(status, finished_at, id) WHERE status IN (2, 3, 4)`.
-pub const INDEX_PARANOID_QUEUE_JOBS_FINISHED_AT: &str = "paranoid_queue_jobs_finished_at";
-/// Index on `paranoid_queue_jobs(status, id)` for status-filtered queue and dead-letter listing.
+/// Heartbeat deadlines in recovery order.
+pub const INDEX_PARANOID_QUEUE_CLAIMS_RECOVERY: &str = "paranoid_queue_claims_recovery";
+/// Bounded retention passes by status.
+pub const INDEX_PARANOID_QUEUE_HISTORY_FINISHED_AT: &str = "paranoid_queue_history_finished_at";
+/// Status-filtered history listing.
+pub const INDEX_PARANOID_QUEUE_HISTORY_STATUS_ID: &str = "paranoid_queue_history_status_id";
+/// Task-filtered history listing.
+pub const INDEX_PARANOID_QUEUE_HISTORY_TASK_STATUS_ID: &str =
+	"paranoid_queue_history_task_status_id";
+/// Status-filtered active queue listing.
 pub const INDEX_PARANOID_QUEUE_JOBS_STATUS_ID: &str = "paranoid_queue_jobs_status_id";
 /// Index on `paranoid_queue_jobs(task_name, status, id)` for task-filtered queue listing.
 pub const INDEX_PARANOID_QUEUE_JOBS_TASK_STATUS_ID: &str = "paranoid_queue_jobs_task_status_id";
@@ -339,11 +418,15 @@ pub const INDEX_PARANOID_QUEUE_JOBS_TASK_STATUS_ID: &str = "paranoid_queue_jobs_
 /// before `COMMIT` (or rolled back on transaction abort), so no committed row carries this value.
 pub const ABSENT_LOCK_PLACEHOLDER_EXPIRES_AT: i64 = i64::MIN;
 
-/// `paranoid_kv.domain` discriminator for installation core Raw KV rows (`namespace = b""`).
-pub const KV_DOMAIN_CORE_RAW: i16 = 0;
-/// `paranoid_kv.domain` discriminator for named application Raw KV rows.
-pub const KV_DOMAIN_NAMED_RAW: i16 = 1;
-/// `paranoid_kv.domain` discriminator for typed versioned document rows.
+/// Logical record namespace used by the installation-wide raw collection.
+pub const CORE_RAW_NAMESPACE: &[u8] = b"paranoid.core.raw";
+/// Raw byte records.
+pub const KV_DOMAIN_RAW: i16 = 1;
+/// Authenticated encrypted byte records.
+pub const KV_DOMAIN_ENCRYPTED_RAW: i16 = 5;
+/// Authenticated encrypted typed documents.
+pub const KV_DOMAIN_ENCRYPTED_DOCUMENT: i16 = 6;
+/// Plain typed documents.
 pub const KV_DOMAIN_DOCUMENT: i16 = 2;
 /// `paranoid_kv.domain` discriminator for coalescing cache entries. The namespace stores the UTF-8 cache name.
 pub const KV_DOMAIN_CACHE_ENTRY: i16 = 3;
@@ -374,10 +457,16 @@ pub const LEASE_DOMAIN_ONCE: i16 = 1;
 /// Application lease keys can contain any framework prefix.
 pub const LEASE_DOMAIN_APPLICATION: i16 = 2;
 
-/// `paranoid_gates.kind` and `paranoid_gate_permits.gate_kind` discriminator for `PgSemaphore`.
+/// `paranoid_gate_activity.kind` and `paranoid_gate_permits.gate_kind` discriminator for `PgSemaphore`.
 pub const GATE_KIND_SEMAPHORE: i16 = 0;
-/// `paranoid_gates.kind` and `paranoid_gate_permits.gate_kind` discriminator for `PgThrottler`.
+/// `paranoid_gate_activity.kind` and `paranoid_gate_permits.gate_kind` discriminator for `PgThrottler`.
 pub const GATE_KIND_THROTTLER: i16 = 1;
+/// Per-key budgets scoped by a group.
+pub const GATE_KIND_RATE_LIMITER: i16 = 2;
+/// V1 supplied only a resource key. A native policy claims the activity on first use.
+pub const UNBOUND_GATE_POLICY: &str = "";
+/// Domain for verifying pending closed-circuit task outcomes.
+pub const GATE_SETTLEMENT_TOKEN_HASH_CONTEXT: &str = "paranoid/gate-settlement-token/v2";
 
 /// JSON wire field name carrying a projection scalar kind tag inside legacy v1 `index_fields`.
 pub const PROJECTION_WIRE_KIND_KEY: &str = "kind";
@@ -396,13 +485,9 @@ pub const PROJECTION_WIRE_KIND_BYTES: &str = "bytes";
 // KV, Fleet, and Queue domain constants
 // ---------------------------------------------------------------------------
 
-/// Associated-data header prefix for encrypted Raw values (byte-compatible with `0.0.1-pre.14`).
-pub const RAW_KV_ITEM_ASSOCIATED_DATA_HEADER: &[u8] = b"paranoid.kv.raw.v1\0";
-/// Associated-data scope tag for core Raw records (byte-compatible with `0.0.1-pre.14`).
-pub const RAW_KV_CORE_SCOPE_TAG: u8 = 0x00;
-/// Associated-data scope tag for named application Raw records (byte-compatible with `0.0.1-pre.14`).
-pub const RAW_KV_APP_SCOPE_TAG: u8 = 0x01;
-/// Storage identity bytes embedded in named application Raw associated data (byte-compatible with `0.0.1-pre.14`).
+/// Associated data for authenticated record values.
+pub const RECORD_ASSOCIATED_DATA_HEADER: &[u8] = b"paranoid.kv.record.v2\0";
+/// The V1 application scope's storage identity.
 pub const APP_STORAGE_IDENTITY: &[u8] = b"paranoid.app";
 
 /// Separator used when composing persisted colon-delimited KV and Lease keys.
@@ -430,7 +515,7 @@ pub const RATE_LIMITER_KEY_HASH_CONTEXT: &str = "paranoid/keyed-rate-limit/v1";
 pub const LEASE_TOKEN_HASH_CONTEXT: &str = "paranoid/lease-token/v2";
 /// Hedged KDF purpose for verifying 32-byte gate permit capability tokens at rest in `paranoid_gate_permits`.
 pub const GATE_PERMIT_TOKEN_HASH_CONTEXT: &str = "paranoid/gate-permit-token/v2";
-/// Hedged KDF purpose for verifying 32-byte throttler probe capability tokens at rest in `paranoid_gates`.
+/// Hedged KDF purpose for verifying 32-byte throttler probe capability tokens at rest in `paranoid_gate_activity`.
 pub const GATE_PROBE_TOKEN_HASH_CONTEXT: &str = "paranoid/gate-probe-token/v2";
 /// Hedged KDF purpose for verifying 32-byte queue claim capability tokens at rest in `paranoid_queue_jobs`.
 pub const QUEUE_CLAIM_TOKEN_HASH_CONTEXT: &str = "paranoid/queue-claim-token/v2";
@@ -459,6 +544,8 @@ pub const QUEUE_CLAIM_ROW_KIND_CLAIMED: i16 = 0;
 pub const QUEUE_CLAIM_ROW_KIND_UNSUPPORTED_PAUSE: i16 = 1;
 /// Row kind emitted by `claim_due_sql` for an unsupported `format_version` locked job row.
 pub const QUEUE_CLAIM_ROW_KIND_UNSUPPORTED_JOB: i16 = 2;
+/// Continue after this candidate when contention left a claim batch incomplete.
+pub const QUEUE_CLAIM_ROW_KIND_CONTINUE: i16 = 3;
 
 /// Queue job timeout kind code for `JobTimeout::NoTimeout`.
 pub const QUEUE_TIMEOUT_KIND_NONE: i16 = 0;
@@ -495,7 +582,7 @@ pub const QUEUE_JOB_TIMED_OUT_ERROR_MESSAGE: &str = "queue job timed out";
 pub const QUEUE_JOB_OWNERSHIP_LOST_ERROR_MESSAGE: &str = "queue job ownership lost";
 /// Persisted error message recorded when a job task handler panics.
 pub const QUEUE_TASK_HANDLER_PANICKED_ERROR_MESSAGE: &str = "queue task handler panicked";
-/// Display prefix for worker diagnostics containing a byte PostgreSQL text cannot store.
+/// Display prefix for worker diagnostics containing a byte that PostgreSQL text cannot store.
 pub const QUEUE_NUL_DIAGNOSTIC_PREFIX: &str = "Job failure containing NUL (JSON string): ";
 /// Persisted text form of `JobStatus::Pending`.
 pub const QUEUE_JOB_STATUS_PENDING: &str = "pending";
@@ -732,27 +819,19 @@ pub const DB_TX_DISCARD_INTERRUPTED_STATEMENT_LABEL: &str = "db.tx.discard_inter
 pub const DB_TX_FAULT_ABORT_LABEL: &str = "db.tx.fault_abort";
 /// Operation label emitted when setting transaction-local `statement_timeout` for a bounded transaction.
 pub const DB_TX_SET_LOCAL_STATEMENT_TIMEOUT_LABEL: &str = "db.tx.set_local_statement_timeout";
-/// Operation label emitted by portable simple-protocol queries.
+/// Operation label emitted by portable queries.
 pub const DB_PORTABLE_QUERY_LABEL: &str = "db.portable_query";
 
 /// Operation label emitted by `Executor::execute` on Paranoid pools and transactions.
 pub const DB_EXECUTOR_EXECUTE_LABEL: &str = "db.executor.execute";
-/// Operation label emitted by `Executor::execute_many` on Paranoid pools and transactions.
-pub const DB_EXECUTOR_EXECUTE_MANY_LABEL: &str = "db.executor.execute_many";
 /// Operation label emitted by `Executor::fetch` on Paranoid pools and transactions.
 pub const DB_EXECUTOR_FETCH_LABEL: &str = "db.executor.fetch";
-/// Operation label emitted by `Executor::fetch_many` on Paranoid pools and transactions.
-pub const DB_EXECUTOR_FETCH_MANY_LABEL: &str = "db.executor.fetch_many";
 /// Operation label emitted by `Executor::fetch_all` on Paranoid pools and transactions.
 pub const DB_EXECUTOR_FETCH_ALL_LABEL: &str = "db.executor.fetch_all";
 /// Operation label emitted by `Executor::fetch_one` on Paranoid pools and transactions.
 pub const DB_EXECUTOR_FETCH_ONE_LABEL: &str = "db.executor.fetch_one";
 /// Operation label emitted by `Executor::fetch_optional` on Paranoid pools and transactions.
 pub const DB_EXECUTOR_FETCH_OPTIONAL_LABEL: &str = "db.executor.fetch_optional";
-/// Operation label emitted by `Executor::prepare_with` on Paranoid pools and transactions.
-pub const DB_EXECUTOR_PREPARE_LABEL: &str = "db.executor.prepare";
-/// Operation label emitted by `Executor::describe` on Paranoid pools and transactions.
-pub const DB_EXECUTOR_DESCRIBE_LABEL: &str = "db.executor.describe";
 
 // ---------------------------------------------------------------------------
 // Installation, liveness, and upgrade operation labels
@@ -920,7 +999,7 @@ pub const THROTTLER_RECORD_OUTCOME_LABEL: &str = "fleet.throttler.record_outcome
 pub const THROTTLER_FETCH_STATUS_LABEL: &str = "fleet.throttler.fetch_status";
 
 /// Operation label emitted when opening or checking a rate-limiter group configuration.
-pub const RATE_LIMITER_OPEN_GROUP_LABEL: &str = "fleet.rate_limiter.open_group";
+pub const GATE_OPEN_POLICY_LABEL: &str = "fleet.gate.open_policy";
 /// Operation label emitted when charging a rate-limiter bucket.
 pub const RATE_LIMITER_CHARGE_LABEL: &str = "fleet.rate_limiter.charge";
 /// Operation label emitted when cleaning up expired rate-limiter buckets.
@@ -984,3 +1063,61 @@ pub const QUEUE_DELETE_DEAD_LETTER_LABEL: &str = "queue.delete_dead_letter";
 pub const QUEUE_READ_JOBS_LABEL: &str = "queue.read_jobs";
 /// Operation label emitted when listing queue dead letters.
 pub const QUEUE_LIST_DEAD_LETTERS_LABEL: &str = "queue.list_dead_letters";
+
+// PostgreSQL v3 startup, status, and command tags.
+pub(crate) const PG_STARTUP_USER: &str = "user";
+pub(crate) const PG_STARTUP_DATABASE: &str = "database";
+pub(crate) const PG_STARTUP_APPLICATION: &str = "application_name";
+pub(crate) const PG_CLIENT_ENCODING: &str = "client_encoding";
+pub(crate) const PG_SERVER_ENCODING: &str = "server_encoding";
+pub(crate) const PG_UTF8: &str = "UTF8";
+pub(crate) const PG_TAG_COMMIT: &str = "COMMIT";
+pub(crate) const PG_TAG_ROLLBACK: &str = "ROLLBACK";
+pub(crate) const PG_TAG_BEGIN: &str = "BEGIN";
+pub(crate) const PG_TAG_SET: &str = "SET";
+pub(crate) const PG_SSL_ACCEPT: u8 = b'S';
+pub(crate) const PG_READY_IDLE: u8 = b'I';
+pub(crate) const PG_READY_ACTIVE: u8 = b'T';
+pub(crate) const PG_READY_FAILED: u8 = b'E';
+pub(crate) const PG_JSONB_VERSION: u8 = 1;
+pub(crate) const PG_PORTAL: u8 = b'P';
+pub(crate) const PG_TCP_PORT: u16 = 5432;
+pub(crate) const PG_UNIX_SOCKET_PREFIX: &str = ".s.PGSQL.";
+pub(crate) const PG_ERROR_SQL_STATE: u8 = b'C';
+pub(crate) const PG_ERROR_MESSAGE: u8 = b'M';
+pub(crate) const PG_ERROR_DETAIL: u8 = b'D';
+pub(crate) const PG_ERROR_SCHEMA: u8 = b's';
+pub(crate) const PG_ERROR_TABLE: u8 = b't';
+pub(crate) const PG_ERROR_COLUMN: u8 = b'c';
+pub(crate) const PG_ERROR_TYPE: u8 = b'd';
+pub(crate) const PG_ERROR_CONSTRAINT: u8 = b'n';
+
+// Certificate signature identifiers for tls-server-end-point (RFC 5929, RFC 9266).
+pub(crate) const RSA_SHA256: &str = "1.2.840.113549.1.1.11";
+pub(crate) const RSA_SHA384: &str = "1.2.840.113549.1.1.12";
+pub(crate) const RSA_SHA512: &str = "1.2.840.113549.1.1.13";
+pub(crate) const ECDSA_SHA256: &str = "1.2.840.10045.4.3.2";
+pub(crate) const ECDSA_SHA384: &str = "1.2.840.10045.4.3.3";
+pub(crate) const ECDSA_SHA512: &str = "1.2.840.10045.4.3.4";
+pub(crate) const ED25519: &str = "1.3.101.112";
+pub(crate) const RSA_PSS: &str = "1.2.840.113549.1.1.10";
+pub(crate) const HASH_SHA256: &str = "2.16.840.1.101.3.4.2.1";
+pub(crate) const HASH_SHA384: &str = "2.16.840.1.101.3.4.2.2";
+pub(crate) const HASH_SHA512: &str = "2.16.840.1.101.3.4.2.3";
+
+pub(crate) const PG_TLS_CERTIFICATE_BEGIN: &[u8] = b"-----BEGIN CERTIFICATE-----";
+pub(crate) const PG_TLS_CERTIFICATE_END: &[u8] = b"-----END CERTIFICATE-----";
+pub(crate) const PGBOUNCER_TAG_SHOW: &str = "SHOW";
+pub(crate) const PGBOUNCER_RECONNECT_SQL: &str = "RECONNECT";
+/// PgBouncer admin console database name.
+pub const PGBOUNCER_ADMIN_DATABASE_NAME: &str = "pgbouncer";
+/// PgBouncer admin SQL statement returning the running server version.
+pub const PGBOUNCER_SHOW_VERSION_SQL: &str = "SHOW VERSION";
+/// PgBouncer admin SQL statement returning the active configuration table.
+pub const PGBOUNCER_SHOW_CONFIG_SQL: &str = "SHOW CONFIG";
+/// Column name in `SHOW CONFIG` holding the setting key.
+pub const PGBOUNCER_SHOW_CONFIG_COLUMN_KEY: &str = "key";
+/// Column name in `SHOW CONFIG` holding the setting value.
+pub const PGBOUNCER_SHOW_CONFIG_COLUMN_VALUE: &str = "value";
+/// Column name in `SHOW VERSION` holding the version banner.
+pub const PGBOUNCER_SHOW_VERSION_COLUMN_VERSION: &str = "version";

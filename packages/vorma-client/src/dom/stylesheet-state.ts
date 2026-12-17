@@ -16,7 +16,21 @@ export type PreparationState =
 	| { readonly kind: "loaded" }
 	/** The stylesheet failed to load, and its link left the document. */
 	| { readonly kind: "failed" }
-	| { readonly kind: "applied" }
+	| {
+			readonly kind: "applied";
+			/** Only the load belongs to this owner. The requested URL stays on the DOM link. */
+			readonly replacement?:
+				| {
+						readonly kind: "loading";
+						readonly target: string;
+						readonly cancelFn: () => void;
+				  }
+				| {
+						readonly kind: "lazy";
+						readonly ready: Promise<HTMLLinkElement | undefined>;
+				  }
+				| { readonly kind: "failed" };
+	  }
 	/** The last hold was released before a commit applied the stylesheet. */
 	| { readonly kind: "removed" };
 

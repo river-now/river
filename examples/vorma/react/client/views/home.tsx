@@ -3,7 +3,11 @@ import * as Effect from "effect/Effect";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { useState } from "react";
 import { unconfirmedNoteMessage } from "../../../contract.ts";
-import { createQueryAtom, createView, useVormaClient } from "../vorma.gen.ts";
+import {
+	createQueryAtom,
+	createView,
+	useVormaClient,
+} from "../vorma.gen.app.ts";
 
 type NoteState =
 	| { kind: "idle" | "sending" | "unconfirmed" }

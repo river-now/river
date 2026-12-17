@@ -10,6 +10,8 @@ import * as Result from "effect/Result";
 import { compareValuesForStructuralEquality } from "primitives-ts/value-comparison";
 import { applicationContextsAtom, writableRefreshEpochAtom } from "./atoms.ts";
 import { buildCacheKey } from "./client-cache.ts";
+import { readQueryToken } from "./coherence.ts";
+import type { ConfirmedInvalidation } from "./coherence.ts";
 import { VormaInternalCtx } from "./coordinator.ts";
 import type {
 	ActiveQueryHandle,
@@ -17,6 +19,7 @@ import type {
 	RevalidationExit,
 	SharedQueryFetch,
 } from "./ctx.ts";
+import { endpointUsesSearchInput } from "./endpoint-transport.ts";
 import type { BuiltRequest } from "./endpoints.ts";
 import {
 	buildEndpointRequest,
@@ -84,8 +87,7 @@ function normalizeQueryCacheIdentity(
 	const { request, href, bodyKey } = built.success;
 	if (
 		call.supersedeKey !== undefined ||
-		(request.method !== "GET" &&
-			request.method !== "HEAD" &&
+		(!endpointUsesSearchInput(request.method) &&
 			(call.formInput !== undefined || bodyKey === undefined))
 	) {
 		return { cacheKey: undefined, builtRequest: built };
@@ -110,28 +112,23 @@ function normalizeQueryCacheIdentity(
 	};
 }
 
-function readFreshCachedExit(input: {
+function readFreshCachedAnswer(input: {
 	readonly ctx: ClientCtx;
 	readonly cacheKey: string;
 	readonly staleTimeMillis: number;
-}):
-	| Exit.Exit<
-			QueryEndpointSuccess<RuntimeApp>,
-			QueryEndpointError<RuntimeApp>
-	  >
-	| undefined {
+}) {
 	if (input.staleTimeMillis <= 0) {
 		return undefined;
 	}
 	const cached = input.ctx.queryCache.get(input.cacheKey);
 	if (
 		cached === undefined ||
-		input.ctx.runtime.monotonicTimeMillis() - cached.settledAt >=
+		input.ctx.runtime.monotonicTimeMillis() - cached.settledAtMillis >=
 			input.staleTimeMillis
 	) {
 		return undefined;
 	}
-	return cached.exit;
+	return cached;
 }
 
 /** Only the request registered for a key can populate the cache. Eviction
@@ -141,12 +138,18 @@ export function evictQueryCache(
 	ctx: ClientCtx,
 	endpoints?: ReadonlySet<string>,
 ): void {
+	if (endpoints?.size === 0) {
+		return;
+	}
+	for (const query of ctx.activeQueries) {
+		if (endpoints === undefined || endpoints.has(query.pattern)) {
+			query.retireProof();
+		}
+	}
+	ctx.syncLiveInvalidation();
 	if (endpoints === undefined) {
 		ctx.queryCache.clear();
 		ctx.sharedQueryFetches.clear();
-		return;
-	}
-	if (endpoints.size === 0) {
 		return;
 	}
 	for (const [key, entry] of ctx.queryCache.entries()) {
@@ -161,30 +164,63 @@ export function evictQueryCache(
 	}
 }
 
-/** Evict before notifying watchers so synchronous reads share only fresh work. */
+/** Evict before notifying watchers so that synchronous reads share only fresh work. */
 export function refreshActiveQueries(
 	ctx: ClientCtx,
-	endpoints?: ReadonlySet<string>,
+	selection: {
+		readonly endpoints?: ReadonlySet<string>;
+		readonly invalidation?: ConfirmedInvalidation;
+	},
 ): Array<Effect.Effect<RevalidationExit>> {
+	const { endpoints, invalidation } = selection;
 	if (getCoreState(ctx).lifecycle === "disposed" || endpoints?.size === 0) {
 		return [];
 	}
-	evictQueryCache(ctx, endpoints);
+	if (invalidation === undefined) {
+		evictQueryCache(ctx, endpoints);
+	} else {
+		const retained = new Set<string>();
+		for (const query of ctx.activeQueries) {
+			const token = query.readCoherenceToken();
+			if (token !== undefined && invalidation.unaffected.has(token)) {
+				retained.add(token);
+			}
+		}
+		for (const [key, entry] of ctx.queryCache.entries()) {
+			if (
+				entry.coherenceToken === undefined ||
+				!retained.has(entry.coherenceToken)
+			) {
+				ctx.queryCache.remove(key);
+			}
+		}
+		ctx.sharedQueryFetches.clear();
+	}
+	// Atom.refresh replaces its handle. Match the atom identity across the
+	// replacement so that only this selection contributes to completion.
+	const selected = new Set<object>();
 	function matches(query: ActiveQueryHandle): boolean {
-		return endpoints === undefined || endpoints.has(query.pattern);
+		const token = query.readCoherenceToken();
+		return (
+			(endpoints === undefined || endpoints.has(query.pattern)) &&
+			(token === undefined
+				? invalidation?.source !== "live"
+				: !invalidation?.unaffected.has(token))
+		);
 	}
 	for (const query of Array.from(ctx.activeQueries)) {
 		if (matches(query) && ctx.activeQueries.has(query)) {
+			selected.add(query.identity);
 			query.invalidate();
 		}
 	}
-	if (endpoints === undefined) {
+	if (endpoints === undefined && invalidation === undefined) {
 		ctx.registry.update(writableRefreshEpochAtom, (epoch) => epoch + 1);
 	}
 	// Effect drops unobserved runs during refresh. Await only the runs that
 	// still have an observer, without forcing a read of an idle atom.
 	return Array.from(ctx.activeQueries)
-		.filter(matches)
+		.filter((query) => selected.has(query.identity))
 		.map((query) => query.awaitRefresh());
 }
 
@@ -200,11 +236,6 @@ function exitToRevalidationOutcome(
 	const failure = Cause.findError(exit.cause);
 	if (failure._tag === "Success") {
 		const err = failure.success;
-		if (err._tag === "BuildSkewError") {
-			return Exit.fail(
-				new RevalidationError({ reason: "build-skew", cause: err }),
-			);
-		}
 		if (
 			err._tag === "DeclaredEndpointError" ||
 			err._tag === "EndpointRejectedError" ||
@@ -307,7 +338,9 @@ export function createQueryAtom<
 		QueryEndpointError<RuntimeApp, Call> | ClientUnavailableError
 	>
 > {
-	const validatedStaleTime = validateStaleTimeMillis(options.staleTimeMillis);
+	const validatedStaleTimeMillis = validateStaleTimeMillis(
+		options.staleTimeMillis,
+	);
 	const staleWhileRevalidate = options.staleWhileRevalidate !== false;
 	const stableInputAtom:
 		| Atom.Atom<Option.Option<RawApiEndpointCall>>
@@ -334,13 +367,13 @@ export function createQueryAtom<
 	>;
 
 	const queryAtom: Atom.Atom<QueryAtomResult> = Atom.make((get) => {
-		if (Result.isFailure(validatedStaleTime)) {
+		if (Result.isFailure(validatedStaleTimeMillis)) {
 			return AsyncResult.fail<
 				QueryEndpointError<RuntimeApp, Call> | ClientUnavailableError,
 				QueryEndpointSuccess<RuntimeApp, Call>
-			>(validatedStaleTime.failure);
+			>(validatedStaleTimeMillis.failure);
 		}
-		const staleTimeMillis = validatedStaleTime.success;
+		const staleTimeMillis = validatedStaleTimeMillis.success;
 		const resolvedCall: Option.Option<RawApiEndpointCall> =
 			stableInputAtom !== undefined
 				? get(stableInputAtom)
@@ -383,7 +416,7 @@ export function createQueryAtom<
 		const cached =
 			cacheKey === undefined
 				? undefined
-				: readFreshCachedExit({
+				: readFreshCachedAnswer({
 						ctx,
 						cacheKey,
 						staleTimeMillis,
@@ -407,7 +440,7 @@ export function createQueryAtom<
 		}
 
 		if (cached !== undefined) {
-			resolveWaiters(exitToRevalidationOutcome(cached));
+			resolveWaiters(exitToRevalidationOutcome(cached.exit));
 		}
 
 		function awaitThisRun(): Effect.Effect<RevalidationExit> {
@@ -431,7 +464,24 @@ export function createQueryAtom<
 			}
 		}
 
+		// An eviction also retires the proof of a response still in flight.
+		// The caller may keep displaying the result without revalidating it.
+		let proof:
+			| { readonly kind: "retired" }
+			| {
+					readonly kind: "current";
+					token: string | undefined;
+			  } = { kind: "current", token: cached?.coherenceToken };
 		const handle: ActiveQueryHandle = {
+			identity: queryAtom,
+			readCoherenceToken: () => {
+				return generation === ctx.generation && proof.kind === "current"
+					? proof.token
+					: undefined;
+			},
+			retireProof: () => {
+				proof = { kind: "retired" };
+			},
 			clear: () => {
 				if (generation !== ctx.generation) {
 					publish(AsyncResult.initial(false));
@@ -451,14 +501,16 @@ export function createQueryAtom<
 			},
 		};
 		ctx.activeQueries.add(handle);
+		ctx.syncLiveInvalidation();
 
 		if (cached !== undefined) {
 			get.addFinalizer(() => {
 				runState = { kind: "stopped" };
 				ctx.activeQueries.delete(handle);
+				ctx.syncLiveInvalidation();
 				resolveWaiters(Exit.succeed({ kind: "revalidated" }));
 			});
-			return AsyncResult.fromExit(cached) as QueryAtomResult;
+			return AsyncResult.fromExit(cached.exit) as QueryAtomResult;
 		}
 
 		function onQueryExit(
@@ -466,15 +518,20 @@ export function createQueryAtom<
 				QueryEndpointSuccess<RuntimeApp>,
 				QueryEndpointError<RuntimeApp>
 			>,
+			token: string | undefined,
 		): void {
 			const typedExit = exit as Exit.Exit<
 				QueryEndpointSuccess<RuntimeApp, Call>,
 				QueryEndpointError<RuntimeApp, Call>
 			>;
-			resolveWaiters(exitToRevalidationOutcome(exit));
 			if (runState.kind === "stopped" || generation !== ctx.generation) {
+				resolveWaiters(exitToRevalidationOutcome(exit));
 				return;
 			}
+			if (proof.kind === "current") {
+				proof.token = token;
+			}
+			ctx.syncLiveInvalidation();
 			const nextResult = retainPrevious
 				? AsyncResult.fromExitWithPrevious(
 						typedExit,
@@ -484,6 +541,8 @@ export function createQueryAtom<
 					)
 				: AsyncResult.fromExit(typedExit);
 			publish(nextResult);
+			// Deferred completion can synchronously resume a reader of this atom.
+			resolveWaiters(exitToRevalidationOutcome(exit));
 		}
 
 		const builtOption = builtRequest === undefined ? {} : { builtRequest };
@@ -559,6 +618,9 @@ export function createQueryAtom<
 						>;
 						const snapshot = Array.from(listeners);
 						listeners.clear();
+						const token = Exit.isSuccess(typedExit)
+							? readQueryToken(ctx, typedExit.value.headers)
+							: undefined;
 						if (ctx.sharedQueryFetches.get(cacheKey) === record) {
 							ctx.sharedQueryFetches.delete(cacheKey);
 							if (
@@ -566,15 +628,16 @@ export function createQueryAtom<
 								snapshot.some((subscriber) => subscriber.cache)
 							) {
 								ctx.queryCache.put(cacheKey, {
+									coherenceToken: token,
 									pattern: call.pattern,
 									exit: typedExit,
-									settledAt:
+									settledAtMillis:
 										ctx.runtime.monotonicTimeMillis(),
 								});
 							}
 						}
 						for (const subscriber of snapshot) {
-							subscriber.receive(typedExit);
+							subscriber.receive(typedExit, token);
 						}
 					},
 				});
@@ -607,6 +670,9 @@ export function createQueryAtom<
 							QueryEndpointSuccess<RuntimeApp>,
 							QueryEndpointError<RuntimeApp>
 						>,
+						Exit.isSuccess(exit) && exit.value.kind === "success"
+							? readQueryToken(ctx, exit.value.headers)
+							: undefined,
 					);
 				},
 			});
@@ -621,6 +687,7 @@ export function createQueryAtom<
 		get.addFinalizer(() => {
 			runState = { kind: "stopped" };
 			ctx.activeQueries.delete(handle);
+			ctx.syncLiveInvalidation();
 			detach();
 			resolveWaiters(Exit.succeed({ kind: "revalidated" }));
 		});

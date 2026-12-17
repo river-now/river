@@ -7,7 +7,6 @@ export default defineConfig({
 		...(baseOxfmtConfig.ignorePatterns ?? []),
 		"**/dist-*/**",
 		"**/target/**",
-		"**/vorma.gen.ts",
-		"**/vorma.gen.assets.ts",
+		"**/vorma.gen.*.ts",
 	],
 });

@@ -1,6 +1,6 @@
 [package]
 name = "paranoid"
-version = "0.0.1-pre.16"
+version = "0.0.1-pre.17"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT OR Apache-2.0"
@@ -11,10 +11,24 @@ include = ["/Cargo.toml", "/LICENSE", "/src/**/*.rs", "!**/tests/**"]
 
 [features]
 default = []
-# Adds a pooler-safe literal encoding for `uuid::Uuid` bind values.
-uuid = ["dep:uuid", "sqlx/uuid"]
+# Adds a binary encoding for `uuid::Uuid` bind values.
+uuid = ["dep:uuid", "postgres-types/with-uuid-1"]
 
 [dependencies]
+bytes = "1.12.2"
+fallible-iterator = "0.2.0"
+postgres-protocol = "0.6.13"
+sha2 = "0.11.3"
+spki = "0.8.1"
+postgres-types = { version = "0.2.15", features = [
+	"with-serde_json-1",
+	"with-time-0_3",
+] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = [
+	"aws_lc_rs",
+	"tls12",
+] }
+webpki-roots = "1.0.12"
 blake3 = "1.8.5"
 futures-core = "0.3.34"
 futures-util = { version = "0.3.34", default-features = false, features = [
@@ -23,9 +37,10 @@ futures-util = { version = "0.3.34", default-features = false, features = [
 percent-encoding = "2.3.2"
 rustls = { version = "0.23.48", default-features = false }
 rustls-pki-types = "1.16.0"
-primitives-rs = { version = "0.0.1-pre.17", default-features = false, features = [
+primitives-rs = { version = "0.0.1-pre.18", default-features = false, features = [
 	"byte-encoding",
 	"byte-prefix-range",
+	"coherence",
 	"crypto",
 	"id",
 	"json",
@@ -42,24 +57,14 @@ serde_json = { version = "1.0.157", features = [
 	"float_roundtrip",
 	"raw_value",
 ] }
-sqlx = { version = "0.9.0", default-features = false, features = [
-	"json",
-	"postgres",
-	"runtime-tokio",
-	"tls-rustls",
-	"time",
-] }
-sqlx-core = { version = "0.9.0", default-features = false }
-# Required because `sqlx-core` gates `Executor::describe` (with no default impl) behind `offline`.
-sqlx-postgres = { version = "0.9.0", default-features = false, features = [
-	"offline",
-] }
 subtle = "2.6.1"
 thiserror = "2.0.18"
 time = { version = "0.3.47", default-features = false, features = [
 	"formatting",
 ] }
 tokio = { version = "1.54.2", default-features = false, features = [
+	"io-util",
+	"net",
 	"macros",
 	"rt",
 	"sync",

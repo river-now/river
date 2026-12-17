@@ -8,8 +8,9 @@ import type * as Result from "effect/Result";
 import type * as Schedule from "effect/Schedule";
 import type * as Scope from "effect/Scope";
 import type * as Stream from "effect/Stream";
-import type { RedirectStatus } from "../protocol/contract.ts";
+import type { FailureSource, RedirectStatus } from "../protocol/contract.ts";
 import type { VormaClient } from "./coordinator.ts";
+import type { StreamEndpointOperation } from "./endpoint-stream.ts";
 import type {
 	ApiEndpointError,
 	AssetPreloadError,
@@ -28,9 +29,11 @@ import type {
 	MutationApiEndpointCall,
 	NavTarget,
 	PageError,
+	PagePattern,
 	PageTarget,
 	QueryApiEndpointCall,
-	RejectUndeclaredOptions,
+	CheckedApiEndpointCall,
+	ApiEndpointSelector,
 	TransitionMode,
 } from "./generated-types.ts";
 import type { NavigationHost } from "./host.ts";
@@ -166,7 +169,8 @@ type ApiEndpointSuccessCommon = {
 /** Successful result of a query API endpoint call. */
 export type QueryEndpointSuccess<
 	App extends AppContract,
-	Call extends QueryApiEndpointCall<App> = QueryApiEndpointCall<App>,
+	Call extends ApiEndpointSelector & { readonly kind: "query" } =
+		QueryApiEndpointCall<App>,
 > = ApiEndpointSuccessCommon & {
 	readonly kind: "success";
 	/** Decoded output payload returned by the query endpoint. */
@@ -176,7 +180,8 @@ export type QueryEndpointSuccess<
 /** Successful result of a mutation API endpoint call. */
 export type MutationEndpointSuccess<
 	App extends AppContract,
-	Call extends MutationApiEndpointCall<App> = MutationApiEndpointCall<App>,
+	Call extends ApiEndpointSelector & { readonly kind: "mutation" } =
+		MutationApiEndpointCall<App>,
 > =
 	/** The mutation completed and returned an output payload. */
 	| (ApiEndpointSuccessCommon & {
@@ -208,21 +213,19 @@ export type MutationEndpointSuccess<
 /** Successful result type for an API endpoint call, narrowed by query versus mutation. */
 export type ApiEndpointSuccess<
 	App extends AppContract,
-	Call extends AnyApiEndpointCall<App> = AnyApiEndpointCall<App>,
-> =
-	Call extends MutationApiEndpointCall<App>
-		? MutationEndpointSuccess<App, Call>
-		: Call extends QueryApiEndpointCall<App>
-			? QueryEndpointSuccess<App, Call>
-			: never;
+	Call extends ApiEndpointSelector = AnyApiEndpointCall<App>,
+> = Call extends ApiEndpointSelector & { readonly kind: "mutation" }
+	? MutationEndpointSuccess<App, Call>
+	: Call extends ApiEndpointSelector & { readonly kind: "query" }
+		? QueryEndpointSuccess<App, Call>
+		: never;
 
 // Reactive state snapshots
 
 /**
  * A server reported a different build or refused the request for build skew.
  * Page responses from another build invalidate cached routes and server packs.
- * API calls can succeed across builds. Applications must keep their endpoint
- * contracts compatible for as long as older clients can call them.
+ * Endpoint requests use the API contract and protocol versions separately.
  */
 export type BuildSkew = {
 	/** Build identifier embedded in this running browser client. */
@@ -231,18 +234,23 @@ export type BuildSkew = {
 	readonly serverBuildId: string | undefined;
 	/** URL of the request that encountered build skew. */
 	readonly requestedHref: string;
-	/** Kind of Vorma request that encountered build skew. */
-	readonly requestKind: RequestKind;
+	/** Kind of page request that encountered build skew. */
+	readonly requestKind: PageRequestKind;
 	/** HTTP status code of the response. */
 	readonly status: number;
 };
 
-/** Kind of HTTP request that Vorma issues to the server. */
-export type RequestKind =
+/** Requests that negotiate the page build, including asset-only reads. */
+export type PageRequestKind =
 	| "nav"
 	| "prefetch"
 	| "asset-preload"
-	| "revalidation"
+	| "revalidation";
+
+/** Kind of HTTP request that Vorma issues to the server. */
+export type RequestKind =
+	| PageRequestKind
+	| "live-invalidation"
 	| "query"
 	| "mutation";
 
@@ -343,21 +351,6 @@ export type ClientState<App extends AppContract> = {
 	readonly buildSkew: BuildSkew | undefined;
 };
 
-/** Subsystem that reported an unhandled or observational client failure. */
-export type FailureSource =
-	| "theme"
-	| "boot"
-	| "nav"
-	| "revalidation"
-	| "client-loader"
-	| "error-view"
-	| "client-output-cleanup"
-	| "pattern-matching"
-	| "immediate-pack"
-	| "render"
-	| "link"
-	| "listener";
-
 /** Diagnostic fields from an endpoint call, without payloads, headers, or executable effects. */
 export type ApiEndpointSettlement =
 	| {
@@ -403,7 +396,7 @@ export type ClientEvent =
 			readonly kind: "failure-reported";
 			/** Subsystem that reported the failure. */
 			readonly source: FailureSource;
-			/** Underlying failure cause reported by the subsystem. */
+			/** Full failure for explicit subscribers. Treat as private application data. */
 			readonly cause: unknown;
 	  };
 
@@ -415,13 +408,15 @@ export type PrepareRequestCtx = {
 	readonly request: Request;
 	/** Kind of Vorma request being prepared. */
 	readonly requestKind: RequestKind;
-	/** Endpoint call identifier for query or mutation requests, or `undefined` for page requests. */
+	/** Endpoint call identifier for query or mutation requests, or `undefined` for page and live invalidation requests. */
 	readonly callId: ApiEndpointCallId | undefined;
 };
 
 /**
- * Prepares each request that Vorma sends, for example to add a header. The
- * returned request replaces the one that Vorma built.
+ * Return the request that Vorma should send, for example with an authorization
+ * header added. Preserve Vorma's protocol headers. Requests carrying proofs must
+ * keep their method and origin. Live subscriptions must also keep their URL
+ * and content type. Vorma always sends its original subscription body.
  */
 export type PrepareRequestFn<R = never> = (
 	ctx: PrepareRequestCtx,
@@ -466,28 +461,36 @@ export type WorkIndicatorOptions = {
 /** Configuration for automatic page revalidation when the browser window regains focus. */
 export type RevalidateOnWindowFocusOptions = {
 	/**
-	 * A window focus revalidates a page that was prepared at least this long
-	 * ago. Must be finite and zero or more; boot fails otherwise.
+	 * A window focus revalidates a page once this much time has passed since
+	 * its server answer was first prepared. A local navigation uses the oldest
+	 * loader output that it reuses, or its own preparation time if it reuses none.
+	 * Must be finite and zero or more; boot fails otherwise.
 	 */
 	readonly focusRevalidateStaleMillis: number;
 	/** Excludes window-focus revalidations from activating the work indicator when true. */
 	readonly skipWorkIndicator?: boolean;
 };
 
+/** Options for a page and query revalidation. */
+export type RevalidationOptions = {
+	/** Excludes the revalidation from the work indicator. */
+	readonly skipWorkIndicator?: boolean | undefined;
+};
+
 /** Options of a navigation. */
 export type NavOptions = {
 	/** Replaces the history entry instead of adding one. */
-	readonly replace?: boolean;
+	readonly replace?: boolean | undefined;
 	/** A URL hash still scrolls to its target when false. */
-	readonly scrollToTop?: boolean;
+	readonly scrollToTop?: boolean | undefined;
 	/** False disables hash scrolling independently of scrolling to the top. */
-	readonly scrollToHash?: boolean;
+	readonly scrollToHash?: boolean | undefined;
 	/** Must be structured-cloneable. */
 	readonly historyState?: unknown;
 	/** Excludes this navigation from activating the work indicator when true. */
-	readonly skipWorkIndicator?: boolean;
+	readonly skipWorkIndicator?: boolean | undefined;
 	/** Forces a server round trip even when only explicitly declared client-only query parameters changed. */
-	readonly forceServerPreparation?: boolean;
+	readonly forceServerPreparation?: boolean | undefined;
 };
 
 /**
@@ -502,17 +505,17 @@ export type NavOptions = {
  */
 export type InvalidateClientDataOptions = {
 	/** Specific destination hrefs for which cached blocking page entries and immediate layer entries are invalidated. */
-	readonly destinations?: ReadonlyArray<string>;
+	readonly destinations?: ReadonlyArray<string> | undefined;
 	/** Route patterns for which cached blocking page entries and immediate per-layer SWR entries are invalidated. */
-	readonly patterns?: ReadonlyArray<string>;
+	readonly patterns?: ReadonlyArray<string> | undefined;
 	/** Endpoint patterns for which cached query entries and active `createQueryAtom` queries are invalidated. */
-	readonly endpoints?: ReadonlyArray<string>;
+	readonly endpoints?: ReadonlyArray<string> | undefined;
 	/**
 	 * Evicts matching data without starting page or query requests. Full
 	 * invalidation also resets watched queries to idle. The mounted page
 	 * stays visible until the application replaces it.
 	 */
-	readonly skipRevalidate?: boolean;
+	readonly skipRevalidate?: boolean | undefined;
 };
 
 /** Options of `createQueryAtom`. */
@@ -620,18 +623,23 @@ export type VormaClientService<App extends AppContract> = {
 	/** Shared Effect atom registry backing all reactive Vorma client state. */
 	readonly registry: AtomRegistry.AtomRegistry;
 	/** Navigates to a route or URL target with optional navigation behavior overrides. */
-	readonly navigate: (
-		target: NavTarget<App> & NavOptions,
+	readonly navigate: <const Pattern extends PagePattern<App> = never>(
+		target: NavTarget<App, Pattern> & NavOptions,
 	) => Effect.Effect<NavResult, NavError>;
-	/** Moves browser history by a signed 32-bit integer delta. Zero does nothing. Does not await `popstate`. */
+	/** Moves browser history by a signed 32-bit integer delta. Zero does nothing. The operation returns without waiting for `popstate`. */
 	readonly traverseHistory: (delta: number) => Effect.Effect<void, NavError>;
 	/** Moves one entry back in browser history without awaiting `popstate`. */
 	readonly goBackInHistory: () => Effect.Effect<void, NavError>;
 	/** Moves one entry forward in browser history without awaiting `popstate`. */
 	readonly goForwardInHistory: () => Effect.Effect<void, NavError>;
-	/** Prefetches data and browser modules. This can run server and client loaders. */
-	readonly prefetch: (
-		target: NavTarget<App>,
+	/**
+	 * Prefetches data and browser modules. This can run server and client loaders.
+	 * The next matching navigation can take this preparation once, regardless
+	 * of age, until another prefetch replaces it or Vorma invalidates it.
+	 * Taking it does not extend any layer's freshness or retention deadline.
+	 */
+	readonly prefetch: <const Pattern extends PagePattern<App> = never>(
+		target: NavTarget<App, Pattern>,
 	) => Effect.Effect<PrefetchResult, PrefetchError>;
 	/**
 	 * Starts low-priority downloads without evaluating modules, applying
@@ -643,31 +651,48 @@ export type VormaClientService<App extends AppContract> = {
 	 * The operation completes when the downloads start. Caller
 	 * interruption, client disposal, or global invalidation cancels the request.
 	 */
-	readonly preloadAssets: (
-		target: NavTarget<App>,
+	readonly preloadAssets: <const Pattern extends PagePattern<App> = never>(
+		target: NavTarget<App, Pattern>,
 	) => Effect.Effect<void, AssetPreloadError>;
 	/** Encodes a typed navigation target into an href string without navigating. */
-	readonly toHref: (
-		target: NavTarget<App>,
+	readonly toHref: <const Pattern extends PagePattern<App> = never>(
+		target: NavTarget<App, Pattern>,
 	) => Result.Result<string, InvalidTargetError>;
 	/**
 	 * Executes a typed query or mutation. A successful mutation started after
 	 * the first commit automatically revalidates unless `skipAutoRevalidate`
-	 * is set. Calls begun earlier never trigger that read, even when they
-	 * finish after boot. They still evict cached results on success unless
-	 * opted out. To refresh the displayed page after an early write,
-	 * explicitly revalidate after boot.
+	 * is set. With coherence enabled, the server checks proofs for mounted
+	 * routes and active queries. Vorma keeps results that the server confirms
+	 * are current and refreshes the rest. On pages with coherence enabled,
+	 * Vorma also refreshes if a dispatched mutation fails or is cancelled
+	 * because the mutation may have committed.
+	 *
+	 * Mutations started before the first commit only evict cached results
+	 * on success, failure, or cancellation after dispatch, even if they finish
+	 * after boot.
+	 * To refresh the displayed page after an early write, explicitly
+	 * revalidate after boot. `skipAutoRevalidate` disables this call's
+	 * automatic eviction and revalidation. Live updates remain independent.
 	 */
-	readonly callApiEndpoint: <const Call extends AnyApiEndpointCall<App>>(
-		call: Call & RejectUndeclaredOptions<App, Call>,
+	readonly callApiEndpoint: <const Call extends ApiEndpointSelector>(
+		call: CheckedApiEndpointCall<App, Call>,
 	) => Effect.Effect<
 		ApiEndpointSuccess<App, Call>,
 		ApiEndpointError<App, Call>
 	>;
+	/**
+	 * Pulls a declared stream until completion or cancellation. A mutation
+	 * started before the first commit only evicts cached results after
+	 * dispatch, even on failure or cancellation. Later mutations revalidate
+	 * on completion. On pages with coherence enabled, they also revalidate
+	 * after failure or cancellation following dispatch. `skipAutoRevalidate`
+	 * suppresses both eviction and revalidation for this stream.
+	 */
+	readonly streamApiEndpoint: StreamEndpointOperation<App>;
 	/** Revalidates the active page and subscribed queries. */
-	readonly revalidate: (options?: {
-		readonly skipWorkIndicator?: boolean;
-	}) => Effect.Effect<RevalidationResult, RevalidationError>;
+	readonly revalidate: (
+		options?: RevalidationOptions,
+	) => Effect.Effect<RevalidationResult, RevalidationError>;
 	/** Invalidates matching client caches and optionally triggers revalidation. */
 	readonly invalidateClientData: (
 		options?: InvalidateClientDataOptions,
@@ -684,7 +709,7 @@ export type VormaClientService<App extends AppContract> = {
 	readonly syncUrl: <E, R>(
 		options: SyncUrlOptions<App, E, R>,
 	) => Effect.Effect<void, E | NavError, R>;
-	/** Reads a point-in-time snapshot of all client state, or `Option.none()` before boot commits. */
+	/** Reads a point-in-time snapshot of all client state, or `Option.none()` before boot commits and after disposal. */
 	readonly getState: Effect.Effect<Option.Option<ClientState<App>>>;
 };
 
@@ -698,7 +723,7 @@ export type VormaClientDefinition<
 	Services = never,
 	ServicesError = never,
 > = {
-	/** Type-level carrier read by `vorma-build` to extract client `services` into `vorma.gen.ts`. */
+	/** Type-level carrier read by `vorma-build` to extract client `services` into `vorma.gen.app.ts`. */
 	readonly _services?: () => Services;
 	/** Scoped Effect `Layer` that boots the client and provides `VormaClient`, `AtomRegistry`, and `Services`. */
 	readonly layer: Layer.Layer<

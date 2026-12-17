@@ -11,6 +11,7 @@
 //! | `bytes` | Length-prefixed byte framing, lexicographic prefix bounds, and deterministic content-defined chunks | unconditional (framing), `byte-prefix-range`, `fastcdc` |
 //! | `time` | Ceiling duration conversions, clamped float-second conversions, monotonic deadlines, and full-duration sleeps | unconditional, `tokio-time` (sleeps) |
 //! | `future` | Panic-catching polling wrapper for `Unpin` futures | unconditional |
+//! | `coherence` | Bounded dependency tracking and invalidation | `coherence` |
 //! | `db::sqlite` | Owned synchronous SQLite transactions | `sqlite-transactions` |
 //! | `db::sqlite::backup` | Consistent database snapshots and offline recovery with atomic file publication | `sqlite-backup` |
 //! | `db::sqlite::records` | Transactional byte records and bounded ordered pages | `sqlite-records` |
@@ -30,7 +31,7 @@
 //! | `serialization::versioned_state` | Explicit versioned codecs and JSON state documents | `versioned-state` |
 //! | `io::bounded_reads` | Bounded synchronous and async reads | `io`, `io-async` |
 //! | `io::cooperative` | Synchronous I/O cancellation and byte progress | `io` |
-//! | `fs` | Directory-relative files, atomic writes, copies, and moves | `fs`, `fs-json`, `fs-secret` |
+//! | `fs` | Directory-relative files, atomic writes, copies, moves, and exchanges | `fs`, `fs-json`, `fs-secret` |
 //! | `os::credential_store` | Bounded byte secrets in explicit OS credential backends | `credential-store-secret-service`, `credential-store-macos-keychain` |
 //! | `os::app_dirs` | Native user/application locations and ordered XDG config/data search paths | `app-dirs` |
 //! | `processes` | Child processes, local locks, and shutdown signals | `child-process`, `process-lock`, `shutdown-signals` |
@@ -68,6 +69,12 @@ pub(crate) fn has_numeric_final_label(host: &str) -> bool {
 #[doc(hidden)]
 #[allow(missing_docs)]
 pub mod __internal {
+	#[cfg(feature = "tsgen")]
+	pub mod tsgen {
+		pub use crate::tsgen::recursive_aliases::strongly_connected_components_in_dependency_order;
+		pub use crate::tsgen::type_module::render_resolved_module;
+	}
+
 	#[allow(unused_imports)]
 	pub mod contract {
 		pub use crate::contract::*;
@@ -136,6 +143,9 @@ pub mod id;
 
 #[cfg(feature = "tasks")]
 pub mod async_work;
+
+#[cfg(feature = "coherence")]
+pub mod coherence;
 
 #[cfg(feature = "path-matcher")]
 pub mod path_matcher;

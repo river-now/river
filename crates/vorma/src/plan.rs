@@ -11,12 +11,14 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use http::Method;
 use primitives_rs::path_matcher::{
-	FlatMatcher, FlatPattern, NestedMatcher, NestedPattern, Pattern, PatternComparison, Segment,
-	compare_matching_patterns, patterns_can_match_one_path,
+	FlatMatcher, FlatPattern, NestedMatcher, NestedPattern, PatternComparison,
+	compare_matching_patterns,
 };
 use vorma_contract::contract::{
-	INDEX_SEGMENT, ImmediatePackContract, ImmediatePackMetadata, SPLAT_SEGMENT, TransitionMode,
+	API_ENDPOINT_METHODS, INDEX_SEGMENT, ImmediatePackContract, ImmediatePackMetadata,
+	MiddlewarePath, TransitionMode,
 };
+use vorma_contract::middleware::{MiddlewarePaths, MiddlewareTargets};
 use vorma_contract::search::{ChainSearchOwner, SearchOwnerKind, find_chain_search_collisions};
 use vorma_contract::wire::PackResolution;
 use vorma_contract::{
@@ -24,12 +26,13 @@ use vorma_contract::{
 };
 
 use crate::build_output::{
-	BuildAssets, BuildOutputError, BuildSnapshot, ClientModule, RuntimeMode,
+	BuildAssets, BuildOutputError, BuildRead, BuildSnapshot, ClientModule, RuntimeMode,
 };
+use crate::csp::DefaultCsp;
 use crate::declarations::{
-	ApiEndpoint, ApiEndpointInputKind, ApiEndpointKind, FormInputLimits, ImmediatePackDeclaration,
-	MiddlewarePatternFilter, NotFoundView, NotFoundViewKind, ServerNotFoundLoader,
-	ServerViewLoader, TaskMiddleware, View, ViewDeclarationKind,
+	ApiEndpoint, ApiEndpointInputKind, FormInputLimits, ImmediatePackDeclaration, NotFoundView,
+	NotFoundViewKind, ServerNotFoundLoader, ServerViewLoader, TaskMiddleware, View,
+	ViewDeclarationKind,
 };
 use crate::pattern::DecodedMatch;
 use crate::search::SearchShape;
@@ -189,14 +192,6 @@ pub(crate) struct MiddlewareNode<State> {
 	paths: MiddlewarePaths,
 }
 
-/// The request paths that task middleware runs for.
-enum MiddlewarePaths {
-	/// Every path, because the middleware lists no patterns.
-	Every,
-	/// The paths that match one of the middleware's patterns.
-	Matching(FlatMatcher<()>),
-}
-
 /// One matched view position and the params and splat values of its own pattern.
 pub(crate) struct ViewPosition<'plan, State> {
 	pub(crate) node: &'plan ViewNode<State>,
@@ -213,6 +208,21 @@ pub(crate) enum ClassifiedRequest<'plan, State> {
 	View {
 		positions: Vec<ViewPosition<'plan, State>>,
 	},
+}
+
+/// A decode failure belongs to the winning pattern, including its response
+/// contract and the version checks that precede any dispatch.
+pub(crate) enum MatchDecodeError {
+	ApiEndpoint(PathWireError),
+	View(PathWireError),
+}
+
+impl std::fmt::Display for MatchDecodeError {
+	fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		match self {
+			Self::ApiEndpoint(error) | Self::View(error) => error.fmt(formatter),
+		}
+	}
 }
 
 pub(crate) struct ServingPlan<State> {
@@ -233,10 +243,13 @@ pub(crate) struct CurrentServingPlan<State>(ServingPlanSource<State>);
 
 enum ServingPlanSource<State> {
 	Production(Arc<ServingPlan<State>>),
-	Development {
-		declarations: Declarations<State>,
-		state: Mutex<PlanState<State>>,
-	},
+	Development(Box<Mutex<DevPlan<State>>>),
+}
+
+struct DevPlan<State> {
+	declarations: Declarations<State>,
+	read_sequence: u64,
+	state: PlanState<State>,
 }
 
 enum PlanState<State> {
@@ -280,7 +293,7 @@ enum BuildRejection {
 	/// Vorma neither plans nor reports the same snapshot again.
 	ServingPlan {
 		snapshot: Arc<BuildSnapshot>,
-		error: Arc<ServingPlanError>,
+		error: Arc<dyn std::error::Error + Send + Sync>,
 	},
 }
 
@@ -295,10 +308,13 @@ impl<State> PlanState<State> {
 impl<State: Send + Sync + 'static> CurrentServingPlan<State> {
 	pub(crate) fn new(plan: Arc<ServingPlan<State>>, declarations: Declarations<State>) -> Self {
 		Self(match plan.snapshot.metadata.runtime_mode() {
-			Some(RuntimeMode::Dev) => ServingPlanSource::Development {
-				declarations,
-				state: Mutex::new(PlanState::Ready { plan }),
-			},
+			Some(RuntimeMode::Dev) => {
+				ServingPlanSource::Development(Box::new(Mutex::new(DevPlan {
+					declarations,
+					read_sequence: 0,
+					state: PlanState::Ready { plan },
+				})))
+			}
 			Some(RuntimeMode::Prod) | None => ServingPlanSource::Production(plan),
 		})
 	}
@@ -308,13 +324,13 @@ impl<State: Send + Sync + 'static> CurrentServingPlan<State> {
 	pub(crate) fn read_serving_plan(
 		&self,
 	) -> Result<Arc<ServingPlan<State>>, UnavailableBuildError> {
-		let state = match &self.0 {
+		let current = match &self.0 {
 			ServingPlanSource::Production(plan) => return Ok(Arc::clone(plan)),
-			ServingPlanSource::Development { state, .. } => {
-				state.lock().unwrap_or_else(PoisonError::into_inner)
+			ServingPlanSource::Development(current) => {
+				current.lock().unwrap_or_else(PoisonError::into_inner)
 			}
 		};
-		match &*state {
+		match &current.state {
 			PlanState::Ready { plan } => Ok(Arc::clone(plan)),
 			PlanState::Rejected {
 				rejection: BuildRejection::Build(error),
@@ -331,26 +347,37 @@ impl<State: Send + Sync + 'static> CurrentServingPlan<State> {
 		}
 	}
 
-	/// The plan for `snapshot`: the current plan when it was compiled from
-	/// that snapshot, and otherwise a new plan, which becomes the current one.
-	/// A snapshot that cannot form a plan is reported to the log once, and
-	/// later calls with the same snapshot return the same error.
+	/// Use the latest completed decision. Application policy can inspect
+	/// the current plan, so validate outside both the metadata and plan locks.
+	/// A slow check that finishes out of order must respect a newer decision.
 	pub(crate) fn update(
 		&self,
-		build: Result<Arc<BuildSnapshot>, Arc<BuildOutputError>>,
+		read: BuildRead,
+		default_csp: &DefaultCsp,
 	) -> Option<Arc<ServingPlan<State>>> {
-		let (mut state, declarations) = match &self.0 {
+		let current = match &self.0 {
 			ServingPlanSource::Production(plan) => return Some(Arc::clone(plan)),
-			ServingPlanSource::Development {
-				state,
-				declarations,
-			} => (
-				state.lock().unwrap_or_else(PoisonError::into_inner),
-				declarations,
-			),
+			ServingPlanSource::Development(current) => current,
 		};
-		let snapshot = match build {
-			Ok(snapshot) => snapshot,
+		let build = read.result.map(|snapshot| {
+			let checked = snapshot.validate_default_csp(default_csp);
+			(snapshot, checked)
+		});
+		let mut current = current.lock().unwrap_or_else(PoisonError::into_inner);
+		if read.sequence <= current.read_sequence {
+			return match &current.state {
+				PlanState::Ready { plan } => Some(Arc::clone(plan)),
+				PlanState::Rejected { .. } => None,
+			};
+		}
+		current.read_sequence = read.sequence;
+		let DevPlan {
+			declarations,
+			state,
+			..
+		} = &mut *current;
+		let (snapshot, csp_check) = match build {
+			Ok(checked) => checked,
 			Err(error) => {
 				*state = PlanState::Rejected {
 					plan: Arc::clone(state.plan()),
@@ -378,24 +405,25 @@ impl<State: Send + Sync + 'static> CurrentServingPlan<State> {
 		{
 			return None;
 		}
-		match ServingPlan::compile(declarations, Arc::clone(&snapshot)) {
-			Ok(plan) => {
-				let plan = Arc::new(plan);
-				*state = PlanState::Ready {
-					plan: Arc::clone(&plan),
-				};
-				Some(plan)
-			}
-			Err(error) => {
-				tracing::error!(error = %error, "Vorma could not plan the new build");
-				let error = Arc::new(error);
-				*state = PlanState::Rejected {
-					plan: Arc::clone(state.plan()),
-					rejection: BuildRejection::ServingPlan { snapshot, error },
-				};
-				None
-			}
-		}
+		let error: Arc<dyn std::error::Error + Send + Sync> = match csp_check {
+			Err(error) => error,
+			Ok(()) => match ServingPlan::compile(declarations, Arc::clone(&snapshot)) {
+				Ok(plan) => {
+					let plan = Arc::new(plan);
+					*state = PlanState::Ready {
+						plan: Arc::clone(&plan),
+					};
+					return Some(plan);
+				}
+				Err(error) => Arc::new(error),
+			},
+		};
+		tracing::error!(error = %error, "Vorma could not plan the new build");
+		*state = PlanState::Rejected {
+			plan: Arc::clone(state.plan()),
+			rejection: BuildRejection::ServingPlan { snapshot, error },
+		};
+		None
 	}
 }
 
@@ -417,27 +445,6 @@ impl fmt::Display for ServingPlanError {
 
 impl std::error::Error for ServingPlanError {}
 
-/// Methods that an endpoint may declare. A `HEAD` request is answered as the
-/// `GET` request for its URL.
-fn is_api_endpoint_method(method: &Method) -> bool {
-	[
-		Method::GET,
-		Method::POST,
-		Method::PUT,
-		Method::PATCH,
-		Method::DELETE,
-		Method::OPTIONS,
-	]
-	.contains(method)
-}
-
-struct MiddlewareFilterCheck<'a> {
-	middleware_index: usize,
-	authored: &'a str,
-	is_subtree: bool,
-	compiled: Vec<FlatPattern>,
-}
-
 fn compile_endpoints<State>(
 	declarations: &[ApiEndpoint<State>],
 	problems: &mut Vec<String>,
@@ -445,20 +452,31 @@ fn compile_endpoints<State>(
 	let mut endpoints = Vec::new();
 	for declaration in declarations {
 		let describe_declaration = || declaration.describe();
-		if !is_api_endpoint_method(&declaration.method) {
-			problems.push(format!(
-				"{}: {} is not an endpoint method",
-				describe_declaration(),
-				declaration.method
-			));
-			continue;
+		#[cfg(feature = "coherence")]
+		if declaration.tracked {
+			if declaration.types.response_kind == crate::ApiEndpointResponseKind::EventStream {
+				problems.push(format!(
+					"{}: track_dependencies requires a JSON endpoint",
+					describe_declaration()
+				));
+			} else if declaration.kind == crate::ApiEndpointKind::Query
+				&& declaration.types.output == std::any::TypeId::of::<()>()
+			{
+				problems.push(format!(
+					"{}: track_dependencies requires a query output other than ()",
+					describe_declaration()
+				));
+			}
 		}
-		if declaration.kind == ApiEndpointKind::Mutation && declaration.method == Method::GET {
-			problems.push(format!(
-				"{}: a mutation endpoint cannot use GET because GET must be safe",
-				describe_declaration()
-			));
-			continue;
+		if let Err(error) = vorma_contract::validate_endpoint_method(
+			declaration.kind,
+			declaration.method.as_str(),
+			declaration.reject_unknown_search_params,
+		) {
+			problems.push(format!("{}: {error}", describe_declaration()));
+			if !API_ENDPOINT_METHODS.contains(&declaration.method.as_str()) {
+				continue;
+			}
 		}
 		if !crate::declarations::endpoint_requires_cross_origin_protection(
 			declaration.kind,
@@ -467,12 +485,6 @@ fn compile_endpoints<State>(
 		{
 			problems.push(format!(
 				"{}: dangerous_allow_cross_origin applies only to a mutation or non-safe-method endpoint",
-				describe_declaration()
-			));
-		}
-		if declaration.reject_unknown_search_params && declaration.method != Method::GET {
-			problems.push(format!(
-				"{}: reject_unknown_search_params applies only to GET endpoints",
 				describe_declaration()
 			));
 		}
@@ -525,211 +537,36 @@ fn compile_endpoints<State>(
 	endpoints
 }
 
-fn compile_middlewares<'a, State>(
-	declarations: &'a [TaskMiddleware<State>],
-	problems: &mut Vec<String>,
-) -> (Vec<MiddlewareNode<State>>, Vec<MiddlewareFilterCheck<'a>>) {
-	let splat_suffix = format!("/{SPLAT_SEGMENT}");
-	let mut middleware = Vec::new();
-	let mut middleware_patterns = Vec::new();
-	for (middleware_index, declaration) in declarations.iter().enumerate() {
-		let paths = match &declaration.patterns {
-			None => Some(MiddlewarePaths::Every),
-			Some(filters) => {
-				let mut registered: Vec<(String, FlatPattern)> = Vec::new();
-				for filter in filters {
-					match filter {
-						MiddlewarePatternFilter::Exact(pattern) => {
-							match compile_api_pattern(pattern) {
-								Ok(compiled) => {
-									middleware_patterns.push(MiddlewareFilterCheck {
-										middleware_index,
-										authored: pattern.as_str(),
-										is_subtree: false,
-										compiled: vec![compiled.clone()],
-									});
-									registered.push((pattern.clone(), compiled));
-								}
-								Err(error) => problems.push(format!(
-									"{}, pattern {pattern:?}: {error}",
-									declaration.describe()
-								)),
-							}
-						}
-						MiddlewarePatternFilter::Subtree(prefix) => {
-							if prefix.ends_with(&splat_suffix) {
-								problems.push(format!(
-									"{}, subtree {prefix:?}: pass the subtree prefix without a trailing `{splat_suffix}` (set_subtrees already covers both the prefix and its descendants)",
-									declaration.describe()
-								));
-								continue;
-							}
-							let normalized = match prefix.strip_suffix('/') {
-								Some(stripped)
-									if !stripped.is_empty() && !stripped.ends_with('/') =>
-								{
-									stripped
-								}
-								_ => prefix.as_str(),
-							};
-							let descendant = if normalized == "/" {
-								splat_suffix.clone()
-							} else {
-								format!("{normalized}{splat_suffix}")
-							};
-							match (
-								compile_api_pattern(normalized),
-								compile_api_pattern(&descendant),
-							) {
-								(Ok(root_compiled), Ok(descendant_compiled)) => {
-									middleware_patterns.push(MiddlewareFilterCheck {
-										middleware_index,
-										authored: prefix.as_str(),
-										is_subtree: true,
-										compiled: vec![
-											root_compiled.clone(),
-											descendant_compiled.clone(),
-										],
-									});
-									registered.push((normalized.to_owned(), root_compiled));
-									registered.push((descendant, descendant_compiled));
-								}
-								(root_result, descendant_result) => {
-									if let Err(error) = root_result {
-										problems.push(format!(
-											"{}, subtree {prefix:?}: {error}",
-											declaration.describe()
-										));
-									} else if let Err(error) = descendant_result {
-										problems.push(format!(
-											"{}, subtree {prefix:?}: {error}",
-											declaration.describe()
-										));
-									}
-								}
-							}
-						}
-					}
-				}
-				match FlatMatcher::new(
-					registered
-						.iter()
-						.map(|(_, compiled)| (compiled.clone(), ())),
-				) {
-					Ok(matcher) => Some(MiddlewarePaths::Matching(matcher)),
-					Err(error) => {
-						for duplicate in &error.duplicates {
-							problems.push(format!(
-								"{}, pattern {:?}: it matches the same paths as the pattern {:?} that the middleware lists before it",
-								declaration.describe(),
-								registered[duplicate.later_index].0,
-								registered[duplicate.earlier_index].0
-							));
-						}
-						None
-					}
-				}
-			}
-		};
-		if let Some(methods) = &declaration.methods {
-			for method in methods {
-				if *method == Method::HEAD {
-					problems.push(format!(
-						"{}: a HEAD request selects middleware as the GET request for its URL, so list GET instead of HEAD",
-						declaration.describe()
-					));
-				} else if !is_api_endpoint_method(method) {
-					problems.push(format!(
-						"{}: Vorma does not handle {method} requests, so middleware never runs for them",
-						declaration.describe()
-					));
-				}
-			}
-		}
-		if let Some(paths) = paths {
-			let label = declaration
-				.patterns
-				.as_deref()
-				.unwrap_or_default()
-				.iter()
-				.map(MiddlewarePatternFilter::label)
-				.collect::<Vec<_>>()
-				.join(" ");
-			middleware.push(MiddlewareNode {
-				pattern: Arc::from(label),
-				declaration: declaration.clone(),
-				paths,
-			});
-		}
-	}
-	(middleware, middleware_patterns)
-}
-
-fn check_unused_middlewares<State>(
+pub(crate) fn compile_middlewares<State>(
 	declarations: &[TaskMiddleware<State>],
-	middleware_patterns: &[MiddlewareFilterCheck<'_>],
-	view_nodes: &[ViewNode<State>],
-	has_not_found_view: bool,
-	endpoints: &[ApiEndpointNode<State>],
+	targets: &MiddlewareTargets<'_>,
 	problems: &mut Vec<String>,
-) {
-	let mut selects_nothing: Vec<bool> = declarations
-		.iter()
-		.map(|declaration| {
-			declaration.patterns.as_ref().is_some_and(Vec::is_empty)
-				|| declaration.methods.as_ref().is_some_and(Vec::is_empty)
-		})
-		.collect();
-	for (index, declaration) in declarations.iter().enumerate() {
-		if declaration.allow_unused || selects_nothing[index] {
-			continue;
-		}
-		if let Some(methods) = &declaration.methods
-			&& !methods.is_empty()
-			&& !has_target_for_methods(
-				declaration,
-				has_not_found_view || !view_nodes.is_empty(),
-				endpoints,
-			) {
-			let method_names: Vec<_> = methods.iter().map(Method::as_str).collect();
-			let pages = if methods.contains(&Method::GET) {
-				"and no page exists"
-			} else {
-				"and pages are selected only by GET"
-			};
-			problems.push(format!(
-				"{}: no API endpoint has one of this middleware's methods ({}) {pages}, so the middleware never runs",
-				declaration.describe(),
-				method_names.join(", ")
-			));
-			selects_nothing[index] = true;
-		}
-	}
-	for check in middleware_patterns {
-		let declaration = &declarations[check.middleware_index];
-		// Middleware with methods that select no target is reported once above.
-		if declaration.allow_unused || selects_nothing[check.middleware_index] {
-			continue;
-		}
-		let matches_any = check.compiled.iter().any(|filter| {
-			is_filter_applicable(declaration, filter.as_pattern(), view_nodes, endpoints)
-		});
-		if !matches_any {
-			if check.is_subtree {
-				problems.push(format!(
-					"{}, subtree {:?}: no page and no API endpoint that this middleware's methods select matches any path in this subtree, so the middleware never runs for it",
-					declaration.describe(),
-					check.authored
-				));
-			} else {
-				problems.push(format!(
-					"{}, pattern {:?}: no page and no API endpoint that this middleware's methods select matches any path of this pattern, so the middleware never runs for it",
-					declaration.describe(),
-					check.authored
-				));
+) -> Vec<MiddlewareNode<State>> {
+	let mut middleware = Vec::new();
+	for declaration in declarations {
+		match declaration
+			.filter_contract()
+			.compile(&declaration.describe(), targets)
+		{
+			Ok(paths) => {
+				let label = declaration
+					.patterns
+					.as_deref()
+					.unwrap_or_default()
+					.iter()
+					.map(MiddlewarePath::label)
+					.collect::<Vec<_>>()
+					.join(" ");
+				middleware.push(MiddlewareNode {
+					pattern: Arc::from(label),
+					declaration: declaration.clone(),
+					paths,
+				});
 			}
+			Err(errors) => problems.extend(errors),
 		}
 	}
+	middleware
 }
 
 fn check_get_endpoint_view_ties<State>(
@@ -838,6 +675,22 @@ impl<State> ServingPlan<State> {
 			Some(immediate_packs),
 		)?;
 		for pack in std::mem::take(&mut parts.packs) {
+			if let BuildAssets::Browser(browser) = &snapshot.metadata.assets {
+				let metadata = &immediate_packs[&pack.id];
+				let (css_bundle_urls, styles) =
+					pack.stylesheet_mapping(vorma_contract::packs::PackStyleSources {
+						views: client_views,
+						error_views: &browser.error_views,
+					});
+				if metadata.css_bundle_urls != css_bundle_urls || metadata.styles != styles {
+					return Err(ServingPlanError {
+						problems: vec![format!(
+							"immediate_pack {:?}: the build's stylesheet mapping differs from its view or error modules",
+							pack.id
+						)],
+					});
+				}
+			}
 			let shell = parts.view_by_authored_pattern[pack.shell_pattern.as_str()];
 			parts.view_nodes[shell].packs.push(pack.id);
 		}
@@ -878,8 +731,26 @@ impl<State> ServingPlan<State> {
 			&mut problems,
 		);
 		let endpoints = compile_endpoints(&declarations.api_endpoints, &mut problems);
-		let (middleware, middleware_patterns) =
-			compile_middlewares(&declarations.task_middlewares, &mut problems);
+		let middleware = compile_middlewares(
+			&declarations.task_middlewares,
+			&MiddlewareTargets {
+				views: view_nodes
+					.iter()
+					.map(|node| node.compiled_pattern.as_pattern())
+					.collect(),
+				endpoints: endpoints
+					.iter()
+					.map(|node| {
+						(
+							node.declaration.method.as_str(),
+							node.compiled_pattern.as_pattern(),
+						)
+					})
+					.collect(),
+				has_not_found_view: not_found_view.is_some(),
+			},
+			&mut problems,
+		);
 
 		let view_matcher = NestedMatcher::new(
 			view_nodes
@@ -907,18 +778,12 @@ impl<State> ServingPlan<State> {
 			&declarations.views,
 			&declarations.api_endpoints,
 			&declarations.immediate_packs,
+			&middleware,
 			Some(client_views),
 			immediate_packs_metadata,
 			&mut problems,
 		);
-		check_unused_middlewares(
-			&declarations.task_middlewares,
-			&middleware_patterns,
-			&view_nodes,
-			not_found_view.is_some(),
-			&endpoints,
-			&mut problems,
-		);
+
 		let mut registrations_by_method: Vec<(Method, Vec<(FlatPattern, usize)>)> = Vec::new();
 		for (index, node) in endpoints.iter().enumerate() {
 			let method = &node.declaration.method;
@@ -1009,7 +874,7 @@ impl<State> ServingPlan<State> {
 		&self,
 		method: &Method,
 		path: &str,
-	) -> Result<Option<ClassifiedRequest<'_, State>>, PathWireError> {
+	) -> Result<Option<ClassifiedRequest<'_, State>>, MatchDecodeError> {
 		let endpoint = self
 			.api_endpoint_matchers
 			.get(method)
@@ -1032,7 +897,8 @@ impl<State> ServingPlan<State> {
 			if wins {
 				return Ok(Some(ClassifiedRequest::ApiEndpoint {
 					node: &self.api_endpoint_nodes[*endpoint.value],
-					decoded_match: decode_match(&endpoint.params, &endpoint.splat_values)?,
+					decoded_match: decode_match(&endpoint.params, &endpoint.splat_values)
+						.map_err(MatchDecodeError::ApiEndpoint)?,
 				}));
 			}
 		}
@@ -1043,7 +909,8 @@ impl<State> ServingPlan<State> {
 		for matched in matches {
 			positions.push(ViewPosition {
 				node: &self.view_nodes[*matched.value],
-				decoded_match: decode_match(&matched.params, &matched.splat_values)?,
+				decoded_match: decode_match(&matched.params, &matched.splat_values)
+					.map_err(MatchDecodeError::View)?,
 			});
 		}
 		Ok(Some(ClassifiedRequest::View { positions }))
@@ -1104,44 +971,6 @@ impl<State> ServingPlan<State> {
 			.or_else(|| self.view_by_authored_pattern.get(pattern))
 			.map(|index| &self.view_nodes[*index])
 	}
-}
-
-/// Whether a declared target has a method that the middleware selects: an
-/// endpoint with one of its methods or, when the methods include `GET`, a
-/// page. Middleware without a list of methods selects every method.
-fn has_target_for_methods<State>(
-	middleware: &TaskMiddleware<State>,
-	has_page: bool,
-	endpoints: &[ApiEndpointNode<State>],
-) -> bool {
-	(middleware.selects_method(&Method::GET) && has_page)
-		|| endpoints
-			.iter()
-			.any(|node| middleware.selects_method(&node.declaration.method))
-}
-
-/// A path filter must overlap a registered route. The not-found service
-/// has no registered path, so it cannot establish that a filter is valid.
-fn is_filter_applicable<State>(
-	middleware: &TaskMiddleware<State>,
-	filter: &Pattern,
-	view_nodes: &[ViewNode<State>],
-	endpoints: &[ApiEndpointNode<State>],
-) -> bool {
-	let selects = |method: &Method| middleware.selects_method(method);
-	let overlaps = |target: &Pattern| {
-		patterns_can_match_one_path(PatternComparison {
-			left: filter,
-			right: target,
-		})
-	};
-	(selects(&Method::GET)
-		&& view_nodes
-			.iter()
-			.any(|node| overlaps(node.compiled_pattern.as_pattern())))
-		|| endpoints.iter().any(|node| {
-			selects(&node.declaration.method) && overlaps(node.compiled_pattern.as_pattern())
-		})
 }
 
 fn decode_match(
@@ -1386,27 +1215,11 @@ fn check_chain_param_names<State>(
 			continue;
 		};
 		let parent = &nodes[*parent_index];
-		for (ancestor, child) in parent
-			.compiled_pattern
-			.as_pattern()
-			.segments()
-			.iter()
-			.zip(node.compiled_pattern.as_pattern().segments())
-		{
-			if let (
-				Segment::Dynamic {
-					param_name: expected,
-				},
-				Segment::Dynamic { param_name: actual },
-			) = (ancestor, child)
-				&& actual != expected
-			{
-				problems.push(format!(
-					"view patterns: {:?} names the dynamic segment {actual:?} where its parent {:?} names it {expected:?}",
-					node.pattern, parent.pattern
-				));
-				break;
-			}
+		if let Some(error) = vorma_contract::view_param_conflict(
+			(parent.pattern, &parent.compiled_pattern),
+			(node.pattern, &node.compiled_pattern),
+		) {
+			problems.push(error);
 		}
 	}
 }
@@ -1415,6 +1228,7 @@ pub(crate) fn validate_packs<State>(
 	views: &[View<State>],
 	endpoints: &[ApiEndpoint<State>],
 	immediate_packs: &[ImmediatePackDeclaration],
+	middleware: &[MiddlewareNode<State>],
 	client_views: Option<&BTreeMap<String, ClientModule>>,
 	immediate_packs_metadata: Option<&BTreeMap<String, ImmediatePackMetadata>>,
 	problems: &mut Vec<String>,
@@ -1436,55 +1250,50 @@ pub(crate) fn validate_packs<State>(
 	let mut pack_contracts = Vec::new();
 	for pack in immediate_packs {
 		let mut routes = BTreeMap::new();
-		for pattern in &pack.route_patterns {
-			let strict = registry
-				.chain(pattern)
-				.is_some_and(|chain| chain.iter().any(|&i| views[i].reject_unknown_search_params));
-			let resolution = if strict {
-				PackResolution::StrictSearch
-			} else {
-				PackResolution::Local
+		for member in &pack.members {
+			use crate::declarations::ImmediatePackMember;
+			let pattern = match *member {
+				ImmediatePackMember::Local(pattern) | ImmediatePackMember::Server(pattern) => {
+					pattern
+				}
 			};
-			if routes.insert(pattern.clone(), resolution).is_some() {
+			let strict = registry.chain(pattern).is_some_and(|chain| {
+				chain
+					.iter()
+					.any(|&index| views[index].reject_unknown_search_params)
+			});
+			let resolution = match member {
+				ImmediatePackMember::Server(_) => PackResolution::Server,
+				ImmediatePackMember::Local(_) if strict => PackResolution::StrictSearch,
+				ImmediatePackMember::Local(_) => PackResolution::Local,
+			};
+			if routes.insert(pattern.to_owned(), resolution).is_some() {
 				problems.push(format!(
 					"immediate_pack {:?}: duplicate route pattern {pattern:?}",
 					pack.id
 				));
 			}
 		}
-		for pattern in &pack.server_resolved_members {
-			match routes.get_mut(pattern) {
-				None => problems.push(format!(
-					"immediate_pack {:?}: resolve_on_server requires a pack member, but {pattern:?} is not a member",
-					pack.id
-				)),
-				Some(PackResolution::Server) => problems.push(format!(
-					"immediate_pack {:?}: duplicate resolve_on_server member {pattern:?}",
-					pack.id
-				)),
-				Some(resolution) => *resolution = PackResolution::Server,
-			}
-		}
-		let contract = ImmediatePackContract {
+		let mut contract = ImmediatePackContract {
 			id: pack.id.clone(),
-			shell_pattern: pack.shell_pattern.clone(),
+			shell_pattern: pack.shell_pattern.to_owned(),
 			routes,
-			server_views: pack.server_views.iter().cloned().collect(),
-			server_get_endpoints: pack.server_get_endpoints.iter().cloned().collect(),
+			path_guards: BTreeMap::new(),
+			server_checks: Default::default(),
 		};
-		if contract.server_views.len() != pack.server_views.len()
-			|| contract.server_get_endpoints.len() != pack.server_get_endpoints.len()
-		{
-			problems.push(format!(
-				"immediate_pack {:?}: duplicate server exception",
-				pack.id
-			));
+		let get_middleware = middleware
+			.iter()
+			.filter(|node| node.declaration.selects_method(&Method::GET))
+			.map(|node| &node.paths);
+		match contract.expected_server_checks(get_middleware) {
+			Ok(checks) => contract.server_checks = checks,
+			Err(error) => problems.push(error),
 		}
 		pack_contracts.push(contract);
 	}
 	problems.extend(
-		registry.validate_packs(
-			&pack_contracts,
+		registry.compile_packs(
+			&mut pack_contracts,
 			endpoints
 				.iter()
 				.filter(|endpoint| endpoint.method == Method::GET)

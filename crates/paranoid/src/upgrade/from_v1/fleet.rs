@@ -8,6 +8,7 @@ use crate::db::audited_sql::PgStatementMicrosSql;
 use crate::db::bytea::Bytea;
 use crate::db::{AccessMode, Tx, Write, owned_portable_query};
 use crate::fleet::CappedIncrement;
+use crate::fleet::acquisition_capability::RenewalTokens;
 use crate::fleet::lease::hash_lease_token;
 
 use crate::installation::context::RuntimeContext;
@@ -582,13 +583,13 @@ pub(crate) async fn release_lease_in_v1(
 	tx: &mut Tx<'_, Write>,
 	ctx: &RuntimeContext,
 	identity: LeaseIdentity<'_>,
-	token: &[u8; 32],
+	tokens: RenewalTokens<&[u8; 32]>,
 ) -> Result<Option<bool>, V1BridgeError> {
 	if tx.storage_mode() != RuntimeMode::V1Coexisting {
 		return Ok(None);
 	}
 	let key = identity.require_legacy_key(tx)?;
-	release_lease_in_v1_pinned(tx, ctx, &key, token)
+	release_lease_in_v1_pinned(tx, ctx, &key, tokens)
 		.await
 		.map(Some)
 }
@@ -599,7 +600,7 @@ pub(crate) async fn release_lease_in_v1_pinned(
 	tx: &mut Tx<'_, Write>,
 	ctx: &RuntimeContext,
 	v1_key: &str,
-	token: &[u8; 32],
+	tokens: RenewalTokens<&[u8; 32]>,
 ) -> Result<bool, V1BridgeError> {
 	let Some((Some(bytes), observed_at)) = lock_body_with_clock(
 		tx,
@@ -615,7 +616,7 @@ pub(crate) async fn release_lease_in_v1_pinned(
 
 	let current = decode_lease_body(&bytes).map_err(V1BridgeError::Decode)?;
 	let is_matching_live = current.claim.as_ref().is_some_and(|claim| {
-		observed_at < claim.expires_at && bool::from(claim.lease_token.ct_eq(token))
+		observed_at < claim.expires_at && tokens.matches(|token| claim.lease_token.ct_eq(*token))
 	});
 	if !is_matching_live {
 		return Ok(false);
@@ -709,6 +710,11 @@ pub(crate) async fn insert_migrated_lease(
 	lease: &DecodedV1Lease,
 	updated_at: i64,
 ) -> Result<(), V1BridgeError> {
+	// The native sequence exceeds every V1 token. An unheld V1 lease
+	// needs no row to preserve its grant order.
+	if lease.claim.is_none() {
+		return Ok(());
+	}
 	let format_version = write_format_version();
 	let token_hash = lease
 		.claim

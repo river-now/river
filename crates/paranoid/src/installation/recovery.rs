@@ -1,4 +1,4 @@
-//! Installation-wide Queue stale-claim recovery and dead-letter settings.
+//! Per-task Queue stale-claim recovery and dead-letter settings.
 
 use std::time::Duration;
 
@@ -10,9 +10,9 @@ use crate::contract::constants::{
 /// What happens to a Queue job when it fails for the final time.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum QueueDeadLetterPolicy {
-	/// Keep the job in `paranoid_queue_jobs` with `Failed` status.
+	/// Keep the job in history with `Failed` status.
 	KeepFailed,
-	/// Transition the job to dead-letter status in `paranoid_queue_jobs` under a new dead-letter ID.
+	/// Move the job to dead letters under a new dead-letter ID.
 	MoveToDeadLetters,
 }
 
@@ -35,38 +35,14 @@ impl QueueDeadLetterPolicy {
 	}
 }
 
-/// Validated installation-wide Queue recovery settings recorded when an installation is created.
+/// V1 installation settings retained only until migration finishes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct QueueRecoveryPolicy {
+pub(crate) struct V1QueueRecovery {
 	stale_threshold_micros: i64,
 	dead_letters: QueueDeadLetterPolicy,
 }
 
-impl QueueRecoveryPolicy {
-	/// Validates Queue recovery settings without database work.
-	///
-	/// The stale threshold is rounded up to whole microseconds for both the recorded
-	/// recovery policy and the worker heartbeat deadline.
-	pub fn new(
-		stale_threshold: Duration,
-		dead_letters: QueueDeadLetterPolicy,
-	) -> Result<Self, InvalidInputError> {
-		if stale_threshold.is_zero() {
-			return Err(InvalidInputError::new(
-				"stale_threshold",
-				"the Queue stale threshold must be positive",
-			));
-		}
-		let stale_threshold_micros =
-			primitives_rs::time::duration_to_ceil_micros_i64(stale_threshold).map_err(|_| {
-				InvalidInputError::new(
-					"stale_threshold",
-					"the Queue stale threshold exceeds the signed 64-bit microsecond range",
-				)
-			})?;
-		Self::from_positive_micros(stale_threshold_micros, dead_letters)
-	}
-
+impl V1QueueRecovery {
 	/// Constructs a validated policy directly from a persisted positive microsecond count.
 	pub(crate) fn from_positive_micros(
 		stale_threshold_micros: i64,

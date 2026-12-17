@@ -9,6 +9,7 @@ import * as Stream from "effect/Stream";
 import { CLIENT_SERVICE_IDS } from "../protocol/contract.ts";
 import { applicationContextsAtom } from "./atoms.ts";
 import type { ClientCtx } from "./ctx.ts";
+import type { ApiEndpointStreamOptions } from "./endpoint-stream.ts";
 import { clientUnavailableError } from "./errors.ts";
 import type {
 	ApiEndpointError,
@@ -20,12 +21,18 @@ import type {
 	RevalidationError,
 } from "./errors.ts";
 import type { RuntimeApp } from "./generated-types.ts";
-import type { AnyApiEndpointCall, NavTarget } from "./generated-types.ts";
+import type {
+	AnyApiEndpointCall,
+	ApiEndpointSelector,
+	CheckedStreamApiEndpointCall,
+	NavTarget,
+} from "./generated-types.ts";
 import { toTargetHref } from "./targets.ts";
 import type {
 	ApiEndpointSuccess,
 	ClientEvent,
 	InvalidateClientDataOptions,
+	RevalidationOptions,
 	NavOptions,
 	NavResult,
 	PrefetchResult,
@@ -51,8 +58,8 @@ export class VormaInternalCtx extends Context.Service<
 >()(CLIENT_SERVICE_IDS.clientCtx) {}
 
 /**
- * Per-registry Effect `AtomRuntime` providing `VormaClient`, `AtomRegistry`,
- * and the application's configured `services`. Reads its context from the
+ * Each registry has an Effect `AtomRuntime` that provides `VormaClient`, `AtomRegistry`,
+ * and the application's configured `services`. It reads its context from the
  * active `AtomRegistry` (with zero module globals) and fails with
  * `ClientUnavailableError` when run outside a mounted Vorma client.
  */
@@ -140,9 +147,9 @@ export function preloadAssets(
 }
 
 /** Triggers a revalidation of the committed page and all active query atoms. */
-export function revalidate(options?: {
-	readonly skipWorkIndicator?: boolean;
-}): Effect.Effect<RevalidationResult, RevalidationError, VormaClient> {
+export function revalidate(
+	options?: RevalidationOptions,
+): Effect.Effect<RevalidationResult, RevalidationError, VormaClient> {
 	return Effect.gen(function* () {
 		const client = yield* VormaClient;
 		return yield* client.revalidate(options);
@@ -161,9 +168,12 @@ export function invalidateClientData(
 
 /**
  * Calls a declared API query or mutation. Unless `skipAutoRevalidate` is set,
- * a successful mutation evicts cached results. Only mutations begun after
- * the first page commit also trigger a fresh read, regardless of when they
- * finish. Call `revalidate` after boot to refresh the page after an early write.
+ * successful mutations started after the first page commit trigger revalidation.
+ * With coherence enabled, Vorma keeps results that the server confirms are
+ * current and refreshes if a dispatched mutation fails or is cancelled.
+ * Mutations started before the first commit only evict cached results on
+ * success, failure, or cancellation after dispatch. Call `revalidate` after
+ * boot to refresh the displayed page after an early write.
  */
 export function callApiEndpoint<
 	const Call extends AnyApiEndpointCall<RuntimeApp>,
@@ -181,6 +191,18 @@ export function callApiEndpoint<
 			ApiEndpointError<RuntimeApp, Call>
 		>;
 	});
+}
+
+/** One subscription issues one request. The consuming scope owns its lifetime. */
+export function streamApiEndpoint<const Call extends ApiEndpointSelector>(
+	call: CheckedStreamApiEndpointCall<RuntimeApp, Call>,
+	options?: ApiEndpointStreamOptions,
+) {
+	return Stream.unwrap(
+		Effect.map(VormaClient, (client) =>
+			client.streamApiEndpoint<Call>(call, options),
+		),
+	);
 }
 
 /** Includes any Effect in the mounted client's work indicator until it succeeds, fails, or is interrupted. */

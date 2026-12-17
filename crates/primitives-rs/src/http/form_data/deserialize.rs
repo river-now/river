@@ -193,6 +193,17 @@ impl<'de> Deserializer<'de> for FieldParts {
 		visitor.visit_seq(SeqDeserializer::new(elements))
 	}
 
+	fn deserialize_tuple<V: Visitor<'de>>(
+		self,
+		length: usize,
+		visitor: V,
+	) -> Result<V::Value, FormDeserializeError> {
+		if !matches!(&self,Self::Parts(values) if values.len()==length) {
+			return Err(FormDeserializeError::InvalidValue);
+		}
+		self.deserialize_seq(visitor)
+	}
+
 	fn deserialize_newtype_struct<V: Visitor<'de>>(
 		self,
 		name: &'static str,
@@ -229,7 +240,7 @@ impl<'de> Deserializer<'de> for FieldParts {
 	}
 
 	forward_to_deserialize_any! {
-		str string bytes byte_buf unit unit_struct tuple tuple_struct map struct identifier
+		str string bytes byte_buf unit unit_struct tuple_struct map struct identifier
 	}
 }
 

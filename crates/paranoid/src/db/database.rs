@@ -42,6 +42,10 @@ pub mod sealed {
 	pub trait Database<M: AccessMode>: Sized + Send {
 		const BORROWS_TRANSACTION: bool;
 
+		fn standalone_pool(&self) -> Option<&crate::db::pool::PoolInner> {
+			None
+		}
+
 		fn run<R, E, W>(
 			self,
 			operation_label: &'static str,
@@ -126,6 +130,10 @@ where
 impl<M: AccessMode> sealed::Database<Read> for &Pool<M> {
 	const BORROWS_TRANSACTION: bool = false;
 
+	fn standalone_pool(&self) -> Option<&crate::db::pool::PoolInner> {
+		Some(self.pool_inner())
+	}
+
 	async fn run<R, E, W>(self, operation_label: &'static str, work_fn: W) -> Result<R, E>
 	where
 		E: TransactionFailure,
@@ -149,6 +157,10 @@ impl<M: AccessMode> sealed::Database<Read> for &mut Tx<'_, M> {
 
 impl sealed::Database<Write> for &Pool<Write> {
 	const BORROWS_TRANSACTION: bool = false;
+
+	fn standalone_pool(&self) -> Option<&crate::db::pool::PoolInner> {
+		Some(self.pool_inner())
+	}
 
 	async fn run<R, E, W>(self, operation_label: &'static str, work_fn: W) -> Result<R, E>
 	where

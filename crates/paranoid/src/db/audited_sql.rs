@@ -16,8 +16,7 @@
 
 use std::borrow::Cow;
 use std::fmt::Write as _;
-
-use sqlx::{AssertSqlSafe, SqlSafeStr, SqlStr};
+use std::ops::Range;
 
 use super::portable_query_literal::{
 	encode_bool_literal, encode_bytea_literal, encode_f64_literal, encode_i16_literal,
@@ -114,19 +113,6 @@ impl AuditedSql {
 	pub(crate) fn into_parts(self) -> (Cow<'static, str>, Option<PortableQueryTemplate>) {
 		(self.sql, self.preparsed)
 	}
-
-	/// Returns the pre-parsed portable template when compile-time analysis confirmed valid `$n`
-	/// placeholder syntax.
-	#[cfg(test)]
-	pub(crate) fn preparsed_template(&self) -> Option<&PortableQueryTemplate> {
-		self.preparsed.as_ref()
-	}
-}
-
-impl SqlSafeStr for AuditedSql {
-	fn into_sql_str(self) -> SqlStr {
-		AssertSqlSafe(self.sql).into_sql_str()
-	}
 }
 
 /// A value that [`audited_sql!`](crate::audited_sql) can place in a template: a quoted
@@ -173,12 +159,45 @@ implement_argument! {
 	Vec<u8> => |value, out| encode_bytea_literal(value, out);
 }
 
+/// Bind a relation by its object identifier when PostgreSQL parses the DDL.
+/// Qualified names are validated and quoted first, then encoded as a literal.
+pub(crate) struct PgRegclassSql<'a>(pub(crate) &'a PgQualifiedTableName);
+impl sealed::Sealed for PgRegclassSql<'_> {}
+impl AuditedSqlArgument for PgRegclassSql<'_> {
+	fn render_into(&self, out: &mut String) {
+		super::portable_query_literal::encode_text_literal(&self.0.quoted().to_string(), out)
+			.expect("validated identifiers contain no NUL");
+		out.push_str("::pg_catalog.regclass");
+	}
+}
+
+/// Encode a separately audited function body as a text literal. Quoted
+/// relation names can contain any chosen dollar-quote delimiter.
+pub(crate) struct PgFunctionBodySql<'a>(pub(crate) &'a AuditedSql);
+impl sealed::Sealed for PgFunctionBodySql<'_> {}
+impl AuditedSqlArgument for PgFunctionBodySql<'_> {
+	fn render_into(&self, out: &mut String) {
+		super::portable_query_literal::encode_text_literal(self.0.as_str(), out)
+			.expect("audited SQL contains no NUL");
+	}
+}
+
 pub(crate) struct PgReadCommittedSql;
 
 impl sealed::Sealed for PgReadCommittedSql {}
 impl AuditedSqlArgument for PgReadCommittedSql {
 	fn render_into(&self, out: &mut String) {
 		out.push_str(crate::contract::constants::PG_READ_COMMITTED_SQL);
+	}
+}
+
+/// Check whether this transaction runs on a PostgreSQL standby.
+pub(crate) struct PgInRecoverySql;
+
+impl sealed::Sealed for PgInRecoverySql {}
+impl AuditedSqlArgument for PgInRecoverySql {
+	fn render_into(&self, out: &mut String) {
+		out.push_str(crate::contract::constants::PG_IN_RECOVERY_SQL);
 	}
 }
 
@@ -244,6 +263,13 @@ impl AuditedSqlBuilder {
 	/// Appends a static SQL fragment.
 	pub(crate) fn push_text(&mut self, text: &'static str) {
 		self.sql.push_str(text);
+	}
+
+	/// Concatenate separately audited fragments at token boundaries.
+	pub(crate) fn push_fragment(&mut self, fragment: &AuditedSql) {
+		self.sql.push(' ');
+		self.sql.push_str(fragment.as_str());
+		self.sql.push(' ');
 	}
 
 	/// Appends the rendering of a placeholder's argument.
@@ -484,7 +510,7 @@ pub(crate) const fn check_audited_sql_template(
 				if name_end >= bytes.len() {
 					return Err(AuditedSqlTemplateError::UnclosedOpeningBrace);
 				}
-				if !is_placeholder_name_bytes(bytes, name_start, name_end) {
+				if !is_placeholder_name_bytes(bytes, name_start..name_end) {
 					return Err(AuditedSqlTemplateError::InvalidPlaceholderName);
 				}
 				i = name_end + 1;
@@ -511,7 +537,7 @@ pub(crate) const fn check_audited_sql_template(
 			b'{' => {
 				if cursor > frag_start {
 					if let Err(error) =
-						check_template_fragment(subslice(bytes, frag_start, cursor), true)
+						check_template_fragment(subslice(bytes, frag_start..cursor), true)
 					{
 						return Err(error);
 					}
@@ -554,7 +580,7 @@ pub(crate) const fn check_audited_sql_template(
 		}
 	}
 	if frag_start < bytes.len()
-		&& let Err(error) = check_template_fragment(subslice(bytes, frag_start, bytes.len()), false)
+		&& let Err(error) = check_template_fragment(subslice(bytes, frag_start..bytes.len()), false)
 	{
 		return Err(error);
 	}
@@ -562,11 +588,11 @@ pub(crate) const fn check_audited_sql_template(
 	// Phase 3: Check argument uniqueness, usage, and placeholder coverage.
 	let mut arg_index = 0;
 	while arg_index < arg_names.len() {
-		let arg_name = strip_raw_ident(arg_names[arg_index]).as_bytes();
+		let arg_name = strip_raw_ident(arg_names[arg_index]);
 		let mut earlier_arg_index = 0;
 		while earlier_arg_index < arg_index {
 			let earlier_arg_name = strip_raw_ident(arg_names[earlier_arg_index]).as_bytes();
-			if bytes_eq(arg_name, earlier_arg_name) {
+			if matches_arg_name(arg_name, earlier_arg_name) {
 				return Err(AuditedSqlTemplateError::DuplicateArgument);
 			}
 			earlier_arg_index += 1;
@@ -588,7 +614,7 @@ pub(crate) const fn check_audited_sql_template(
 				while bytes[name_end] != b'}' {
 					name_end += 1;
 				}
-				if find_arg_index(arg_names, subslice(bytes, name_start, name_end)).is_none() {
+				if find_arg_index(arg_names, subslice(bytes, name_start..name_end)).is_none() {
 					return Err(AuditedSqlTemplateError::MissingArgument);
 				}
 				scan = name_end + 1;
@@ -618,7 +644,7 @@ pub const fn count_audited_sql_pieces(template: &str, arg_names: &[&str]) -> usi
 			b'}' if cursor + 1 < bytes.len() && bytes[cursor + 1] == b'}' => cursor += 2,
 			b'{' => {
 				if cursor > frag_start {
-					count += count_fragment_pieces(bytes, frag_start, cursor, is_portable);
+					count += count_fragment_pieces(bytes, frag_start..cursor, is_portable);
 				}
 				count += 1; // Arg
 				let mut close = cursor + 1;
@@ -632,7 +658,7 @@ pub const fn count_audited_sql_pieces(template: &str, arg_names: &[&str]) -> usi
 		}
 	}
 	if frag_start < bytes.len() {
-		count += count_fragment_pieces(bytes, frag_start, bytes.len(), is_portable);
+		count += count_fragment_pieces(bytes, frag_start..bytes.len(), is_portable);
 	}
 	count
 }
@@ -660,8 +686,7 @@ pub const fn build_audited_sql_plan<const N: usize>(
 				if cursor > frag_start {
 					emit_fragment_pieces(
 						bytes,
-						frag_start,
-						cursor,
+						frag_start..cursor,
 						is_portable,
 						&mut pieces,
 						&mut len,
@@ -673,7 +698,7 @@ pub const fn build_audited_sql_plan<const N: usize>(
 					name_end += 1;
 				}
 				let Some(arg_index) =
-					find_arg_index(arg_names, subslice(bytes, name_start, name_end))
+					find_arg_index(arg_names, subslice(bytes, name_start..name_end))
 				else {
 					panic!("validated audited_sql! placeholder must match an argument");
 				};
@@ -688,8 +713,7 @@ pub const fn build_audited_sql_plan<const N: usize>(
 	if frag_start < bytes.len() {
 		emit_fragment_pieces(
 			bytes,
-			frag_start,
-			bytes.len(),
+			frag_start..bytes.len(),
 			is_portable,
 			&mut pieces,
 			&mut len,
@@ -961,7 +985,7 @@ const fn compute_portable_param_count(bytes: &[u8]) -> Option<usize> {
 			b'{' => {
 				if cursor > frag_start {
 					let Some(frag_max) =
-						fragment_portable_param_count(subslice(bytes, frag_start, cursor))
+						fragment_portable_param_count(subslice(bytes, frag_start..cursor))
 					else {
 						return None;
 					};
@@ -981,7 +1005,7 @@ const fn compute_portable_param_count(bytes: &[u8]) -> Option<usize> {
 	}
 	if frag_start < bytes.len() {
 		let Some(frag_max) =
-			fragment_portable_param_count(subslice(bytes, frag_start, bytes.len()))
+			fragment_portable_param_count(subslice(bytes, frag_start..bytes.len()))
 		else {
 			return None;
 		};
@@ -1011,7 +1035,7 @@ const fn fragment_portable_param_count(fragment: &[u8]) -> Option<usize> {
 			return None;
 		};
 		if matches!(step.kind, LexemeKind::Code) {
-			let code = subslice(fragment, step.start, step.end);
+			let code = subslice(fragment, step.start..step.end);
 			let mut pos = 0_usize;
 			loop {
 				match next_code_placeholder(code, pos) {
@@ -1040,14 +1064,16 @@ const fn fragment_portable_param_count(fragment: &[u8]) -> Option<usize> {
 
 const fn count_fragment_pieces(
 	bytes: &[u8],
-	frag_start: usize,
-	frag_end: usize,
+	Range {
+		start: frag_start,
+		end: frag_end,
+	}: Range<usize>,
 	is_portable: bool,
 ) -> usize {
 	if !is_portable {
-		return count_brace_split_pieces(bytes, frag_start, frag_end);
+		return count_brace_split_pieces(bytes, frag_start..frag_end);
 	}
-	let fragment = subslice(bytes, frag_start, frag_end);
+	let fragment = subslice(bytes, frag_start..frag_end);
 	let mut count = 0_usize;
 	let mut index = 0_usize;
 	let mut code_start = 0_usize;
@@ -1068,26 +1094,24 @@ const fn count_fragment_pieces(
 		match step.kind {
 			LexemeKind::Protected | LexemeKind::LineComment => {
 				count +=
-					count_brace_split_pieces(bytes, frag_start + step.start, frag_start + step.end);
+					count_brace_split_pieces(bytes, frag_start + step.start..frag_start + step.end);
 			}
 			LexemeKind::Code => {
-				let code = subslice(fragment, step.start, step.end);
+				let code = subslice(fragment, step.start..step.end);
 				let mut pos = 0_usize;
 				loop {
 					match next_code_placeholder(code, pos) {
 						Ok(CodePlaceholderStep::End) => {
 							count += count_brace_split_pieces(
 								bytes,
-								frag_start + step.start + pos,
-								frag_start + step.end,
+								frag_start + step.start + pos..frag_start + step.end,
 							);
 							break;
 						}
 						Ok(CodePlaceholderStep::Param { start, end, .. }) => {
 							count += count_brace_split_pieces(
 								bytes,
-								frag_start + step.start + pos,
-								frag_start + step.start + start,
+								frag_start + step.start + pos..frag_start + step.start + start,
 							);
 							count += 1;
 							pos = end;
@@ -1106,17 +1130,19 @@ const fn count_fragment_pieces(
 
 const fn emit_fragment_pieces<const N: usize>(
 	bytes: &[u8],
-	frag_start: usize,
-	frag_end: usize,
+	Range {
+		start: frag_start,
+		end: frag_end,
+	}: Range<usize>,
 	is_portable: bool,
 	pieces: &mut [AuditedTemplatePiece; N],
 	len: &mut usize,
 ) {
 	if !is_portable {
-		emit_brace_split_pieces(bytes, frag_start, frag_end, pieces, len);
+		emit_brace_split_pieces(bytes, frag_start..frag_end, pieces, len);
 		return;
 	}
-	let fragment = subslice(bytes, frag_start, frag_end);
+	let fragment = subslice(bytes, frag_start..frag_end);
 	let mut index = 0_usize;
 	let mut code_start = 0_usize;
 	let mut code_end = CodeEnd::Separator;
@@ -1137,22 +1163,20 @@ const fn emit_fragment_pieces<const N: usize>(
 			LexemeKind::Protected | LexemeKind::LineComment => {
 				emit_brace_split_pieces(
 					bytes,
-					frag_start + step.start,
-					frag_start + step.end,
+					frag_start + step.start..frag_start + step.end,
 					pieces,
 					len,
 				);
 			}
 			LexemeKind::Code => {
-				let code = subslice(fragment, step.start, step.end);
+				let code = subslice(fragment, step.start..step.end);
 				let mut pos = 0_usize;
 				loop {
 					match next_code_placeholder(code, pos) {
 						Ok(CodePlaceholderStep::End) => {
 							emit_brace_split_pieces(
 								bytes,
-								frag_start + step.start + pos,
-								frag_start + step.end,
+								frag_start + step.start + pos..frag_start + step.end,
 								pieces,
 								len,
 							);
@@ -1165,8 +1189,7 @@ const fn emit_fragment_pieces<const N: usize>(
 						}) => {
 							emit_brace_split_pieces(
 								bytes,
-								frag_start + step.start + pos,
-								frag_start + step.start + start,
+								frag_start + step.start + pos..frag_start + step.start + start,
 								pieces,
 								len,
 							);
@@ -1189,7 +1212,7 @@ const fn emit_fragment_pieces<const N: usize>(
 	}
 }
 
-const fn count_brace_split_pieces(bytes: &[u8], start: usize, end: usize) -> usize {
+const fn count_brace_split_pieces(bytes: &[u8], Range { start, end }: Range<usize>) -> usize {
 	let mut count = 0_usize;
 	let mut i = start;
 	let mut text_start = start;
@@ -1215,8 +1238,7 @@ const fn count_brace_split_pieces(bytes: &[u8], start: usize, end: usize) -> usi
 
 const fn emit_brace_split_pieces<const N: usize>(
 	bytes: &[u8],
-	start: usize,
-	end: usize,
+	Range { start, end }: Range<usize>,
 	pieces: &mut [AuditedTemplatePiece; N],
 	len: &mut usize,
 ) {
@@ -1260,7 +1282,7 @@ const fn emit_brace_split_pieces<const N: usize>(
 	}
 }
 
-const fn is_placeholder_name_bytes(bytes: &[u8], start: usize, end: usize) -> bool {
+const fn is_placeholder_name_bytes(bytes: &[u8], Range { start, end }: Range<usize>) -> bool {
 	if start >= end {
 		return false;
 	}
@@ -1307,7 +1329,7 @@ const fn is_allowed_after_byte(byte: u8) -> bool {
 	false
 }
 
-const fn template_uses_placeholder(bytes: &[u8], target: &[u8]) -> bool {
+const fn template_uses_placeholder(bytes: &[u8], target: &str) -> bool {
 	let mut i = 0;
 	while i < bytes.len() {
 		match bytes[i] {
@@ -1319,7 +1341,7 @@ const fn template_uses_placeholder(bytes: &[u8], target: &[u8]) -> bool {
 				while bytes[name_end] != b'}' {
 					name_end += 1;
 				}
-				if bytes_eq(subslice(bytes, name_start, name_end), target) {
+				if matches_arg_name(target, subslice(bytes, name_start..name_end)) {
 					return true;
 				}
 				i = name_end + 1;
@@ -1333,7 +1355,7 @@ const fn template_uses_placeholder(bytes: &[u8], target: &[u8]) -> bool {
 const fn find_arg_index(arg_names: &[&str], target: &[u8]) -> Option<usize> {
 	let mut i = 0;
 	while i < arg_names.len() {
-		if bytes_eq(strip_raw_ident(arg_names[i]).as_bytes(), target) {
+		if matches_arg_name(strip_raw_ident(arg_names[i]), target) {
 			return Some(i);
 		}
 		i += 1;
@@ -1341,7 +1363,8 @@ const fn find_arg_index(arg_names: &[&str], target: &[u8]) -> Option<usize> {
 	None
 }
 
-const fn bytes_eq(left: &[u8], right: &[u8]) -> bool {
+const fn matches_arg_name(name: &str, right: &[u8]) -> bool {
+	let left = name.as_bytes();
 	if left.len() != right.len() {
 		return false;
 	}
@@ -1355,6 +1378,6 @@ const fn bytes_eq(left: &[u8], right: &[u8]) -> bool {
 	true
 }
 
-const fn subslice(bytes: &[u8], start: usize, end: usize) -> &[u8] {
+const fn subslice(bytes: &[u8], Range { start, end }: Range<usize>) -> &[u8] {
 	bytes.split_at(end).0.split_at(start).1
 }

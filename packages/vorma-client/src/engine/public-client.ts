@@ -1,5 +1,18 @@
+export type {
+	ApiEndpointEvent,
+	ApiEndpointStreamError,
+	ApiEndpointStreamOptions,
+} from "./endpoint-stream.ts";
+export {
+	EndpointStreamInterruptedError,
+	EndpointStreamRedirectedError,
+} from "./endpoint-stream.ts";
 export type { ClientBindings } from "../bindings.ts";
-export type { BrandedErrorView, BrandedView } from "./views.ts";
+export type {
+	BrandedErrorView,
+	BrandedView,
+	SelectViewExport,
+} from "./views.ts";
 export {
 	themeAtom,
 	setThemePreference,
@@ -11,10 +24,9 @@ export {
 	THEME_PREFERENCE_SYSTEM,
 	checkThemePreference,
 	getNextThemePreference,
-	type ThemePreference,
-	type ThemeState,
 } from "./theme.ts";
-export type { RedirectStatus } from "../protocol/contract.ts";
+export type { ThemePreference, ThemeState } from "./theme.ts";
+export type { FailureSource, RedirectStatus } from "../protocol/contract.ts";
 export type {
 	AnyApiEndpointCall,
 	AnyPatternMatch,
@@ -34,11 +46,14 @@ export type {
 	NotFoundViewPattern,
 	NotFoundViewServerOutput,
 	OrUndefined,
+	PagePattern,
 	PageTarget,
 	ParamName,
 	PatternMatch,
 	QueryApiEndpointCall,
-	RejectUndeclaredOptions,
+	ApiEndpointIdentity,
+	StreamApiEndpointCall,
+	ApiEndpointSelector,
 	StaticPublicAssetName,
 	TransitionMode,
 	ErrorViewPattern,
@@ -72,6 +87,7 @@ export {
 export {
 	goBackInHistory,
 	callApiEndpoint,
+	streamApiEndpoint,
 	clientRuntime,
 	goForwardInHistory,
 	traverseHistory,
@@ -88,7 +104,7 @@ export {
 } from "./coordinator.ts";
 export {
 	AssetPreloadError,
-	BuildSkewError,
+	ApiVersionRejectedError,
 	ClientBootError,
 	ClientUnavailableError,
 	DeclaredEndpointError,
@@ -143,14 +159,15 @@ export type {
 	CommitPageFn,
 	CommitReason,
 	SharedClientOptions,
-	FailureSource,
 	InvalidateClientDataOptions,
+	RevalidationOptions,
 	MutationEndpointSuccess,
 	NavOptions,
 	NavResult,
 	NavSource,
 	NavState,
 	PageError,
+	PageRequestKind,
 	PageState,
 	PatternMatchSummary,
 	PreparedRoute,

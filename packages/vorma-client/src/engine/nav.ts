@@ -6,12 +6,13 @@ import * as Result from "effect/Result";
 import * as Scope from "effect/Scope";
 import { getErrorMsg } from "primitives-ts/error-msgs";
 import { compareValuesForStructuralEquality } from "primitives-ts/value-comparison";
+import { checkOnlyClientOnlySearchChanged } from "../protocol/search.ts";
 import {
-	checkOnlyClientOnlySearchChanged,
-	mergeSearchInput,
-} from "../protocol/search.ts";
-import { getActiveCandidate, transitionNav } from "./candidate-slot.ts";
-import { commitFrame } from "./commit.ts";
+	awaitCandidate,
+	getActiveCandidate,
+	transitionNav,
+} from "./candidate-slot.ts";
+import { commitFrame, withClientOnlySearch } from "./commit.ts";
 import type { CommittedFrame } from "./core-state.ts";
 import type {
 	Candidate,
@@ -32,7 +33,6 @@ import {
 	transferAttempt,
 } from "./freshness.ts";
 import type { RuntimeApp } from "./generated-types.ts";
-import type { AnyPatternMatch } from "./generated-types.ts";
 import type {
 	CancelTraversalResult,
 	HostDocumentLoad,
@@ -40,6 +40,7 @@ import type {
 	HostScrollTarget,
 	HostUnsettledTraversal,
 } from "./host.ts";
+import { preparePageAssets } from "./host.ts";
 import type { ImmediateTransitionPlan } from "./immediate-packs.ts";
 import {
 	cancelActiveImmediateReconciliation,
@@ -70,7 +71,7 @@ import {
 	holdExistingPrefetch,
 	recordBuildSkewAndRetire,
 	retainCommittedFrameOutputs,
-	trackRouteCacheWrite,
+	holdRouteCacheWrite,
 	takePrefetchForNav,
 } from "./route-cache.ts";
 import { addSyncFinalizer, checkScopeClosed, closeScope } from "./runtime.ts";
@@ -253,7 +254,6 @@ function createCandidate(
 function deriveNavSlice(input: {
 	readonly ctx: ClientCtx;
 	readonly current: ClientState<RuntimeApp>["nav"];
-	readonly fallbackLeaving?: PendingNav | undefined;
 }): ClientState<RuntimeApp>["nav"] {
 	const { ctx, current } = input;
 	if (ctx.navMachine.kind === "running") {
@@ -272,7 +272,7 @@ function deriveNavSlice(input: {
 		return { href, source, skipWorkIndicator };
 	}
 	if (ctx.navMachine.kind === "idle") {
-		const leaving = input.fallbackLeaving ?? ctx.host.getLeavingNav();
+		const leaving = ctx.host.getLeavingNav();
 		if (leaving !== undefined) {
 			if (
 				current !== undefined &&
@@ -600,7 +600,7 @@ export function startNav(
 			forceServerPreparation: input.forceServerPreparation === true,
 		});
 		if (
-			immediatePlan !== undefined &&
+			immediatePlan?.kind === "immediate" &&
 			!checkHasPageCommitInterceptors(ctx, immediatePlan.prepared)
 		) {
 			return commitImmediateTransitionNow(ctx, {
@@ -617,14 +617,7 @@ export function startNav(
 		active.role.kind === role.kind &&
 		checkSameIntent({ left: active.intent, right: intent })
 	) {
-		const completion = active.completion;
-		if (completion.kind === "ended") {
-			return completion.exit;
-		}
-		const waiter = (completion.waiter ??= Deferred.makeUnsafe<
-			NavResult,
-			NavError
-		>());
+		const outcome = awaitCandidate(active);
 		if (active.intent.skipWorkIndicator && !intent.skipWorkIndicator) {
 			active.intent = { ...active.intent, skipWorkIndicator: false };
 			updateState(ctx, (state) => {
@@ -637,7 +630,7 @@ export function startNav(
 				};
 			});
 		}
-		return Deferred.await(waiter);
+		return outcome;
 	}
 	const waiter = Deferred.makeUnsafe<NavResult, NavError>();
 	const taken =
@@ -757,27 +750,7 @@ function commitToCommittedDestination(
 		href: intent.href,
 	});
 	const prepared = isClientOnlySearchUpdate
-		? {
-				...frame,
-				entries: frame.entries.map((entry, index) => {
-					const record = frame.records[index];
-					if (record?.clientOnlySearchShape === undefined) {
-						return entry;
-					}
-					const nextInput = mergeSearchInput({
-						serverInput: record.searchInput,
-						clientOnlySearchShape: record.clientOnlySearchShape,
-						params: url.searchParams,
-					});
-					return {
-						...entry,
-						match: {
-							...entry.match,
-							input: nextInput,
-						} as AnyPatternMatch<RuntimeApp>,
-					};
-				}),
-			}
+		? withClientOnlySearch(frame, url)
 		: frame;
 	const committed = commitFrame(ctx, {
 		prepared,
@@ -988,7 +961,7 @@ export function handleTraversal(ctx: ClientCtx): void {
 			forceServerPreparation: false,
 		});
 		if (
-			immediatePlan !== undefined &&
+			immediatePlan?.kind === "immediate" &&
 			!checkHasPageCommitInterceptors(ctx, immediatePlan.prepared)
 		) {
 			commitImmediateTransitionNow(ctx, {
@@ -1113,6 +1086,7 @@ function obtainPreparationOutcome(
 	ctx: ClientCtx,
 	candidate: Candidate,
 	url: URL,
+	mandatoryServerCheck: boolean,
 ): Effect.Effect<PreparationOutcome> {
 	return Effect.gen(function* () {
 		if (checkScopeClosed(candidate.scope)) {
@@ -1123,7 +1097,7 @@ function obtainPreparationOutcome(
 			candidate.preparation.kind === "owned" &&
 			candidate.preparation.preparation.destination === destination
 		) {
-			const preparation = candidate.preparation.preparation.retarget({
+			const preparation = candidate.preparation.preparation.forFullPage({
 				url,
 				historyState: candidate.intent.historyState,
 			});
@@ -1134,7 +1108,10 @@ function obtainPreparationOutcome(
 		if (stale !== undefined) {
 			closeScope(stale.scope);
 		}
-		const forced = candidate.intent.forceServerPreparation === true;
+		const forced =
+			getCoreState(ctx).frame?.coherence !== undefined ||
+			mandatoryServerCheck ||
+			candidate.intent.forceServerPreparation === true;
 		const retained = forced
 			? undefined
 			: findFreshDestinationOutputs(ctx, destination);
@@ -1152,9 +1129,11 @@ function obtainPreparationOutcome(
 				closeScope(taken.preparation.scope);
 			}
 			const stylesheets = yield* Scope.provide(
-				ctx.host.prepareStylesheets(
-					retained.stylesheets.map((sheet) => sheet.bundle),
-				),
+				preparePageAssets(ctx.host, {
+					cssBundles: retained.stylesheets.map(
+						(sheet) => sheet.bundle,
+					),
+				}),
 				candidate.scope,
 			);
 			yield* stylesheets.ready;
@@ -1163,13 +1142,16 @@ function obtainPreparationOutcome(
 			}
 			return {
 				...retained,
-				cacheWrite: { state: { kind: "retired" } } as const,
+				cacheWrite: {
+					...retained.cacheWrite,
+					state: { kind: "retired" },
+				} as const,
 				stylesheets: stylesheets.stylesheets,
 			};
 		}
 		const preparation =
 			taken !== undefined
-				? taken.preparation.retarget({
+				? taken.preparation.forFullPage({
 						url,
 						historyState: candidate.intent.historyState,
 					})
@@ -1213,9 +1195,17 @@ function leaveDocumentForCandidate(
 		pendingNav,
 		unsettledTraversal,
 	});
-	return Result.isSuccess(left)
-		? { kind: "document-nav", href: input.href, buildSkew: input.buildSkew }
-		: { kind: "failure", stage: "request", cause: left.failure };
+	if (Result.isFailure(left)) {
+		return { kind: "failure", stage: "request", cause: left.failure };
+	}
+	if (getActiveCandidate(ctx) === input.candidate) {
+		cancelActiveImmediateReconciliation(ctx);
+	}
+	return {
+		kind: "document-nav",
+		href: input.href,
+		buildSkew: input.buildSkew,
+	};
 }
 
 const runCandidate = Effect.fnUntraced(function* (
@@ -1251,6 +1241,7 @@ const runCandidate = Effect.fnUntraced(function* (
 			return { kind: "superseded" };
 		}
 		const url = new URL(candidate.intent.href);
+		let mandatoryServerCheck = false;
 		if (redirects === 0 && selectNavSource(candidate.role) !== "redirect") {
 			const currentFrame = getCoreState(ctx).frame;
 			if (currentFrame !== undefined) {
@@ -1262,18 +1253,21 @@ const runCandidate = Effect.fnUntraced(function* (
 						forceServerPreparation:
 							candidate.intent.forceServerPreparation === true,
 					});
-				if (immediatePlan !== undefined) {
+				mandatoryServerCheck = immediatePlan?.kind === "server-check";
+				if (immediatePlan?.kind === "immediate") {
 					// Hooks can outlive the cached layers they are about to commit.
 					// Keep the candidate's own hold until publication or cancellation.
 					addSyncFinalizer(
 						candidate.scope,
 						retainLayerResources(immediatePlan.prepared.entries),
 					);
-					trackRouteCacheWrite(ctx, {
-						scope: candidate.scope,
-						cacheWrite: immediatePlan.prepared.cacheWrite,
-						destination: immediatePlan.prepared.destination,
-					});
+					addSyncFinalizer(
+						candidate.scope,
+						holdRouteCacheWrite(
+							ctx,
+							immediatePlan.prepared.cacheWrite,
+						),
+					);
 					return yield* acceptPrepared(
 						ctx,
 						candidate,
@@ -1283,7 +1277,12 @@ const runCandidate = Effect.fnUntraced(function* (
 				}
 			}
 		}
-		let outcome = yield* obtainPreparationOutcome(ctx, candidate, url);
+		let outcome = yield* obtainPreparationOutcome(
+			ctx,
+			candidate,
+			url,
+			mandatoryServerCheck,
+		);
 		if (checkScopeClosed(candidate.scope)) {
 			return { kind: "superseded" };
 		}
@@ -1297,9 +1296,7 @@ const runCandidate = Effect.fnUntraced(function* (
 				},
 			}) &&
 			(outcome.error?.error.kind === "client-loader-failure" ||
-				outcome.entries.some(
-					(entry) => entry.view?.clientLoader !== undefined,
-				))
+				outcome.entries.some((entry) => entry.hasClientLoader))
 		) {
 			const prepared = outcome;
 			outcome = yield* rerunClientLoaders(ctx, {
@@ -1571,6 +1568,8 @@ function acceptPrepared(
 							});
 							if (Result.isFailure(loaded)) {
 								reloadDocument(ctx, loaded.failure, leaving);
+							} else {
+								cancelActiveImmediateReconciliation(ctx);
 							}
 						} else {
 							reloadDocument(ctx, decision.cause, leaving);
@@ -1630,49 +1629,47 @@ function finishCandidate(
 		end.kind === "cancelled" || end.kind === "failure";
 	const wasActive = getActiveCandidate(ctx) === candidate;
 	let cancelResult: CancelTraversalResult | undefined;
-	let pendingReloadLeaving:
-		| {
-				readonly nav: PendingNav;
-				readonly unsettledTraversal: HostUnsettledTraversal;
-		  }
-		| undefined;
-	if (wasActive) {
-		const returnTraversal =
-			end.kind === "cancelled"
-				? unsettledTraversal
-				: end.kind === "failure" &&
-					  !isTraversal &&
-					  end.stage !== "document"
-					? candidate.unsettledTraversal
-					: undefined;
-		const leavingFromUnsettledTraversal =
+	if (
+		wasActive &&
+		end.kind === "failure" &&
+		isTraversal &&
+		end.stage !== "document"
+	) {
+		reloadDocument(
+			ctx,
+			end.cause,
+			unsettledTraversal === undefined
+				? undefined
+				: {
+						nav: {
+							href: candidate.intent.href,
+							source: selectNavSource(candidate.role),
+							skipWorkIndicator:
+								candidate.intent.skipWorkIndicator,
+						},
+						unsettledTraversal,
+					},
+		);
+	}
+	if (getActiveCandidate(ctx) === candidate) {
+		// The host records a pending document handoff only if it accepted
+		// one. A refusal leaves this page responsible for restoring history.
+		const leaving =
 			unsettledTraversal !== undefined &&
 			(end.kind === "document-nav" ||
 				(end.kind === "failure" &&
-					(isTraversal || end.stage === "document")));
-		if (returnTraversal !== undefined) {
-			cancelResult = ctx.host.cancelTraversal(returnTraversal);
-			ctx.navMachine = transitionNav(ctx.navMachine, { kind: "vacate" });
-		} else if (leavingFromUnsettledTraversal) {
-			if (
-				end.kind === "failure" &&
-				isTraversal &&
-				end.stage !== "document"
-			) {
-				pendingReloadLeaving = {
-					nav: {
-						href: candidate.intent.href,
-						source: selectNavSource(candidate.role),
-						skipWorkIndicator: candidate.intent.skipWorkIndicator,
-					},
-					unsettledTraversal,
-				};
-			}
-			ctx.navMachine = transitionNav(ctx.navMachine, { kind: "vacate" });
-		} else {
+					(isTraversal || end.stage === "document") &&
+					ctx.host.getLeavingNav() !== undefined));
+		if (
+			unsettledTraversal !== undefined &&
+			!leaving &&
+			(end.kind === "cancelled" || end.kind === "failure")
+		) {
+			cancelResult = ctx.host.cancelTraversal(unsettledTraversal);
+		} else if (!leaving) {
 			ctx.host.clearPendingHostState();
-			ctx.navMachine = transitionNav(ctx.navMachine, { kind: "vacate" });
 		}
+		ctx.navMachine = transitionNav(ctx.navMachine, { kind: "vacate" });
 		const attempt = getFreshnessAttempt(ctx.freshness);
 		if (
 			(end.kind === "cancelled" ||
@@ -1699,7 +1696,6 @@ function finishCandidate(
 			const nextNav = deriveNavSlice({
 				ctx,
 				current: state.nav,
-				fallbackLeaving: pendingReloadLeaving?.nav,
 			});
 			const nextLastNavResult = shouldRecordResult
 				? exit
@@ -1763,9 +1759,6 @@ function finishCandidate(
 	settleFreshness(ctx, { candidate, end });
 	if (end.kind === "committed") {
 		ctx.immediatePacks.registerServerPacks(ctx, end.prepared);
-	}
-	if (end.kind === "failure" && isTraversal && end.stage !== "document") {
-		reloadDocument(ctx, end.cause, pendingReloadLeaving);
 	}
 	if (completion.waiter !== undefined) {
 		Deferred.doneUnsafe(completion.waiter, exit);

@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use primitives_rs::time::Deadline;
 
-use crate::fleet::supervisor::{AcquireWaitPolicy, ClaimRenewalPolicy};
+use crate::fleet::supervisor::{AcquireWaitPolicy, ClaimRenewalPolicy, RenewalSchedule};
 use crate::fleet::{ClaimDuration, PgAcquireRetryInterval};
 use crate::invalid_input::InvalidInputError;
 
@@ -66,10 +66,11 @@ impl PgLeaseRunOptions {
 	}
 
 	pub(crate) fn renewal_policy(self) -> ClaimRenewalPolicy {
-		ClaimRenewalPolicy::Renew {
+		ClaimRenewalPolicy::Renew(RenewalSchedule {
+			window: self.claim_duration.as_duration(),
 			heartbeat_interval: self.heartbeat_interval,
 			max_consecutive_failures: self.max_consecutive_renewal_failures,
-		}
+		})
 	}
 }
 
@@ -119,7 +120,7 @@ impl PgLeaseAcquireWaitOptions {
 
 	pub(crate) fn wait_policy(self) -> AcquireWaitPolicy {
 		AcquireWaitPolicy::ExponentialJittered {
-			initial: self.initial.as_duration(),
+			next: self.initial.as_duration(),
 			max: self.max_interval,
 		}
 	}

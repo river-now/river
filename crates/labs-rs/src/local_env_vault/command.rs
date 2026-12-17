@@ -301,19 +301,17 @@ impl<'a> VaultCmdRunner<'a> {
 	fn configure(&self) -> Result<(), VaultError> {
 		let prompt_style = self.options.prompt_style;
 		let mut editor = match self.vault.lock_existing_dir() {
-			Ok((dir, lock)) => {
-				let record = self.vault.read_record(&dir)?;
+			Ok(locked_dir) => {
+				let record = self.vault.read_record(locked_dir.validated_dir()?)?;
 				let password = prompt_secret("Vault password:", prompt_style)?;
 				self.vault
-					.edit_locked(dir, lock, record, password.expose_secret())?
+					.edit_locked(locked_dir, record, password.expose_secret())?
 			}
 			Err(VaultError::MissingVault) => {
 				// Prompt for the new password before creating the vault directory, lock file,
 				// or `.gitignore` so cancelling or mismatching confirmation leaves no files behind.
 				let password = prompt_new_password(&self.vault.password_options, prompt_style)?;
-				let (dir, lock) = self.vault.create_and_lock_dir()?;
-				self.vault
-					.create_locked(dir, lock, password.expose_secret())?
+				self.vault.create(password.expose_secret())?
 			}
 			Err(error) => return Err(error),
 		};

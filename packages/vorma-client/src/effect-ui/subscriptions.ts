@@ -2,12 +2,11 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as AtomRegistry from "effect/reactivity/AtomRegistry";
-import * as Result from "effect/Result";
 import * as Stream from "effect/Stream";
 import * as Subscription from "effect/ui/Subscription";
 import { compareValuesForStructuralEquality } from "primitives-ts/value-comparison";
+import { urlSyncTarget } from "../browser/url-sync.ts";
 import type { AppContract, RuntimeApp } from "../engine/generated-types.ts";
-import type { RawTarget } from "../engine/generated-types.ts";
 import { clientStateAtom, VormaClient } from "../engine/public-client.ts";
 import type {
 	ClientEvent,
@@ -15,18 +14,15 @@ import type {
 	NavError,
 	PageTarget,
 	SyncUrlOptions,
-	ViewPattern,
+	PagePattern,
 } from "../engine/public-client.ts";
-import {
-	reportUnhandledNavError,
-	resolveTargetHref,
-} from "../ui-adapter/index.ts";
+import { reportUnhandledNavError } from "../ui-adapter/index.ts";
 import { EFFECT_UI_CONTRACT } from "./contract.ts";
 
 /** Options accepted by `urlSyncSubscription`. */
 export type UrlSyncSubscriptionOptions<
 	App extends AppContract,
-	Pattern extends ViewPattern<App> = ViewPattern<App>,
+	Pattern extends PagePattern<App> = PagePattern<App>,
 	Msg = never,
 > = PageTarget<App, Pattern> &
 	Omit<SyncUrlOptions<App, never, never>, "targets"> & {
@@ -46,7 +42,7 @@ function normalizeDeps(
 	if (deps === undefined) {
 		return [];
 	}
-	return Array.isArray(deps) ? deps : [deps as Subscription.Dep];
+	return typeof deps === "object" && deps !== null ? deps : [deps];
 }
 
 /**
@@ -151,41 +147,17 @@ export function clientEventsSubscription<Msg>(options: {
  * Set `enabled: false` or omit the subscription to withdraw a pending update.
  */
 export function urlSyncSubscription<
-	const Pattern extends ViewPattern<RuntimeApp>,
+	const Pattern extends PagePattern<RuntimeApp>,
 	Msg = never,
 >(
 	options: UrlSyncSubscriptionOptions<RuntimeApp, Pattern, Msg>,
 ): Subscription.Subscription<Msg, VormaClient> {
-	const {
-		name,
-		key,
-		enabled = true,
-		debounceMillis,
-		replace,
-		scrollToTop,
-		scrollToHash,
-		skipWorkIndicator,
-		onErrorFn,
-		...target
-	} = options as RawTarget &
-		Omit<SyncUrlOptions<RuntimeApp, never, never>, "targets"> & {
-			readonly enabled?: boolean;
-			readonly name?: string;
-			readonly key?: Subscription.Deps;
-			readonly onErrorFn?: (error: NavError) => Msg;
-		};
-	const resolved = resolveTargetHref(target);
-	const targetIdentity = Result.isSuccess(resolved)
-		? `href\0${resolved.success}`
-		: `invalid\0${resolved.failure}`;
-	// Keep only `key`, `enabled`, and `targetIdentity` in `deps` so changing sync
-	// options (such as `replace`) never restarts the subscription or overrides an
-	// independent navigation; the next target change starts a fresh subscription
-	// with the updated options.
+	const { name, key, enabled = true, onErrorFn } = options;
+	const { identity, request } = urlSyncTarget(options);
 	const deps: ReadonlyArray<Subscription.Dep> = [
 		...normalizeDeps(key),
 		enabled,
-		targetIdentity,
+		identity,
 	];
 	const subscriptionName =
 		name ?? EFFECT_UI_CONTRACT.subscriptionNames.urlSync;
@@ -199,31 +171,17 @@ export function urlSyncSubscription<
 			}
 			const client = Context.get(context, VormaClient);
 			const fiber = Effect.runForkWith(context)(
-				Effect.catch(
-					client.syncUrl({
-						targets: Stream.make(target as PageTarget<RuntimeApp>),
-						...(debounceMillis === undefined
-							? {}
-							: { debounceMillis }),
-						...(replace === undefined ? {} : { replace }),
-						...(scrollToTop === undefined ? {} : { scrollToTop }),
-						...(scrollToHash === undefined ? {} : { scrollToHash }),
-						...(skipWorkIndicator === undefined
-							? {}
-							: { skipWorkIndicator }),
-					}),
-					(error) => {
-						return Effect.sync(() => {
-							controls.enter((latest) => {
-								if (latest.onErrorFn !== undefined) {
-									controls.emit(latest.onErrorFn(error));
-								} else {
-									reportUnhandledNavError(client, error);
-								}
-							});
+				Effect.catch(client.syncUrl(request), (error) => {
+					return Effect.sync(() => {
+						controls.enter((latest) => {
+							if (latest.onErrorFn !== undefined) {
+								controls.emit(latest.onErrorFn(error));
+							} else {
+								reportUnhandledNavError(client, error);
+							}
 						});
-					},
-				),
+					});
+				}),
 			);
 			return () => {
 				fiber.interruptUnsafe();

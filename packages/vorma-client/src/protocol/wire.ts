@@ -1,15 +1,17 @@
 import * as Result from "effect/Result";
 import type {
-	CompiledFlatPattern,
 	CompiledNestedPattern,
 	PatternSegment,
 } from "primitives-ts/path-matcher";
+import { compareValuesForStructuralEquality } from "primitives-ts/value-comparison";
 import type { RedirectStatus, TransitionMode } from "./contract.ts";
 import {
+	DOCUMENT_PROTOCOL,
 	HTTP_PROTOCOL,
 	IMMEDIATE_PACK_PROTOCOL,
 	TRANSITION_MODE_PROTOCOL,
 } from "./contract.ts";
+import { canonicalizeRequestPath, decodePathSegment } from "./path.ts";
 import type { SearchObjectShape, SearchShape } from "./search.ts";
 import { readClientOnlySearchShape, readSearchShape } from "./search.ts";
 
@@ -85,9 +87,18 @@ export type ErrorViewAssets = {
 	readonly cssBundles?: ReadonlyArray<string>;
 };
 
+/** Bundled hosts resolve an error component from its route pattern alone. */
+export type ErrorViewReference =
+	| ErrorViewAssets
+	| {
+			readonly pattern: string;
+			readonly importUrl?: never;
+			readonly cssBundles?: never;
+	  };
+
 /** A server failure and the first route position that did not render. */
 export type PageServerFailure = ServerFailure & {
-	readonly errorView?: ErrorViewAssets;
+	readonly errorView?: ErrorViewReference;
 	readonly positionIndex: number;
 };
 
@@ -97,7 +108,9 @@ export type RouteRecordField =
 	| { readonly kind: "present"; readonly value: unknown };
 
 export type RouteRecord = {
-	readonly errorView?: ErrorViewAssets;
+	/** Opaque server proof for this exact input and output. Never application data. */
+	readonly coherenceToken?: string;
+	readonly errorView?: ErrorViewReference;
 	/** Static styles in this view's cascade order. */
 	readonly cssBundles?: ReadonlyArray<string>;
 	readonly pattern: string;
@@ -108,18 +121,46 @@ export type RouteRecord = {
 	readonly searchInput: RouteRecordField;
 	/** Explicitly declared client-only search parameter shape that the browser may update locally without a server round trip. */
 	readonly clientOnlySearchShape: SearchObjectShape | undefined;
-	/** The view module; null for a view without a client definition. */
-	readonly moduleUrl: string | null;
+
 	/** Navigation transition mode declared for this route position; defaults to `"blocking"`. */
 	readonly transitionMode: TransitionMode;
 	/** Whether this route position executes a Rust server loader. */
 	readonly hasServerLoader: boolean;
 	/** The loader output; absent for a position without one, and present as `null` for a JSON null output. */
 	readonly serverOutput: RouteRecordField;
-};
+} & (
+	| {
+			/** The browser module URL, or null for a route without a client definition. */
+			readonly moduleUrl: string | null;
+			readonly requiresResidentView?: never;
+	  }
+	| {
+			/** A bundled host must provide the declared client view locally. */
+			readonly requiresResidentView: true;
+			readonly moduleUrl: null;
+	  }
+);
 
 type PackResolution = typeof IMMEDIATE_PACK_PROTOCOL.resolution;
+/** Conservative masks over canonical segment length and the first and last ASCII bytes. Position 0 tests path depth. */
+export type PackPathGuard = readonly [
+	position: number,
+	lengths: number,
+	starts: number,
+	ends: number,
+	needsSeparator: boolean,
+];
+/** A sorted member position with cascade-ordered view and error stylesheet indices. */
+export type PackStyles = readonly [
+	position: number,
+	view: ReadonlyArray<number>,
+	error: ReadonlyArray<number>,
+];
 export type ImmediatePackRoute = {
+	/** Delegate any ambiguous path to Rust before starting local work. */
+	readonly pathGuards?: ReadonlyArray<PackPathGuard>;
+	/** Reconcile with task middleware even when no server output is missing. */
+	readonly serverCheck?: boolean;
 	readonly errorView?: ErrorViewAssets;
 	/** Static styles in this view's cascade order. */
 	readonly cssBundles?: ReadonlyArray<string>;
@@ -138,9 +179,11 @@ export type ImmediatePack = {
 	readonly importUrl: string;
 	readonly depUrls: ReadonlyArray<string>;
 	readonly cssBundleUrls: ReadonlyArray<string>;
+	readonly styles?: ReadonlyArray<PackStyles>;
 };
 
 export type PagePayload = {
+	readonly coherence?: { readonly livePath?: string };
 	readonly guaranteedPrefixLength: number;
 	/** Successful positions only. A failure follows the last record. */
 	readonly routes: ReadonlyArray<RouteRecord>;
@@ -163,13 +206,24 @@ export type AssetPreloadPayload = {
 	readonly cssBundles: ReadonlyArray<string>;
 };
 
-export type BootstrapPayload = PagePayload & {
-	readonly clientBuildId: string;
-	readonly contractVersion: string | undefined;
-	readonly destination: string | undefined;
-	readonly documentAttrs: DocumentAttrs;
-	readonly devMode: boolean;
+/** Server data types and wire encoding expected by a compiled client. */
+export type ClientContract = {
+	/** Vorma wire encoding understood by this client. */
+	readonly protocolVersion: string;
+	/** Page and loader declarations the UI was checked against. */
+	readonly contractVersion: string;
+	/** Endpoint declarations used when constructing typed requests. */
+	readonly apiVersion: string;
 };
+
+export type BootstrapPayload = PagePayload &
+	ClientContract & {
+		readonly clientBuildId: string;
+		readonly runtimeVersion: string;
+		readonly destination: string | undefined;
+		readonly documentAttrs: DocumentAttrs;
+		readonly devMode: boolean;
+	};
 
 function failRead(input: {
 	readonly path: string;
@@ -356,9 +410,21 @@ function readSegments(
 	return Result.succeed(segments);
 }
 
+const coherenceFields = HTTP_PROTOCOL.coherence.fields;
+
+export function checkCoherenceToken(value: unknown): value is string {
+	return (
+		typeof value === "string" &&
+		value.length > 0 &&
+		value.length <= HTTP_PROTOCOL.coherence.maxTokenBytes &&
+		!/[^A-Za-z0-9_-]/.test(value)
+	);
+}
+
 function readRouteRecord(
 	value: unknown,
 	path: string,
+	submitted: RouteRecord | undefined,
 ): Result.Result<RouteRecord, PayloadReadError> {
 	const record = readRecord(value, path);
 	if (Result.isFailure(record)) {
@@ -442,11 +508,53 @@ function readRouteRecord(
 			expected: "a boolean",
 		});
 	}
-	const serverOutput = readRouteRecordField(fields, "serverOutput");
+	const coherenceToken = fields[coherenceFields.token];
+	const unchanged = fields[coherenceFields.unchanged];
+	const searchInput = readRouteRecordField(fields, "searchInput");
+	const output = readRouteRecordField(fields, "serverOutput");
+	if (
+		unchanged !== undefined &&
+		(unchanged !== true ||
+			output.kind !== "absent" ||
+			coherenceToken === undefined ||
+			submitted?.coherenceToken !== coherenceToken ||
+			submitted.pattern !== pattern ||
+			submitted.transitionMode !== transitionMode ||
+			!compareValuesForStructuralEquality({
+				left: submitted.params,
+				right: params.success,
+			}) ||
+			!compareValuesForStructuralEquality({
+				left: submitted.splatValues,
+				right: splatValues.success,
+			}) ||
+			!compareValuesForStructuralEquality({
+				left: submitted.searchInput,
+				right: searchInput,
+			}))
+	) {
+		return failRead({
+			path,
+			expected:
+				"an unchanged result matching the submitted position, token and inputs",
+		});
+	}
+	const serverOutput = unchanged === true ? submitted!.serverOutput : output;
 	const hasServerLoader =
 		rawHasServerLoader !== undefined
 			? rawHasServerLoader
 			: serverOutput.kind === "present";
+	if (
+		coherenceToken !== undefined &&
+		(!checkCoherenceToken(coherenceToken) ||
+			!hasServerLoader ||
+			serverOutput.kind !== "present")
+	) {
+		return failRead({
+			path,
+			expected: "a coherence token associated with a server result",
+		});
+	}
 	const cssBundles = readOptionalStringArray(fields, "cssBundles", path);
 	if (Result.isFailure(cssBundles)) {
 		return Result.fail(cssBundles.failure);
@@ -464,7 +572,8 @@ function readRouteRecord(
 		params: params.success,
 		splatValues: splatValues.success,
 		searchShape,
-		searchInput: readRouteRecordField(fields, "searchInput"),
+		searchInput,
+		...(coherenceToken === undefined ? {} : { coherenceToken }),
 		clientOnlySearchShape,
 		moduleUrl,
 		transitionMode,
@@ -568,65 +677,73 @@ function readCompiledPattern(
 	});
 }
 
-/** Compiled endpoint rules carry no handler or input contract. */
-export function readPackGetEndpoints(
+function checkUnsigned(value: unknown): value is number {
+	return (
+		typeof value === "number" &&
+		Number.isInteger(value) &&
+		value >= 0 &&
+		value <= 0xffff_ffff
+	);
+}
+function checkPathGuards(
 	value: unknown,
-): Result.Result<ReadonlyArray<CompiledFlatPattern>, PayloadReadError> {
-	if (value === undefined) {
-		return Result.succeed([]);
-	}
-	const path = `$.${IMMEDIATE_PACK_PROTOCOL.getEndpointsExportName}`;
+	segments: number,
+): value is ReadonlyArray<PackPathGuard> {
+	return (
+		Array.isArray(value) &&
+		value.length <= segments * 2 + 1 &&
+		value.every((guard) => {
+			if (!Array.isArray(guard) || guard.length !== 5) {
+				return false;
+			}
+			const [index, lengths, starts, ends, separator] = guard;
+			return (
+				checkUnsigned(index) &&
+				index <= segments &&
+				checkUnsigned(lengths) &&
+				lengths !== 0 &&
+				checkUnsigned(starts) &&
+				checkUnsigned(ends) &&
+				typeof separator === "boolean" &&
+				(index === 0
+					? starts === 0 && ends === 0 && !separator
+					: starts !== 0 && ends !== 0)
+			);
+		})
+	);
+}
+function checkPackStyles(
+	value: unknown,
+	count: number,
+): value is ReadonlyArray<PackStyles> {
 	if (!Array.isArray(value)) {
-		return failRead({ path, expected: "an array" });
+		return false;
 	}
-	const endpoints: Array<CompiledFlatPattern> = [];
-	const seen = new Set<string>();
-	for (const [index, entry] of value.entries()) {
-		const itemPath = `${path}[${index}]`;
-		const record = readRecord(entry, itemPath);
-		if (Result.isFailure(record)) {
-			return Result.fail(record.failure);
-		}
-		const pattern = record.success["pattern"];
-		const hasTrailingSlash = record.success["hasTrailingSlash"];
+	let previous = -1;
+	const used = new Set<number>();
+	for (const row of value) {
 		if (
-			typeof pattern !== "string" ||
-			pattern === "" ||
-			seen.has(pattern)
+			!Array.isArray(row) ||
+			row.length !== 3 ||
+			!checkUnsigned(row[0]) ||
+			row[0] <= previous
 		) {
-			return failRead({
-				path: `${itemPath}.pattern`,
-				expected: "a unique nonempty pattern",
-			});
+			return false;
 		}
-		if (typeof hasTrailingSlash !== "boolean") {
-			return failRead({
-				path: `${itemPath}.hasTrailingSlash`,
-				expected: "a boolean",
-			});
+		previous = row[0];
+		for (const list of [row[1], row[2]]) {
+			if (!Array.isArray(list)) {
+				return false;
+			}
+			for (const index of list) {
+				if (!checkUnsigned(index) || index >= count) {
+					return false;
+				}
+				used.add(index);
+			}
 		}
-		const segments = readSegments(
-			record.success["segments"],
-			`${itemPath}.segments`,
-		);
-		if (Result.isFailure(segments)) {
-			return Result.fail(segments.failure);
-		}
-		if (segments.success.at(-1)?.kind === "index") {
-			return failRead({
-				path: itemPath,
-				expected: "a flat pattern without an index segment",
-			});
-		}
-		seen.add(pattern);
-		endpoints.push({
-			kind: "flat",
-			pattern,
-			segments: segments.success,
-			hasTrailingSlash,
-		});
 	}
-	return Result.succeed(endpoints);
+	return used.size === count;
 }
 
 function readImmediatePackRoute(
@@ -657,6 +774,23 @@ function readImmediatePackRoute(
 	if (hasServerLoader !== undefined && typeof hasServerLoader !== "boolean") {
 		return failRead({
 			path: `${path}.hasServerLoader`,
+			expected: "a boolean",
+		});
+	}
+	const pathGuards = fields[IMMEDIATE_PACK_PROTOCOL.pathGuards];
+	if (
+		pathGuards !== undefined &&
+		!checkPathGuards(pathGuards, compiledPattern.success.segments.length)
+	) {
+		return failRead({
+			path: `${path}.${IMMEDIATE_PACK_PROTOCOL.pathGuards}`,
+			expected: "bounded path guards",
+		});
+	}
+	const serverCheck = fields[IMMEDIATE_PACK_PROTOCOL.serverCheck];
+	if (serverCheck !== undefined && typeof serverCheck !== "boolean") {
+		return failRead({
+			path: `${path}.${IMMEDIATE_PACK_PROTOCOL.serverCheck}`,
 			expected: "a boolean",
 		});
 	}
@@ -700,10 +834,6 @@ function readImmediatePackRoute(
 		}
 		clientOnlySearchShape = shape.success;
 	}
-	const cssBundles = readOptionalStringArray(fields, "cssBundles", path);
-	if (Result.isFailure(cssBundles)) {
-		return Result.fail(cssBundles.failure);
-	}
 	const errorView = readErrorView(fields, path, pattern);
 	if (Result.isFailure(errorView)) {
 		return Result.fail(errorView.failure);
@@ -711,9 +841,8 @@ function readImmediatePackRoute(
 	return Result.succeed({
 		...errorView.success,
 		pattern,
-		...(cssBundles.success.length === 0
-			? {}
-			: { cssBundles: cssBundles.success }),
+		...(pathGuards === undefined ? {} : { pathGuards }),
+		...(serverCheck === undefined ? {} : { serverCheck }),
 		compiledPattern: compiledPattern.success,
 		hasServerLoader: hasServerLoader === true,
 		resolution,
@@ -761,9 +890,18 @@ function readImmediatePack(
 	if (Result.isFailure(cssBundleUrls)) {
 		return Result.fail(cssBundleUrls.failure);
 	}
+	const rawStyles = fields[IMMEDIATE_PACK_PROTOCOL.styles];
+	const styles = rawStyles === undefined ? [] : rawStyles;
+	if (!checkPackStyles(styles, cssBundleUrls.success.length)) {
+		return failRead({
+			path: `${path}.${IMMEDIATE_PACK_PROTOCOL.styles}`,
+			expected: "sorted pack style indices",
+		});
+	}
 	return Result.succeed({
 		id,
 		shellPattern,
+		...(styles.length === 0 ? {} : { styles }),
 		importUrl,
 		depUrls: depUrls.success,
 		cssBundleUrls: cssBundleUrls.success,
@@ -826,18 +964,73 @@ export function readFailurePosition(
 			});
 }
 
+/** Proofs may only go to a canonical, same-origin Vorma subscription path. */
+export function checkLivePath(path: unknown): path is string {
+	if (
+		typeof path !== "string" ||
+		!path.endsWith(HTTP_PROTOCOL.coherence.live.path)
+	) {
+		return false;
+	}
+	const canonical = canonicalizeRequestPath(path);
+	return (
+		Result.isSuccess(canonical) &&
+		canonical.success === path &&
+		path
+			.slice(1)
+			.split("/")
+			.every((raw) => {
+				const segment = decodePathSegment(raw);
+				return (
+					Result.isSuccess(segment) &&
+					!/[/\\\p{Cc}]/u.test(segment.success)
+				);
+			})
+	);
+}
+
 function readPagePayload(
 	fields: JsonRecord,
+	submitted?: ReadonlyArray<RouteRecord | undefined>,
 ): Result.Result<PagePayload, PayloadReadError> {
+	const settings = fields[coherenceFields.page];
+	let coherence: PagePayload["coherence"];
+	if (settings !== undefined) {
+		const record = readRecord(settings, "$.coherence");
+		if (Result.isFailure(record)) {
+			return Result.fail(record.failure);
+		}
+		const livePath = record.success[coherenceFields.livePath];
+		if (livePath !== undefined && !checkLivePath(livePath)) {
+			return failRead({
+				path: "$.coherence.livePath",
+				expected: "a canonical Vorma subscription path",
+			});
+		}
+		coherence = livePath === undefined ? {} : { livePath };
+	}
 	const rawRoutes = fields["routes"];
 	if (!Array.isArray(rawRoutes)) {
 		return failRead({ path: "$.routes", expected: "an array" });
 	}
 	const routes: Array<RouteRecord> = [];
 	for (const [index, rawRoute] of rawRoutes.entries()) {
-		const route = readRouteRecord(rawRoute, `$.routes[${index}]`);
+		const route = readRouteRecord(
+			rawRoute,
+			`$.routes[${index}]`,
+			submitted?.[index],
+		);
 		if (Result.isFailure(route)) {
 			return Result.fail(route.failure);
+		}
+		if (
+			route.success.coherenceToken !== undefined &&
+			coherence === undefined
+		) {
+			return failRead({
+				path: "$.coherence",
+				expected: "coherence settings for tagged data",
+			});
 		}
 		routes.push(route.success);
 	}
@@ -887,6 +1080,7 @@ function readPagePayload(
 		return Result.fail(immediatePacks.failure);
 	}
 	return Result.succeed({
+		...(coherence === undefined ? {} : { coherence }),
 		routes,
 		guaranteedPrefixLength: guaranteedPrefixLength ?? 0,
 		failure,
@@ -916,7 +1110,7 @@ function readElement(
 	}
 	if (
 		record.success["cssRules"] !== undefined &&
-		(tag !== "style" || html !== undefined)
+		(tag !== DOCUMENT_PROTOCOL.elements.style || html !== undefined)
 	) {
 		return failRead({
 			path: `${path}.cssRules`,
@@ -1014,12 +1208,13 @@ function checkVisibleAscii(value: unknown): value is string {
 /** Reads a navigation payload. */
 export function readNavPayload(
 	raw: unknown,
+	submitted?: ReadonlyArray<RouteRecord | undefined>,
 ): Result.Result<NavPayload, PayloadReadError> {
 	const record = readRecord(raw, "$");
 	if (Result.isFailure(record)) {
 		return Result.fail(record.failure);
 	}
-	const routePayload = readPagePayload(record.success);
+	const routePayload = readPagePayload(record.success, submitted);
 	if (Result.isFailure(routePayload)) {
 		return Result.fail(routePayload.failure);
 	}
@@ -1097,8 +1292,29 @@ export function readBootstrapPayload(
 			expected: `a visible ASCII build identifier other than ${HTTP_PROTOCOL.unnamedBuildQueryValue}`,
 		});
 	}
+	const apiVersion = record.success["apiVersion"];
+	if (!checkVisibleAscii(apiVersion)) {
+		return failRead({ path: "$.apiVersion", expected: "an API version" });
+	}
+	const protocolVersion = record.success["protocolVersion"];
+	if (!checkVisibleAscii(protocolVersion)) {
+		return failRead({
+			path: "$.protocolVersion",
+			expected: "a protocol version",
+		});
+	}
+	const runtimeVersion = record.success["runtimeVersion"];
+	if (
+		!checkVisibleAscii(runtimeVersion) ||
+		runtimeVersion === HTTP_PROTOCOL.bundledRuntime
+	) {
+		return failRead({
+			path: "$.runtimeVersion",
+			expected: "a browser runtime version",
+		});
+	}
 	const contractVersion = record.success["contractVersion"];
-	if (contractVersion !== undefined && typeof contractVersion !== "string") {
+	if (!checkVisibleAscii(contractVersion)) {
 		return failRead({ path: "$.contractVersion", expected: "a string" });
 	}
 	const destination = record.success["destination"];
@@ -1125,7 +1341,10 @@ export function readBootstrapPayload(
 	return Result.succeed({
 		...routePayload.success,
 		clientBuildId,
+		protocolVersion,
+		runtimeVersion,
 		contractVersion,
+		apiVersion,
 		destination,
 		documentAttrs: documentAttrs.success,
 		devMode: isDev === true,

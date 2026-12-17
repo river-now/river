@@ -45,3 +45,53 @@ impl fmt::Debug for AcquisitionCapability {
 			.finish()
 	}
 }
+
+/// A renewal can lose the COMMIT reply after the database rotates its token.
+/// Only the supervisor retains both alternatives. It stops the task's local
+/// authority and uses the alternatives solely to settle the locked claim.
+#[derive(Debug)]
+pub(crate) enum RenewalTokens<T> {
+	Confirmed(T),
+	CommitUnknown { confirmed: T, proposed: T },
+}
+
+impl<T> RenewalTokens<T> {
+	pub(crate) fn confirmed(&self) -> &T {
+		match self {
+			Self::Confirmed(token)
+			| Self::CommitUnknown {
+				confirmed: token, ..
+			} => token,
+		}
+	}
+
+	pub(crate) fn proposed(&self) -> Option<&T> {
+		match self {
+			Self::Confirmed(_) => None,
+			Self::CommitUnknown { proposed, .. } => Some(proposed),
+		}
+	}
+
+	pub(crate) fn map<'a, U>(&'a self, mapper: impl Fn(&'a T) -> U) -> RenewalTokens<U> {
+		match self {
+			Self::Confirmed(token) => RenewalTokens::Confirmed(mapper(token)),
+			Self::CommitUnknown {
+				confirmed,
+				proposed,
+			} => RenewalTokens::CommitUnknown {
+				confirmed: mapper(confirmed),
+				proposed: mapper(proposed),
+			},
+		}
+	}
+
+	pub(crate) fn matches(&self, predicate: impl Fn(&T) -> subtle::Choice) -> bool {
+		match self {
+			Self::Confirmed(token) => predicate(token).into(),
+			Self::CommitUnknown {
+				confirmed,
+				proposed,
+			} => (predicate(confirmed) | predicate(proposed)).into(),
+		}
+	}
+}

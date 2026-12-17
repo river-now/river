@@ -8,9 +8,12 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
+use tokio_util::sync::CancellationToken;
 
-use crate::bundler::{BundleClientInput, ClientBundleOutput, bundle_client};
-use crate::config::{ResolvedLayout, VormaBuildConfig, resolve_path};
+use crate::bundler::{
+	BundleClientInput, ClientBundleOutput, DevGraph, ModuleRevisions, bundle_client,
+};
+use crate::config::{ResolvedLayout, VormaBuildConfig, normalize_lexical_path};
 use crate::contract::{
 	BUILD_PUBLIC_DIR_NAME, PROD_LOCK_FILE_NAME, PROD_STAGING_DIR_PREFIX, RuntimeMode,
 	STAGING_DIR_NAME, VERIFY_BUILD_DIR_ARG_PLACEHOLDER,
@@ -22,12 +25,12 @@ use crate::metadata::{
 	AssembleMetadataInput, DevMetadataExtras, ServerBuildMetadata, assemble_metadata,
 	compute_css_link_replacements, write_metadata_atomically,
 };
-use crate::process::{run_pre_build_hooks, run_supervised_command, substitute_or_append_arg};
+use crate::process::{run_pre_build_hooks, run_supervised_command, substitute_or_append_path};
 use crate::public_assets::{
 	collect_and_publish_static_public_assets, scan_static_public_assets_for_tsgen,
 };
 use crate::publication::{hash_staged_public_files, lock_output, publish_build};
-use crate::tsgen::{render_generated_types, write_generated_modules};
+use crate::tsgen::{GeneratedTypesInput, render_generated_types, write_generated_modules};
 
 /// Summary returned after a successful production or development build pass.
 #[derive(Clone, Debug)]
@@ -38,10 +41,12 @@ pub struct BuildSummary {
 	pub declarations_hash: String,
 	/// Final build directory containing `metadata.json` and `public/`.
 	pub build_dir: PathBuf,
-	/// Path to the written `vorma.gen.ts` file.
+	/// Path to the written `vorma.gen.app.ts` file.
 	pub client_module_out_file: PathBuf,
 	/// Path to the sibling `vorma.gen.assets.ts` file.
 	pub asset_module_out_file: PathBuf,
+	/// Path to the sibling type-only checks. Include this file in the TypeScript project.
+	pub check_module_out_file: PathBuf,
 	/// Number of client view route patterns recorded in `metadata.json`.
 	pub view_count: usize,
 	/// Number of published files under `<build_dir>/public/`.
@@ -55,10 +60,12 @@ pub struct BuildSummary {
 pub struct TsgenSummary {
 	/// Declarations hash read from the Rust server contract.
 	pub declarations_hash: String,
-	/// Path to the written `vorma.gen.ts` file.
+	/// Path to the written `vorma.gen.app.ts` file.
 	pub client_module_out_file: PathBuf,
 	/// Path to the sibling `vorma.gen.assets.ts` file.
 	pub asset_module_out_file: PathBuf,
+	/// Path to the sibling type-only checks. Include this file in the TypeScript project.
+	pub check_module_out_file: PathBuf,
 	/// Number of client view route patterns declared in the generated types.
 	pub view_count: usize,
 	/// Number of static public asset keys discovered under `static_public_assets.src_dir`.
@@ -94,6 +101,8 @@ pub(crate) struct BuildPassInput<'a> {
 
 /// Internal result of one build pass used by both [`build`] and [`crate::dev`].
 pub(crate) struct BuildPassOutput {
+	pub(crate) graph: Option<DevGraph>,
+	pub(crate) module_revisions: ModuleRevisions,
 	pub(crate) summary: BuildSummary,
 	pub(crate) metadata: ServerBuildMetadata,
 	pub(crate) watched_files: BTreeSet<PathBuf>,
@@ -135,32 +144,104 @@ fn sweep_abandoned_prod_staging_dirs(staging: &Dir) -> Result<(), BuildError> {
 	Ok(())
 }
 
-/// Generates `vorma.gen.ts` and its sibling `vorma.gen.assets.ts` without
-/// hashing/copying public assets or bundling browser chunks.
+/// Everything needed to generate a typed API client. Both API-only and
+/// full applications expose the same endpoint contract.
+#[derive(Debug, Clone)]
+pub struct ApiTypescriptConfig {
+	/// Working directory for server commands and relative output paths.
+	pub root_dir: PathBuf,
+	/// Declarations exported by an ApiApp or App.
+	pub contract: crate::ContractSource,
+	/// Directory in which to write the generated API module.
+	pub tsgen_out_dir: PathBuf,
+}
+
+/// The result of generating a standalone API client.
+#[derive(Debug, Clone)]
+pub struct ApiTypescriptSummary {
+	/// Canonical endpoint contract version embedded in the client.
+	pub api_version: String,
+	/// Path to the generated standalone TypeScript client.
+	pub api_module_out_file: PathBuf,
+}
+
+/// Generate an API client without an entry, UI adapter, browser build, or asset directory.
+pub async fn generate_api_typescript(
+	config: &ApiTypescriptConfig,
+) -> Result<ApiTypescriptSummary, BuildError> {
+	generate_api_typescript_until_cancelled(config, &CancellationToken::new()).await
+}
+
+pub(crate) async fn generate_api_typescript_until_cancelled(
+	config: &ApiTypescriptConfig,
+	cancel: &CancellationToken,
+) -> Result<ApiTypescriptSummary, BuildError> {
+	let root_dir =
+		fs::canonicalize(&config.root_dir).map_err(|err| BuildError::io(&config.root_dir, err))?;
+	if !root_dir.is_dir() || config.tsgen_out_dir.as_os_str().is_empty() {
+		return Err(BuildError::InvalidConfig(
+			"API generation requires a project directory and an output directory".into(),
+		));
+	}
+	let contract = load_contract(&config.contract, &root_dir, cancel)
+		.await?
+		.declaration;
+	let api_module_out_file = normalize_lexical_path(&root_dir.join(&config.tsgen_out_dir))
+		.join(crate::contract::API_MODULE_FILE_NAME);
+	let api_version = contract
+		.contract
+		.client_contract()
+		.map_err(|error| BuildError::Contract(error.to_string()))?
+		.api_version;
+	let source = crate::tsgen::render_api_typescript(&contract.contract, &api_version)?;
+	crate::tsgen::write_generated_types_atomically(&[(&api_module_out_file, &source)])?;
+	Ok(ApiTypescriptSummary {
+		api_version,
+		api_module_out_file,
+	})
+}
+
+/// Generates client, asset, and export check modules without
+/// copying public assets or bundling browser chunks. Compiler-referenced
+/// assets are hashed to check agreement with Rust declarations.
 pub async fn generate_typescript(config: &VormaBuildConfig) -> Result<TsgenSummary, BuildError> {
+	generate_typescript_until_cancelled(config, &CancellationToken::new()).await
+}
+
+pub(crate) async fn generate_typescript_until_cancelled(
+	config: &VormaBuildConfig,
+	cancel: &CancellationToken,
+) -> Result<TsgenSummary, BuildError> {
 	let started = Instant::now();
 	let layout = config.resolve_layout(RuntimeMode::Prod)?;
 
-	run_pre_build_hooks(&config.pre_build_hooks, &layout.root_dir).await?;
+	run_pre_build_hooks(&config.pre_build_hooks, &layout.root_dir, cancel).await?;
 	layout.verify_entry_file_exists()?;
-	let contract = load_contract(&config.contract, &layout.root_dir, &BTreeMap::new()).await?;
+	let contract = load_contract(&config.contract, &layout.root_dir, cancel)
+		.await?
+		.declaration;
 	let view_files = resolve_client_view_files(config, &layout, &contract)?;
 	let not_found_view_file = resolve_not_found_view_file(config, &layout, &contract)?;
 	let error_files = resolve_error_view_files(config, &layout, &contract)?;
 	let public_assets = match &layout.static_public_assets_src_dir {
-		Some(src) => scan_static_public_assets_for_tsgen(src, &layout.asset_boundary()?)?,
+		Some(src) => scan_static_public_assets_for_tsgen(
+			src,
+			&layout.asset_boundary()?,
+			&contract.contract.required_public_assets,
+		)?,
 		None => Default::default(),
 	};
 
-	let generated_types = render_generated_types(
-		&error_files,
-		&contract,
-		Some(&layout.entry_file),
-		&view_files,
-		not_found_view_file.as_deref(),
-		&layout.client_module_out_file,
-		config.client.ui_adapter,
-	)?;
+	public_assets.verify_references(&contract.contract.required_public_assets)?;
+	let generated_types = render_generated_types(GeneratedTypesInput {
+		contract: &contract,
+		client_entry_file: Some(&layout.entry_file),
+		view_files_by_pattern: &view_files,
+		error_view_files: &error_files,
+		not_found_view_file: not_found_view_file.as_deref(),
+		client_module_out_file: &layout.client_module_out_file,
+		ui_adapter: config.client.ui_adapter,
+	})?;
 	let assets_path = write_generated_modules(
 		&layout.client_module_out_file,
 		generated_types,
@@ -169,6 +250,7 @@ pub async fn generate_typescript(config: &VormaBuildConfig) -> Result<TsgenSumma
 
 	Ok(TsgenSummary {
 		declarations_hash: contract.declarations_hash,
+		check_module_out_file: crate::tsgen::check_module_path(&layout.client_module_out_file),
 		client_module_out_file: layout.client_module_out_file,
 		asset_module_out_file: assets_path,
 		view_count: view_files.len(),
@@ -191,7 +273,20 @@ pub async fn build(config: &VormaBuildConfig) -> Result<BuildSummary, BuildError
 /// Use a separate dist directory for each deployment as required by [`build`].
 pub async fn build_with_verifier<F, Fut>(
 	config: &VormaBuildConfig,
-	verify_staged_dir: F,
+	verify_staged_dir_fn: F,
+) -> Result<BuildSummary, BuildError>
+where
+	F: FnOnce(PathBuf) -> Fut,
+	Fut: Future<Output = Result<(), BuildError>>,
+{
+	build_with_verifier_until_cancelled(config, verify_staged_dir_fn, &CancellationToken::new())
+		.await
+}
+
+pub(crate) async fn build_with_verifier_until_cancelled<F, Fut>(
+	config: &VormaBuildConfig,
+	verify_staged_dir_fn: F,
+	cancel: &CancellationToken,
 ) -> Result<BuildSummary, BuildError>
 where
 	F: FnOnce(PathBuf) -> Fut,
@@ -217,9 +312,10 @@ where
 		.open_dir(&cleanup.name)
 		.map_err(|err| BuildError::io(&staging_parent, err))?;
 	sweep_abandoned_prod_staging_dirs(&staging)?;
-	run_pre_build_hooks(&config.pre_build_hooks, &layout.root_dir).await?;
+	run_pre_build_hooks(&config.pre_build_hooks, &layout.root_dir, cancel).await?;
 	layout.verify_client_inputs_exist()?;
-	let contract = load_contract(&config.contract, &layout.root_dir, &BTreeMap::new()).await?;
+	let loaded = load_contract(&config.contract, &layout.root_dir, cancel).await?;
+	let contract = &loaded.declaration;
 
 	crate::publication::validate_output_lock(&lock, &layout.dist_dir, PROD_LOCK_FILE_NAME)?;
 	let stage = crate::publication::BuildStage::new(&staging_parent, PROD_STAGING_DIR_PREFIX)?;
@@ -229,7 +325,7 @@ where
 	let mut pass = run_build_into_dir(BuildPassInput {
 		config,
 		layout: &layout,
-		contract: &contract,
+		contract,
 		mode: RuntimeMode::Prod,
 		target_build_dir: stage_dir,
 		dev_extras: DevMetadataExtras::default(),
@@ -239,24 +335,30 @@ where
 	.await?;
 
 	let expected_public_hashes = hash_staged_public_files(stage_dir, &pass.metadata)?;
+	let expected_maps = (config.client.prod_sourcemap_mode
+		== crate::config::ProdSourcemapMode::Hidden)
+		.then(|| crate::publication::record_staged_maps(stage_dir))
+		.transpose()?;
 
-	verify_staged_dir(stage_dir.to_owned()).await?;
+	verify_staged_dir_fn(stage_dir.to_owned()).await?;
 
 	if let Some(verify_cmd) = &config.verify_server_cmd {
-		let resolved_cmd = substitute_or_append_arg(
-			verify_cmd,
-			VERIFY_BUILD_DIR_ARG_PLACEHOLDER,
-			&stage_dir.to_string_lossy(),
-		);
-		run_supervised_command(&resolved_cmd, &layout.root_dir, &BTreeMap::new()).await?;
+		let resolved_cmd =
+			substitute_or_append_path(verify_cmd, VERIFY_BUILD_DIR_ARG_PLACEHOLDER, stage_dir);
+		run_supervised_command(&resolved_cmd, &layout.root_dir, &BTreeMap::new(), cancel).await?;
 	}
 
+	loaded.verify_staged(stage_dir, &layout, cancel).await?;
+	if cancel.is_cancelled() {
+		return Err(BuildError::Interrupted);
+	}
 	publish_build(
 		&lock,
 		stage_dir,
 		&layout.build_dir,
 		&pass.metadata,
 		&expected_public_hashes,
+		expected_maps.as_ref(),
 	)?;
 	drop(stage);
 
@@ -268,6 +370,14 @@ where
 /// Runs one build pass directly into `input.target_build_dir`.
 pub(crate) async fn run_build_into_dir(
 	input: BuildPassInput<'_>,
+) -> Result<BuildPassOutput, BuildError> {
+	run_incremental_build_into_dir(input, None, ModuleRevisions::default()).await
+}
+
+pub(crate) async fn run_incremental_build_into_dir(
+	input: BuildPassInput<'_>,
+	previous: Option<(DevGraph, &[PathBuf])>,
+	previous_revisions: ModuleRevisions,
 ) -> Result<BuildPassOutput, BuildError> {
 	let BuildPassInput {
 		config,
@@ -293,20 +403,21 @@ pub(crate) async fn run_build_into_dir(
 			src,
 			&layout.asset_boundary()?,
 			&target_public_dir,
-			&layout.serve_url_path_prefix,
+			&layout.asset_base_url,
 		)?,
 		None => Default::default(),
 	});
 
-	let generated_types = render_generated_types(
-		&error_files,
+	public_assets.verify_references(&contract.contract.required_public_assets)?;
+	let generated_types = render_generated_types(GeneratedTypesInput {
 		contract,
-		Some(&layout.entry_file),
-		&view_files,
-		not_found_view_file.as_deref(),
-		&layout.client_module_out_file,
-		config.client.ui_adapter,
-	)?;
+		client_entry_file: Some(&layout.entry_file),
+		view_files_by_pattern: &view_files,
+		error_view_files: &error_files,
+		not_found_view_file: not_found_view_file.as_deref(),
+		client_module_out_file: &layout.client_module_out_file,
+		ui_adapter: config.client.ui_adapter,
+	})?;
 	let assets_path = write_generated_modules(
 		&layout.client_module_out_file,
 		generated_types,
@@ -321,6 +432,8 @@ pub(crate) async fn run_build_into_dir(
 	)?;
 
 	let ClientBundleOutput {
+		graph,
+		module_revisions,
 		client_entry,
 		client_views,
 		error_views,
@@ -328,31 +441,32 @@ pub(crate) async fn run_build_into_dir(
 		immediate_packs,
 		emitted_files,
 		watched_files,
-	} = bundle_client(BundleClientInput {
-		root_dir: &layout.root_dir,
-		out_public_dir: &target_public_dir,
-		out_sourcemaps_dir: &target_sourcemaps_dir,
-		serve_url_path_prefix: &layout.serve_url_path_prefix,
-		entry_file: &layout.entry_file,
-		client_module_out_file: &layout.client_module_out_file,
-		contract,
-		view_files_by_pattern: &view_files,
-		error_files_by_pattern: &error_files,
-		not_found_view_file: not_found_view_file.as_deref(),
-		client: &config.client,
-		public_assets: &public_assets,
-		mode,
-	})
+	} = bundle_client(
+		BundleClientInput {
+			root_dir: &layout.root_dir,
+			out_public_dir: &target_public_dir,
+			out_sourcemaps_dir: &target_sourcemaps_dir,
+			asset_base_url: &layout.asset_base_url,
+			entry_file: &layout.entry_file,
+			client_module_out_file: &layout.client_module_out_file,
+			contract,
+			view_files_by_pattern: &view_files,
+			error_files_by_pattern: &error_files,
+			not_found_view_file: not_found_view_file.as_deref(),
+			client: &config.client,
+			public_assets: &public_assets,
+			mode,
+			dev_revision: dev_extras.revision,
+			previous_revisions,
+			refresh_renderer: layout.refresh_renderer,
+		},
+		previous,
+	)
 	.await?;
-	let keeps_hidden_sourcemaps = mode == RuntimeMode::Prod
-		&& config.client.prod_sourcemap_mode == crate::config::ProdSourcemapMode::Hidden;
-	if keeps_hidden_sourcemaps {
-		crate::publication::record_staged_maps(target_build_dir)?;
-	}
 
 	let mut metadata = assemble_metadata(AssembleMetadataInput {
 		mode,
-		serve_url_path_prefix: &layout.serve_url_path_prefix,
+		asset_base_url: &layout.asset_base_url,
 		contract,
 		public_assets: &public_assets,
 		emitted_files: &emitted_files,
@@ -392,6 +506,7 @@ pub(crate) async fn run_build_into_dir(
 		client_build_id: metadata.client_build_id.clone(),
 		declarations_hash: metadata.declarations_hash.clone(),
 		build_dir: target_build_dir.to_path_buf(),
+		check_module_out_file: crate::tsgen::check_module_path(&layout.client_module_out_file),
 		client_module_out_file: layout.client_module_out_file.clone(),
 		asset_module_out_file: assets_path,
 		view_count: metadata.client_views.len(),
@@ -400,6 +515,8 @@ pub(crate) async fn run_build_into_dir(
 	};
 
 	Ok(BuildPassOutput {
+		graph,
+		module_revisions,
 		summary,
 		metadata,
 		watched_files,
@@ -440,7 +557,7 @@ pub(crate) fn resolve_client_view_files(
 			.cloned()
 			.or_else(|| declared_file.map(|file| declared_view_path(config, file)))
 		{
-			merged.insert(pattern.clone(), resolve_path(&layout.root_dir, &file));
+			merged.insert(pattern.clone(), layout.resolve_path(&file));
 		}
 	}
 	if let Some(unknown) = config
@@ -461,7 +578,10 @@ pub(crate) fn resolve_client_view_files(
 			)));
 		}
 	}
-	crate::declaration_contract::validate_views(&contract.contract, &merged)?;
+	contract
+		.contract
+		.validate_pack_modules(&merged)
+		.map_err(BuildError::Contract)?;
 	Ok(merged)
 }
 
@@ -483,7 +603,7 @@ fn resolve_error_view_files(
 		.error_views
 		.iter()
 		.map(|(pattern, file)| {
-			let path = resolve_path(&layout.root_dir, &declared_view_path(config, file));
+			let path = layout.resolve_path(&declared_view_path(config, file));
 			if !path.is_file() {
 				return Err(BuildError::InvalidConfig(format!(
 					"error view file for pattern {pattern:?} does not exist: {}",
@@ -508,7 +628,7 @@ fn resolve_not_found_view_file(
 	else {
 		return Ok(None);
 	};
-	let resolved = resolve_path(&layout.root_dir, &declared_view_path(config, file));
+	let resolved = layout.resolve_path(&declared_view_path(config, file));
 	if !resolved.is_file() {
 		return Err(BuildError::InvalidConfig(format!(
 			"not-found client view file does not exist: {}",

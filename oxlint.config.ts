@@ -8,7 +8,6 @@ export default defineConfig({
 		"examples/**",
 		"**/dist-*/**",
 		"**/target/**",
-		"**/vorma.gen.ts",
-		"**/vorma.gen.assets.ts",
+		"**/vorma.gen.*.ts",
 	],
 });

@@ -5,8 +5,15 @@ import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import type * as Schedule from "effect/Schedule";
 import * as Scope from "effect/Scope";
+import { BUILD_REFUSAL_MSG } from "../protocol/contract.ts";
 import { checkNavIdle, getActiveCandidate } from "./candidate-slot.ts";
+import type { ConfirmedInvalidation } from "./coherence.ts";
+import {
+	checkMountedRecordsAffected,
+	invalidateMountedRecords,
+} from "./coherence.ts";
 import { commitFrame } from "./commit.ts";
+import type { CommittedFrame } from "./core-state.ts";
 import type {
 	ActiveRevalidation,
 	ClientCtx,
@@ -119,15 +126,19 @@ export function reloadDocument(
 		),
 	);
 	reportFailure(ctx, "nav", cause);
-	if (leaving !== undefined) {
-		ctx.host.leaveDocument({
-			load: { kind: "reload" },
-			pendingNav: leaving.nav,
-			unsettledTraversal: leaving.unsettledTraversal,
-		});
+	const reloaded =
+		leaving === undefined
+			? ctx.host.reloadDocument()
+			: ctx.host.leaveDocument({
+					load: { kind: "reload" },
+					pendingNav: leaving.nav,
+					unsettledTraversal: leaving.unsettledTraversal,
+				});
+	if (Result.isFailure(reloaded)) {
+		reportFailure(ctx, "nav", reloaded.failure);
 		return;
 	}
-	ctx.host.reloadDocument();
+	cancelActiveImmediateReconciliation(ctx);
 }
 
 export function cancelScheduledRevalidation(ctx: ClientCtx): void {
@@ -194,13 +205,19 @@ export function registerRevalidationDemand(
 		readonly waiter: RevalidationWaiter | undefined;
 		readonly afterSequence?: number;
 		readonly endpoints?: ReadonlySet<string>;
+		readonly invalidation?: ConfirmedInvalidation;
 	},
 ): void {
-	if (
-		getCoreState(ctx).lifecycle === "ready" &&
-		input.endpoints === undefined
-	) {
-		retireAllRouteCache(ctx);
+	// Mutation redirects retire the old data before starting their own read.
+	// Repeating that here would retire the redirect's fresh response as well.
+	if (input.afterSequence === undefined) {
+		invalidateMountedRecords(ctx, input.invalidation?.unaffected);
+		if (
+			getCoreState(ctx).lifecycle === "ready" &&
+			input.endpoints === undefined
+		) {
+			retireAllRouteCache(ctx);
+		}
 	}
 	if (getCoreState(ctx).lifecycle !== "ready") {
 		input.waiter?.(Exit.interrupt());
@@ -221,7 +238,13 @@ export function registerRevalidationDemand(
 					err._tag === "Success"
 						? err.success.cause
 						: Cause.squash(exit.cause);
-				reportFailure(ctx, "revalidation", cause);
+				reportFailure(
+					ctx,
+					Result.isSuccess(err) && err.success.reason === "build-skew"
+						? { source: "revalidation", reason: "build-skew" }
+						: "revalidation",
+					cause,
+				);
 			}
 		}
 		input.waiter?.(exit);
@@ -231,11 +254,12 @@ export function registerRevalidationDemand(
 		sequence: input.afterSequence ?? ++ctx.lastSequence,
 		waiter,
 		skipWorkIndicator: input.skipWorkIndicator,
-		scoped: input.endpoints !== undefined,
+		scoped:
+			input.endpoints !== undefined || input.invalidation !== undefined,
 		queryRead,
 	});
 	ctx.freshness = transition.facts;
-	const reads = refreshActiveQueries(ctx, input.endpoints);
+	const reads = refreshActiveQueries(ctx, input);
 	if (reads.length === 0) {
 		ctx.freshness = settleDemandQueries(
 			ctx.freshness,
@@ -267,6 +291,57 @@ export function registerRevalidationDemand(
 		startAttemptNow(ctx);
 	});
 	syncRevalidationState(ctx);
+}
+
+/** An acknowledged write is a barrier even for a page that was already
+ * preparing. Replace old reads while preserving navigation intent and waiters.
+ * A mutation redirect has already started its own post-write read. */
+export function registerWriteRevalidation(
+	ctx: ClientCtx,
+	input: {
+		readonly skipWorkIndicator: boolean;
+		readonly waiter: RevalidationWaiter | undefined;
+		readonly afterSequence?: number;
+		readonly invalidation?: ConfirmedInvalidation;
+	},
+): void {
+	const barrier =
+		getCoreState(ctx).frame?.coherence !== undefined &&
+		input.afterSequence === undefined;
+	const pending = barrier ? getActiveCandidate(ctx) : undefined;
+	// Live events address subscribed results. A mutation additionally needs
+	// the page middleware to run, even when every loader can be skipped.
+	if (
+		input.invalidation?.source === "live" &&
+		pending === undefined &&
+		ctx.activeImmediateReconciliation === undefined &&
+		ctx.freshness.state.kind === "idle" &&
+		!checkMountedRecordsAffected(ctx, input.invalidation)
+	) {
+		retireAllRouteCache(ctx);
+		const reads = refreshActiveQueries(ctx, input);
+		ctx.runtime.forkInScope(
+			ctx.scope,
+			Effect.map(awaitFreshReads(reads), (exit) => {
+				if (Exit.isFailure(exit)) {
+					reportFailure(
+						ctx,
+						"live-invalidation",
+						Cause.squash(exit.cause),
+					);
+				}
+			}),
+		);
+		return;
+	}
+	if (barrier) {
+		cancelActiveImmediateReconciliation(ctx);
+		cancelActiveRevalidation(ctx, { abandonRunningAttempt: true });
+	}
+	registerRevalidationDemand(ctx, { ...input, immediate: true });
+	if (pending !== undefined && getActiveCandidate(ctx) === pending) {
+		ctx.restartPendingNav();
+	}
 }
 
 /** Starts the attempt for the outstanding demand when nothing else blocks it. */
@@ -465,9 +540,7 @@ function executeRevalidationAttempt(
 						return yield* Effect.fail(
 							new RevalidationError({
 								reason: "build-skew",
-								cause: new Error(
-									"The server refused this build.",
-								),
+								cause: new Error(BUILD_REFUSAL_MSG),
 							}),
 						);
 					case "redirect": {
@@ -511,6 +584,7 @@ function executeRevalidationAttempt(
 									),
 								);
 							} else {
+								cancelActiveImmediateReconciliation(ctx);
 								applyFreshness(
 									ctx,
 									retireDemand(
@@ -719,6 +793,28 @@ export function checkRevalidationOptions(
 	);
 }
 
+/** A server answer has one preparation time, even when client work was reused.
+ * A local transition has no new answer. Its oldest reused output can already
+ * be due for revalidation. Ignore outputs hidden by a view failure.
+ */
+function readFocusPreparationTime(frame: CommittedFrame): number {
+	const serverPreparedAt = frame.cacheWrite.firstPreparedAt;
+	if (serverPreparedAt !== undefined) {
+		return serverPreparedAt;
+	}
+	let oldest = frame.preparedAt;
+	for (const [index, preparedAt] of frame.reusedLayerPreparedAt ?? []) {
+		const entry = frame.entries[index];
+		if (
+			entry !== undefined &&
+			(entry.hasClientLoader || frame.records[index]?.hasServerLoader)
+		) {
+			oldest = Math.min(oldest, preparedAt);
+		}
+	}
+	return oldest;
+}
+
 /** Handles a host focus or visibility revalidation signal when the current page is stale. */
 export function handleFocusRevalidation(ctx: ClientCtx): void {
 	const options = ctx.options.revalidateOnWindowFocus;
@@ -736,7 +832,8 @@ export function handleFocusRevalidation(ctx: ClientCtx): void {
 		getFreshnessAttempt(ctx.freshness).phase === "running" ||
 		getFreshnessAttempt(ctx.freshness).phase === "awaiting-queries" ||
 		coreState.apiEndpointCalls.some((call) => call.kind === "mutation") ||
-		ctx.runtime.monotonicTimeMillis() - frame.preparedAt < staleMillis
+		ctx.runtime.monotonicTimeMillis() - readFocusPreparationTime(frame) <
+			staleMillis
 	) {
 		return;
 	}

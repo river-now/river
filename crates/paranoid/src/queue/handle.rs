@@ -6,23 +6,18 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde::Serialize;
-
 use crate::TaskError;
 use crate::contract::constants as c;
 use crate::db::{Database, Pool, Read, Tx, Write};
 use crate::error::ParanoidError;
 use crate::fleet::ClaimDuration;
-use crate::installation::QueueDeadLetterPolicy;
 use crate::installation::context::RuntimeContext;
 use crate::installation::layout::{PgLayout, V1LegacyLayout};
 use crate::installation::lifecycle::RuntimeLifecycle;
 use crate::installation::mode::SharedRuntimeMode;
 
 use super::claim_token::WorkerClaimToken;
-use super::constants::{
-	MAX_CLAIM_BATCH, MAX_PAYLOAD_JSON_SIZE_LIMIT, MAX_RECLAIM_BATCH, MAX_RETRIES,
-};
+use super::constants::{MAX_CLAIM_BATCH, MAX_PAYLOAD_SIZE_LIMIT, MAX_RECLAIM_BATCH, MAX_RETRIES};
 use super::job_model::{
 	ClaimedJob, DeadLetterId, DeadLetterJob, DeadLetterReason, EnqueueOptions, EnqueueResult, Job,
 	JobId, JobRunAtOrAfter, JobStatus, OwnedJobUpdate,
@@ -38,7 +33,7 @@ use super::worker::model::{TaskRegistry, ValidatedWorkerConfig, WorkerHandle};
 #[derive(Clone)]
 pub struct PgQueue {
 	ctx: Arc<RuntimeContext>,
-	payload_json_size_limit: usize,
+	payload_size_limit: usize,
 }
 
 impl fmt::Debug for PgQueue {
@@ -46,28 +41,28 @@ impl fmt::Debug for PgQueue {
 		formatter
 			.debug_struct("PgQueue")
 			.field("schema", &self.ctx.layout.schema().as_str())
-			.field("payload_json_size_limit", &self.payload_json_size_limit)
+			.field("payload_size_limit", &self.payload_size_limit)
 			.finish()
 	}
 }
 
 impl PgQueue {
-	/// Builds a Queue handle backed by `ctx` with a validated JSON payload size limit.
+	/// Builds a Queue handle backed by `ctx` with a validated payload size limit.
 	pub(crate) fn new(
 		ctx: Arc<RuntimeContext>,
-		payload_json_size_limit: usize,
+		payload_size_limit: usize,
 	) -> Result<Self, ParanoidError> {
-		if payload_json_size_limit == 0 || payload_json_size_limit > MAX_PAYLOAD_JSON_SIZE_LIMIT {
+		if payload_size_limit == 0 || payload_size_limit > MAX_PAYLOAD_SIZE_LIMIT {
 			return Err(ParanoidError::invalid_input(
-				"payload_json_size_limit",
+				"payload_size_limit",
 				format!(
-					"queue payload JSON size limit must be between 1 and {MAX_PAYLOAD_JSON_SIZE_LIMIT} bytes"
+					"queue payload size limit must be between 1 and {MAX_PAYLOAD_SIZE_LIMIT} bytes"
 				),
 			));
 		}
 		Ok(Self {
 			ctx,
-			payload_json_size_limit,
+			payload_size_limit,
 		})
 	}
 
@@ -85,12 +80,13 @@ impl PgQueue {
 	/// [`ParanoidErrorKind::QueuePaused`](crate::ParanoidErrorKind::QueuePaused) or
 	/// [`ParanoidErrorKind::TaskPaused`](crate::ParanoidErrorKind::TaskPaused).
 	///
-	/// The serialized JSON payload must have at most 100 nested arrays or objects along any path
-	/// and at most this handle's `payload_json_size_limit` bytes.
-	pub async fn enqueue<T: Serialize>(
+	/// Encoded payloads must fit `payload_size_limit`. JSON may contain at most 100 nested containers.
+	/// Until V1 cutover only the original JSON schema, normal priority and recorded
+	/// terminal policy are available.
+	pub async fn enqueue<T, E: std::error::Error + Send + Sync + 'static>(
 		&self,
 		database: impl Database<Write>,
-		def: &TaskDef<T>,
+		def: &TaskDef<T, E>,
 		payload: &T,
 		options: EnqueueOptions,
 	) -> Result<EnqueueResult, ParanoidError> {
@@ -99,21 +95,25 @@ impl PgQueue {
 			.lifecycle
 			.enter_work()
 			.ok_or_else(ParanoidError::runtime_stopped)?;
-		let request = prepare_enqueue_request(def, payload, options, self.payload_json_size_limit)?;
-		self.ctx
-			.write(database, c::QUEUE_ENQUEUE_LABEL, async |tx| {
-				super::storage::write::enqueue(tx, &self.ctx, &request).await
-			})
-			.await
+		let request = prepare_enqueue_request(def, payload, options, self.payload_size_limit)?;
+		super::storage::write::enqueue(database, &self.ctx, &request).await
 	}
 
-	/// Claims the earliest due pending jobs matching `request.task_names`, up to
-	/// `request.limit` capped at [`MAX_CLAIM_BATCH`]. Native storage uses one claim statement.
+	/// Claims due jobs in strict [`priority`](super::JobPriority) order matching `request.tasks`, up to
+	/// `request.limit` capped at [`MAX_CLAIM_BATCH`]. Native storage uses one claim statement
+	/// unless other transactions lock or change candidates in a batch.
 	/// In a caller's transaction a savepoint protects the whole batch if decoding fails
 	/// after PostgreSQL updates the rows.
 	///
 	/// Accepts either a [`&Pool<Write>`](crate::db::Pool) (running in its own transaction) or
 	/// a caller's [`&mut Tx<Write>`](crate::db::Tx). The queue skips tasks with paused claims.
+	///
+	/// With a pool, if the caller abandons a claim before delivery or the commit
+	/// outcome is unknown, the runtime tries to return only this batch's still
+	/// unstarted claims to pending. Cleanup is best effort. Stale-job recovery
+	/// remains necessary after a crash or database failure. With a caller-owned
+	/// transaction, only the caller decides whether to commit the claims. Roll
+	/// back that transaction if the operation was interrupted before delivery.
 	pub async fn claim_due(
 		&self,
 		database: impl Database<Write>,
@@ -124,8 +124,15 @@ impl PgQueue {
 			.lifecycle
 			.enter_work()
 			.ok_or_else(ParanoidError::runtime_stopped)?;
-		if request.task_names.is_empty() {
+		if request.tasks.is_empty() {
 			return Ok(Vec::new());
+		}
+		let mut names = std::collections::HashSet::new();
+		if request.tasks.iter().any(|task| !names.insert(&task.name)) {
+			return Err(ParanoidError::invalid_input(
+				"tasks",
+				"each task can appear only once per claim request",
+			));
 		}
 		let effective_limit = request.limit.get().min(MAX_CLAIM_BATCH);
 		let owner = WorkerOwnerId::generate(request.worker_name)?;
@@ -133,13 +140,23 @@ impl PgQueue {
 		for _ in 0..effective_limit {
 			tokens.push(WorkerClaimToken::generate()?);
 		}
-		let claimed = self
+		let pooled = database.standalone_pool().is_some();
+		let mut undelivered = None;
+		let result = self
 			.ctx
 			.write_with_savepoint(database, c::QUEUE_CLAIM_DUE_LABEL, async |tx| {
-				super::storage::write::claim_due(tx, &self.ctx, request.task_names, &owner, &tokens)
-					.await
+				let jobs =
+					super::storage::write::claim_due(tx, &self.ctx, request.tasks, &owner, &tokens)
+						.await?;
+				if pooled && !jobs.is_empty() {
+					undelivered = Some(super::runtime_helpers::UndeliveredBatch::arm(
+						tx, &self.ctx, &jobs, None,
+					));
+				}
+				Ok(jobs)
 			})
-			.await?;
+			.await;
+		let claimed = super::runtime_helpers::finish_claim_delivery(result, undelivered)?;
 		Ok(claimed
 			.into_iter()
 			.map(|claim| PgClaimedJob {
@@ -160,11 +177,7 @@ impl PgQueue {
 			.lifecycle
 			.enter_work()
 			.ok_or_else(ParanoidError::runtime_stopped)?;
-		self.ctx
-			.write(database, c::QUEUE_CANCEL_PENDING_LABEL, async |tx| {
-				super::storage::maintenance::cancel_pending_job(tx, &self.ctx, job_id).await
-			})
-			.await
+		super::storage::maintenance::cancel_pending_job(database, &self.ctx, job_id).await
 	}
 
 	/// Resets a failed job to pending with `retry_count = 0`, due at `run_at_or_after` (or at the
@@ -182,16 +195,7 @@ impl PgQueue {
 			.lifecycle
 			.enter_work()
 			.ok_or_else(ParanoidError::runtime_stopped)?;
-		self.ctx
-			.write(database, c::QUEUE_RETRY_FAILED_LABEL, async |tx| {
-				super::storage::maintenance::retry_failed_job(
-					tx,
-					&self.ctx,
-					job_id,
-					run_at_or_after,
-				)
-				.await
-			})
+		super::storage::maintenance::retry_failed_job(database, &self.ctx, job_id, run_at_or_after)
 			.await
 	}
 
@@ -213,18 +217,14 @@ impl PgQueue {
 		let new_job_id = JobId::generate().map_err(|error| {
 			ParanoidError::internal_with_source("queue job id generation failed", error)
 		})?;
-		self.ctx
-			.write(database, c::QUEUE_REQUEUE_DEAD_LETTER_LABEL, async |tx| {
-				super::storage::maintenance::requeue_dead_letter(
-					tx,
-					&self.ctx,
-					dead_letter_id,
-					new_job_id,
-					run_at_or_after,
-				)
-				.await
-			})
-			.await
+		super::storage::maintenance::requeue_dead_letter(
+			database,
+			&self.ctx,
+			dead_letter_id,
+			new_job_id,
+			run_at_or_after,
+		)
+		.await
 	}
 
 	/// Deletes the dead letter with `dead_letter_id`.
@@ -238,11 +238,7 @@ impl PgQueue {
 			.lifecycle
 			.enter_work()
 			.ok_or_else(ParanoidError::runtime_stopped)?;
-		self.ctx
-			.write(database, c::QUEUE_DELETE_DEAD_LETTER_LABEL, async |tx| {
-				super::storage::maintenance::delete_dead_letter(tx, &self.ctx, dead_letter_id).await
-			})
-			.await
+		super::storage::maintenance::delete_dead_letter(database, &self.ctx, dead_letter_id).await
 	}
 
 	/// Pauses the selected operations without changing any other pause.
@@ -281,11 +277,7 @@ impl PgQueue {
 			.lifecycle
 			.enter_work()
 			.ok_or_else(ParanoidError::runtime_stopped)?;
-		self.ctx
-			.write(database, c::QUEUE_PAUSE_LABEL, async |tx| {
-				super::storage::maintenance::change_pause(tx, &self.ctx, target, change).await
-			})
-			.await
+		super::storage::maintenance::change_pause(database, &self.ctx, target, change).await
 	}
 
 	/// Returns the operations that this target pauses, or `None` if it pauses neither.
@@ -297,13 +289,12 @@ impl PgQueue {
 		self.reader().pause_state(database, target).await
 	}
 
-	/// Reclaims up to `limit` running jobs with an `execution_heartbeat_at` older than the
-	/// installation's stale threshold, oldest heartbeat first.
+	/// Reclaims up to `limit` running jobs past their own heartbeat deadline, earliest deadline first.
 	///
 	/// Unstarted claims return to pending without consuming a retry. Started claims consume one
 	/// retry and return to pending when retries remain, or mark failed / move to dead-letter
-	/// storage (`ExecutionExpired`) according to the installation's
-	/// [`QueueDeadLetterPolicy`](crate::installation::QueueDeadLetterPolicy).
+	/// storage (`ExecutionExpired`) according to the job’s
+	/// [`QueueDeadLetterPolicy`](super::QueueDeadLetterPolicy).
 	pub async fn reclaim_stale_running_jobs(
 		&self,
 		database: impl Database<Write>,
@@ -321,14 +312,17 @@ impl PgQueue {
 		let label = c::QUEUE_RECLAIM_STALE_LABEL;
 		// Dead-letter recovery generates IDs in chunks. A later chunk can encounter
 		// an unsupported format after earlier chunks have changed jobs.
-		if self.ctx.queue_recovery.dead_letters() == QueueDeadLetterPolicy::MoveToDeadLetters
-			&& limit.get() > MAX_RECLAIM_BATCH
-		{
+		if limit.get() > MAX_RECLAIM_BATCH {
 			self.ctx
 				.write_with_savepoint(database, label, reclaim)
 				.await
 		} else {
-			self.ctx.write(database, label, reclaim).await
+			super::storage::maintenance::reclaim_stale_running_jobs(
+				database,
+				&self.ctx,
+				limit.get(),
+			)
+			.await
 		}
 	}
 
@@ -346,14 +340,11 @@ impl PgQueue {
 			.enter_work()
 			.ok_or_else(ParanoidError::runtime_stopped)?;
 		let pass = options.validated()?;
-		self.ctx
-			.write(database, c::QUEUE_CLEANUP_LABEL, async |tx| {
-				super::storage::maintenance::cleanup(tx, &self.ctx, pass).await
-			})
-			.await
+		super::storage::maintenance::cleanup(database, &self.ctx, pass).await
 	}
 
-	/// Starts a long-running worker on this runtime's pools.
+	/// Starts a long-running worker on the Tokio runtime that started Paranoid.
+	/// The worker can outlive the caller's own runtime.
 	///
 	/// The worker automatically observes [`Paranoid::initiate_shutdown`](crate::runtime::Paranoid::initiate_shutdown)
 	/// and holds a runtime work guard until its in-flight jobs and maintenance tasks drain cleanly.
@@ -363,13 +354,9 @@ impl PgQueue {
 			.lifecycle
 			.enter_work()
 			.ok_or_else(ParanoidError::runtime_stopped)?;
-		let validated = ValidatedWorkerConfig::from_pg_config(&config, self.ctx.queue_recovery)?;
-		let tokio_handle = tokio::runtime::Handle::try_current().map_err(|_| {
-			ParanoidError::internal("queue worker requires an active Tokio runtime")
-		})?;
+		let validated = ValidatedWorkerConfig::from_pg_config(&config)?;
 		Ok(super::worker::steps::spawn_worker(
 			Arc::clone(&self.ctx),
-			&tokio_handle,
 			work_guard,
 			config.worker_name,
 			config.task_registry,
@@ -380,8 +367,9 @@ impl PgQueue {
 
 /// Inputs for [`PgQueue::claim_due`].
 pub struct PgClaimDueRequest<'a> {
-	/// Tasks that the caller can execute.
-	pub task_names: &'a [TaskName],
+	/// Tasks that the caller can execute, each listed once. Derive each entry
+	/// with [`TaskReader::claim`](super::TaskReader::claim). Unsupported representations stay pending.
+	pub tasks: &'a [super::TaskClaim],
 	/// Logical worker name prefixing the diagnostic `WorkerOwnerId` label.
 	pub worker_name: &'a WorkerName,
 	/// Maximum number of due pending jobs to claim in this statement (capped at [`MAX_CLAIM_BATCH`]).
@@ -439,12 +427,8 @@ impl PgClaimedJob {
 			.lifecycle
 			.enter_work()
 			.ok_or_else(ParanoidError::runtime_stopped)?;
-		let update = self
-			.ctx
-			.write(database, c::QUEUE_START_EXECUTION_LABEL, async |tx| {
-				super::storage::write::start_execution(tx, &self.ctx, &self.claim).await
-			})
-			.await?;
+		let update =
+			super::storage::write::start_execution(database, &self.ctx, &self.claim).await?;
 		require_applied(update)
 	}
 
@@ -455,12 +439,7 @@ impl PgClaimedJob {
 			.lifecycle
 			.enter_cleanup()
 			.ok_or_else(ParanoidError::runtime_stopped)?;
-		let update = self
-			.ctx
-			.write(database, c::QUEUE_HEARTBEAT_LABEL, async |tx| {
-				super::storage::write::heartbeat(tx, &self.ctx, &self.claim).await
-			})
-			.await?;
+		let update = super::storage::write::heartbeat(database, &self.ctx, &self.claim).await?;
 		require_applied(update)
 	}
 
@@ -471,12 +450,7 @@ impl PgClaimedJob {
 			.lifecycle
 			.enter_cleanup()
 			.ok_or_else(ParanoidError::runtime_stopped)?;
-		let update = self
-			.ctx
-			.write(database, c::QUEUE_COMPLETE_LABEL, async |tx| {
-				super::storage::write::complete(tx, &self.ctx, &self.claim).await
-			})
-			.await?;
+		let update = super::storage::write::complete(database, &self.ctx, &self.claim).await?;
 		require_applied(update)
 	}
 
@@ -514,18 +488,13 @@ impl PgClaimedJob {
 			.lifecycle
 			.enter_cleanup()
 			.ok_or_else(ParanoidError::runtime_stopped)?;
-		let update = self
-			.ctx
-			.write(database, c::QUEUE_RETURN_PENDING_LABEL, async |tx| {
-				super::storage::write::return_pending(
-					tx,
-					&self.ctx,
-					&self.claim,
-					ReturnPendingFilter::Any,
-				)
-				.await
-			})
-			.await?;
+		let update = super::storage::write::return_pending(
+			database,
+			&self.ctx,
+			&self.claim,
+			ReturnPendingFilter::Any,
+		)
+		.await?;
 		require_applied(update)
 	}
 
@@ -550,27 +519,22 @@ impl PgClaimedJob {
 			.lifecycle
 			.enter_cleanup()
 			.ok_or_else(ParanoidError::runtime_stopped)?;
-		let update = self
-			.ctx
-			.write(database, c::QUEUE_SCHEDULE_RETRY_LABEL, async |tx| {
-				super::storage::write::schedule_retry(
-					tx,
-					&self.ctx,
-					&self.claim,
-					new_retry_count,
-					delay_micros,
-					&error_msg,
-				)
-				.await
-			})
-			.await?;
+		let update = super::storage::write::schedule_retry(
+			database,
+			&self.ctx,
+			&self.claim,
+			new_retry_count,
+			delay_micros,
+			&error_msg,
+		)
+		.await?;
 		require_applied(update)
 	}
 
 	/// Terminally fails the running job, consuming one attempt and releasing the claim.
 	///
-	/// Under [`QueueDeadLetterPolicy::MoveToDeadLetters`](crate::installation::QueueDeadLetterPolicy::MoveToDeadLetters),
-	/// this atomically marks the job dead-lettered in `paranoid_queue_jobs` with a fresh
+	/// Under [`QueueDeadLetterPolicy::MoveToDeadLetters`](crate::queue::QueueDeadLetterPolicy::MoveToDeadLetters),
+	/// this atomically moves the job to dead-letter history with a fresh
 	/// [`DeadLetterId`] and [`DeadLetterReason::PermanentError`] in a single SQL statement.
 	pub async fn fail(
 		&self,
@@ -588,21 +552,16 @@ impl PgClaimedJob {
 			.lifecycle
 			.enter_cleanup()
 			.ok_or_else(ParanoidError::runtime_stopped)?;
-		let update = self
-			.ctx
-			.write(database, c::QUEUE_FAIL_LABEL, async |tx| {
-				super::storage::write::fail(
-					tx,
-					&self.ctx,
-					&self.claim,
-					&error_msg,
-					RetryConsumption::ConsumeAttempt,
-					DeadLetterReason::PermanentError,
-					None,
-				)
-				.await
-			})
-			.await?;
+		let update = super::storage::write::fail(
+			database,
+			&self.ctx,
+			&self.claim,
+			&error_msg,
+			RetryConsumption::ConsumeAttempt,
+			DeadLetterReason::PermanentError,
+			None,
+		)
+		.await?;
 		match update {
 			OwnedJobUpdate::Applied(_) => Ok(()),
 			OwnedJobUpdate::NotRunning => Err(ParanoidError::claim_lost(
@@ -1040,10 +999,11 @@ pub struct PgWorkerConfig {
 	/// `concurrency.min(MAX_CLAIM_BATCH)`.
 	pub claim_batch_size: Option<NonZeroU32>,
 	/// Positive interval between execution heartbeats; must be strictly less than the
-	/// installation's `queue_recovery.stale_threshold()`.
+	/// stale threshold of every registered task.
 	pub execution_heartbeat_interval: Duration,
 	/// Maximum duration to wait for in-flight jobs to drain after shutdown before aborting
-	/// remaining job tasks and returning unsettled claims to pending.
+	/// remaining job tasks and returning unsettled claims to pending. The worker
+	/// attempts to return claims it has not dispatched as soon as shutdown begins.
 	pub shutdown_grace_period: Duration,
 	/// Optional timeout enforced locally and via transaction-local PostgreSQL `statement_timeout`
 	/// on each worker-owned database operation.

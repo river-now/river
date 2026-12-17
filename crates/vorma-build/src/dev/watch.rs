@@ -10,7 +10,7 @@ use std::time::SystemTime;
 use notify::Watcher;
 use primitives_rs::fs::{Dir, DirIdentity, RelativePath};
 
-use crate::config::{ResolvedLayout, VormaBuildConfig, resolve_path};
+use crate::config::{ResolvedLayout, VormaBuildConfig};
 use crate::contract::IGNORED_WATCH_DIR_NAMES;
 use crate::error::BuildError;
 
@@ -297,7 +297,11 @@ impl DevWatcher {
 		client_dir_fallback: bool,
 	) -> Result<bool, BuildError> {
 		let after = self.snapshot(config, layout, sets)?;
-		let mut changes = diff_snapshots(baseline, &after);
+		let mut changes = SnapshotDiff {
+			before: baseline,
+			after: &after,
+		}
+		.changed_paths();
 		changes.retain(|path| baseline.contains_key(path) || !sets.server_sources.contains(path));
 		let dev = config
 			.dev
@@ -309,8 +313,10 @@ impl DevWatcher {
 			dev,
 			layout,
 			sets,
-			client_dir_fallback,
-			false,
+			super::BuildRecovery {
+				client_dir_fallback,
+				..Default::default()
+			},
 		);
 		if changed.has_work() {
 			self.rescan();
@@ -441,36 +447,30 @@ fn canonicalize_with_existing_ancestor(path: &Path) -> PathBuf {
 struct IgnoredWatchPaths {
 	dist_dir: PathBuf,
 	canonical_dist_dir: PathBuf,
-	client_module_out_file: PathBuf,
-	canonical_client_module_out_file: PathBuf,
-	asset_module_out_file: PathBuf,
-	canonical_asset_module_out_file: PathBuf,
+	generated_modules: BTreeSet<PathBuf>,
 }
 
 impl IgnoredWatchPaths {
 	fn from_layout(layout: &ResolvedLayout) -> Self {
-		let asset_module_out_file = crate::tsgen::asset_module_path(&layout.client_module_out_file);
+		let client = &layout.client_module_out_file;
 		Self {
 			canonical_dist_dir: canonicalize_with_existing_ancestor(&layout.dist_dir),
 			dist_dir: layout.dist_dir.clone(),
-			canonical_client_module_out_file: canonicalize_with_existing_ancestor(
-				&layout.client_module_out_file,
-			),
-			client_module_out_file: layout.client_module_out_file.clone(),
-			canonical_asset_module_out_file: canonicalize_with_existing_ancestor(
-				&asset_module_out_file,
-			),
-			asset_module_out_file,
+			generated_modules: [
+				client.clone(),
+				crate::tsgen::asset_module_path(client),
+				crate::tsgen::check_module_path(client),
+			]
+			.into_iter()
+			.flat_map(|file| [canonicalize_with_existing_ancestor(&file), file])
+			.collect(),
 		}
 	}
 
 	fn is_output_path(&self, path: &Path) -> bool {
 		path.starts_with(&self.dist_dir)
 			|| path.starts_with(&self.canonical_dist_dir)
-			|| path == self.client_module_out_file
-			|| path == self.canonical_client_module_out_file
-			|| path == self.asset_module_out_file
-			|| path == self.canonical_asset_module_out_file
+			|| self.generated_modules.contains(path)
 	}
 
 	fn is_ignored_dir_entry(&self, path: &Path) -> bool {
@@ -490,13 +490,7 @@ impl IgnoredWatchPaths {
 		let should_canonicalize = path
 			.file_name()
 			.and_then(|s| s.to_str())
-			.is_some_and(|name| {
-				matches!(
-					name,
-					crate::contract::CLIENT_MODULE_FILE_NAME
-						| crate::contract::ASSET_MODULE_FILE_NAME
-				)
-			})
+			.is_some_and(|name| crate::contract::GENERATED_MODULE_FILE_NAMES.contains(&name))
 			|| fs::symlink_metadata(path).is_ok_and(|meta| meta.is_symlink());
 		if should_canonicalize
 			&& let Ok(canonical) = fs::canonicalize(path)
@@ -561,7 +555,7 @@ fn collect_watched_entries(
 		roots.extend(
 			hook.watch_paths
 				.iter()
-				.map(|path| resolve_path(&layout.root_dir, path)),
+				.map(|path| layout.resolve_path(path)),
 		);
 	}
 	if let Some(dev) = &config.dev {
@@ -580,8 +574,13 @@ fn collect_watched_entries(
 		if let Some(parent) = root.parent() {
 			dirs.insert(parent.to_owned());
 		}
-		let mut ancestors = BTreeSet::new();
-		scan(&root, ignored, &mut ancestors, files, &mut dirs)?;
+		WatchScan {
+			ignored,
+			ancestors: BTreeSet::new(),
+			files,
+			dirs: &mut dirs,
+		}
+		.scan(&root)?;
 	}
 	Ok(dirs)
 }
@@ -607,86 +606,94 @@ fn watch_root_for_pattern(root: &Path, pattern: &str) -> PathBuf {
 	prefix
 }
 
-fn scan(
-	path: &Path,
-	ignored: &IgnoredWatchPaths,
-	ancestors: &mut BTreeSet<PathBuf>,
-	files: &mut BTreeSet<PathBuf>,
-	dirs: &mut BTreeSet<PathBuf>,
-) -> Result<(), BuildError> {
-	if ignored.is_ignored(path) {
-		return Ok(());
-	}
-	let meta = match fs::symlink_metadata(path) {
-		Ok(meta) => meta,
-		Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-		Err(err) => return Err(BuildError::io(path, err)),
-	};
-	let (target_meta, watch_dir, canonical_opt) = if meta.is_symlink() {
-		let canonical = match fs::canonicalize(path) {
-			Ok(canonical) => canonical,
-			Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-			Err(err) => return Err(BuildError::io(path, err)),
-		};
-		let target_meta = match fs::metadata(&canonical) {
+struct WatchScan<'a> {
+	ignored: &'a IgnoredWatchPaths,
+	ancestors: BTreeSet<PathBuf>,
+	files: &'a mut BTreeSet<PathBuf>,
+	dirs: &'a mut BTreeSet<PathBuf>,
+}
+
+impl WatchScan<'_> {
+	fn scan(&mut self, path: &Path) -> Result<(), BuildError> {
+		if self.ignored.is_ignored(path) {
+			return Ok(());
+		}
+		let meta = match fs::symlink_metadata(path) {
 			Ok(meta) => meta,
 			Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
 			Err(err) => return Err(BuildError::io(path, err)),
 		};
-		(target_meta, canonical.clone(), Some(canonical))
-	} else {
-		(meta, path.to_owned(), None)
-	};
-
-	if target_meta.is_dir() {
-		let canonical = canonical_opt
-			.unwrap_or_else(|| fs::canonicalize(path).unwrap_or_else(|_| path.to_owned()));
-		if !ancestors.insert(canonical.clone()) {
-			return Ok(());
-		}
-		dirs.insert(watch_dir);
-		let entries = match fs::read_dir(path) {
-			Ok(entries) => entries,
-			Err(err) if err.kind() == io::ErrorKind::NotFound => {
-				ancestors.remove(&canonical);
-				return Ok(());
-			}
-			Err(err) => return Err(BuildError::io(path, err)),
-		};
-		for entry in entries {
-			let entry = match entry {
-				Ok(entry) => entry,
-				Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+		let (target_meta, watch_dir, canonical_opt) = if meta.is_symlink() {
+			let canonical = match fs::canonicalize(path) {
+				Ok(canonical) => canonical,
+				Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
 				Err(err) => return Err(BuildError::io(path, err)),
 			};
-			scan(&entry.path(), ignored, ancestors, files, dirs)?;
+			let target_meta = match fs::metadata(&canonical) {
+				Ok(meta) => meta,
+				Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+				Err(err) => return Err(BuildError::io(path, err)),
+			};
+			(target_meta, canonical.clone(), Some(canonical))
+		} else {
+			(meta, path.to_owned(), None)
+		};
+
+		if target_meta.is_dir() {
+			let canonical = canonical_opt
+				.unwrap_or_else(|| fs::canonicalize(path).unwrap_or_else(|_| path.to_owned()));
+			if !self.ancestors.insert(canonical.clone()) {
+				return Ok(());
+			}
+			self.dirs.insert(watch_dir);
+			let entries = match fs::read_dir(path) {
+				Ok(entries) => entries,
+				Err(err) if err.kind() == io::ErrorKind::NotFound => {
+					self.ancestors.remove(&canonical);
+					return Ok(());
+				}
+				Err(err) => return Err(BuildError::io(path, err)),
+			};
+			for entry in entries {
+				let entry = match entry {
+					Ok(entry) => entry,
+					Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+					Err(err) => return Err(BuildError::io(path, err)),
+				};
+				self.scan(&entry.path())?;
+			}
+			self.ancestors.remove(&canonical);
+		} else if target_meta.is_file() {
+			if let Some(canonical) = canonical_opt
+				&& let Some(parent) = canonical.parent()
+			{
+				self.dirs.insert(parent.to_owned());
+			}
+			self.files.insert(path.to_owned());
 		}
-		ancestors.remove(&canonical);
-	} else if target_meta.is_file() {
-		if let Some(canonical) = canonical_opt
-			&& let Some(parent) = canonical.parent()
-		{
-			dirs.insert(parent.to_owned());
-		}
-		files.insert(path.to_owned());
+		Ok(())
 	}
-	Ok(())
 }
 
-pub(super) fn diff_snapshots(
-	before: &BTreeMap<PathBuf, FileStamp>,
-	after: &BTreeMap<PathBuf, FileStamp>,
-) -> Vec<PathBuf> {
-	let mut changed = Vec::new();
-	for (path, stamp) in after {
-		if before.get(path) != Some(stamp) {
-			changed.push(path.clone());
+pub(super) struct SnapshotDiff<'a> {
+	pub(super) before: &'a BTreeMap<PathBuf, FileStamp>,
+	pub(super) after: &'a BTreeMap<PathBuf, FileStamp>,
+}
+
+impl SnapshotDiff<'_> {
+	pub(super) fn changed_paths(self) -> Vec<PathBuf> {
+		let Self { before, after } = self;
+		let mut changed = Vec::new();
+		for (path, stamp) in after {
+			if before.get(path) != Some(stamp) {
+				changed.push(path.clone());
+			}
 		}
-	}
-	for path in before.keys() {
-		if !after.contains_key(path) {
-			changed.push(path.clone());
+		for path in before.keys() {
+			if !after.contains_key(path) {
+				changed.push(path.clone());
+			}
 		}
+		changed
 	}
-	changed
 }

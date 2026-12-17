@@ -113,7 +113,6 @@ pub(in crate::queue) struct ValidatedWorkerConfig {
 	pub(in crate::queue) startup_jitter_max_delay: Duration,
 	pub(in crate::queue) concurrency: u32,
 	pub(in crate::queue) claim_batch_size: u32,
-	pub(in crate::queue) stale_threshold: Duration,
 	pub(in crate::queue) execution_heartbeat_interval: Duration,
 	pub(in crate::queue) shutdown_grace_period: Duration,
 	pub(in crate::queue) database_operation_timeout: Option<Duration>,
@@ -158,11 +157,6 @@ impl NewestJobHeartbeat {
 		}
 	}
 
-	#[cfg(test)]
-	pub(in crate::queue) fn new_now() -> Self {
-		Self::new(tokio::time::Instant::now())
-	}
-
 	pub(in crate::queue) fn sent_at(&self) -> tokio::time::Instant {
 		*self
 			.sent_at
@@ -198,6 +192,7 @@ pub(super) type TaskHandler = Arc<dyn Fn(JobExecutionCtx) -> TaskFuture + Send +
 
 #[derive(Clone)]
 pub(in crate::queue) struct RegisteredTask {
+	pub(in crate::queue) claim: crate::queue::TaskClaim,
 	pub(super) handler: TaskHandler,
 	pub(in crate::queue) retry_policy: RetryPolicy,
 }
@@ -244,28 +239,6 @@ pub struct WorkerRunLoopSummary {
 	pub lost_ownership_count: u64,
 }
 
-#[cfg(test)]
-impl WorkerRunLoopSummary {
-	pub(in crate::queue) fn for_tests(
-		claimed_count: u64,
-		succeeded_count: u64,
-		retried_count: u64,
-		failed_count: u64,
-		dead_lettered_count: u64,
-		lost_ownership_count: u64,
-	) -> Self {
-		Self {
-			shutdown: WorkerShutdownOutcome::Drained,
-			claimed_count,
-			succeeded_count,
-			retried_count,
-			failed_count,
-			dead_lettered_count,
-			lost_ownership_count,
-		}
-	}
-}
-
 /// Handle controlling and observing a running Queue worker.
 ///
 /// Dropping the handle requests a graceful stop without waiting for completion. Call
@@ -281,19 +254,6 @@ pub(in crate::queue) enum WorkerTaskState {
 	Running(tokio::task::JoinHandle<Result<WorkerRunLoopSummary, ParanoidError>>),
 	Finished(Result<WorkerRunLoopSummary, ParanoidError>),
 	Consumed,
-}
-
-#[cfg(test)]
-impl WorkerHandle {
-	pub(in crate::queue) fn from_signal_and_join_handle(
-		worker_shutdown_signal: RuntimeCancellationSignal,
-		join_handle: tokio::task::JoinHandle<Result<WorkerRunLoopSummary, ParanoidError>>,
-	) -> Self {
-		Self {
-			worker_shutdown_signal,
-			task: WorkerTaskState::Running(join_handle),
-		}
-	}
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

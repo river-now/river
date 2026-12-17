@@ -5,15 +5,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use primitives_rs::time::sleep_for;
-use tokio::runtime::Handle as RuntimeHandle;
 use tokio::sync::oneshot;
 
 use crate::TaskError;
 use crate::contract::constants as c;
-use crate::db::{Tx, Write, run_bounded_write_transaction, run_bounded_write_transaction_or_stop};
+use crate::db::{run_bounded_write_transaction, run_bounded_write_transaction_or_stop};
 use crate::error::ParanoidError;
 use crate::installation::context::RuntimeContext;
-use crate::installation::lifecycle::return_after_claim_transaction;
 
 use super::model::{
 	JobCompletion, JobExecutionCtx, JobFailure, NewestJobHeartbeat, ProcessedJobOutcome,
@@ -41,6 +39,7 @@ pub(super) struct WorkerJobs {
 	tasks: tokio::task::JoinSet<Result<ProcessedJobOutcome, ParanoidError>>,
 	running: HashMap<tokio::task::Id, ClaimReceipt>,
 	unsettled: Vec<ClaimReceipt>,
+	unspawned_return_error: Option<ParanoidError>,
 }
 
 impl WorkerJobs {
@@ -49,6 +48,7 @@ impl WorkerJobs {
 			tasks: tokio::task::JoinSet::new(),
 			running: HashMap::new(),
 			unsettled: Vec::new(),
+			unspawned_return_error: None,
 		}
 	}
 
@@ -76,9 +76,10 @@ impl WorkerJobs {
 
 	pub(super) fn spawn(&mut self, runtime: &WorkerRuntime, claimed_job: ClaimedJob) {
 		let receipt = claimed_job.receipt().clone();
-		let task = self
-			.tasks
-			.spawn(process_claimed_queue_job(runtime.clone(), claimed_job));
+		let task = self.tasks.spawn_on(
+			process_claimed_queue_job(runtime.clone(), claimed_job),
+			runtime.ctx.lifecycle.executor(),
+		);
 		self.running.insert(task.id(), receipt);
 	}
 
@@ -101,8 +102,45 @@ impl WorkerJobs {
 		self.tasks.abort_all();
 	}
 
-	pub(super) fn unsettled(&self) -> &[ClaimReceipt] {
-		&self.unsettled
+	/// At the start of a graceful drain only undispatched jobs can be unsettled.
+	pub(super) fn take_unspawned(&mut self) -> Vec<ClaimReceipt> {
+		std::mem::take(&mut self.unsettled)
+	}
+
+	/// Keep the receipts for the final token-checked pass unless the database
+	/// confirmed the entire batch. A handler may also have failed during the wait.
+	pub(super) fn record_unspawned_return(
+		&mut self,
+		receipts: Vec<ClaimReceipt>,
+		result: Option<Result<u64, ParanoidError>>,
+	) {
+		match result {
+			Some(Ok(count)) if count == receipts.len() as u64 => return,
+			Some(Err(error)) => self.unspawned_return_error = Some(error),
+			Some(Ok(_)) | None => {}
+		}
+		self.unsettled.extend(receipts);
+	}
+
+	/// Once all handlers have joined, no claim can still start execution.
+	pub(super) async fn return_unsettled(
+		&mut self,
+		runtime: &WorkerRuntime,
+	) -> Result<(), ParanoidError> {
+		let cleanup = return_available_owned_jobs_to_pending_batch(
+			&runtime.ctx,
+			&self.unsettled,
+			ReturnPendingFilter::Any,
+			runtime.config.database_operation_timeout,
+		)
+		.await
+		.map(|_| ());
+		match self.unspawned_return_error.take() {
+			None => cleanup,
+			Some(error) => Err(worker_runtime_error_after_claimed_job_cleanup(
+				error, cleanup,
+			)),
+		}
 	}
 }
 
@@ -142,7 +180,6 @@ pub(super) async fn process_claimed_queue_job(
 	let job_cancellation_signal = RuntimeCancellationSignal::new();
 	let ctx = JobExecutionCtx {
 		ctx: Arc::clone(&runtime.ctx),
-
 		claimed_job: claimed_job.clone(),
 		worker_shutdown_signal: runtime.worker_shutdown_signal.clone(),
 		job_cancellation_signal: job_cancellation_signal.clone(),
@@ -161,7 +198,9 @@ pub(super) async fn process_claimed_queue_job(
 			&newest_heartbeat,
 			HandlerDeadlines {
 				timeout: job.timeout.as_duration(),
-				stale_threshold: runtime.config.stale_threshold,
+				stale_threshold: Duration::from_micros(
+					registered_task.claim.stale_threshold_micros.cast_unsigned(),
+				),
 			},
 		)
 		.await
@@ -264,7 +303,12 @@ enum BatchHeartbeatOutcome {
 pub(super) fn start_worker_heartbeat_task(runtime: WorkerRuntime) -> WorkerHeartbeatTask {
 	let (stop_sender, stop_receiver) = tokio::sync::oneshot::channel();
 	WorkerHeartbeatTask::new(
-		tokio::spawn(run_worker_heartbeat_loop(runtime, stop_receiver)),
+		runtime
+			.ctx
+			.lifecycle
+			.executor()
+			.clone()
+			.spawn(run_worker_heartbeat_loop(runtime, stop_receiver)),
 		stop_sender,
 	)
 }
@@ -573,7 +617,6 @@ async fn settle_processed_queue_job<T>(
 
 async fn requeue_started_job_after_worker_persistence_failure(
 	ctx: &RuntimeContext,
-
 	claimed_job: &ClaimedJob,
 	database_operation_timeout: Option<Duration>,
 ) -> Result<(), ParanoidError> {
@@ -719,92 +762,6 @@ pub(in crate::queue) fn worker_runtime_error_from_joined_in_flight_job_after_abo
 			"queue job task failed to join",
 			error,
 		)),
-	}
-}
-
-/// All handlers have joined. No unsettled claim can still start execution,
-/// so one token-checked batch can return both started and unstarted jobs.
-pub(super) async fn return_claimed_jobs_after_worker_task_failure(
-	ctx: &RuntimeContext,
-
-	claimed_jobs: &[ClaimReceipt],
-	database_operation_timeout: Option<Duration>,
-) -> Result<(), ParanoidError> {
-	if claimed_jobs.is_empty() {
-		return Ok(());
-	}
-	return_available_owned_jobs_to_pending_batch(
-		ctx,
-		claimed_jobs,
-		ReturnPendingFilter::Any,
-		database_operation_timeout,
-	)
-	.await?;
-	Ok(())
-}
-
-/// Releases the exact batch of undelivered claims in the background if dropped while armed (for
-/// example, when `claim_due` is dropped or fails with an unknown `COMMIT` outcome).
-pub(in crate::queue) struct UndeliveredClaimRelease {
-	release: Option<UndeliveredClaim>,
-}
-
-struct UndeliveredClaim {
-	transaction_ended: oneshot::Receiver<()>,
-	ctx: Arc<RuntimeContext>,
-	_cleanup: crate::installation::lifecycle::RuntimeWorkGuard,
-	runtime_handle: RuntimeHandle,
-	receipts: Vec<ClaimReceipt>,
-	database_operation_timeout: Option<Duration>,
-}
-
-impl UndeliveredClaimRelease {
-	pub(in crate::queue) fn arm(
-		tx: &mut Tx<'_, Write>,
-		ctx: &Arc<RuntimeContext>,
-		jobs: &[ClaimedJob],
-		database_operation_timeout: Option<Duration>,
-	) -> Self {
-		let (until_transaction_ends, transaction_ended) = oneshot::channel();
-		tx.retain_resource(until_transaction_ends);
-		Self {
-			release: Some(UndeliveredClaim {
-				transaction_ended,
-				ctx: Arc::clone(ctx),
-				_cleanup: ctx
-					.lifecycle
-					.enter_cleanup()
-					.expect("the claim transaction holds a runtime guard"),
-				runtime_handle: RuntimeHandle::current(),
-				receipts: jobs.iter().map(|job| job.receipt().clone()).collect(),
-				database_operation_timeout,
-			}),
-		}
-	}
-
-	pub(in crate::queue) fn disarm(&mut self) {
-		self.release = None;
-	}
-}
-
-impl Drop for UndeliveredClaimRelease {
-	fn drop(&mut self) {
-		let Some(claim) = self.release.take() else {
-			return;
-		};
-		claim.runtime_handle.clone().spawn(async move {
-			let _cleanup = claim._cleanup;
-			return_after_claim_transaction(claim.transaction_ended, || async {
-				let _ = return_available_owned_jobs_to_pending_batch(
-					&claim.ctx,
-					&claim.receipts,
-					ReturnPendingFilter::Unstarted,
-					claim.database_operation_timeout,
-				)
-				.await;
-			})
-			.await;
-		});
 	}
 }
 

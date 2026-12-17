@@ -1,240 +1,124 @@
-//! Postgres query builder for app-owned and internal SQL that stays safe under **every**
-//! connection-pooler mode, including statement-mode pooling.
-//!
-//! [`PortableQuery`] accepts `$1`, `$2`, ... placeholder SQL and fluent `.bind(value)` calls,
-//! rendering every bound value immediately as a safely-escaped PostgreSQL literal and sending one
-//! single simple-protocol `Query` message with no bind parameters at all. Neither construction
-//! nor `.bind()` can fail: a malformed template, a value that cannot be encoded, or a wrong number
-//! of values makes the query fail when it runs, before any statement reaches the database. Because
-//! there is no extended-protocol `Parse`/`Bind` split for a pooler to route to two different
-//! backends, [`PortableQuery`] executes safely directly on a [`Pool`](super::Pool) (`&Pool<Read>`
-//! or `&Pool<Write>`) as well as inside a [`Tx`](super::Tx) (`&mut Tx<'_, Read>` or
-//! `&mut Tx<'_, Write>`), under every pooler mode.
-//!
-//! For unparameterized DDL and administration statements that do not use `$n` placeholders, construct
-//! a query with [`PortableQuery::unparameterized`]. All templates reject NUL bytes, including
-//! in comments and quoted tokens.
-//!
-//! # Injection safety
-//!
-//! SQL structure comes only from the template text passed to [`PortableQuery::new`],
-//! [`portable_query`], or [`PortableQuery::unparameterized`] — a string literal or an
-//! [`AuditedSql`] built by [`audited_sql!`](crate::audited_sql). Bound values are rendered as
-//! parenthesized, escaped PostgreSQL literals and can never widen statement structure. Template
-//! strings with backslash escapes must use explicit `E'...'` syntax; ordinary-string backslashes
-//! are rejected so parsing cannot vary with `standard_conforming_strings`.
-
-use std::borrow::Cow;
-
-use sqlx::postgres::{PgQueryResult, PgRow};
-use sqlx::{
-	Decode, FromRow, PgConnection, PgPool, Postgres, RawSql, Row, SqlSafeStr, SqlStr, Type,
-};
-
+use super::pool::{PgSession, QueryStream};
 use super::portable_query_literal::PortableQueryArgument;
 use super::portable_query_template::{PortableQueryTemplate, SqlTemplate, validate_query_text};
-use super::{AccessMode, AuditedSql, DatabaseError, Pool, Tx};
+use super::wire::Statement;
+use super::{
+	AccessMode, AuditedSql, DatabaseError, DatabaseOperationKind as Kind, DriverError, FromRow,
+	Parameter, PgQueryResult, PgRow, Pool, Tx,
+};
 use crate::InvalidInputError;
 use crate::contract::constants::DB_PORTABLE_QUERY_LABEL as PORTABLE_QUERY_LABEL;
+use futures_core::stream::BoxStream;
+use futures_util::{StreamExt, stream};
+use std::borrow::Cow;
 
-/// A handle that can execute a simple-protocol [`PortableQuery`]: [`&Pool<Read>`](Pool),
-/// [`&Pool<Write>`](Pool), [`&mut Tx<'_, Read>`](Tx), [`&mut Tx<'_, Write>`](Tx),
-/// `&sqlx::PgPool`, or `&mut sqlx::PgConnection`.
-///
-/// Applications pass these handles to [`PortableQuery`] execution methods and cannot implement
-/// this trait.
-pub trait PortableExecutor: sealed::PortableExecutor {}
+/// SQL supplied as a static string, an audited template, or explicitly trusted dynamic text.
+pub struct Sql(Cow<'static, str>);
 
+impl Sql {
+	/// Asserts that the entire statement is trusted SQL. Never include untrusted values.
+	/// Use bind parameters for values and audited templates for identifiers.
+	pub fn dangerous_dynamic(sql: impl Into<String>) -> Self {
+		Self(sql.into().into())
+	}
+}
+
+impl From<&'static str> for Sql {
+	fn from(text: &'static str) -> Self {
+		Self(text.into())
+	}
+}
+
+impl From<AuditedSql> for Sql {
+	fn from(text: AuditedSql) -> Self {
+		Self(text.into_parts().0)
+	}
+}
+
+/// A pool, transaction or dedicated test harness connection. Applications cannot implement this trait.
+pub trait PortableExecutor: sealed::Executor {}
 impl<M: AccessMode> PortableExecutor for &Pool<M> {}
+impl PortableExecutor for &mut PgSession {}
 impl<M: AccessMode> PortableExecutor for &mut Tx<'_, M> {}
-impl PortableExecutor for &PgPool {}
-impl PortableExecutor for &mut PgConnection {}
 
-pub mod sealed {
-	use super::{AccessMode, PgConnection, PgPool, PgQueryResult, PgRow, Pool, SqlStr, Tx};
+mod sealed {
+	use super::*;
 
-	pub trait PortableExecutor: Sized + Send {
-		fn execute_portable(
+	use futures_core::future::BoxFuture;
+	pub trait Executor: Sized + Send {
+		fn start<'a>(
 			self,
-			template: &str,
-			rendered_sql: SqlStr,
-		) -> impl Future<Output = Result<PgQueryResult, sqlx::Error>> + Send;
-
-		fn fetch_one_portable(
-			self,
-			template: &str,
-			rendered_sql: SqlStr,
-		) -> impl Future<Output = Result<PgRow, sqlx::Error>> + Send;
-
-		fn fetch_all_portable(
-			self,
-			template: &str,
-			rendered_sql: SqlStr,
-		) -> impl Future<Output = Result<Vec<PgRow>, sqlx::Error>> + Send;
-
-		fn fetch_optional_portable(
-			self,
-			template: &str,
-			rendered_sql: SqlStr,
-		) -> impl Future<Output = Result<Option<PgRow>, sqlx::Error>> + Send;
+			kind: Kind,
+			template: Cow<'static, str>,
+			statement: Statement,
+		) -> BoxFuture<'a, Result<QueryStream<'a>, DriverError>>
+		where
+			Self: 'a;
 	}
 
-	impl<M: AccessMode> PortableExecutor for &Pool<M> {
-		async fn execute_portable(
+	impl Executor for &mut PgSession {
+		fn start<'a>(
 			self,
-			template: &str,
-			rendered_sql: SqlStr,
-		) -> Result<PgQueryResult, sqlx::Error> {
-			Pool::execute_portable(self, template, rendered_sql).await
-		}
-
-		async fn fetch_one_portable(
-			self,
-			template: &str,
-			rendered_sql: SqlStr,
-		) -> Result<PgRow, sqlx::Error> {
-			Pool::fetch_one_portable(self, template, rendered_sql).await
-		}
-
-		async fn fetch_all_portable(
-			self,
-			template: &str,
-			rendered_sql: SqlStr,
-		) -> Result<Vec<PgRow>, sqlx::Error> {
-			Pool::fetch_all_portable(self, template, rendered_sql).await
-		}
-
-		async fn fetch_optional_portable(
-			self,
-			template: &str,
-			rendered_sql: SqlStr,
-		) -> Result<Option<PgRow>, sqlx::Error> {
-			Pool::fetch_optional_portable(self, template, rendered_sql).await
+			_: Kind,
+			_: Cow<'static, str>,
+			statement: Statement,
+		) -> BoxFuture<'a, Result<QueryStream<'a>, DriverError>>
+		where
+			Self: 'a,
+		{
+			Box::pin(async move { QueryStream::dedicated(self, statement) })
 		}
 	}
 
-	impl<M: AccessMode> PortableExecutor for &mut Tx<'_, M> {
-		async fn execute_portable(
+	impl<M: AccessMode> Executor for &Pool<M> {
+		fn start<'a>(
 			self,
-			template: &str,
-			rendered_sql: SqlStr,
-		) -> Result<PgQueryResult, sqlx::Error> {
-			Tx::execute_portable(self, template, rendered_sql).await
-		}
-
-		async fn fetch_one_portable(
-			self,
-			template: &str,
-			rendered_sql: SqlStr,
-		) -> Result<PgRow, sqlx::Error> {
-			Tx::fetch_one_portable(self, template, rendered_sql).await
-		}
-
-		async fn fetch_all_portable(
-			self,
-			template: &str,
-			rendered_sql: SqlStr,
-		) -> Result<Vec<PgRow>, sqlx::Error> {
-			Tx::fetch_all_portable(self, template, rendered_sql).await
-		}
-
-		async fn fetch_optional_portable(
-			self,
-			template: &str,
-			rendered_sql: SqlStr,
-		) -> Result<Option<PgRow>, sqlx::Error> {
-			Tx::fetch_optional_portable(self, template, rendered_sql).await
+			kind: Kind,
+			template: Cow<'static, str>,
+			statement: Statement,
+		) -> BoxFuture<'a, Result<QueryStream<'a>, DriverError>>
+		where
+			Self: 'a,
+		{
+			Box::pin(async move { self.pool_inner().start(kind, &template, statement).await })
 		}
 	}
 
-	impl PortableExecutor for &PgPool {
-		async fn execute_portable(
+	impl<M: AccessMode> Executor for &mut Tx<'_, M> {
+		fn start<'a>(
 			self,
-			_template: &str,
-			rendered_sql: SqlStr,
-		) -> Result<PgQueryResult, sqlx::Error> {
-			sqlx::raw_sql(rendered_sql).execute(self).await
-		}
-
-		async fn fetch_one_portable(
-			self,
-			_template: &str,
-			rendered_sql: SqlStr,
-		) -> Result<PgRow, sqlx::Error> {
-			sqlx::raw_sql(rendered_sql).fetch_one(self).await
-		}
-
-		async fn fetch_all_portable(
-			self,
-			_template: &str,
-			rendered_sql: SqlStr,
-		) -> Result<Vec<PgRow>, sqlx::Error> {
-			sqlx::raw_sql(rendered_sql).fetch_all(self).await
-		}
-
-		async fn fetch_optional_portable(
-			self,
-			_template: &str,
-			rendered_sql: SqlStr,
-		) -> Result<Option<PgRow>, sqlx::Error> {
-			sqlx::raw_sql(rendered_sql).fetch_optional(self).await
+			kind: Kind,
+			template: Cow<'static, str>,
+			statement: Statement,
+		) -> BoxFuture<'a, Result<QueryStream<'a>, DriverError>>
+		where
+			Self: 'a,
+		{
+			Box::pin(async move {
+				self.tx_inner_mut()
+					.start_application(kind, &template, statement)
+					.await
+			})
 		}
 	}
+}
 
-	impl PortableExecutor for &mut PgConnection {
-		async fn execute_portable(
-			self,
-			_template: &str,
-			rendered_sql: SqlStr,
-		) -> Result<PgQueryResult, sqlx::Error> {
-			sqlx::raw_sql(rendered_sql).execute(self).await
-		}
-
-		async fn fetch_one_portable(
-			self,
-			_template: &str,
-			rendered_sql: SqlStr,
-		) -> Result<PgRow, sqlx::Error> {
-			sqlx::raw_sql(rendered_sql).fetch_one(self).await
-		}
-
-		async fn fetch_all_portable(
-			self,
-			_template: &str,
-			rendered_sql: SqlStr,
-		) -> Result<Vec<PgRow>, sqlx::Error> {
-			sqlx::raw_sql(rendered_sql).fetch_all(self).await
-		}
-
-		async fn fetch_optional_portable(
-			self,
-			_template: &str,
-			rendered_sql: SqlStr,
-		) -> Result<Option<PgRow>, sqlx::Error> {
-			sqlx::raw_sql(rendered_sql).fetch_optional(self).await
-		}
-	}
+enum Argument {
+	Binary(Parameter),
+	Literal(String),
 }
 
 enum PortableQueryBuild {
 	Unparameterized,
 	Parameterized {
 		template: PortableQueryTemplate,
-		fragments: Vec<String>,
+		arguments: Vec<Argument>,
 	},
 }
 
-/// Constructs a pooler-safe Postgres query from a `$1`, `$2`, ... template.
-///
-/// Equivalent to [`PortableQuery::new`].
-pub fn portable_query(sql: impl SqlSafeStr) -> PortableQuery {
+/// Constructs a portable, parameterized PostgreSQL query.
+pub fn portable_query(sql: impl Into<Sql>) -> PortableQuery {
 	PortableQuery::new(sql)
-}
-
-/// Low-level crate-internal helper constructing a parameter-free [`RawSql`] for pool/connection
-/// protocol commands that return [`sqlx::Error`] directly.
-pub(crate) fn raw_simple_sql(sql: impl SqlSafeStr) -> RawSql {
-	sqlx::raw_sql(sql)
 }
 
 /// Internal SQL inputs that Paranoid owns and validates via compile-time `sql_template!`,
@@ -252,10 +136,10 @@ impl IntoOwnedSql for PortableQuery {
 impl IntoOwnedSql for SqlTemplate {
 	fn into_owned_portable_query(self) -> PortableQuery {
 		PortableQuery {
-			statement: self.as_str().into_sql_str(),
+			statement: self.as_str().into(),
 			build: Ok(PortableQueryBuild::Parameterized {
 				template: self.template(),
-				fragments: Vec::new(),
+				arguments: Vec::new(),
 			}),
 		}
 	}
@@ -275,15 +159,12 @@ impl IntoOwnedSql for AuditedSql {
 			None => PortableQueryTemplate::parse(&sql)
 				.expect("a template that Paranoid owns must parse as a portable query"),
 		};
-		let statement = match sql {
-			Cow::Borrowed(text) => text.into_sql_str(),
-			Cow::Owned(text) => sqlx::AssertSqlSafe(text).into_sql_str(),
-		};
+		let statement = sql;
 		PortableQuery {
 			statement,
 			build: Ok(PortableQueryBuild::Parameterized {
 				template,
-				fragments: Vec::new(),
+				arguments: Vec::new(),
 			}),
 		}
 	}
@@ -300,10 +181,10 @@ impl IntoOwnedSql for &'static str {
 		let template = PortableQueryTemplate::parse(self)
 			.expect("a template that Paranoid owns must parse as a portable query");
 		PortableQuery {
-			statement: self.into_sql_str(),
+			statement: self.into(),
 			build: Ok(PortableQueryBuild::Parameterized {
 				template,
-				fragments: Vec::new(),
+				arguments: Vec::new(),
 			}),
 		}
 	}
@@ -318,17 +199,12 @@ pub(crate) fn owned_portable_query(sql: impl IntoOwnedSql) -> PortableQuery {
 	sql.into_owned_portable_query()
 }
 
-/// A pooler-safe Postgres query executed through the simple-query protocol.
-///
-/// Build a parameterized query with [`PortableQuery::new`] (or [`portable_query`]) and bind values
-/// with [`PortableQuery::bind`], or build an unparameterized DDL/administration query with
-/// [`PortableQuery::unparameterized`]. Execute the query against any [`PortableExecutor`] with
-/// [`PortableQuery::execute`], raw row methods (`fetch_one`, `fetch_all`, `fetch_optional`), typed
-/// row methods (`fetch_one_as`, `fetch_all_as`, `fetch_optional_as`), or scalar column methods
-/// (`fetch_one_scalar`, `fetch_all_scalar`, `fetch_optional_scalar`).
+/// A PostgreSQL query with binary parameters and an unnamed, transaction-scoped portal.
+/// Execution requires at least one statement. Whitespace, comments and empty
+/// statements alone are rejected before the query is sent.
 pub struct PortableQuery {
 	/// The redacted template string named by errors and observers; never contains bound values.
-	statement: SqlStr,
+	statement: Cow<'static, str>,
 	build: Result<PortableQueryBuild, InvalidInputError>,
 }
 
@@ -339,273 +215,311 @@ impl std::fmt::Debug for PortableQuery {
 }
 
 impl PortableQuery {
-	/// Constructs a pooler-safe Postgres query from a `$1`, `$2`, ... template.
-	///
-	/// Each `$n` placeholder must appear in a SQL expression position, where `PortableQuery`
-	/// substitutes a parenthesized literal expression. PostgreSQL rejects parenthesized
-	/// expressions in utility-statement clauses such as `SET`, so use
-	/// `SELECT pg_catalog.set_config(...)` to change a session or transaction setting from a
-	/// bound value.
-	///
-	/// The template's parameter count is its highest placeholder index; lower-numbered parameters
-	/// may be unused, matching PostgreSQL's extended protocol. Neither this constructor nor
-	/// [`PortableQuery::bind`] can fail: malformed templates, unencodable values, or wrong bind
-	/// counts fail when the query runs, before any statement reaches the database, with
-	/// [`DatabaseError::driver_error`] holding a [`sqlx::Error::Encode`] containing
-	/// [`InvalidInputError`]. Backslash escapes in template strings must use explicit `E'...'`
-	/// syntax; ordinary-string backslashes are rejected so parsing cannot vary with
-	/// `standard_conforming_strings`.
-	pub fn new(sql: impl SqlSafeStr) -> Self {
-		let statement = sql.into_sql_str();
-		let build = match PortableQueryTemplate::parse(statement.as_str()) {
-			Ok(template) => Ok(PortableQueryBuild::Parameterized {
+	/// Builds a query with positional parameters. The highest placeholder determines
+	/// arity. Invalid templates and encoding failures reject execution before checkout.
+	pub fn new(sql: impl Into<Sql>) -> Self {
+		let statement = sql.into().0;
+		let build = PortableQueryTemplate::parse(&statement).map(|template| {
+			PortableQueryBuild::Parameterized {
 				template,
-				fragments: Vec::new(),
-			}),
-			Err(error) => Err(error),
-		};
-		Self { statement, build }
-	}
-
-	/// Constructs an unparameterized simple-protocol query without `$n` placeholder scanning.
-	///
-	/// Use this for DDL and administration statements that cannot bind values. Pass dynamic
-	/// identifiers through [`AuditedSql`], built by [`audited_sql!`](crate::audited_sql).
-	/// Calling [`PortableQuery::bind`] on an unparameterized query records a bind error that
-	/// fails when the query runs.
-	pub fn unparameterized(sql: impl SqlSafeStr) -> Self {
-		let statement = sql.into_sql_str();
-		let build =
-			validate_query_text(statement.as_str()).map(|()| PortableQueryBuild::Unparameterized);
-		Self { statement, build }
-	}
-
-	/// Returns the SQL template without bound values. Inline literals are preserved.
-	pub fn statement_template(&self) -> &str {
-		self.statement.as_str()
-	}
-
-	/// Binds a value in place of its `$n` placeholder, rendering it immediately as a
-	/// safely-escaped, parenthesized Postgres expression. The parentheses keep the value separate
-	/// from neighboring tokens and string constants in the template.
-	///
-	/// Binding cannot fail. The query fails when it runs if this value cannot be encoded or if
-	/// every parameter of the template already has a value. A value cannot be encoded when it is
-	/// text with a NUL byte, a `time::OffsetDateTime` that RFC 3339 cannot represent (such as an
-	/// offset with seconds), a `time::Date` that ISO 8601 cannot represent (such as a negative
-	/// year), or a [`serde_json::Value`] that nests more than 100 arrays or objects along a path
-	/// or cannot be serialized. The failure reports the first such value.
-	pub fn bind<T>(mut self, value: T) -> Self
-	where
-		T: PortableQueryArgument,
-	{
-		let Ok(build) = &mut self.build else {
-			return self;
-		};
-		let PortableQueryBuild::Parameterized {
-			template,
-			fragments,
-		} = build
-		else {
-			self.build = Err(InvalidInputError::new(
-				"portable_query.bind",
-				"portable_query SQL template takes 0 bind value(s), but a further `.bind()` call was supplied",
-			));
-			return self;
-		};
-		if fragments.len() >= template.param_count() {
-			let param_count = template.param_count();
-			self.build = Err(InvalidInputError::new(
-				"portable_query.bind",
-				format!(
-					"portable_query SQL template takes {param_count} bind value(s), but a further `.bind()` call was supplied"
-				),
-			));
-			return self;
-		}
-		let mut fragment = String::from("(");
-		match value.encode_portable_query_literal(&mut fragment) {
-			Ok(()) => {
-				fragment.push(')');
-				fragments.push(fragment);
+				arguments: Vec::new(),
 			}
-			Err(source) => {
-				let position = fragments.len() + 1;
-				self.build = Err(InvalidInputError::new(
-					"portable_query.bind",
-					format!(
-						"the value bound in place of ${position} cannot be rendered as a Postgres literal: {}",
-						source.message()
-					),
-				));
+		});
+		Self { statement, build }
+	}
+
+	/// Executes SQL without parameter scanning. Transaction boundaries are still checked.
+	pub fn unparameterized(sql: impl Into<Sql>) -> Self {
+		let statement = sql.into().0;
+		let build = validate_query_text(&statement).map(|()| PortableQueryBuild::Unparameterized);
+		Self { statement, build }
+	}
+
+	/// The SQL template without bound values. Inline literals remain visible.
+	pub fn statement_template(&self) -> &str {
+		&self.statement
+	}
+
+	fn push(mut self, argument_fn: impl FnOnce() -> Result<Argument, InvalidInputError>) -> Self {
+		if let Ok(build) = &mut self.build {
+			match build {
+				PortableQueryBuild::Parameterized {
+					template,
+					arguments,
+				} if arguments.len() < template.param_count() => match argument_fn() {
+					Ok(value) => arguments.push(value),
+					Err(error) => {
+						self.build = Err(InvalidInputError::new(
+							"portable_query.bind",
+							format!(
+								"invalid value for ${}: {}",
+								arguments.len() + 1,
+								error.message()
+							),
+						))
+					}
+				},
+				_ => {
+					let count = match build {
+						PortableQueryBuild::Unparameterized => 0,
+						PortableQueryBuild::Parameterized { template, .. } => {
+							template.param_count()
+						}
+					};
+					self.build = Err(InvalidInputError::new(
+						"portable_query.bind",
+						format!(
+							"SQL template takes {count} bind value(s), but another value was supplied"
+						),
+					));
+				}
 			}
 		}
 		self
 	}
 
-	/// Binds a value that Paranoid has already validated, such as a parsed key. Encoding such a
-	/// value cannot fail, and a template that Paranoid owns takes as many values as it binds, so
-	/// a failure is a defect in Paranoid and panics immediately.
-	pub(crate) fn bind_validated<T>(self, value: T) -> Self
-	where
-		T: PortableQueryArgument,
-	{
+	/// Binds an ordinary value as a binary PostgreSQL parameter. An explicit
+	/// [`PgLiteral`](super::PgLiteral) requests a typed literal expression instead.
+	pub fn bind(self, value: impl PortableQueryArgument) -> Self {
+		self.push(|| match value.binary_parameter()? {
+			Some(parameter) => Ok(Argument::Binary(parameter)),
+			None => Self::literal(&value),
+		})
+	}
+
+	/// Binds a value through an application-selected [`postgres_types::ToSql`] codec.
+	///
+	/// The caller must verify that the codec accepts the input and converts it
+	/// correctly. The codec can panic or silently wrap a value before Paranoid
+	/// can inspect its output, even with a built-in codec. Use [`Self::bind`]
+	/// for checked timestamps, including [`std::time::SystemTime`].
+	///
+	/// Paranoid checks the encoded bytes of built-in dates, timestamps, times,
+	/// and their arrays. For infinite dates or timestamps and for 24:00,
+	/// bind text and cast it in SQL.
+	pub fn dangerous_bind_with_codec<T: postgres_types::ToSql>(
+		self,
+		ty: postgres_types::Type,
+		value: &T,
+	) -> Self {
+		self.push(|| Parameter::encode(ty, value).map(Argument::Binary))
+	}
+
+	/// Embeds a safely encoded literal for utility statements whose grammar
+	/// requires literals. PostgreSQL statement logs can include this value.
+	pub fn bind_literal(self, value: impl PortableQueryArgument) -> Self {
+		self.push(|| Self::literal(&value))
+	}
+
+	fn literal(value: &impl PortableQueryArgument) -> Result<Argument, InvalidInputError> {
+		let mut text = String::from("(");
+		value.encode_portable_query_literal(&mut text)?;
+		text.push(')');
+		Ok(Argument::Literal(text))
+	}
+
+	pub(crate) fn bind_validated(self, value: impl PortableQueryArgument) -> Self {
 		let query = self.bind(value);
 		assert!(
 			query.build.is_ok(),
-			"Paranoid binds only validated values to templates that it owns"
+			"Paranoid binds only validated values to templates it owns"
 		);
 		query
 	}
 
-	/// Finishes the query into the unparameterized [`RawSql`] that it executes as.
-	///
-	/// Every finishing method (`execute`, `fetch_*`) sends this statement, so the query carries
-	/// no bind parameters and is never eligible for a persistent server-side prepared statement.
-	pub fn into_raw_sql(self) -> Result<RawSql, sqlx::Error> {
-		Ok(sqlx::raw_sql(self.render_sql_str()?))
+	/// Validates parameter arity and finishes the SQL and its separate binary parameters.
+	pub fn into_statement(self) -> Result<Statement, InvalidInputError> {
+		self.numbered_after(0)
 	}
 
-	/// Renders a Paranoid-owned query into `(redacted_template, raw_sql)`.
-	pub(super) fn into_owned_parts(self) -> (SqlStr, RawSql) {
-		let template = self.statement.clone();
-		let rendered = self
-			.render_sql_str()
-			.expect("a query that Paranoid owns must render all bound placeholders");
-		(template, sqlx::raw_sql(rendered))
-	}
-
-	fn render_sql_str(&self) -> Result<SqlStr, sqlx::Error> {
-		let build = self
-			.build
-			.as_ref()
-			.map_err(|failure| sqlx::Error::Encode(Box::new(failure.clone())))?;
-		match build {
-			PortableQueryBuild::Unparameterized => Ok(self.statement.clone()),
-			PortableQueryBuild::Parameterized {
-				template,
-				fragments,
-			} => {
-				let sql = template
-					.render(self.statement.as_str(), fragments)
-					.map_err(|error| sqlx::Error::Encode(Box::new(error)))?;
-				Ok(sqlx::AssertSqlSafe(sql).into_sql_str())
+	fn numbered_after(self, offset: usize) -> Result<Statement, InvalidInputError> {
+		let mut sql = self.statement.into_owned();
+		let mut parameters = Vec::new();
+		if let PortableQueryBuild::Parameterized {
+			template,
+			arguments,
+		} = self.build?
+		{
+			if arguments.len() != template.param_count() || arguments.len() > u16::MAX as usize {
+				return Err(InvalidInputError::new(
+					"portable_query.template",
+					format!(
+						"portable_query SQL template requires {} bind value(s), but {} were supplied or the protocol limit was exceeded",
+						template.param_count(),
+						arguments.len()
+					),
+				));
+			}
+			let rewrite = offset != 0
+				|| arguments
+					.iter()
+					.any(|argument| matches!(argument, Argument::Literal(_)));
+			let mut fragments = Vec::new();
+			for argument in arguments {
+				match argument {
+					Argument::Binary(parameter) => {
+						parameters.push(parameter);
+						if rewrite {
+							fragments.push(format!("${}", offset + parameters.len()));
+						}
+					}
+					Argument::Literal(text) => fragments.push(text),
+				}
+			}
+			if rewrite {
+				sql = template.render(&sql, &fragments)?;
 			}
 		}
+		Ok(Statement { sql, parameters })
 	}
 
-	/// Builds a [`DatabaseError`] naming the redacted template (never bound values) as its
-	/// statement.
-	fn to_database_error(&self, driver_error: sqlx::Error) -> DatabaseError {
-		DatabaseError::for_statement(PORTABLE_QUERY_LABEL, self.statement.as_str(), driver_error)
+	pub(super) fn into_owned_parts(self) -> (String, Statement) {
+		let statement = self
+			.into_statement()
+			.expect("Paranoid owns a complete SQL statement");
+		(statement.sql.clone(), statement)
 	}
 
-	async fn fetch_one_row<E>(&self, executor: E) -> Result<PgRow, DatabaseError>
-	where
-		E: PortableExecutor,
-	{
-		let rendered_sql = self
-			.render_sql_str()
-			.map_err(|error| self.to_database_error(error))?;
-		executor
-			.fetch_one_portable(self.statement.as_str(), rendered_sql)
+	/// Compose two validated internal statements using disjoint parameter positions.
+	pub(crate) fn compose(
+		self,
+		next: Self,
+		compose_sql_fn: impl FnOnce(&str, &str) -> String,
+	) -> Statement {
+		let mut first = self.into_statement().expect("valid internal parameters");
+		let second = next
+			.numbered_after(first.parameters.len())
+			.expect("valid internal parameters");
+		first.sql = compose_sql_fn(&first.sql, &second.sql);
+		first.parameters.extend(second.parameters);
+		first
+	}
+
+	async fn start<'a, E: PortableExecutor + 'a>(
+		self,
+		executor: E,
+		kind: Kind,
+	) -> Result<(Cow<'static, str>, QueryStream<'a>), DatabaseError> {
+		let template = self.statement.clone();
+		let statement_error_fn =
+			|error| DatabaseError::for_statement(PORTABLE_QUERY_LABEL, &template, error);
+		let statement = self
+			.into_statement()
+			.map_err(|error| statement_error_fn(DriverError::Encode(Box::new(error))))?;
+		let query = executor
+			.start(kind, template.clone(), statement)
 			.await
-			.map_err(|error| self.to_database_error(error))
+			.map_err(statement_error_fn)?;
+		Ok((template, query))
 	}
 
-	async fn fetch_all_rows<E>(&self, executor: E) -> Result<Vec<PgRow>, DatabaseError>
-	where
-		E: PortableExecutor,
-	{
-		let rendered_sql = self
-			.render_sql_str()
-			.map_err(|error| self.to_database_error(error))?;
-		executor
-			.fetch_all_portable(self.statement.as_str(), rendered_sql)
+	async fn run(
+		self,
+		executor: impl PortableExecutor,
+		kind: Kind,
+	) -> Result<super::pool::Collected, DatabaseError> {
+		let (template, query) = self.start(executor, kind).await?;
+		query
+			.collect(kind)
 			.await
-			.map_err(|error| self.to_database_error(error))
+			.map_err(|error| DatabaseError::for_statement(PORTABLE_QUERY_LABEL, &template, error))
 	}
 
-	async fn fetch_optional_row<E>(&self, executor: E) -> Result<Option<PgRow>, DatabaseError>
-	where
-		E: PortableExecutor,
-	{
-		let rendered_sql = self
-			.render_sql_str()
-			.map_err(|error| self.to_database_error(error))?;
-		executor
-			.fetch_optional_portable(self.statement.as_str(), rendered_sql)
-			.await
-			.map_err(|error| self.to_database_error(error))
+	/// Streams rows with transport backpressure. Drain to completion to continue
+	/// using a transaction. Dropping an unfinished stream discards the socket.
+	pub fn fetch<'a>(
+		self,
+		executor: impl PortableExecutor + 'a,
+	) -> BoxStream<'a, Result<PgRow, DatabaseError>> {
+		stream::once(self.start(executor, Kind::Fetch))
+			.map(|started| {
+				stream::try_unfold(started, |state| async {
+					let (template, mut query) = state?;
+					Ok(query
+						.next()
+						.await
+						.map_err(|error| {
+							DatabaseError::for_statement(PORTABLE_QUERY_LABEL, &template, error)
+						})?
+						.map(|row| (row, Ok((template, query)))))
+				})
+			})
+			.flatten()
+			.boxed()
+	}
+
+	/// Executes the complete statement or batch, discarding any rows.
+	pub async fn execute(
+		self,
+		executor: impl PortableExecutor,
+	) -> Result<PgQueryResult, DatabaseError> {
+		Ok(self.run(executor, Kind::Execute).await?.result)
 	}
 
 	async fn fetch_one_mapped<E, O>(
-		&self,
+		self,
 		executor: E,
-		decode: impl FnOnce(&PgRow) -> Result<O, sqlx::Error>,
+		decode_fn: impl FnOnce(&PgRow) -> Result<O, DriverError>,
 	) -> Result<O, DatabaseError>
 	where
 		E: PortableExecutor,
 	{
-		let row = self.fetch_one_row(executor).await?;
-		decode(&row).map_err(|error| self.to_database_error(error))
+		let template = self.statement.clone();
+		let row = self.fetch_one(executor).await?;
+		decode_fn(&row)
+			.map_err(|error| DatabaseError::for_statement(PORTABLE_QUERY_LABEL, &template, error))
 	}
 
 	async fn fetch_all_mapped<E, O>(
-		&self,
+		self,
 		executor: E,
-		mut decode: impl FnMut(&PgRow) -> Result<O, sqlx::Error>,
+		decode_fn: impl FnMut(&PgRow) -> Result<O, DriverError>,
 	) -> Result<Vec<O>, DatabaseError>
 	where
 		E: PortableExecutor,
 	{
-		let rows = self.fetch_all_rows(executor).await?;
+		let template = self.statement.clone();
+		let rows = self.fetch_all(executor).await?;
 		rows.iter()
-			.map(&mut decode)
+			.map(decode_fn)
 			.collect::<Result<_, _>>()
-			.map_err(|error| self.to_database_error(error))
+			.map_err(|error| DatabaseError::for_statement(PORTABLE_QUERY_LABEL, &template, error))
 	}
 
 	async fn fetch_optional_mapped<E, O>(
-		&self,
+		self,
 		executor: E,
-		decode: impl FnOnce(&PgRow) -> Result<O, sqlx::Error>,
+		decode_fn: impl FnOnce(&PgRow) -> Result<O, DriverError>,
 	) -> Result<Option<O>, DatabaseError>
 	where
 		E: PortableExecutor,
 	{
-		self.fetch_optional_row(executor)
+		let template = self.statement.clone();
+		self.fetch_optional(executor)
 			.await?
-			.map(|row| decode(&row))
+			.map(|row| decode_fn(&row))
 			.transpose()
-			.map_err(|error| self.to_database_error(error))
-	}
-
-	/// Executes the query, returning the number of rows affected.
-	///
-	/// A failure is a [`DatabaseError`] with the operation label `db.portable_query` and the
-	/// template as its statement. PostgreSQL's message and detail can contain the bound values,
-	/// so the error prints neither. [`DatabaseError::driver_error`] gives the driver's error.
-	pub async fn execute<E>(self, executor: E) -> Result<PgQueryResult, DatabaseError>
-	where
-		E: PortableExecutor,
-	{
-		let rendered_sql = self
-			.render_sql_str()
-			.map_err(|error| self.to_database_error(error))?;
-		executor
-			.execute_portable(self.statement.as_str(), rendered_sql)
-			.await
-			.map_err(|error| self.to_database_error(error))
+			.map_err(|error| DatabaseError::for_statement(PORTABLE_QUERY_LABEL, &template, error))
 	}
 
 	/// Fetches the first row. When the query returns no row, the failure's driver error is
-	/// [`sqlx::Error::RowNotFound`]. See [`PortableQuery::execute`] for the failure.
+	/// [`DriverError::RowNotFound`]. See [`PortableQuery::execute`] for the failure.
 	pub async fn fetch_one<E>(self, executor: E) -> Result<PgRow, DatabaseError>
 	where
 		E: PortableExecutor,
 	{
-		self.fetch_one_row(executor).await
+		let template = self.statement.clone();
+		self.run(executor, Kind::FetchOne)
+			.await?
+			.rows
+			.pop()
+			.ok_or_else(|| {
+				DatabaseError::for_statement(
+					PORTABLE_QUERY_LABEL,
+					&template,
+					DriverError::RowNotFound,
+				)
+			})
 	}
 
 	/// Fetches every row. See [`PortableQuery::execute`] for the failure.
@@ -613,7 +527,7 @@ impl PortableQuery {
 	where
 		E: PortableExecutor,
 	{
-		self.fetch_all_rows(executor).await
+		Ok(self.run(executor, Kind::FetchAll).await?.rows)
 	}
 
 	/// Fetches at most one row. See [`PortableQuery::execute`] for the failure.
@@ -621,15 +535,15 @@ impl PortableQuery {
 	where
 		E: PortableExecutor,
 	{
-		self.fetch_optional_row(executor).await
+		Ok(self.run(executor, Kind::FetchOptional).await?.rows.pop())
 	}
 
 	/// Fetches the first row decoded as `O` via [`FromRow`]. When the query returns no row, the
-	/// failure's driver error is [`sqlx::Error::RowNotFound`]. See [`PortableQuery::execute`] for
+	/// failure's driver error is [`DriverError::RowNotFound`]. See [`PortableQuery::execute`] for
 	/// the failure.
 	pub async fn fetch_one_as<O, E>(self, executor: E) -> Result<O, DatabaseError>
 	where
-		O: for<'r> FromRow<'r, PgRow>,
+		O: FromRow,
 		E: PortableExecutor,
 	{
 		self.fetch_one_mapped(executor, |row| O::from_row(row))
@@ -640,7 +554,7 @@ impl PortableQuery {
 	/// the failure.
 	pub async fn fetch_all_as<O, E>(self, executor: E) -> Result<Vec<O>, DatabaseError>
 	where
-		O: for<'r> FromRow<'r, PgRow>,
+		O: FromRow,
 		E: PortableExecutor,
 	{
 		self.fetch_all_mapped(executor, |row| O::from_row(row))
@@ -651,7 +565,7 @@ impl PortableQuery {
 	/// for the failure.
 	pub async fn fetch_optional_as<O, E>(self, executor: E) -> Result<Option<O>, DatabaseError>
 	where
-		O: for<'r> FromRow<'r, PgRow>,
+		O: FromRow,
 		E: PortableExecutor,
 	{
 		self.fetch_optional_mapped(executor, |row| O::from_row(row))
@@ -659,11 +573,11 @@ impl PortableQuery {
 	}
 
 	/// Fetches the first row's first column decoded as `O`. When the query returns no row, the
-	/// failure's driver error is [`sqlx::Error::RowNotFound`]. See [`PortableQuery::execute`] for
+	/// failure's driver error is [`DriverError::RowNotFound`]. See [`PortableQuery::execute`] for
 	/// the failure.
 	pub async fn fetch_one_scalar<O, E>(self, executor: E) -> Result<O, DatabaseError>
 	where
-		O: for<'r> Decode<'r, Postgres> + Type<Postgres>,
+		O: postgres_types::FromSqlOwned,
 		E: PortableExecutor,
 	{
 		self.fetch_one_mapped(executor, |row| row.try_get(0)).await
@@ -673,7 +587,7 @@ impl PortableQuery {
 	/// for the failure.
 	pub async fn fetch_all_scalar<O, E>(self, executor: E) -> Result<Vec<O>, DatabaseError>
 	where
-		O: for<'r> Decode<'r, Postgres> + Type<Postgres>,
+		O: postgres_types::FromSqlOwned,
 		E: PortableExecutor,
 	{
 		self.fetch_all_mapped(executor, |row| row.try_get(0)).await
@@ -683,7 +597,7 @@ impl PortableQuery {
 	/// [`PortableQuery::fetch_one_scalar`] for the failure.
 	pub async fn fetch_optional_scalar<O, E>(self, executor: E) -> Result<Option<O>, DatabaseError>
 	where
-		O: for<'r> Decode<'r, Postgres> + Type<Postgres>,
+		O: postgres_types::FromSqlOwned,
 		E: PortableExecutor,
 	{
 		self.fetch_optional_mapped(executor, |row| row.try_get(0))

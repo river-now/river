@@ -1,6 +1,19 @@
 import * as Result from "effect/Result";
-import { MAX_JSON_FIELD_DEPTH, TRANSPORT_QUERY_KEYS } from "./contract.ts";
+import {
+	MAX_JSON_FIELD_DEPTH,
+	SEARCH_PROTOCOL,
+	TRANSPORT_QUERY_KEYS,
+} from "./contract.ts";
 import { checkWellFormedUnicode } from "./path.ts";
+import type { IntegerRange, IntegerStringDomain } from "./search-numbers.ts";
+import {
+	checkArrayLength,
+	checkIntegerRange,
+	checkIntegerStringDomain,
+	checkIntegralDecimalValue,
+	matchesIntegerRange,
+	matchesIntegerString,
+} from "./search-numbers.ts";
 
 /*
 Vorma's Rule 1 URL search parameter grammar.
@@ -13,28 +26,39 @@ three value-disjoint encoding forms:
    are omitted when optional or fail as missing when required. Empty values
    such as `?q=` decode as `""` for strings and fail for numbers and booleans.
    Duplicate keys fail.
-2. Repeated plain keys (`scalar-array`): arrays of non-nullable scalars. Absent
-   keys decode as `[]` (or are omitted when optional). Non-empty arrays emit
-   repeated pairs such as `?tag=rust&tag=web`.
+2. Repeated plain keys (`scalar-array`): arrays of non-nullable scalars.
+   Non-empty arrays emit repeated pairs such as `?tag=rust&tag=web`.
 3. Compact canonical JSON (`json`): always-object top-level types (nested
    structs, maps, always-object enums), optional objects, and non-scalar arrays.
    Duplicate keys fail.
 
-Transport query keys cannot appear as declared search fields or record keys.
+An absent array field decodes as `[]` if the array permits zero elements.
+An absent optional field is omitted. Numeric values must satisfy the declared
+range and representation at every depth. Transport query keys cannot appear as
+declared search fields or record keys.
 */
 
-export type SearchScalarType = "string" | "number" | "boolean";
+export type SearchScalarType = SearchScalar["type"];
 
 export type SearchScalar =
 	| { readonly type: "string"; readonly values?: ReadonlyArray<string> }
 	| { readonly type: "number" }
+	| { readonly type: typeof SEARCH_PROTOCOL.float32 }
+	| ({ readonly type: typeof SEARCH_PROTOCOL.integer } & IntegerRange)
+	| ({
+			readonly type: typeof SEARCH_PROTOCOL.integerString;
+	  } & IntegerStringDomain)
 	| { readonly type: "boolean" };
 
 export type SearchJsonKind = "object" | "array";
 
 export type SearchFieldShape =
 	| ({ readonly kind: "scalar" } & SearchScalar)
-	| { readonly kind: "scalar-array"; readonly item: SearchScalar }
+	| {
+			readonly kind: "scalar-array";
+			readonly item: SearchScalar;
+			readonly length?: number;
+	  }
 	| {
 			readonly kind: "json";
 			readonly value: SearchJsonKind;
@@ -143,19 +167,67 @@ function readSearchScalar(
 		}
 		case "number":
 			return Result.succeed({ type: "number" });
+		case SEARCH_PROTOCOL.float32:
+			return Result.succeed({ type: SEARCH_PROTOCOL.float32 });
+		case SEARCH_PROTOCOL.integer: {
+			if (!checkIntegerRange(value)) {
+				return Result.fail(`${path} must specify a safe integer range`);
+			}
+			const { minimum, maximum, excludeZero } = value;
+			return Result.succeed({
+				type: SEARCH_PROTOCOL.integer,
+				minimum,
+				maximum,
+				excludeZero,
+			});
+		}
+		case SEARCH_PROTOCOL.integerString: {
+			if (!checkIntegerStringDomain(value)) {
+				return Result.fail(
+					`${path} must specify a decimal integer domain`,
+				);
+			}
+			const { bits, signed, nonzero } = value;
+			return Result.succeed({
+				type: SEARCH_PROTOCOL.integerString,
+				bits,
+				signed,
+				nonzero,
+			});
+		}
 		case "boolean":
 			return Result.succeed({ type: "boolean" });
 		default:
 			return Result.fail(
-				`${path}.type must be "string", "number", or "boolean"`,
+				`${path}.type must name a supported search scalar`,
 			);
 	}
 }
 
 type SearchJsonNode =
-	| { readonly kind: "string" | "boolean" | "number" | "null" }
+	| {
+			readonly kind:
+				| "string"
+				| "boolean"
+				| "number"
+				| "null"
+				| typeof SEARCH_PROTOCOL.float32;
+	  }
+	| {
+			readonly kind: typeof SEARCH_PROTOCOL.integer;
+			readonly value: IntegerRange;
+	  }
+	| {
+			readonly kind: typeof SEARCH_PROTOCOL.integerString;
+			readonly value: IntegerStringDomain;
+	  }
+	| {
+			readonly kind: typeof SEARCH_PROTOCOL.fixedArray;
+			readonly value: { readonly item: number; readonly length: number };
+	  }
 	| { readonly kind: "literal"; readonly value: string }
-	| { readonly kind: "nullable" | "array"; readonly value: number }
+	| { readonly kind: "nullable"; readonly value: number }
+	| { readonly kind: "array"; readonly value: number }
 	| {
 			readonly kind: "tuple" | "union" | "intersection";
 			readonly value: ReadonlyArray<number>;
@@ -198,8 +270,21 @@ function checkJsonSchema(
 			case "string":
 			case "boolean":
 			case "number":
+			case SEARCH_PROTOCOL.float32:
 			case "null":
 				return true;
+			case SEARCH_PROTOCOL.integer:
+				return checkPlainObject(value) && checkIntegerRange(value);
+			case SEARCH_PROTOCOL.integerString:
+				return (
+					checkPlainObject(value) && checkIntegerStringDomain(value)
+				);
+			case SEARCH_PROTOCOL.fixedArray:
+				return (
+					checkPlainObject(value) &&
+					checkIndex(value["item"]) &&
+					checkArrayLength(value["length"])
+				);
 			case "literal":
 				return typeof value === "string";
 			case "nullable":
@@ -244,80 +329,255 @@ function checkJsonSchema(
 	});
 }
 
-// Memoize each (type, value) pair so recursive unions cannot cause exponential
-// work. A cycle without progress through the JSON value cannot prove a match.
-function matchesJsonSchema(
-	schema: ReadonlyArray<SearchJsonNode>,
-	root: unknown,
-): boolean {
-	const results = new Map<number, Map<unknown, boolean>>();
-	function matches(index: number, value: unknown): boolean {
-		let cache = results.get(index);
-		if (cache === undefined) {
-			cache = new Map();
-			results.set(index, cache);
-		}
-		const result = cache.get(value);
-		if (result !== undefined) {
-			return result;
-		}
-		cache.set(value, false);
-		const valid = checkNode(schema[index]!, value);
-		cache.set(value, valid);
-		return valid;
+// The caller uses JSON.parse for grammar validation and the returned value.
+// The server also checks every member occurrence before a map keeps its
+// last value. Preserve those positions and the source form of each number.
+type JsonPosition =
+	| null
+	| boolean
+	| string
+	| number
+	| { readonly float: number }
+	| Array<JsonPosition>
+	| Map<string, Array<JsonPosition>>;
+
+function readJsonPositions(raw: string): JsonPosition | undefined {
+	const tokens =
+		/"(?:[^"\\]|\\.)*"|-?[0-9][0-9.eE+-]*|true|false|null|[{}[\]]/g;
+	function next(): string {
+		return tokens.exec(raw)![0];
 	}
-	function checkNode(node: SearchJsonNode, value: unknown): boolean {
-		switch (node.kind) {
-			case "null":
-				return value === null;
-			case "string":
-			case "number":
-			case "boolean":
-				return typeof value === node.kind;
-			case "literal":
-				return value === node.value;
-			case "nullable":
-				return value === null || matches(node.value, value);
-			case "array":
-				return (
-					Array.isArray(value) &&
-					value.every((child) => matches(node.value, child))
-				);
-			case "tuple":
-				return (
-					Array.isArray(value) &&
-					value.length === node.value.length &&
-					node.value.every((type, i) => matches(type, value[i]))
-				);
-			case "union":
-				return node.value.some((type) => matches(type, value));
-			case "intersection":
-				return node.value.every((type) => matches(type, value));
-			case "object":
-				return (
-					checkPlainObject(value) &&
-					Object.entries(node.value).every(([name, field]) => {
-						return Object.hasOwn(value, name)
-							? matches(field.node, value[name])
-							: field.optional === true;
-					})
-				);
-			case "record": {
-				const { key, item } = node.value;
-				return (
-					checkPlainObject(value) &&
-					Object.entries(value).every(([name, child]) => {
-						return (
-							(key.values === undefined ||
-								key.values.includes(name)) &&
-							matches(item, child)
-						);
-					})
-				);
+	function read(token: string, depth: number): JsonPosition | undefined {
+		if (token[0] === '"') {
+			const value: string = JSON.parse(token);
+			return Result.isSuccess(checkWellFormedUnicode(value))
+				? value
+				: undefined;
+		}
+		if (token === "true" || token === "false") {
+			return token === "true";
+		}
+		if (token === "null") {
+			return null;
+		}
+		if (token !== "[" && token !== "{") {
+			const value = Number(token);
+			if (!Number.isFinite(value)) {
+				return undefined;
+			}
+			return token === "-0" || /[.eE]/.test(token)
+				? { float: value }
+				: value;
+		}
+		if (depth >= MAX_JSON_FIELD_DEPTH) {
+			return undefined;
+		}
+		if (token === "[") {
+			const items: Array<JsonPosition> = [];
+			for (let item = next(); item !== "]"; item = next()) {
+				const child = read(item, depth + 1);
+				if (child === undefined) {
+					return undefined;
+				}
+				items.push(child);
+			}
+			return items;
+		}
+		const fields = new Map<string, Array<JsonPosition>>();
+		for (let key = next(); key !== "}"; key = next()) {
+			const name: string = JSON.parse(key);
+			if (Result.isFailure(checkWellFormedUnicode(name))) {
+				return undefined;
+			}
+			const child = read(next(), depth + 1);
+			if (child === undefined) {
+				return undefined;
+			}
+			const entries = fields.get(name);
+			if (entries === undefined) {
+				fields.set(name, [child]);
+			} else {
+				entries.push(child);
 			}
 		}
+		return fields;
 	}
-	return matches(0, root);
+	return read(next(), 0);
+}
+
+type JsonCheck = {
+	readonly index: number;
+	readonly value: JsonPosition;
+};
+
+type MatchStep =
+	| { readonly kind: "check"; readonly input: JsonCheck }
+	| {
+			readonly kind: "all" | "any";
+			readonly input: JsonCheck;
+			readonly children: ReadonlyArray<JsonCheck>;
+	  };
+
+function checkJsonNode(
+	node: SearchJsonNode,
+	input: JsonCheck,
+	children: Array<JsonCheck>,
+): boolean {
+	const { value } = input;
+	switch (node.kind) {
+		case "null":
+			return value === null;
+		case "string":
+		case "boolean":
+			return typeof value === node.kind;
+		case "number":
+		case SEARCH_PROTOCOL.float32: {
+			const number =
+				typeof value === "number"
+					? value
+					: value !== null &&
+						  typeof value === "object" &&
+						  !(value instanceof Map) &&
+						  !Array.isArray(value)
+						? value.float
+						: undefined;
+			return (
+				number !== undefined &&
+				(node.kind === "number" || Number.isFinite(Math.fround(number)))
+			);
+		}
+		case SEARCH_PROTOCOL.integer:
+			return matchesIntegerRange(node.value, value);
+		case SEARCH_PROTOCOL.integerString:
+			return matchesIntegerString(node.value, value);
+		case "literal":
+			return value === node.value;
+		case "nullable":
+			if (value !== null) {
+				children.push({ index: node.value, value });
+			}
+			return true;
+		case SEARCH_PROTOCOL.fixedArray:
+		case "array": {
+			if (
+				!Array.isArray(value) ||
+				(node.kind === SEARCH_PROTOCOL.fixedArray &&
+					value.length !== node.value.length)
+			) {
+				return false;
+			}
+			const item = node.kind === "array" ? node.value : node.value.item;
+			for (const child of value) {
+				children.push({ index: item, value: child });
+			}
+			return true;
+		}
+		case "tuple":
+			if (!Array.isArray(value) || value.length !== node.value.length) {
+				return false;
+			}
+			node.value.forEach((index, i) =>
+				children.push({ index, value: value[i]! }),
+			);
+			return true;
+		case "union":
+		case "intersection":
+			for (const index of node.value) {
+				children.push({ index, value });
+			}
+			return children.length > 0;
+		case "object":
+			if (!(value instanceof Map)) {
+				return false;
+			}
+			for (const [name, field] of Object.entries(node.value)) {
+				const entries = value.get(name);
+				if (entries === undefined) {
+					if (!field.optional) {
+						return false;
+					}
+				} else {
+					if (entries.length !== 1) {
+						return false;
+					}
+					children.push({ index: field.node, value: entries[0]! });
+				}
+			}
+			return true;
+		case "record": {
+			if (!(value instanceof Map)) {
+				return false;
+			}
+			const { key, item } = node.value;
+			for (const [name, entries] of value) {
+				if (key.values !== undefined && !key.values.includes(name)) {
+					return false;
+				}
+				for (const child of entries) {
+					children.push({ index: item, value: child });
+				}
+			}
+			return true;
+		}
+	}
+}
+
+// Memoize each pair before following children so a cycle cannot prove a
+// match without consuming data or expand a shared graph repeatedly.
+function matchesJsonSchema(
+	schema: ReadonlyArray<SearchJsonNode>,
+	root: JsonPosition,
+): boolean {
+	const results = new Map<number, Map<JsonPosition, boolean>>();
+	function cache(input: JsonCheck): Map<JsonPosition, boolean> {
+		let entries = results.get(input.index);
+		if (entries === undefined) {
+			entries = new Map();
+			results.set(input.index, entries);
+		}
+		return entries;
+	}
+	function matches(input: JsonCheck): boolean {
+		return cache(input).get(input.value) === true;
+	}
+	const first = { index: 0, value: root };
+	const pending: Array<MatchStep> = [{ kind: "check", input: first }];
+	while (pending.length > 0) {
+		const step = pending.pop()!;
+		const { input } = step;
+		const entries = cache(input);
+		if (step.kind !== "check") {
+			entries.set(
+				input.value,
+				step.kind === "any"
+					? step.children.some(matches)
+					: step.children.every(matches),
+			);
+			continue;
+		}
+		if (entries.has(input.value)) {
+			continue;
+		}
+		entries.set(input.value, false);
+		const node = schema[input.index];
+		const children: Array<JsonCheck> = [];
+		if (node === undefined || !checkJsonNode(node, input, children)) {
+			continue;
+		}
+		if (children.length === 0) {
+			entries.set(input.value, true);
+			continue;
+		}
+		pending.push({
+			kind: node.kind === "union" ? "any" : "all",
+			input,
+			children,
+		});
+		for (const child of children) {
+			pending.push({ kind: "check", input: child });
+		}
+	}
+	return matches(first);
 }
 
 function readSearchFieldShape(
@@ -340,9 +600,16 @@ function readSearchFieldShape(
 			if (Result.isFailure(item)) {
 				return Result.fail(item.failure);
 			}
+			const length = value["length"];
+			if (length !== undefined && !checkArrayLength(length)) {
+				return Result.fail(
+					`${path}.length must be a valid array length`,
+				);
+			}
 			return Result.succeed({
 				kind: "scalar-array",
 				item: item.success,
+				...(length === undefined ? {} : { length }),
 			});
 		}
 		case "json": {
@@ -559,6 +826,15 @@ function parseScalar(
 			}
 			return failInvalid(path, "true, false, 1, 0, or on");
 		}
+		case SEARCH_PROTOCOL.integerString:
+			return matchesIntegerString(scalar, raw)
+				? Result.succeed(raw)
+				: failInvalid(
+						path,
+						"decimal text in the declared integer range",
+					);
+		case SEARCH_PROTOCOL.integer:
+		case SEARCH_PROTOCOL.float32:
 		case "number": {
 			if (!DECIMAL_NUMBER.test(raw)) {
 				return failInvalid(path, "a finite decimal number");
@@ -567,33 +843,22 @@ function parseScalar(
 			if (!Number.isFinite(parsed)) {
 				return failInvalid(path, "a finite decimal number");
 			}
+			if (
+				scalar.type === SEARCH_PROTOCOL.integer &&
+				(!matchesIntegerRange(scalar, parsed) ||
+					!checkIntegralDecimalValue(raw))
+			) {
+				return failInvalid(path, "an integer in the declared range");
+			}
+			if (
+				scalar.type === SEARCH_PROTOCOL.float32 &&
+				!Number.isFinite(Math.fround(parsed))
+			) {
+				return failInvalid(path, "a finite 32-bit float");
+			}
 			return Result.succeed(Object.is(parsed, -0) ? 0 : parsed);
 		}
 	}
-}
-
-function checkJsonValue(value: unknown, depth: number): boolean {
-	if (typeof value === "number") {
-		return Number.isFinite(value);
-	}
-	if (typeof value === "string") {
-		return Result.isSuccess(checkWellFormedUnicode(value));
-	}
-	if (typeof value !== "object" || value === null) {
-		return true;
-	}
-	if (depth >= MAX_JSON_FIELD_DEPTH) {
-		return false;
-	}
-	if (Array.isArray(value)) {
-		return value.every((item) => checkJsonValue(item, depth + 1));
-	}
-	return Object.entries(value).every(([key, child]) => {
-		return (
-			Result.isSuccess(checkWellFormedUnicode(key)) &&
-			checkJsonValue(child, depth + 1)
-		);
-	});
 }
 
 function parseFieldValue(
@@ -609,6 +874,9 @@ function parseFieldValue(
 			return parseScalar(shape, entered[0]!, path);
 		}
 		case "scalar-array": {
+			if (shape.length !== undefined && shape.length !== entered.length) {
+				return failInvalid(path, "the declared number of items");
+			}
 			const items: Array<string | number | boolean> = [];
 			for (const raw of entered) {
 				const parsed = parseScalar(shape.item, raw, path);
@@ -623,11 +891,13 @@ function parseFieldValue(
 			if (entered.length !== 1) {
 				return failInvalid(path, "a single value");
 			}
-			const decoded = Result.try(() => JSON.parse(entered[0]!));
-			if (
-				Result.isFailure(decoded) ||
-				!checkJsonValue(decoded.success, 0)
-			) {
+			const raw = entered[0]!;
+			const decoded = Result.try(() => JSON.parse(raw));
+			if (Result.isFailure(decoded)) {
+				return failInvalid(path, "valid JSON");
+			}
+			const positions = readJsonPositions(raw);
+			if (positions === undefined) {
 				return failInvalid(path, "valid JSON");
 			}
 			if (
@@ -646,7 +916,7 @@ function parseFieldValue(
 					"a JSON array of objects, arrays, or null",
 				);
 			}
-			if (!matchesJsonSchema(shape.schema, decoded.success)) {
+			if (!matchesJsonSchema(shape.schema, positions)) {
 				return failInvalid(
 					path,
 					"a value matching the declared JSON type",
@@ -673,16 +943,26 @@ export function parseSearch(input: {
 						continue;
 					}
 					if (
-						field.kind === "scalar-array" ||
-						(field.kind === "json" && field.value === "array")
+						field.kind === "scalar" ||
+						(field.kind === "json" && field.value === "object")
 					) {
-						setOwn(result, name, []);
-						continue;
+						return Result.fail({
+							kind: "missing-search-param",
+							path: name,
+						});
 					}
-					return Result.fail({
-						kind: "missing-search-param",
-						path: name,
-					});
+					const allowsEmpty =
+						field.kind === "scalar-array"
+							? field.length === undefined || field.length === 0
+							: matchesJsonSchema(field.schema, []);
+					if (!allowsEmpty) {
+						return failInvalid(
+							name,
+							"the declared number of items",
+						);
+					}
+					setOwn(result, name, []);
+					continue;
 				}
 				const parsed = parseFieldValue(field, name, entered);
 				if (Result.isFailure(parsed)) {

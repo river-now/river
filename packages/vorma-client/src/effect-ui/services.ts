@@ -8,7 +8,6 @@ import {
 	patternMatchAtomFamily,
 } from "../engine/atoms.ts";
 import type { AppContract, RuntimeApp } from "../engine/generated-types.ts";
-import type { RawTarget } from "../engine/generated-types.ts";
 import {
 	buildSkewAtom,
 	clientStateAtom,
@@ -79,15 +78,6 @@ export const VormaCommittedFrameRevision = UiAtom.share(
 
 /** Per-position slice read by `VormaPositionOutlet` so unchanged ancestor layouts do not re-render on child navigations. */
 export type PositionSlotSnapshot = {
-	/*
-	Placed first so Effect UI's `sharedEqual` short-circuits on a changed slot
-	without structurally hashing `entry` (which holds view component metadata).
-	When `trackRevision` is false (healthy positions), `equalsPositionSlot`
-	ignores `revision` so unchanged ancestor slots retain their previous
-	snapshot reference and short-circuit on `===`. When `trackRevision` is true
-	(a position recovering from a render failure), `revision` is compared so
-	any subsequent committed frame wakes the outlet to retry rendering.
-	*/
 	readonly revision: number;
 	readonly entry: RouteEntry | undefined;
 	readonly failedFrame: UiAdapterFrame | undefined;
@@ -120,12 +110,14 @@ export type PositionSlotKey = {
 const positionSlotAtomFamily = Atom.family((key: PositionSlotKey) => {
 	const { positionIndex, trackRevision } = key;
 	return Atom.withEquality(
-		Atom.readable((get): PositionSlotSnapshot => {
+		// Only the atom compares slots. Give the renderer a stable reader so
+		// Effect UI never traverses the view and scope graphs for equality.
+		Atom.readable((get): (() => PositionSlotSnapshot) => {
 			const frame = get(committedFrameAtom);
 			if (frame === undefined) {
-				return EMPTY_POSITION_SLOT;
+				return () => EMPTY_POSITION_SLOT;
 			}
-			return {
+			const slot = {
 				revision: frame.revision,
 				entry: frame.entries[positionIndex],
 				failedFrame:
@@ -133,8 +125,9 @@ const positionSlotAtomFamily = Atom.family((key: PositionSlotKey) => {
 						? frame
 						: undefined,
 			};
+			return () => slot;
 		}),
-		(left, right) => equalsPositionSlot(left, right, trackRevision),
+		(left, right) => equalsPositionSlot(left(), right(), trackRevision),
 	);
 });
 
@@ -236,18 +229,15 @@ export const VormaLinkState: UiAtom.Family<
 	Result.Result<LinkState, InvalidTargetError>
 > = UiAtom.family(
 	(selection: LinkStateSelection<RuntimeApp>) => {
-		const raw = selection as RawTarget & {
-			readonly linkStateRules?: LinkStateRules;
-		};
-		const resolved = toHref(selection as NavTarget<RuntimeApp>);
+		const resolved = toHref(selection);
 		if (Result.isFailure(resolved)) {
 			return invalidLinkStateAtomFamily(resolved.failure.msg);
 		}
 		return validLinkStateResultAtomFamily(
 			makeLinkAtomKey({
 				href: resolved.success,
-				targetPattern: raw.pattern,
-				rules: raw.linkStateRules,
+				targetPattern: selection.pattern,
+				rules: selection.linkStateRules,
 			}),
 		);
 	},

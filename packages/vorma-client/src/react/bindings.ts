@@ -3,6 +3,7 @@ import type { ComponentType, ReactElement } from "react";
 import type { AppContract } from "../engine/generated-types.ts";
 import type {
 	NavTarget,
+	PagePattern,
 	ErrorViewPattern,
 	ViewPattern,
 	InvalidTargetError,
@@ -89,7 +90,11 @@ export type UiAdapterBindings<App extends AppContract> = {
 		): NotFoundViewDef<App, undefined> & { readonly clientLoader?: never };
 	};
 	/** Renders a link with typed route parameters and navigation state. */
-	readonly Link: { (props: LinkProps<App>): ReactElement };
+	readonly Link: {
+		<const Pattern extends PagePattern<App> = never>(
+			props: LinkProps<App, Pattern>,
+		): ReactElement;
+	};
 	/** Defines a browser client and its scoped Effect services. */
 	readonly createVormaClient: {
 		<Services = never, ServicesError = never>(
@@ -98,14 +103,14 @@ export type UiAdapterBindings<App extends AppContract> = {
 	};
 	/** Tracks selection and navigation state for a link. */
 	readonly useLinkState: {
-		(
-			target: NavTarget<App>,
+		<const Pattern extends PagePattern<App> = never>(
+			target: NavTarget<App, Pattern>,
 			rules?: LinkStateRules,
 		): Result.Result<LinkState, InvalidTargetError>;
 	};
 	/** Synchronizes state with the URL for a route pattern. */
 	readonly useUrlSync: {
-		<const Pattern extends ViewPattern<App>>(
+		<const Pattern extends PagePattern<App>>(
 			options: UseUrlSyncOptions<App, Pattern>,
 		): void;
 	};

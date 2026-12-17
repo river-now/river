@@ -6,6 +6,7 @@ import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
+import type { ReadableFetchMode } from "../../contract.ts";
 import {
 	FETCH_CACHE_NO_STORE,
 	FETCH_MODE_NO_CORS,
@@ -18,6 +19,7 @@ import {
 } from "../../contract.ts";
 import { encodeUtf8 } from "../../encoding/utf8/index.ts";
 import { fetchScoped } from "../fetch/index.ts";
+import type { FetchRequestOptions } from "../request-init.ts";
 import { withRequestFields } from "../request-init.ts";
 import { trimHttpWhitespace } from "../syntax.ts";
 import { createSseParser } from "./parser.ts";
@@ -40,6 +42,13 @@ export type SseConnectionState =
 	| "reconnecting"
 	| "closed";
 
+type SseRequestOptions = Omit<
+	FetchRequestOptions,
+	"method" | "body" | "signal" | "cache" | "mode"
+> & {
+	readonly mode?: ReadableFetchMode | undefined;
+};
+
 /** Explicit transport bounds and reconnect policy for a standard GET stream. */
 export type SseClientOptions = {
 	/** Target SSE endpoint URL. */
@@ -49,15 +58,7 @@ export type SseClientOptions = {
 	 * request uses the `no-store` cache mode. The client sets `Accept` and
 	 * `Last-Event-ID`, so headers that contain either name are invalid options.
 	 */
-	readonly request?: Omit<
-		RequestInit,
-		"method" | "body" | "signal" | "cache" | "mode"
-	> & {
-		readonly mode?: Exclude<
-			RequestMode,
-			typeof FETCH_MODE_NO_CORS | "navigate"
-		>;
-	};
+	readonly request?: SseRequestOptions | undefined;
 	/** Optional Fetch implementation overriding `globalThis.fetch`. */
 	readonly fetchFn?: (request: Request) => Promise<Response>;
 	/** Maximum allowed input size in bytes for one SSE frame. */
@@ -219,7 +220,8 @@ function takeReconnectAttempt(
 		: { ...state, remainingAttempts: state.remainingAttempts - 1 };
 }
 
-function createResumeRequest(
+/** Apply a cursor without allowing Fetch to turn it into a different one. */
+export function createSseResumeRequest(
 	base: Request,
 	id: string,
 ): Result.Result<Request, SseResumeIdError> {
@@ -313,7 +315,7 @@ function validateSseOptions(input: SseClientOptions): Result.Result<
 	}
 	const initial = Result.try({
 		try: () => {
-			const options: RequestInit = input.request ?? {};
+			const options: FetchRequestOptions = input.request ?? {};
 			const headers = new Headers(options.headers);
 			// Inspect the original fields before the native Request guard can
 			// silently remove a header, for example in no-cors mode.
@@ -440,7 +442,7 @@ export function createSseStream(
 						new SseReconnectExhaustedError({ reason }),
 					);
 				}
-				const request = createResumeRequest(
+				const request = createSseResumeRequest(
 					config.baseRequest,
 					next.lastEventId,
 				);

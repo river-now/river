@@ -1,14 +1,13 @@
 //! Declaration contract parsing and loading from the Rust server.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::ffi::{OsStr, OsString};
+use std::path::Path;
 
 pub(crate) use vorma_contract::contract::{
-	CONTRACT_FORMAT_VERSION, ClientViewContract, DeclarationContract as DeclarationContractFile,
-	ServerViewLoaderContract, TypeDeclarationContract as TypeDeclaration,
-	TypeTextContract as TypeText,
+	ClientViewContract, DeclarationContract as DeclarationContractFile, ServerViewLoaderContract,
+	TypeExpressionContract,
 };
-use vorma_contract::packs::ViewRegistry;
 
 use tokio_util::sync::CancellationToken;
 
@@ -16,32 +15,106 @@ use crate::config::ContractSource;
 use crate::contract::CONTRACT_FILE_ARG_PLACEHOLDER;
 use crate::error::BuildError;
 use crate::process::{
-	CommandOutcome, run_supervised_command_until_cancelled, substitute_or_append_arg,
+	CommandOutcome, run_supervised_command_until_cancelled, server_command,
+	substitute_or_append_path, terminate_child,
 };
 
-/// Loads the declaration contract from an in-process struct or a server command.
-pub(crate) async fn load_contract(
-	source: &ContractSource,
-	root_dir: &Path,
+pub(crate) async fn read_contract_from_executable(
+	executable: &crate::process::ServerExecutable,
+	export_contract_args: &[String],
+	cwd: &Path,
 	extra_env: &BTreeMap<String, String>,
-) -> Result<DeclarationContractFile, BuildError> {
-	match source {
-		ContractSource::Inline(contract) => validate_contract(contract.clone()),
-		ContractSource::ServerCommand(cmd) => {
-			let never_cancelled = CancellationToken::new();
-			let CommandOutcome::Completed(json) = read_contract_via_command_until_cancelled(
-				cmd,
-				root_dir,
-				extra_env,
-				&never_cancelled,
+	cancel: &CancellationToken,
+) -> Result<CommandOutcome<DeclarationContractFile>, BuildError> {
+	let cmd = server_command(&executable.path, export_contract_args);
+	match read_contract_via_command_until_cancelled(&cmd, cwd, extra_env, cancel).await? {
+		CommandOutcome::Cancelled => Ok(CommandOutcome::Cancelled),
+		CommandOutcome::Completed(raw) => parse_contract_json(&raw).map(CommandOutcome::Completed),
+	}
+}
+
+/// Keep the exact executable that issued the declarations until verification.
+pub(crate) struct LoadedContract<'server> {
+	pub(crate) declaration: DeclarationContractFile,
+	verifier: Option<(
+		crate::process::ServerExecutable,
+		&'server BTreeMap<String, String>,
+	)>,
+}
+
+impl LoadedContract<'_> {
+	pub(crate) async fn verify_staged(
+		&self,
+		stage_dir: &Path,
+		layout: &crate::config::ResolvedLayout,
+		cancel: &CancellationToken,
+	) -> Result<(), BuildError> {
+		if let Some((executable, env)) = &self.verifier {
+			let cmd = [
+				executable.path.as_os_str().to_owned(),
+				OsString::from(crate::contract::VERIFY_BUILD_ARG),
+				stage_dir.as_os_str().to_owned(),
+			];
+			crate::process::run_supervised_command(&cmd, &layout.root_dir, env, cancel).await?;
+		}
+		Ok(())
+	}
+}
+
+pub(crate) async fn load_contract<'server>(
+	source: &'server ContractSource,
+	root_dir: &Path,
+	cancel: &CancellationToken,
+) -> Result<LoadedContract<'server>, BuildError> {
+	let declaration = match source {
+		ContractSource::Cargo(server) => {
+			server.validate()?;
+			let manifest =
+				crate::config::normalize_lexical_path(&root_dir.join(&server.cargo_manifest_file));
+			let CommandOutcome::Completed(executable) = crate::process::cargo_build_binary(
+				crate::process::CargoProject {
+					manifest_file: &manifest,
+					cargo_args: &server.cargo_args,
+					cwd: root_dir,
+				},
+				&server.cargo_bin,
+				cancel,
 			)
 			.await?
 			else {
-				unreachable!("uncancelled token cannot cancel");
+				return Err(BuildError::Interrupted);
 			};
-			parse_contract_json(&json)
+			let CommandOutcome::Completed(declaration) = read_contract_from_executable(
+				&executable,
+				&server.export_contract_args,
+				root_dir,
+				&server.env,
+				cancel,
+			)
+			.await?
+			else {
+				return Err(BuildError::Interrupted);
+			};
+			return Ok(LoadedContract {
+				declaration,
+				verifier: Some((executable, &server.env)),
+			});
 		}
-	}
+		ContractSource::Inline(contract) => validate_contract(contract.clone())?,
+		ContractSource::ServerCommand(cmd) => {
+			let CommandOutcome::Completed(json) =
+				read_contract_via_command_until_cancelled(cmd, root_dir, &BTreeMap::new(), cancel)
+					.await?
+			else {
+				return Err(BuildError::Interrupted);
+			};
+			parse_contract_json(&json)?
+		}
+	};
+	Ok(LoadedContract {
+		declaration,
+		verifier: None,
+	})
 }
 
 /// Runs `cmd` with the temporary contract output path supplied explicitly on
@@ -49,12 +122,12 @@ pub(crate) async fn load_contract(
 /// the path as the final argument) and returns the JSON text written by the command,
 /// terminating and reaping the subprocess group cleanly if `cancel` is triggered.
 pub(crate) async fn read_contract_via_command_until_cancelled(
-	cmd: &[String],
+	cmd: &[impl AsRef<OsStr>],
 	cwd: &Path,
 	extra_env: &BTreeMap<String, String>,
 	cancel: &CancellationToken,
 ) -> Result<CommandOutcome<String>, BuildError> {
-	if cmd.is_empty() || cmd[0].is_empty() {
+	if cmd.is_empty() || cmd[0].as_ref().is_empty() {
 		return Err(BuildError::Contract(
 			"contract server command must contain a non-empty executable".to_owned(),
 		));
@@ -67,84 +140,72 @@ pub(crate) async fn read_contract_via_command_until_cancelled(
 				"could not create the contract output directory: {err}"
 			))
 		})?;
-	let temp_path = scratch.path().join("contract.json");
-	let resolved_cmd = substitute_or_append_arg(
-		cmd,
-		CONTRACT_FILE_ARG_PLACEHOLDER,
-		&temp_path.to_string_lossy(),
-	);
+	let temp_path = scratch.path().join(crate::contract::CONTRACT_FILE);
+	let resolved_cmd = substitute_or_append_path(cmd, CONTRACT_FILE_ARG_PLACEHOLDER, &temp_path);
 
 	if matches!(
-		run_supervised_command_until_cancelled(&resolved_cmd, cwd, extra_env, cancel).await?,
+		run_supervised_command_until_cancelled(
+			&resolved_cmd,
+			cwd,
+			extra_env,
+			cancel,
+			terminate_child
+		)
+		.await?,
 		CommandOutcome::Cancelled
 	) {
 		return Ok(CommandOutcome::Cancelled);
 	}
-	std::fs::read_to_string(&temp_path)
-		.map(CommandOutcome::Completed)
-		.map_err(|err| {
-			BuildError::Contract(format!(
-				"server command exited 0 without writing declaration contract file {}: {err}",
-				temp_path.display()
-			))
-		})
+	read_contract_document(&temp_path).map(CommandOutcome::Completed)
 }
 
-/// Parse a declaration contract and check its version. View validation
+pub(crate) fn read_contract_document(path: &Path) -> Result<String, BuildError> {
+	use std::io::Read;
+	let limit = crate::contract::MAX_DECLARATION_BYTES;
+	let mut raw = String::new();
+	std::fs::File::open(path)
+		.and_then(|file| file.take((limit + 1) as u64).read_to_string(&mut raw))
+		.map_err(|error| {
+			BuildError::Contract(format!(
+				"could not read declaration document {}: {error}",
+				path.display()
+			))
+		})?;
+	if raw.len() > limit {
+		return Err(BuildError::Contract(
+			"declaration document exceeds the byte limit".into(),
+		));
+	}
+	Ok(raw)
+}
+
+/// Parse and validate a declaration contract and its integrity. View validation
 /// requires the renderer's resolved file mapping.
 pub(crate) fn parse_contract_json(raw: &str) -> Result<DeclarationContractFile, BuildError> {
-	let contract: DeclarationContractFile = serde_json::from_str(raw)
-		.map_err(|err| BuildError::Contract(format!("invalid declaration contract JSON: {err}")))?;
+	let contract: DeclarationContractFile = serde_json::from_str(raw).map_err(|err| {
+		BuildError::Contract(format!(
+			"invalid declaration contract JSON at line {}, column {}",
+			err.line(),
+			err.column()
+		))
+	})?;
 	validate_contract(contract)
 }
 
 fn validate_contract(
 	contract: DeclarationContractFile,
 ) -> Result<DeclarationContractFile, BuildError> {
-	if contract.contract.format_version != CONTRACT_FORMAT_VERSION {
-		return Err(BuildError::Contract(format!(
-			"unsupported declaration contract format version {} (expected {})",
-			contract.contract.format_version, CONTRACT_FORMAT_VERSION
-		)));
+	contract
+		.contract
+		.client_contract()
+		.map_err(|error| BuildError::Contract(error.to_string()))?;
+	contract
+		.validate_middleware()
+		.map_err(BuildError::Contract)?;
+	if contract.declarations_hash != contract.contract.declarations_hash() {
+		return Err(BuildError::Contract(
+			"declaration hash does not match contents".into(),
+		));
 	}
 	Ok(contract)
-}
-
-pub(crate) fn validate_views(
-	body: &vorma_contract::contract::DeclarationContractBody,
-	files: &BTreeMap<String, PathBuf>,
-) -> Result<(), BuildError> {
-	let views = body
-		.server_view_loaders
-		.iter()
-		.map(|view| (view.pattern.as_str(), view.transition_mode))
-		.chain(
-			body.client_views
-				.iter()
-				.map(|view| (view.pattern.as_str(), view.transition_mode)),
-		);
-	let registry = ViewRegistry::new(views).map_err(BuildError::Contract)?;
-	for pattern in body.error_views.keys() {
-		if !(registry.chain(pattern).is_some()
-			|| (pattern == crate::contract::NOT_FOUND_VIEW_PATTERN
-				&& body.not_found_view.is_some()))
-		{
-			return Err(BuildError::Contract(format!(
-				"error view for undeclared route {pattern:?}"
-			)));
-		}
-	}
-	let problems = registry.validate_packs(
-		&body.immediate_packs,
-		body.api_endpoints
-			.iter()
-			.filter(|endpoint| endpoint.method == crate::contract::VIEW_REQUEST_METHOD)
-			.map(|endpoint| endpoint.pattern.as_str()),
-		Some(files),
-	);
-	if problems.is_empty() {
-		Ok(())
-	} else {
-		Err(BuildError::Contract(problems.join("\n")))
-	}
 }

@@ -4,6 +4,7 @@ import type * as Exit from "effect/Exit";
 import type * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import type * as Scope from "effect/Scope";
 import type { ActivityTracker } from "primitives-ts/async-work/activity-indicator";
+import type { ClientContract, RouteRecord } from "../protocol/wire.ts";
 import type { ClientCache } from "./client-cache.ts";
 import type { ClientLoaderRegistry } from "./client-loaders.ts";
 import type { CommittedFrame, CoreState } from "./core-state.ts";
@@ -13,7 +14,7 @@ import type {
 	RevalidationError,
 } from "./errors.ts";
 import type { createClientEvents } from "./events.ts";
-import type { RuntimeApp } from "./generated-types.ts";
+import type { AppContract, RuntimeApp } from "./generated-types.ts";
 import type {
 	HostHistoryEntry,
 	HostScrollPosition,
@@ -30,9 +31,32 @@ import type {
 	NavResult,
 	QueryEndpointSuccess,
 	RevalidationResult,
+	VormaClientService,
 } from "./types.ts";
 
-/** Teardown function returned by `UiAdapter.mountRoot`; may complete synchronously or asynchronously. */
+type ClientBinding = {
+	readonly ctx: ClientCtx;
+	readonly reportNavFailureFn: (error: NavError) => void;
+};
+
+// A registry can be reused after disposal. The service retains its own
+// lifecycle even before application services have finished assembling.
+const clientBindings = new WeakMap<object, ClientBinding>();
+
+export function registerClientService<App extends AppContract>(
+	client: VormaClientService<App>,
+	binding: ClientBinding,
+): void {
+	clientBindings.set(client, binding);
+}
+
+export function getClientBinding<App extends AppContract>(
+	client: VormaClientService<App>,
+): ClientBinding | undefined {
+	return clientBindings.get(client);
+}
+
+/** `UiAdapter.mountRoot` returns a teardown function that can finish synchronously or asynchronously. */
 export type MountRootTeardown = () =>
 	| void
 	| Promise<void>
@@ -67,7 +91,8 @@ export type RendererOwnership =
 	  }
 	| { readonly kind: "closed" };
 
-export type BootMetadata = {
+export type BootMetadata = ClientContract & {
+	readonly runtimeVersion: string;
 	readonly clientBuildId: string;
 };
 
@@ -188,12 +213,13 @@ export type NavMachine =
 	| { readonly kind: "disposed" };
 
 export type CachedQueryAnswer = {
+	readonly coherenceToken: string | undefined;
 	readonly pattern: string;
 	readonly exit: Exit.Exit<
 		QueryEndpointSuccess<RuntimeApp>,
 		QueryEndpointError<RuntimeApp>
 	>;
-	readonly settledAt: number;
+	readonly settledAtMillis: number;
 };
 
 /** In-flight query fetch shared across mounted `createQueryAtom` instances with the same cache key. */
@@ -206,6 +232,7 @@ export type SharedQueryFetch = {
 				QueryEndpointSuccess<RuntimeApp>,
 				QueryEndpointError<RuntimeApp>
 			>,
+			coherenceToken: string | undefined,
 		) => void;
 	}>;
 	readonly includeWork: () => void;
@@ -214,6 +241,9 @@ export type SharedQueryFetch = {
 
 /** Mounted `createQueryAtom` handle registered on `ctx.activeQueries`. */
 export type ActiveQueryHandle = {
+	readonly identity: object;
+	readonly readCoherenceToken: () => string | undefined;
+	readonly retireProof: () => void;
 	readonly pattern: string;
 	readonly clear: () => void;
 	readonly invalidate: () => void;
@@ -231,6 +261,14 @@ export type ClientCtx = {
 		readonly skipWorkIndicator: boolean;
 		readonly read: "shared" | "own";
 	}) => Effect.Effect<NavResult, NavError>;
+	readonly clientContract: ClientContract;
+	/** A newly served graph cancels work bound to the old graph, preserving user navigation intent. */
+	readonly replacePendingPageReads: () => void;
+	readonly restartPendingNav: () => void;
+	readonly invalidatedRecords: WeakSet<RouteRecord>;
+	/** Even records decoded after invalidation belong to the read that produced them. */
+	firstReusableSequence: number;
+	readonly syncLiveInvalidation: () => void;
 	readonly host: NavigationHost<any>;
 	readonly options: SharedClientOptions<RuntimeApp, any, any, any>;
 	readonly renderer: RendererBinding;
@@ -290,7 +328,7 @@ export type ClientCtx = {
 		| { readonly kind: "applied"; readonly revision: number };
 	navMachine: NavMachine;
 	activeRevalidation: ActiveRevalidation | undefined;
-	/** Background reconciliation active for the currently committed immediate frame, if any. */
+	/** Tracks background reconciliation for the committed immediate frame, if any. */
 	activeImmediateReconciliation:
 		| {
 				readonly scope: Scope.Closeable;

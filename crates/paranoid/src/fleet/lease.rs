@@ -9,22 +9,22 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
-use sqlx::Row;
 use tokio::time::Instant;
 
 use crate::contract::constants as c;
 use crate::db::audited_sql::{PgClockMicrosSql, PgStatementMicrosSql};
-use crate::db::{
-	Database, DatabaseError, Read, TransactionFailure, Tx, Write, owned_portable_query,
-};
+use crate::db::{Database, PortableQuery, Read, Tx, Write, owned_portable_query};
 use crate::error::ParanoidError;
+use crate::fleet::acquisition_capability::RenewalTokens;
 use crate::fleet::supervisor::{
-	AcquireAttempt, ClaimBackend, ClaimContext, ClaimRenewalPolicy, OwnedClaim,
+	AcquireAttempt, BackendAcquireResult, ClaimBackend, ClaimContext, ClaimRegistration,
+	ClaimRenewalPolicy, OwnedClaim,
 };
 use crate::installation::context::RuntimeContext;
 use crate::installation::format_fence::{check_row_format_version, write_format_version};
 use crate::installation::layout::{PgLayout, V1LegacyLayout};
 use crate::installation::mode::SharedRuntimeMode;
+use crate::installation::pending_grant::{PendingGrant, ReleaseOnAbandonment};
 use crate::upgrade::from_v1::fleet::{
 	LeaseIdentity, maybe_lazy_migrate_lease, read_v1_lease, release_lease_in_v1,
 	try_acquire_lease_in_v1, try_renew_lease_in_v1,
@@ -108,12 +108,49 @@ impl PgLease {
 
 	/// Acquires the lease for `duration` when no live claim holds it.
 	///
-	/// Accepts either `&Pool<Write>` or a caller's `&mut Tx<'_, Write>`.
+	/// If a pool-owned acquisition is abandoned before delivery or its commit
+	/// outcome is unknown, the runtime tries to release that exact grant in the
+	/// background. An unconfirmed grant can remain until its database expiry.
+	/// With a caller's `&mut Tx<'_, Write>`, only the caller controls commit.
+	/// Roll back the transaction if interrupted before receiving the claim.
 	pub async fn try_acquire(
 		&self,
 		database: impl Database<Write>,
 		duration: ClaimDuration,
 	) -> Result<Option<PgLeaseClaim>, ParanoidError> {
+		if database.standalone_pool().is_none() {
+			return self
+				.acquire_then(database, duration, |_, claim| claim)
+				.await;
+		}
+		let pending = self
+			.acquire_then(database, duration, |tx, claim| {
+				claim.map(|claim| {
+					let work = self
+						.ctx
+						.lifecycle
+						.enter_cleanup()
+						.expect("the acquisition holds a runtime guard");
+					PendingGrant::arm(
+						tx,
+						work,
+						FreshLease {
+							lease: self.clone(),
+							claim,
+						},
+					)
+				})
+			})
+			.await?;
+		Ok(pending.map(|pending| pending.disarm().0.claim))
+	}
+
+	async fn acquire_then<R>(
+		&self,
+		database: impl Database<Write>,
+		duration: ClaimDuration,
+		before_commit: impl FnOnce(&mut Tx<'_, Write>, Option<PgLeaseClaim>) -> R,
+	) -> Result<R, ParanoidError> {
 		let _work = self
 			.ctx
 			.lifecycle
@@ -130,8 +167,10 @@ impl PgLease {
 		};
 		let ctx = &self.ctx;
 
-		let acquired = ctx
-			.write(database, c::LEASE_ACQUIRE_LABEL, async |tx| {
+		ctx.write_single_then(
+			database,
+			c::LEASE_ACQUIRE_LABEL,
+			async |tx| {
 				if let Some(v1_result) = try_acquire_lease_in_v1(
 					tx,
 					ctx,
@@ -142,15 +181,19 @@ impl PgLease {
 				)
 				.await?
 				{
-					return v1_result
-						.map(|(fencing_raw, expires_at)| {
-							Ok((FencingToken::from_i64(fencing_raw)?, expires_at))
-						})
-						.transpose();
+					return Ok(Some(
+						v1_result
+							.map(|(fencing_raw, expires_at)| {
+								FencingToken::from_i64(fencing_raw).map(|token| (token, expires_at))
+							})
+							.transpose()?,
+					));
 				}
 				maybe_lazy_migrate_lease(tx, ctx, identity).await?;
-				try_acquire_lease_v2(
-					tx,
+				Ok(None)
+			},
+			|| {
+				lease_grant_query(
 					&ctx.layout,
 					domain,
 					key,
@@ -158,31 +201,70 @@ impl PgLease {
 					lease_token.as_bytes(),
 					duration,
 				)
-				.await
-			})
-			.await?;
-
-		Ok(acquired.map(|(fencing_token, expires_at_unix_micros)| {
-			PgLeaseClaim::from_parts(
-				self.key.clone(),
-				holder_id,
-				fencing_token,
-				lease_token,
-				expires_at_unix_micros,
-				usable_until,
-			)
-		}))
+			},
+			async |tx, row| validate_lease_grant(tx, &ctx.layout, domain, key, row).await,
+			|tx, acquired| {
+				before_commit(
+					tx,
+					acquired.map(|(fencing_token, expires_at)| {
+						PgLeaseClaim::from_parts(
+							self.key.clone(),
+							holder_id.clone(),
+							fencing_token,
+							lease_token.clone(),
+							expires_at,
+							usable_until,
+						)
+					}),
+				)
+			},
+		)
+		.await
 	}
 
 	/// Extends a live claim by `duration` from the database clock and rotates its private token.
 	///
 	/// Returns `Ok(None)` when `claim` no longer holds the lease. Accepts either `&Pool<Write>` or
-	/// a caller's `&mut Tx<'_, Write>`.
+	/// a caller's `&mut Tx<'_, Write>`. If the renewal's commit is unconfirmed,
+	/// the old token may have rotated. The runtime never releases a potentially
+	/// live caller's lease in response to an interrupted renewal.
 	pub async fn try_renew(
 		&self,
 		database: impl Database<Write>,
 		claim: &PgLeaseClaim,
 		duration: ClaimDuration,
+	) -> Result<Option<PgLeaseClaim>, ParanoidError> {
+		self.renew_with_token(database, claim, duration, Token::generate()?)
+			.await
+	}
+
+	pub(super) async fn renew_managed(
+		&self,
+		claim: &mut PgLeaseClaim,
+		duration: ClaimDuration,
+	) -> Result<Option<PgLeaseClaim>, ParanoidError> {
+		let next = Token::generate()?;
+		let result = self
+			.renew_with_token(&self.ctx.background_pool, claim, duration, next.clone())
+			.await;
+		if result
+			.as_ref()
+			.is_err_and(ParanoidError::commit_outcome_is_unknown)
+		{
+			claim.lease_token = RenewalTokens::CommitUnknown {
+				confirmed: claim.lease_token.confirmed().clone(),
+				proposed: next,
+			};
+		}
+		result
+	}
+
+	async fn renew_with_token(
+		&self,
+		database: impl Database<Write>,
+		claim: &PgLeaseClaim,
+		duration: ClaimDuration,
+		next_token: Token,
 	) -> Result<Option<PgLeaseClaim>, ParanoidError> {
 		let _work = self
 			.ctx
@@ -192,7 +274,7 @@ impl PgLease {
 		if claim.key() != &self.key {
 			return Ok(None);
 		}
-		let next_token = Token::generate()?;
+
 		let usable_until = duration.deadline()?;
 		let key = &self.key;
 		let domain = self.domain;
@@ -203,31 +285,50 @@ impl PgLease {
 		let ctx = &self.ctx;
 
 		let renewed = ctx
-			.write(database, c::LEASE_RENEW_LABEL, async |tx| {
-				if let Some(v1_result) = try_renew_lease_in_v1(
-					tx,
-					ctx,
-					identity,
-					claim.token_bytes(),
-					&next_token,
-					duration.positive_micros(),
-				)
-				.await?
-				{
-					return Ok(v1_result.map(|expires_at| (claim.fencing_token(), expires_at)));
-				}
-				maybe_lazy_migrate_lease(tx, ctx, identity).await?;
-				try_renew_lease_v2(
-					tx,
-					&ctx.layout,
-					domain,
-					key,
-					claim.token_bytes(),
-					next_token.as_bytes(),
-					duration,
-				)
-				.await
-			})
+			.write_single(
+				database,
+				c::LEASE_RENEW_LABEL,
+				async |tx| {
+					if let Some(v1_result) = try_renew_lease_in_v1(
+						tx,
+						ctx,
+						identity,
+						claim.token_bytes(),
+						&next_token,
+						duration.positive_micros(),
+					)
+					.await?
+					{
+						return Ok(Some(
+							v1_result.map(|expires_at| (claim.fencing_token(), expires_at)),
+						));
+					}
+					maybe_lazy_migrate_lease(tx, ctx, identity).await?;
+					Ok(None)
+				},
+				|| {
+					renew_lease_query(
+						&ctx.layout,
+						domain,
+						key,
+						claim.token_bytes(),
+						next_token.as_bytes(),
+						duration,
+					)
+				},
+				async |_, (existing, fencing, expires)| {
+					if let Some(found) = existing {
+						check_row_format_version(found)?;
+					}
+					match (fencing, expires) {
+						(Some(token), Some(expiry)) => {
+							Ok(Some((FencingToken::from_storage(token)?, expiry)))
+						}
+						(None, None) => Ok(None),
+						_ => Err(incomplete_grant()),
+					}
+				},
+			)
 			.await?;
 
 		Ok(renewed.map(|(fencing_token, expires_at_unix_micros)| {
@@ -242,7 +343,7 @@ impl PgLease {
 		}))
 	}
 
-	/// Releases a live claim while retaining durable fencing token history.
+	/// Releases a live claim. The next grant receives a larger token even after deletion.
 	///
 	/// Returns `Ok(false)` when `claim` no longer held the lease. Accepts either `&Pool<Write>` or
 	/// a caller's `&mut Tx<'_, Write>`.
@@ -266,15 +367,27 @@ impl PgLease {
 			key: key.as_str(),
 		};
 		let ctx = &self.ctx;
-		ctx.write(database, c::LEASE_RELEASE_LABEL, async |tx| {
-			if let Some(released) =
-				release_lease_in_v1(tx, ctx, identity, claim.token_bytes()).await?
-			{
-				return Ok(released);
-			}
-			maybe_lazy_migrate_lease(tx, ctx, identity).await?;
-			release_lease_v2(tx, &ctx.layout, domain, key, claim.token_bytes()).await
-		})
+		ctx.write_single(
+			database,
+			c::LEASE_RELEASE_LABEL,
+			async |tx| {
+				if let Some(released) =
+					release_lease_in_v1(tx, ctx, identity, claim.lease_token.map(Token::as_bytes))
+						.await?
+				{
+					return Ok(Some(released));
+				}
+				maybe_lazy_migrate_lease(tx, ctx, identity).await?;
+				Ok(None)
+			},
+			|| release_lease_query(&ctx.layout, domain, key, &claim.lease_token),
+			async |_, (existing, released)| {
+				if let Some(found) = existing {
+					check_row_format_version(found)?;
+				}
+				Ok(released)
+			},
+		)
 		.await
 	}
 }
@@ -315,6 +428,20 @@ async fn fetch_live_lease_holder_detached_in_domain(
 	domain: i16,
 	key: &LeaseKey,
 ) -> Result<Option<PgLeaseHolder>, ParanoidError> {
+	if mode.load() == crate::installation::mode::RuntimeMode::V2Native
+		&& let Some(pool) = database.standalone_pool()
+	{
+		let row = mode
+			.read_optional_native_point(
+				layout,
+				pool,
+				c::LEASE_FETCH_HOLDER_LABEL,
+				None,
+				lease_holder_query(layout, domain, key),
+			)
+			.await?;
+		return decode_lease_holder(key, row);
+	}
 	mode.read(
 		database,
 		c::LEASE_FETCH_HOLDER_LABEL,
@@ -331,7 +458,13 @@ async fn fetch_live_lease_holder_detached_in_domain(
 			if tx.storage_mode() == crate::installation::mode::RuntimeMode::V1Coexisting {
 				return Ok(None);
 			}
-			fetch_lease_holder_v2(tx, layout, domain, key).await
+			let row = tx
+				.fetch_optional_as(
+					c::LEASE_FETCH_HOLDER_LABEL,
+					lease_holder_query(layout, domain, key),
+				)
+				.await?;
+			decode_lease_holder(key, row)
 		},
 	)
 	.await
@@ -361,12 +494,7 @@ fn v1_lease_row_to_holder(
 	)))
 }
 
-async fn fetch_lease_holder_v2(
-	tx: &mut Tx<'_, Read>,
-	layout: &PgLayout,
-	domain: i16,
-	key: &LeaseKey,
-) -> Result<Option<PgLeaseHolder>, ParanoidError> {
+fn lease_holder_query(layout: &PgLayout, domain: i16, key: &LeaseKey) -> PortableQuery {
 	let sql = audited_sql!(
 		"WITH db_clock AS MATERIALIZED (SELECT {clock} AS now_micros) \
 		 SELECT l.format_version, l.last_fencing_token, l.holder_id, l.expires_at, db_clock.now_micros \
@@ -377,32 +505,19 @@ async fn fetch_lease_holder_v2(
 		domain = &domain,
 		clock = &PgStatementMicrosSql,
 	);
-	let row = tx
-		.fetch_optional(
-			c::LEASE_FETCH_HOLDER_LABEL,
-			owned_portable_query(&sql).bind_validated(key.as_str()),
-		)
-		.await
-		.map_err(ParanoidError::from_database_error)?;
-	let Some(row) = row else {
+	owned_portable_query(&sql).bind_validated(key.as_str())
+}
+
+type LeaseHolderRow = (i16, i64, Option<String>, Option<i64>, i64);
+
+fn decode_lease_holder(
+	key: &LeaseKey,
+	row: Option<LeaseHolderRow>,
+) -> Result<Option<PgLeaseHolder>, ParanoidError> {
+	let Some((format_version, fencing_raw, holder_raw, expires_at, now_micros)) = row else {
 		return Ok(None);
 	};
-	let format_version: i16 = row
-		.try_get(0)
-		.map_err(|e| decode_error(c::LEASE_FETCH_HOLDER_LABEL, sql.as_str(), e))?;
 	check_row_format_version(format_version)?;
-	let fencing_raw: i64 = row
-		.try_get(1)
-		.map_err(|e| decode_error(c::LEASE_FETCH_HOLDER_LABEL, sql.as_str(), e))?;
-	let holder_raw: Option<String> = row
-		.try_get(2)
-		.map_err(|e| decode_error(c::LEASE_FETCH_HOLDER_LABEL, sql.as_str(), e))?;
-	let expires_at: Option<i64> = row
-		.try_get(3)
-		.map_err(|e| decode_error(c::LEASE_FETCH_HOLDER_LABEL, sql.as_str(), e))?;
-	let now_micros: i64 = row
-		.try_get(4)
-		.map_err(|e| decode_error(c::LEASE_FETCH_HOLDER_LABEL, sql.as_str(), e))?;
 
 	let (Some(holder_text), Some(expires_at)) = (holder_raw, expires_at) else {
 		return Ok(None);
@@ -415,7 +530,7 @@ async fn fetch_lease_holder_v2(
 			"persisted coordination holder identifier is invalid: {error}"
 		))
 	})?;
-	let fencing_token = FencingToken::from_i64(fencing_raw)?;
+	let fencing_token = FencingToken::from_storage(fencing_raw)?;
 	Ok(Some(PgLeaseHolder::from_parts(
 		key.clone(),
 		holder_id,
@@ -424,58 +539,39 @@ async fn fetch_lease_holder_v2(
 	)))
 }
 
-async fn try_acquire_lease_v2(
-	tx: &mut Tx<'_, Write>,
+fn lease_grant_query(
 	layout: &PgLayout,
 	domain: i16,
 	key: &LeaseKey,
 	holder_id: &HolderId,
 	lease_token: &[u8; LEASE_TOKEN_LEN],
 	duration: ClaimDuration,
-) -> Result<Option<(FencingToken, i64)>, ParanoidError> {
-	let format_version = write_format_version();
+) -> PortableQuery {
 	let max_format_version = c::MAX_SUPPORTED_FORMAT_VERSION;
 	let token_hash = hash_lease_token(lease_token);
 	let sql = audited_sql!(
-		"WITH db_clock AS MATERIALIZED (SELECT {clock} AS now_micros), \
+		"db_clock AS MATERIALIZED (SELECT {clock} AS now_micros), \
 		 existing AS MATERIALIZED ( \
 			SELECT format_version, expires_at FROM {table} \
 			WHERE domain OPERATOR(pg_catalog.=) {domain} \
 			  AND key COLLATE pg_catalog.\"C\" OPERATOR(pg_catalog.=) $1::pg_catalog.text COLLATE pg_catalog.\"C\" \
 		 ), \
-		 upserted AS ( \
-			INSERT INTO {table} AS tbl ( \
-				domain, key, format_version, last_fencing_token, holder_id, token_hash, expires_at, updated_at \
-			) \
-			SELECT \
-				{domain}, \
-				$1::pg_catalog.text COLLATE pg_catalog.\"C\", \
-				{format_version}, \
-				1::pg_catalog.int8, \
-				$2::pg_catalog.text COLLATE pg_catalog.\"C\", \
-				$3, \
-				db_clock.now_micros OPERATOR(pg_catalog.+) $4, \
-				db_clock.now_micros \
-			FROM db_clock \
+		 grantable AS MATERIALIZED ( \
+			SELECT $1::pg_catalog.text AS requested_key FROM eligible, db_clock \
 			WHERE NOT EXISTS ( \
 				SELECT 1 FROM existing \
 				WHERE format_version OPERATOR(pg_catalog.<) 1 \
 				   OR format_version OPERATOR(pg_catalog.>) {max_format_version} \
 				   OR (expires_at IS NOT NULL AND expires_at OPERATOR(pg_catalog.>) db_clock.now_micros) \
 			) \
-			ON CONFLICT (domain, key) DO UPDATE SET \
-				format_version = EXCLUDED.format_version, \
-				last_fencing_token = tbl.last_fencing_token OPERATOR(pg_catalog.+) 1::pg_catalog.int8, \
-				holder_id = EXCLUDED.holder_id, \
-				token_hash = EXCLUDED.token_hash, \
-				(updated_at, expires_at) = ( \
-					SELECT now_micros, now_micros OPERATOR(pg_catalog.+) $4 \
-					FROM (SELECT {grant_clock} AS now_micros) AS granted \
-				) \
-			WHERE tbl.format_version OPERATOR(pg_catalog.>=) 1 \
-			  AND tbl.format_version OPERATOR(pg_catalog.<=) {max_format_version} \
-			  AND (tbl.expires_at IS NULL OR tbl.expires_at OPERATOR(pg_catalog.<=) {grant_clock}) \
-			RETURNING last_fencing_token, expires_at \
+		 ), \
+		 upserted AS MATERIALIZED ( \
+			SELECT granted.grant_token AS last_fencing_token, granted.grant_expires_at AS expires_at \
+			FROM grantable e CROSS JOIN LATERAL {schema} . {grant_lease}( \
+				{domain}, e.requested_key, $2::pg_catalog.text, $3::pg_catalog.bytea, $4::pg_catalog.int8, \
+				NULL::pg_catalog.bytea, NULL::pg_catalog.bytea, NULL::pg_catalog.int8, \
+				{write_format}, {max_format_version} \
+			) granted \
 		 ) \
 		 SELECT \
 			(SELECT format_version FROM existing) AS existing_format_version, \
@@ -484,72 +580,75 @@ async fn try_acquire_lease_v2(
 				WHERE expires_at IS NOT NULL AND expires_at OPERATOR(pg_catalog.>) (SELECT now_micros FROM db_clock) \
 			) AS existing_held, \
 			upserted.last_fencing_token, \
-			upserted.expires_at \
-		 FROM (SELECT 1) AS _one \
+			upserted.expires_at, admission.* \
+		 FROM admission \
 		 LEFT JOIN upserted ON TRUE",
 		table = &layout.leases,
 		domain = &domain,
 		clock = &PgStatementMicrosSql,
-		grant_clock = &PgClockMicrosSql,
-		format_version = &format_version,
+		schema = layout.schema(),
+		grant_lease = &layout.grant_lease,
+		write_format = &write_format_version(),
 		max_format_version = &max_format_version,
 	);
-	let row = tx
-		.fetch_one(
-			c::LEASE_ACQUIRE_LABEL,
-			owned_portable_query(&sql)
-				.bind_validated(key.as_str())
-				.bind_validated(holder_id.as_str())
-				.bind_validated(token_hash.as_slice())
-				.bind_validated(duration.positive_micros()),
-		)
-		.await
-		.map_err(ParanoidError::from_database_error)?;
-	let existing_format_version: Option<i16> = row
-		.try_get(0)
-		.map_err(|e| decode_error(c::LEASE_ACQUIRE_LABEL, sql.as_str(), e))?;
-	if let Some(found) = existing_format_version {
-		check_row_format_version(found)?;
-	}
-	let existing_held: bool = row
-		.try_get(1)
-		.map_err(|e| decode_error(c::LEASE_ACQUIRE_LABEL, sql.as_str(), e))?;
-	let fencing_raw: Option<i64> = row
-		.try_get(2)
-		.map_err(|e| decode_error(c::LEASE_ACQUIRE_LABEL, sql.as_str(), e))?;
-	let expires_at: Option<i64> = row
-		.try_get(3)
-		.map_err(|e| decode_error(c::LEASE_ACQUIRE_LABEL, sql.as_str(), e))?;
-	if let (Some(fencing_raw), Some(expires_at)) = (fencing_raw, expires_at) {
-		let fencing_token = FencingToken::from_i64(fencing_raw)?;
-		return Ok(Some((fencing_token, expires_at)));
-	}
-	if !existing_held {
-		verify_lease_format_version_after_race(tx, layout, domain, key, c::LEASE_ACQUIRE_LABEL)
-			.await?;
-	}
-	Ok(None)
+	owned_portable_query(&sql)
+		.bind_validated(key.as_str())
+		.bind_validated(holder_id.as_str())
+		.bind_validated(token_hash.as_slice())
+		.bind_validated(duration.positive_micros())
 }
 
-async fn try_renew_lease_v2(
+pub(super) fn incomplete_grant() -> ParanoidError {
+	ParanoidError::invalid_state("a lease grant requires its token and deadline together")
+}
+
+async fn validate_lease_grant(
 	tx: &mut Tx<'_, Write>,
+	layout: &PgLayout,
+	domain: i16,
+	key: &LeaseKey,
+	(existing, held, fencing, expires): (Option<i16>, bool, Option<i64>, Option<i64>),
+) -> Result<Option<(FencingToken, i64)>, ParanoidError> {
+	if let Some(found) = existing {
+		check_row_format_version(found)?;
+	}
+	match (fencing, expires) {
+		(Some(token), Some(expiry)) => Ok(Some((FencingToken::from_native(token)?, expiry))),
+		(None, None) => {
+			if !held {
+				verify_lease_format_version_after_race(
+					tx,
+					layout,
+					domain,
+					key,
+					c::LEASE_ACQUIRE_LABEL,
+				)
+				.await?;
+			}
+			Ok(None)
+		}
+		_ => Err(incomplete_grant()),
+	}
+}
+
+fn renew_lease_query(
 	layout: &PgLayout,
 	domain: i16,
 	key: &LeaseKey,
 	current_token: &[u8; LEASE_TOKEN_LEN],
 	next_token: &[u8; LEASE_TOKEN_LEN],
 	duration: ClaimDuration,
-) -> Result<Option<(FencingToken, i64)>, ParanoidError> {
+) -> PortableQuery {
 	let format_version = write_format_version();
 	let max_format_version = c::MAX_SUPPORTED_FORMAT_VERSION;
 	let current_hash = hash_lease_token(current_token);
 	let next_hash = hash_lease_token(next_token);
 	let sql = audited_sql!(
-		"WITH existing AS MATERIALIZED ( \
+		"existing AS MATERIALIZED ( \
 			SELECT format_version FROM {table} \
 			WHERE domain OPERATOR(pg_catalog.=) {domain} \
 			  AND key COLLATE pg_catalog.\"C\" OPERATOR(pg_catalog.=) $1::pg_catalog.text COLLATE pg_catalog.\"C\" \
-			FOR UPDATE \
+			  AND EXISTS (SELECT 1 FROM eligible) FOR UPDATE \
 		 ), \
 		 db_clock AS MATERIALIZED (SELECT {clock} AS now_micros FROM existing), \
 		 updated AS ( \
@@ -570,8 +669,8 @@ async fn try_renew_lease_v2(
 		 SELECT \
 			(SELECT format_version FROM existing) AS existing_format_version, \
 			updated.last_fencing_token, \
-			updated.expires_at \
-		 FROM (SELECT 1) AS _one \
+			updated.expires_at, admission.* \
+		 FROM admission \
 		 LEFT JOIN updated ON TRUE",
 		table = &layout.leases,
 		domain = &domain,
@@ -579,109 +678,73 @@ async fn try_renew_lease_v2(
 		format_version = &format_version,
 		max_format_version = &max_format_version,
 	);
-	let row = tx
-		.fetch_one(
-			c::LEASE_RENEW_LABEL,
-			owned_portable_query(&sql)
-				.bind_validated(key.as_str())
-				.bind_validated(current_hash.as_slice())
-				.bind_validated(next_hash.as_slice())
-				.bind_validated(duration.positive_micros()),
-		)
-		.await
-		.map_err(ParanoidError::from_database_error)?;
-	let existing_format_version: Option<i16> = row
-		.try_get(0)
-		.map_err(|e| decode_error(c::LEASE_RENEW_LABEL, sql.as_str(), e))?;
-	if let Some(found) = existing_format_version {
-		check_row_format_version(found)?;
-	}
-	let fencing_raw: Option<i64> = row
-		.try_get(1)
-		.map_err(|e| decode_error(c::LEASE_RENEW_LABEL, sql.as_str(), e))?;
-	let expires_at: Option<i64> = row
-		.try_get(2)
-		.map_err(|e| decode_error(c::LEASE_RENEW_LABEL, sql.as_str(), e))?;
-	match (fencing_raw, expires_at) {
-		(Some(fencing_raw), Some(expires_at)) => {
-			let fencing_token = FencingToken::from_i64(fencing_raw)?;
-			Ok(Some((fencing_token, expires_at)))
-		}
-		_ => Ok(None),
-	}
+	owned_portable_query(&sql)
+		.bind_validated(key.as_str())
+		.bind_validated(current_hash.as_slice())
+		.bind_validated(next_hash.as_slice())
+		.bind_validated(duration.positive_micros())
 }
 
-async fn release_lease_v2(
-	tx: &mut Tx<'_, Write>,
+fn release_lease_query(
 	layout: &PgLayout,
 	domain: i16,
 	key: &LeaseKey,
-	current_token: &[u8; LEASE_TOKEN_LEN],
-) -> Result<bool, ParanoidError> {
-	let format_version = write_format_version();
+	tokens: &RenewalTokens<Token>,
+) -> PortableQuery {
 	let max_format_version = c::MAX_SUPPORTED_FORMAT_VERSION;
-	let current_hash = hash_lease_token(current_token);
+	let hashes = tokens.map(|token| hash_lease_token(token.as_bytes()));
+	// The statement snapshot can still show the old, now expired token while
+	// a renewal commits. Check both candidate hashes and the live deadline
+	// against the version returned by FOR UPDATE after that writer finishes.
 	let sql = audited_sql!(
-		"WITH existing AS MATERIALIZED ( \
-			SELECT format_version FROM {table} \
+		"existing AS MATERIALIZED ( \
+			SELECT format_version,token_hash,expires_at FROM {table} \
 			WHERE domain OPERATOR(pg_catalog.=) {domain} \
 			  AND key COLLATE pg_catalog.\"C\" OPERATOR(pg_catalog.=) $1::pg_catalog.text COLLATE pg_catalog.\"C\" \
-			FOR UPDATE \
+			  AND EXISTS (SELECT 1 FROM eligible) FOR UPDATE \
 		 ), \
 		 db_clock AS MATERIALIZED (SELECT {clock} AS now_micros FROM existing), \
 		 updated AS ( \
-			UPDATE {table} \
-			SET \
-				format_version = {format_version}, \
-				holder_id = NULL, \
-				token_hash = NULL, \
-				expires_at = NULL, \
-				updated_at = (SELECT now_micros FROM db_clock) \
+			DELETE FROM {table} USING existing \
 			WHERE domain OPERATOR(pg_catalog.=) {domain} \
 			  AND key COLLATE pg_catalog.\"C\" OPERATOR(pg_catalog.=) $1::pg_catalog.text COLLATE pg_catalog.\"C\" \
-			  AND format_version OPERATOR(pg_catalog.>=) 1 \
-			  AND format_version OPERATOR(pg_catalog.<=) {max_format_version} \
-			  AND token_hash OPERATOR(pg_catalog.=) $2 \
-			  AND expires_at OPERATOR(pg_catalog.>) (SELECT now_micros FROM db_clock) \
+			  AND existing.format_version OPERATOR(pg_catalog.>=) 1 \
+			  AND existing.format_version OPERATOR(pg_catalog.<=) {max_format_version} \
+			  AND (existing.token_hash OPERATOR(pg_catalog.=) $2 OR existing.token_hash OPERATOR(pg_catalog.=) $3::pg_catalog.bytea) \
+			  AND existing.expires_at OPERATOR(pg_catalog.>) (SELECT now_micros FROM db_clock) \
 			RETURNING 1 AS did_release \
 		 ) \
 		 SELECT \
 			(SELECT format_version FROM existing) AS existing_format_version, \
-			EXISTS (SELECT 1 FROM updated) AS released",
+			EXISTS (SELECT 1 FROM updated) AS released, admission.* FROM admission",
 		table = &layout.leases,
 		domain = &domain,
 		clock = &PgClockMicrosSql,
-		format_version = &format_version,
 		max_format_version = &max_format_version,
 	);
-	let row = tx
-		.fetch_one(
-			c::LEASE_RELEASE_LABEL,
-			owned_portable_query(&sql)
-				.bind_validated(key.as_str())
-				.bind_validated(current_hash.as_slice()),
-		)
-		.await
-		.map_err(ParanoidError::from_database_error)?;
-	let existing_format_version: Option<i16> = row
-		.try_get(0)
-		.map_err(|e| decode_error(c::LEASE_RELEASE_LABEL, sql.as_str(), e))?;
-	if let Some(found) = existing_format_version {
-		check_row_format_version(found)?;
-	}
-	let released: bool = row
-		.try_get(1)
-		.map_err(|e| decode_error(c::LEASE_RELEASE_LABEL, sql.as_str(), e))?;
-	Ok(released)
+	owned_portable_query(&sql)
+		.bind_validated(key.as_str())
+		.bind_validated(hashes.confirmed().as_slice())
+		.bind_validated(hashes.proposed().map(|hash| hash.as_slice()))
 }
 
-async fn verify_lease_format_version_after_race(
+pub(super) async fn verify_lease_format_version_after_race(
 	tx: &mut Tx<'_, Write>,
 	layout: &PgLayout,
 	domain: i16,
 	key: &LeaseKey,
 	label: &'static str,
 ) -> Result<(), ParanoidError> {
+	if let Some(found) = tx
+		.fetch_optional_scalar(label, lease_format_query(layout, domain, key))
+		.await?
+	{
+		check_row_format_version(found)?;
+	}
+	Ok(())
+}
+
+pub(super) fn lease_format_query(layout: &PgLayout, domain: i16, key: &LeaseKey) -> PortableQuery {
 	let sql = audited_sql!(
 		"SELECT format_version FROM {table} \
 		 WHERE domain OPERATOR(pg_catalog.=) {domain} \
@@ -689,24 +752,21 @@ async fn verify_lease_format_version_after_race(
 		table = &layout.leases,
 		domain = &domain,
 	);
-	let row = tx
-		.fetch_optional(
-			label,
-			owned_portable_query(&sql).bind_validated(key.as_str()),
-		)
-		.await
-		.map_err(ParanoidError::from_database_error)?;
-	if let Some(row) = row {
-		let format_version: i16 = row
-			.try_get(0)
-			.map_err(|e| decode_error(label, sql.as_str(), e))?;
-		check_row_format_version(format_version)?;
-	}
-	Ok(())
+	owned_portable_query(&sql).bind_validated(key.as_str())
 }
 
-fn decode_error(label: &'static str, sql: &str, error: sqlx::Error) -> ParanoidError {
-	ParanoidError::database(DatabaseError::for_statement(label, sql, error))
+struct FreshLease {
+	lease: PgLease,
+	claim: PgLeaseClaim,
+}
+
+impl ReleaseOnAbandonment for FreshLease {
+	async fn release_if_undelivered(&self) {
+		let _ = self
+			.lease
+			.release(&self.lease.ctx.background_pool, &self.claim)
+			.await;
+	}
 }
 
 /// A live lease claim carrying the private 32-byte capability token required to renew or release.
@@ -715,7 +775,7 @@ pub struct PgLeaseClaim {
 	key: LeaseKey,
 	holder_id: HolderId,
 	fencing_token: FencingToken,
-	lease_token: Token,
+	lease_token: RenewalTokens<Token>,
 	expires_at_unix_micros: i64,
 	usable_until: Instant,
 }
@@ -733,7 +793,7 @@ impl PgLeaseClaim {
 			key,
 			holder_id,
 			fencing_token,
-			lease_token,
+			lease_token: RenewalTokens::Confirmed(lease_token),
 			expires_at_unix_micros,
 			usable_until,
 		}
@@ -767,7 +827,7 @@ impl PgLeaseClaim {
 	}
 
 	pub(crate) fn token_bytes(&self) -> &[u8; LEASE_TOKEN_LEN] {
-		self.lease_token.as_bytes()
+		self.lease_token.confirmed().as_bytes()
 	}
 
 	pub(crate) fn to_holder(&self) -> PgLeaseHolder {
@@ -884,28 +944,31 @@ impl ClaimBackend for LeaseClaimBackend {
 		self.renewal_policy
 	}
 
-	fn acquisition(&self) -> (&crate::db::Pool<Write>, &'static str) {
-		(&self.acquire_pool, c::LEASE_ACQUIRE_LABEL)
-	}
-
 	async fn try_acquire(
 		&self,
-		tx: &mut Tx<'_, Write>,
-	) -> Result<AcquireAttempt<Self::Claim, Self::BusyDetail, Self::RejectReason>, ParanoidError>
-	{
-		match self.lease.try_acquire(tx, self.claim_duration).await? {
-			Some(claim) => Ok(AcquireAttempt::Acquired(claim)),
-			None => Ok(AcquireAttempt::Busy {
-				retry_after_hint: None,
-				detail: (),
-			}),
-		}
+		registration: ClaimRegistration<Self>,
+	) -> BackendAcquireResult<Self> {
+		self.lease
+			.acquire_then(&self.acquire_pool, self.claim_duration, |tx, claim| {
+				registration.register(
+					tx,
+					match claim {
+						Some(claim) => AcquireAttempt::Acquired(claim),
+						None => AcquireAttempt::Busy {
+							retry_after_hint: None,
+							detail: (),
+						},
+					},
+				)
+			})
+			.await
 	}
 
-	async fn try_renew(&self, claim: &Self::Claim) -> Result<Option<Self::Claim>, ParanoidError> {
-		self.lease
-			.try_renew(&self.lease.ctx.background_pool, claim, self.claim_duration)
-			.await
+	async fn try_renew(
+		&self,
+		claim: &mut Self::Claim,
+	) -> Result<Option<Self::Claim>, ParanoidError> {
+		self.lease.renew_managed(claim, self.claim_duration).await
 	}
 
 	async fn release(&self, claim: &Self::Claim) -> Result<bool, ParanoidError> {

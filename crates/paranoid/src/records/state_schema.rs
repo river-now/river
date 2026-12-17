@@ -2,7 +2,7 @@
 
 pub use primitives_rs::serialization::versioned_state::{
 	StateDecoder, StateEncoder, StateRepresentationFormat, StateSchema, StateSchemaError,
-	StateSchemaFields, StateVersion,
+	StateStep, StateVersion, StateWriteError,
 };
 
 use crate::InvalidInputError;
@@ -23,7 +23,7 @@ pub(crate) fn validate_schema<T, C>(schema: &StateSchema<T, C>) -> Result<(), In
 	Ok(())
 }
 
-/// A registered encoder with a version representable by PostgreSQL.
+/// This version fits in a PostgreSQL integer and has a complete encoding path.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct WriterVersion(i32);
 
@@ -40,7 +40,9 @@ impl WriterVersion {
 		{
 			return Err(InvalidInputError::new(
 				"writer_version",
-				format!("writer version {version} has no registered encoder"),
+				format!(
+					"version {version} has no complete path from the current value to a registered encoder"
+				),
 			));
 		}
 		Ok(Self(i32::try_from(version).expect("validated schema")))
@@ -51,5 +53,12 @@ impl WriterVersion {
 	}
 	pub(crate) fn stored(self) -> i32 {
 		self.0
+	}
+}
+
+pub(crate) fn format_code(format: StateRepresentationFormat) -> i16 {
+	match format {
+		StateRepresentationFormat::Json => crate::contract::constants::STATE_FORMAT_JSON,
+		StateRepresentationFormat::Bytes => crate::contract::constants::STATE_FORMAT_BYTES,
 	}
 }

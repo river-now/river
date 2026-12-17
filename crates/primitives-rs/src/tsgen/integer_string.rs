@@ -4,10 +4,12 @@ use std::str::FromStr;
 use serde::de::Visitor;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::tsgen::{TsGen, TypeRef};
+use crate::tsgen::{IntegerStringDomain, TsGen, TypeRef};
 
 mod sealed {
-	pub trait Sealed {}
+	pub trait Sealed {
+		const DOMAIN: super::IntegerStringDomain;
+	}
 }
 
 /// An integer type that JavaScript's number cannot hold in full: `i64`, `u64`, `i128`, `u128`,
@@ -18,27 +20,34 @@ pub trait WideInteger:
 }
 
 macro_rules! wide_integer {
-	($($ty:ty),* $(,)?) => {
+	($($ty:ty => $nonzero:ty),* $(,)?) => {
 		$(
-			impl sealed::Sealed for $ty {}
+			impl sealed::Sealed for $ty {
+				const DOMAIN: IntegerStringDomain = IntegerStringDomain {
+					bits: Self::BITS,
+					signed: Self::MIN != 0,
+					nonzero: false,
+				};
+			}
+			impl sealed::Sealed for $nonzero {
+				const DOMAIN: IntegerStringDomain = IntegerStringDomain {
+					nonzero: true,
+					..<$ty as sealed::Sealed>::DOMAIN
+				};
+			}
 			impl WideInteger for $ty {}
+			impl WideInteger for $nonzero {}
 		)*
 	};
 }
 
 wide_integer!(
-	i64,
-	i128,
-	isize,
-	u64,
-	u128,
-	usize,
-	std::num::NonZeroI64,
-	std::num::NonZeroI128,
-	std::num::NonZeroIsize,
-	std::num::NonZeroU64,
-	std::num::NonZeroU128,
-	std::num::NonZeroUsize
+	i64 => std::num::NonZeroI64,
+	i128 => std::num::NonZeroI128,
+	isize => std::num::NonZeroIsize,
+	u64 => std::num::NonZeroU64,
+	u128 => std::num::NonZeroU128,
+	usize => std::num::NonZeroUsize,
 );
 
 /// A 64-bit or 128-bit integer that crosses the wire as its decimal text.
@@ -105,6 +114,6 @@ impl<'de, Integer: WideInteger> Deserialize<'de> for IntegerString<Integer> {
 
 impl<Integer: WideInteger> TsGen for IntegerString<Integer> {
 	fn type_ref() -> TypeRef {
-		TypeRef::String
+		TypeRef::IntegerString(Integer::DOMAIN)
 	}
 }

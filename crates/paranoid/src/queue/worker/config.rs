@@ -1,12 +1,10 @@
-//! Validation of [`PgWorkerConfig`](crate::queue::PgWorkerConfig) against installation recovery
-//! settings.
+//! Validation of [`PgWorkerConfig`](crate::queue::PgWorkerConfig) against each registered task’s recovery window.
 
 use std::time::Duration;
 
 use primitives_rs::time::Deadline;
 
 use crate::fleet::PgAcquireRetryInterval;
-use crate::installation::QueueRecoveryPolicy;
 use crate::invalid_input::InvalidInputError;
 
 use super::model::{ValidatedWorkerCleanup, ValidatedWorkerConfig, ValidatedWorkerReclaim};
@@ -38,10 +36,9 @@ fn positive_local_wait(
 }
 
 impl ValidatedWorkerConfig {
-	/// Validates `config` and combines it with the installation's recorded `recovery` policy.
+	/// Validates `config` before spawning any worker tasks.
 	pub(in crate::queue) fn from_pg_config(
 		config: &PgWorkerConfig,
-		recovery: QueueRecoveryPolicy,
 	) -> Result<Self, InvalidInputError> {
 		let poll_interval = positive_local_wait("poll_interval", config.poll_interval)?;
 		let startup_jitter_max_delay =
@@ -62,16 +59,19 @@ impl ValidatedWorkerConfig {
 			}
 			None => concurrency.min(MAX_CLAIM_BATCH),
 		};
-		let stale_threshold = positive_local_wait("stale_threshold", recovery.stale_threshold())?;
 		let execution_heartbeat_interval = positive_local_wait(
 			"execution_heartbeat_interval",
 			config.execution_heartbeat_interval,
 		)?;
-		if execution_heartbeat_interval >= stale_threshold {
-			return Err(InvalidInputError::new(
-				"execution_heartbeat_interval",
-				"queue worker execution heartbeat interval must be less than the stale threshold",
-			));
+		for task in config.task_registry.tasks.values() {
+			let threshold =
+				Duration::from_micros(task.claim.stale_threshold_micros.cast_unsigned());
+			if execution_heartbeat_interval >= positive_local_wait("stale_threshold", threshold)? {
+				return Err(InvalidInputError::new(
+					"execution_heartbeat_interval",
+					"queue worker execution heartbeat interval must be less than the stale threshold",
+				));
+			}
 		}
 		let shutdown_grace_period =
 			local_wait("shutdown_grace_period", config.shutdown_grace_period)?;
@@ -141,7 +141,6 @@ impl ValidatedWorkerConfig {
 			startup_jitter_max_delay,
 			concurrency,
 			claim_batch_size,
-			stale_threshold,
 			execution_heartbeat_interval,
 			shutdown_grace_period,
 			database_operation_timeout,

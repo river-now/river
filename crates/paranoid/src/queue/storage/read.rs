@@ -32,7 +32,7 @@ pub(in crate::queue) async fn get_job(
 				.await
 				.map_err(ParanoidError::from)?;
 		return found
-			.map(|(job, payload_json)| v1_job_to_public(job, payload_json))
+			.map(|(job, payload_json)| v1_job_to_public(job, payload_json, tx.v1_queue_recovery()))
 			.transpose();
 	}
 
@@ -42,7 +42,7 @@ pub(in crate::queue) async fn get_job(
 				.await
 				.map_err(ParanoidError::from)?;
 		if let Some((job, payload_json)) = found {
-			return v1_job_to_public(job, payload_json).map(Some);
+			return v1_job_to_public(job, payload_json, tx.v1_queue_recovery()).map(Some);
 		}
 	}
 	let sql = get_job_sql(layout);
@@ -103,7 +103,7 @@ pub(in crate::queue) async fn list_jobs(
 		let has_more = rows.len() > page_limit;
 		let mut jobs = Vec::with_capacity(rows.len().min(page_limit));
 		for (job, payload_json) in rows.into_iter().take(page_limit) {
-			jobs.push(v1_job_to_public(job, payload_json)?);
+			jobs.push(v1_job_to_public(job, payload_json, tx.v1_queue_recovery())?);
 		}
 		let next_cursor_id = has_more.then(|| jobs.last().map(|job| job.id)).flatten();
 		return Ok(PgListJobsResult {
@@ -160,7 +160,7 @@ pub(in crate::queue) async fn list_jobs(
 		}
 
 		for (job, payload_json) in v1_rows {
-			let job = v1_job_to_public(job, payload_json)?;
+			let job = v1_job_to_public(job, payload_json, tx.v1_queue_recovery())?;
 			merged.entry(job.id).or_insert(job);
 		}
 		let has_more = merged.len() > page_limit;
@@ -206,7 +206,9 @@ pub(in crate::queue) async fn get_dead_letter(
 		)
 		.await
 		.map_err(ParanoidError::from)?;
-		return found.map(v1_dead_letter_to_public).transpose();
+		return found
+			.map(|job| v1_dead_letter_to_public(job, tx.v1_queue_recovery()))
+			.transpose();
 	}
 
 	if tx.storage_mode() == RuntimeMode::V2Migrating {
@@ -218,7 +220,7 @@ pub(in crate::queue) async fn get_dead_letter(
 		.await
 		.map_err(ParanoidError::from)?;
 		if let Some(job) = found {
-			return v1_dead_letter_to_public(job).map(Some);
+			return v1_dead_letter_to_public(job, tx.v1_queue_recovery()).map(Some);
 		}
 	}
 	let sql = get_dead_letter_sql(layout);
@@ -261,7 +263,10 @@ pub(in crate::queue) async fn list_dead_letters(
 		let has_more = rows.len() > page_limit;
 		let mut dead_letters = Vec::with_capacity(rows.len().min(page_limit));
 		for dead_letter in rows.into_iter().take(page_limit) {
-			dead_letters.push(v1_dead_letter_to_public(dead_letter)?);
+			dead_letters.push(v1_dead_letter_to_public(
+				dead_letter,
+				tx.v1_queue_recovery(),
+			)?);
 		}
 		let next_cursor_id = has_more
 			.then(|| dead_letters.last().map(|item| item.id))
@@ -310,7 +315,7 @@ pub(in crate::queue) async fn list_dead_letters(
 		}
 
 		for dead_letter in v1_rows {
-			let item = v1_dead_letter_to_public(dead_letter)?;
+			let item = v1_dead_letter_to_public(dead_letter, tx.v1_queue_recovery())?;
 			merged.entry(item.id).or_insert(item);
 		}
 		let has_more = merged.len() > page_limit;
@@ -387,26 +392,48 @@ pub(in crate::queue) async fn pause_state(
 // ---------------------------------------------------------------------------
 
 pub(in crate::queue) fn get_job_sql(layout: &PgLayout) -> AuditedSql {
-	let dead_letter_i4 = i32::from(c::QUEUE_JOB_STATUS_CODE_DEAD_LETTER);
-	audited_sql!(
-		"SELECT \
-			id, format_version, task_name, status, payload, dedupe_key, \
-			run_at_or_after, retry_count, max_retries, timeout_kind, timeout_micros, \
-			worker_owner_id, claimed_at, execution_started_at, execution_heartbeat_at, \
-			finished_at, last_error, created_at, updated_at \
-		FROM {jobs} \
-		WHERE id OPERATOR(pg_catalog.=) $1::pg_catalog.bytea \
-		  AND status OPERATOR(pg_catalog.<>) {dead_letter_i4}",
-		jobs = &layout.queue_jobs,
-		dead_letter_i4 = &dead_letter_i4,
-	)
+	let mut query = AuditedSqlBuilder::new();
+	push_job_source(&mut query, layout, true);
+	query.push_text(" WHERE j.id OPERATOR(pg_catalog.=) $1::pg_catalog.bytea UNION ALL ");
+	push_job_source(&mut query, layout, false);
+	query.push_text(
+		" WHERE j.id OPERATOR(pg_catalog.=) $1::pg_catalog.bytea AND j.status OPERATOR(pg_catalog.<>) ",
+	);
+	query.push_argument(&c::QUEUE_JOB_STATUS_CODE_DEAD_LETTER);
+	query.finish()
 }
 
-const LIST_JOBS_SELECT_COLUMNS: &str = "\
-	id, format_version, task_name, status, payload, dedupe_key, \
-	run_at_or_after, retry_count, max_retries, timeout_kind, timeout_micros, \
-	worker_owner_id, claimed_at, execution_started_at, execution_heartbeat_at, \
-	finished_at, last_error, created_at, updated_at";
+// The same projection is used for point reads and each ordered listing branch.
+// A left join makes a malformed running row fail decoding rather than disappear.
+fn push_job_source(builder: &mut AuditedSqlBuilder, layout: &PgLayout, active: bool) {
+	builder.push_text("SELECT j.id, ");
+	builder.push_text(if active {
+		"GREATEST(j.format_version, claim.format_version) AS format_version, "
+	} else {
+		"j.format_version, "
+	});
+	builder.push_text("j.task_name, j.status, j.payload, j.dedupe_key, j.run_at_or_after, j.retry_count, j.max_retries, j.timeout_kind, j.timeout_micros, ");
+	builder.push_text(if active {
+		"claim.worker_owner_id, claim.claimed_at, claim.execution_started_at, claim.execution_heartbeat_at, NULL::pg_catalog.int8 AS finished_at, \
+		j.last_error, j.created_at, GREATEST(j.updated_at, claim.execution_heartbeat_at) AS updated_at, "
+	} else {
+		"NULL::pg_catalog.text, NULL::pg_catalog.int8, NULL::pg_catalog.int8, NULL::pg_catalog.int8, j.finished_at, j.last_error, j.created_at, j.updated_at, "
+	});
+	builder.push_text(
+		"j.schema_identifier, j.schema_version, j.payload_format, j.priority, j.dead_letter_policy, ",
+	);
+	if active {
+		builder.push_text("claim.stale_threshold_micros FROM ");
+		builder.push_argument(&layout.queue_jobs);
+		builder.push_text(" j LEFT JOIN ");
+		builder.push_argument(&layout.queue_claims);
+		builder.push_text(" claim ON claim.id OPERATOR(pg_catalog.=) j.id");
+	} else {
+		builder.push_text("NULL::pg_catalog.int8 FROM ");
+		builder.push_argument(&layout.queue_history);
+		builder.push_text(" j");
+	}
+}
 
 pub(in crate::queue) fn list_jobs_sql(
 	layout: &PgLayout,
@@ -430,10 +457,14 @@ pub(in crate::queue) fn list_jobs_sql(
 	let mut sql = AuditedSqlBuilder::new();
 	let push_status_branch = |builder: &mut AuditedSqlBuilder, status_code: i16| {
 		let status_i4 = i32::from(status_code);
-		builder.push_text("SELECT ");
-		builder.push_text(LIST_JOBS_SELECT_COLUMNS);
-		builder.push_text(" FROM ");
-		builder.push_argument(&layout.queue_jobs);
+		push_job_source(
+			builder,
+			layout,
+			matches!(
+				status_code,
+				c::QUEUE_JOB_STATUS_CODE_PENDING | c::QUEUE_JOB_STATUS_CODE_RUNNING
+			),
+		);
 		builder.push_text(" WHERE ");
 		if let Some(task_p) = task_param {
 			builder.push_text("task_name COLLATE pg_catalog.\"C\" OPERATOR(pg_catalog.=) ");
@@ -443,11 +474,11 @@ pub(in crate::queue) fn list_jobs_sql(
 		builder.push_text("status OPERATOR(pg_catalog.=) ");
 		builder.push_argument(&status_i4);
 		if let Some(cursor_p) = cursor_param {
-			builder.push_text(" AND id OPERATOR(pg_catalog.>) ");
+			builder.push_text(" AND j.id OPERATOR(pg_catalog.>) ");
 			builder.push_parameter(cursor_p);
 			builder.push_text("::pg_catalog.bytea");
 		}
-		builder.push_text(" ORDER BY id USING OPERATOR(pg_catalog.<) LIMIT ");
+		builder.push_text(" ORDER BY j.id USING OPERATOR(pg_catalog.<) LIMIT ");
 		builder.push_parameter(limit_param);
 		builder.push_text("::pg_catalog.int8");
 	};
@@ -460,9 +491,7 @@ pub(in crate::queue) fn list_jobs_sql(
 
 	// Case 2: Multiple statuses -> per-status bounded ordered index scans merged by `id` (never
 	// scans dead-letter rows with `status = 4`).
-	sql.push_text("SELECT ");
-	sql.push_text(LIST_JOBS_SELECT_COLUMNS);
-	sql.push_text(" FROM (");
+	sql.push_text("SELECT * FROM (");
 	for (index, &status_code) in status_codes.iter().enumerate() {
 		if index > 0 {
 			sql.push_text(" UNION ALL ");
@@ -483,11 +512,11 @@ pub(in crate::queue) fn get_dead_letter_sql(layout: &PgLayout) -> AuditedSql {
 		"SELECT \
 			id, format_version, original_job_id, task_name, payload, dedupe_key, \
 			retry_count, max_retries, timeout_kind, timeout_micros, \
-			last_error, dead_letter_reason, finished_at, created_at \
+			last_error, dead_letter_reason, finished_at, created_at, schema_identifier, schema_version, payload_format, priority, dead_letter_policy \
 		FROM {jobs} \
 		WHERE id OPERATOR(pg_catalog.=) $1::pg_catalog.bytea \
 		  AND status OPERATOR(pg_catalog.=) {dead_letter_i4}",
-		jobs = &layout.queue_jobs,
+		jobs = &layout.queue_history,
 		dead_letter_i4 = &dead_letter_i4,
 	)
 }
@@ -499,13 +528,13 @@ pub(in crate::queue) fn list_dead_letters_sql(layout: &PgLayout, has_cursor: boo
 			"SELECT \
 				id, format_version, original_job_id, task_name, payload, dedupe_key, \
 				retry_count, max_retries, timeout_kind, timeout_micros, \
-				last_error, dead_letter_reason, finished_at, created_at \
+				last_error, dead_letter_reason, finished_at, created_at, schema_identifier, schema_version, payload_format, priority, dead_letter_policy \
 			FROM {jobs} \
 			WHERE status OPERATOR(pg_catalog.=) {dead_letter_i4} \
 			  AND id OPERATOR(pg_catalog.>) $1::pg_catalog.bytea \
 			ORDER BY id USING OPERATOR(pg_catalog.<) \
 			LIMIT $2::pg_catalog.int8",
-			jobs = &layout.queue_jobs,
+			jobs = &layout.queue_history,
 			dead_letter_i4 = &dead_letter_i4,
 		)
 	} else {
@@ -513,12 +542,12 @@ pub(in crate::queue) fn list_dead_letters_sql(layout: &PgLayout, has_cursor: boo
 			"SELECT \
 				id, format_version, original_job_id, task_name, payload, dedupe_key, \
 				retry_count, max_retries, timeout_kind, timeout_micros, \
-				last_error, dead_letter_reason, finished_at, created_at \
+				last_error, dead_letter_reason, finished_at, created_at, schema_identifier, schema_version, payload_format, priority, dead_letter_policy \
 			FROM {jobs} \
 			WHERE status OPERATOR(pg_catalog.=) {dead_letter_i4} \
 			ORDER BY id USING OPERATOR(pg_catalog.<) \
 			LIMIT $1::pg_catalog.int8",
-			jobs = &layout.queue_jobs,
+			jobs = &layout.queue_history,
 			dead_letter_i4 = &dead_letter_i4,
 		)
 	}

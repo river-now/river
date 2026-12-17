@@ -7,10 +7,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::contract::constants as c;
 use crate::invalid_input::InvalidInputError;
 
+use super::QueueDeadLetterPolicy;
 use super::claim_token::WorkerClaimToken;
 use super::constants::MAX_RUN_AT_OR_AFTER_UNIX_MICROS;
 use super::names::{DedupeKey, TaskName, WorkerOwnerId};
 use super::task_def::JobTimeout;
+use crate::records::state_schema::StateRepresentationFormat;
 
 /// Queue job identifier.
 pub type JobId = primitives_rs::id::time_sortable::SortableId;
@@ -124,9 +126,82 @@ impl JobRunAtOrAfter {
 	}
 }
 
-/// Options for enqueuing a job.
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// Strict priority among eligible due jobs, then earlier due time, then lower job ID.
+/// A continuous backlog at a higher priority can starve lower priorities. To reserve
+/// capacity for a task, give it dedicated workers.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[repr(i16)]
+pub enum JobPriority {
+	/// Claim first.
+	High = c::QUEUE_PRIORITY_HIGH,
+	/// Ordinary work, including all V1 jobs.
+	#[default]
+	Normal = c::QUEUE_PRIORITY_NORMAL,
+	/// Claim only after higher priorities.
+	Low = c::QUEUE_PRIORITY_LOW,
+}
+
+impl JobPriority {
+	pub(super) fn from_code(code: i16) -> Option<Self> {
+		match code {
+			c::QUEUE_PRIORITY_HIGH => Some(Self::High),
+			c::QUEUE_PRIORITY_NORMAL => Some(Self::Normal),
+			c::QUEUE_PRIORITY_LOW => Some(Self::Low),
+			_ => None,
+		}
+	}
+}
+
+/// A retained payload including the exact representation needed for decoding or replay.
+#[derive(Clone, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct JobPayload {
+	/// Identifier of the payload schema.
+	pub schema_identifier: String,
+	/// Positive representation version.
+	pub schema_version: u32,
+	/// Format of the stored bytes.
+	pub format: StateRepresentationFormat,
+	/// Exact payload bytes.
+	pub bytes: Vec<u8>,
+}
+
+impl JobPayload {
+	/// Decodes retained job or dead-letter bytes with the task's schema.
+	/// Inspectors need neither an encoder nor a worker registration.
+	pub fn decode<T, E>(
+		&self,
+		schema: &crate::records::state_schema::StateSchema<T, E>,
+	) -> Result<T, crate::records::state_schema::StateSchemaError<E>> {
+		use crate::records::state_schema::StateSchemaError;
+		if self.schema_identifier != schema.identifier()
+			|| schema
+				.capabilities()
+				.representation(self.schema_version)
+				.is_some_and(|cap| cap.format != self.format)
+		{
+			return Err(StateSchemaError::WrongSchema {
+				expected: schema.identifier(),
+			});
+		}
+		schema.decode(self.schema_version, &self.bytes)
+	}
+
+	pub(super) fn from_v1(json: String) -> Self {
+		Self {
+			schema_identifier: c::QUEUE_JSON_SCHEMA.into(),
+			schema_version: c::QUEUE_JSON_VERSION,
+			format: StateRepresentationFormat::Json,
+			bytes: json.into_bytes(),
+		}
+	}
+}
+
+/// Options for enqueuing a job. Defaults to immediate, normal priority without deduplication.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct EnqueueOptions {
+	/// Claim priority retained across retries and replay.
+	pub priority: JobPriority,
 	/// Earliest claim time. `None` makes the job claimable immediately at the database clock.
 	pub run_at_or_after: Option<JobRunAtOrAfter>,
 	/// Optional active deduplication key.
@@ -168,6 +243,9 @@ pub enum JobLifecycle {
 		claimed_at_unix_micros: i64,
 		/// Whether handler execution has started.
 		execution: JobExecution,
+		/// Missed-heartbeat window fixed for this claim. Recovery can revoke the
+		/// claim when the last heartbeat is older than this duration.
+		stale_threshold: std::time::Duration,
 		/// Most recent execution heartbeat timestamp as Unix microseconds.
 		execution_heartbeat_at_unix_micros: i64,
 	},
@@ -195,7 +273,13 @@ impl JobLifecycle {
 	}
 
 	/// Validates and constructs a [`JobLifecycle`] from stored table columns.
-	pub(crate) fn from_stored_fields(fields: StoredJobLifecycleFields) -> Option<Self> {
+	pub(crate) fn from_stored_fields(
+		fields: StoredJobLifecycleFields,
+		stale_threshold_micros: Option<i64>,
+	) -> Option<Self> {
+		if (fields.status == JobStatus::Running) != stale_threshold_micros.is_some() {
+			return None;
+		}
 		let StoredJobLifecycleFields {
 			status,
 			worker_owner_id,
@@ -240,6 +324,11 @@ impl JobLifecycle {
 					None => JobExecution::Unstarted,
 				},
 				execution_heartbeat_at_unix_micros,
+				stale_threshold: std::time::Duration::from_micros(
+					stale_threshold_micros
+						.filter(|value| *value > 0)?
+						.cast_unsigned(),
+				),
 			}),
 			_ => None,
 		}
@@ -264,8 +353,12 @@ pub struct Job {
 	pub id: JobId,
 	/// Task name.
 	pub task_name: TaskName,
-	/// Serialized JSON payload text.
-	pub payload_json: String,
+	/// Serialized payload with its schema, representation version and format.
+	pub payload: JobPayload,
+	/// Scheduling priority.
+	pub priority: JobPriority,
+	/// Terminal disposition fixed when this job was enqueued.
+	pub dead_letters: QueueDeadLetterPolicy,
 	/// Lifecycle state and state-specific timestamps.
 	pub lifecycle: JobLifecycle,
 	/// Earliest claim time as Unix microseconds.
@@ -411,7 +504,7 @@ pub enum DeadLetterReason {
 	PermanentError,
 	/// An operator action moved the job to dead-letter storage.
 	OperatorAction,
-	/// Running execution exceeded the installation's stale threshold with no retries left.
+	/// The claim missed its heartbeat deadline with no retries left.
 	ExecutionExpired,
 }
 
@@ -458,8 +551,12 @@ pub struct DeadLetterJob {
 	pub original_job_id: JobId,
 	/// Task name.
 	pub task_name: TaskName,
-	/// Serialized JSON payload text.
-	pub payload_json: String,
+	/// Serialized payload with its schema, representation version and format.
+	pub payload: JobPayload,
+	/// Scheduling priority.
+	pub priority: JobPriority,
+	/// Terminal disposition fixed when this job was enqueued.
+	pub dead_letters: QueueDeadLetterPolicy,
 	/// Error diagnostic captured at dead-letter time. Workers render messages containing NUL
 	/// as labeled JSON strings.
 	pub last_error_msg: String,

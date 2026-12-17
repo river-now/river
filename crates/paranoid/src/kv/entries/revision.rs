@@ -96,18 +96,33 @@ impl Entries {
 		key: &RecordKey,
 		decode_fn: impl FnOnce(StoredEntry) -> Result<T, ParanoidError>,
 	) -> Result<Option<RecordSnapshot<T>>, ParanoidError> {
+		self.record_read(&database, Some(key));
 		let _work = self
 			.ctx
 			.lifecycle
 			.enter_work()
 			.ok_or_else(ParanoidError::runtime_stopped)?;
-		let row = self
-			.ctx
-			.read(database, self.labels.get, async |tx| {
-				self.require_revisions(tx.storage_mode())?;
-				self.v2_get(tx, key).await
-			})
-			.await?;
+		let row = if let Some(pool) = self.ctx.native_pool(&database) {
+			let row = self
+				.ctx
+				.mode
+				.read_optional_native_point(
+					&self.ctx.layout,
+					pool,
+					self.labels.get,
+					self.reads.as_ref(),
+					self.revision_query(key),
+				)
+				.await?;
+			self.decode_revision(row)?
+		} else {
+			self.ctx
+				.read(database, self.labels.get, async |tx| {
+					self.require_revisions(tx.storage_mode())?;
+					self.v2_get(tx, key).await
+				})
+				.await?
+		};
 		let Some((entry, id)) = row else {
 			return Ok(None);
 		};
@@ -146,32 +161,47 @@ impl Entries {
 			RecordChange::Delete => None,
 		};
 		let label = KV_APPLY_IF_CURRENT_LABEL;
-		self.ctx
-			.write(database, label, async |tx| {
-				self.require_revisions(tx.storage_mode())?;
-				let Some(((schema_version, body), expiration)) = &replacement else {
-					return Ok(
-						if self
-							.v2_delete_live(tx, &revision.key, Some(revision.id), label)
-							.await?
-						{
+		let Some(((schema_version, body), expiration)) = &replacement else {
+			return self
+				.write_single(
+					database,
+					label,
+					async |tx| {
+						self.require_revisions(tx.storage_mode())?;
+						Ok(None)
+					},
+					|| self.delete_live_query(&revision.key, Some(revision.id)),
+					async |_, row| {
+						Ok(if Self::validate_delete(row)? {
 							RevisionOutcome::Deleted
 						} else {
 							RevisionOutcome::Conflict
-						},
-					);
-				};
-				let update = LiveUpdate::Replace {
-					expected: revision.id,
-					schema_version: *schema_version,
-					body,
-					expiration: *expiration,
-				};
+						})
+					},
+				)
+				.await;
+		};
+		self.write_single(
+			database,
+			label,
+			async |tx| {
+				self.require_revisions(tx.storage_mode())?;
+				Ok(None)
+			},
+			|| {
+				self.update_query(
+					&revision.key,
+					LiveUpdate::Replace {
+						expected: revision.id,
+						schema_version: *schema_version,
+						body,
+						expiration: *expiration,
+					},
+				)
+			},
+			async |_, row| {
 				Ok(
-					match self
-						.v2_update_live(tx, &revision.key, update, label)
-						.await?
-					{
+					match Self::validate_update(Some(revision.id), *expiration, row)? {
 						Some((metadata, id)) => RevisionOutcome::Updated {
 							revision: RecordRevision {
 								key: revision.key.clone(),
@@ -184,7 +214,8 @@ impl Entries {
 						None => RevisionOutcome::Conflict,
 					},
 				)
-			})
-			.await
+			},
+		)
+		.await
 	}
 }

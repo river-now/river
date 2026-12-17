@@ -11,13 +11,13 @@ use std::time::Duration;
 use primitives_rs::id::time_sortable::SortableId;
 
 use crate::contract::constants as c;
-use crate::db::audited_sql::PgStatementMicrosSql;
+use crate::db::audited_sql::{PgClockMicrosSql, PgStatementMicrosSql};
 use crate::db::{
 	AccessMode, Database, DatabaseError, PgIdentifier, Pool, Tx, Write, owned_portable_query,
 	run_transaction_write,
 };
 use crate::installation::layout::PgLayout;
-use crate::installation::mode::RuntimeMode;
+use crate::installation::mode::{PgStorageCompatibility, RuntimeMode};
 
 /// Steady-state interval between primary-key heartbeat refreshes in `paranoid_instances`.
 pub(crate) const INSTANCE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
@@ -28,6 +28,9 @@ pub(crate) const TRANSITION_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1
 
 /// TTL granted on each `paranoid_instances` registration and heartbeat refresh (60 seconds).
 pub(crate) const INSTANCE_TTL_MICROS: i64 = 60_000_000;
+
+/// Limit the work that a heartbeat can spend on abandoned registrations.
+const REGISTRATION_CLEANUP_BATCH: i32 = 32;
 
 /// Returns the `protocol_version` recorded in `paranoid_instances` for `mode`.
 pub(crate) const fn protocol_version_for_mode(mode: RuntimeMode) -> i32 {
@@ -44,7 +47,7 @@ pub(crate) async fn upsert_instance(
 	layout: &PgLayout,
 	instance_id: SortableId,
 	protocol_version: i32,
-	target_storage_epoch: i32,
+	storage_compatibility: PgStorageCompatibility,
 	label: &'static str,
 ) -> Result<(), DatabaseError> {
 	let ttl_micros = INSTANCE_TTL_MICROS;
@@ -54,9 +57,9 @@ pub(crate) async fn upsert_instance(
 		 ON CONFLICT (instance_id) DO UPDATE SET \
 			protocol_version = GREATEST(registered.protocol_version, EXCLUDED.protocol_version), \
 			target_storage_epoch = EXCLUDED.target_storage_epoch, \
-			expires_at = EXCLUDED.expires_at",
+			expires_at = {clock} OPERATOR(pg_catalog.+) {ttl}",
 		table = &layout.instances,
-		clock = &PgStatementMicrosSql,
+		clock = &PgClockMicrosSql,
 		ttl = &ttl_micros,
 	);
 	run_transaction_write::<_, DatabaseError>(database, label, async |tx| {
@@ -65,7 +68,7 @@ pub(crate) async fn upsert_instance(
 			owned_portable_query(sql.clone())
 				.bind_validated(instance_id.as_bytes().as_slice())
 				.bind_validated(protocol_version)
-				.bind_validated(target_storage_epoch),
+				.bind_validated(storage_compatibility.storage_epoch()),
 		)
 		.await
 		.map(|_| ())
@@ -83,10 +86,25 @@ pub(crate) async fn try_refresh_instance(
 	label: &'static str,
 ) -> Result<bool, DatabaseError> {
 	let ttl = INSTANCE_TTL_MICROS;
+	// Bound the candidate window before checking locks. A process that wins
+	// the refresh race keeps its registration. If cleanup wins, the process
+	// must repeat admission before registering again.
 	let sql = audited_sql!(
-		"UPDATE {table} SET protocol_version = GREATEST(protocol_version, $2), expires_at = {clock} OPERATOR(pg_catalog.+) {ttl} WHERE instance_id OPERATOR(pg_catalog.=) $1",
+		"WITH expired AS MATERIALIZED ( \
+			SELECT instance_id FROM {table} \
+			WHERE expires_at OPERATOR(pg_catalog.<=) {clock} AND instance_id OPERATOR(pg_catalog.<>) $1 \
+			ORDER BY expires_at LIMIT {batch} \
+		 ), locked AS MATERIALIZED ( \
+			SELECT i.instance_id FROM {table} i JOIN expired e ON i.instance_id OPERATOR(pg_catalog.=) e.instance_id \
+			WHERE i.expires_at OPERATOR(pg_catalog.<=) {clock} FOR UPDATE OF i SKIP LOCKED \
+		 ), owner AS MATERIALIZED (SELECT instance_id FROM {table} WHERE instance_id OPERATOR(pg_catalog.=) $1 FOR UPDATE), retired AS ( \
+			DELETE FROM {table} i USING locked l WHERE i.instance_id OPERATOR(pg_catalog.=) l.instance_id \
+		 ) UPDATE {table} i SET protocol_version = GREATEST(protocol_version, $2), \
+		 expires_at = {renewal_clock} OPERATOR(pg_catalog.+) {ttl} FROM owner WHERE i.instance_id OPERATOR(pg_catalog.=) owner.instance_id",
+		renewal_clock = &PgClockMicrosSql,
 		table = &layout.instances,
 		clock = &PgStatementMicrosSql,
+		batch = &REGISTRATION_CLEANUP_BATCH,
 		ttl = &ttl,
 	);
 	run_transaction_write::<_, DatabaseError>(pool, label, async |tx| {

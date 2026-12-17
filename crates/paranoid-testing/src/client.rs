@@ -1,20 +1,13 @@
-pub(crate) use crate::contract::PGOPTIONS_REJECTION;
 use crate::contract::{CLIENT_APPLICATION_NAME, LOOPBACK_HOST};
 use crate::contract::{PGBOUNCER_ADMIN_DATABASE_NAME, SUPERUSER_ROLE_NAME};
 use crate::error::{PgTestHarnessError, PgTestHarnessPhase};
 use crate::harness::{PgTestHarnessEndpoint, PgTestHarnessPooler, PgTestHarnessRole};
-use paranoid::__internal::contract::PGOPTIONS_ENV_VAR;
-use paranoid::sqlx::postgres::{PgConnectOptions, PgSslMode};
-use paranoid::sqlx::{ConnectOptions, Connection, PgConnection};
+use crate::{PgBouncerAdmin, PgSession};
+use paranoid::db::{DatabaseTls, DriverError};
 use secrecy::{ExposeSecret, SecretString};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
-
-/// Whether `PGOPTIONS` is set.
-pub(crate) fn is_pgoptions_set() -> bool {
-	std::env::var_os(PGOPTIONS_ENV_VAR).is_some()
-}
 
 /// Who a connection logs in as.
 #[derive(Clone, Copy, Debug)]
@@ -103,7 +96,7 @@ impl HarnessClient {
 		&self,
 		role: PgTestHarnessRole,
 		database: &str,
-	) -> Result<PgConnection, PgTestHarnessError> {
+	) -> Result<PgSession, PgTestHarnessError> {
 		self.connect(
 			ConnectionTarget {
 				port: self.pg_port,
@@ -137,29 +130,45 @@ impl HarnessClient {
 		}
 	}
 
-	/// Opens a connection. The connection logs no statement because the harness's statements
-	/// contain the role password.
+	/// Opens a dedicated session. The driver never logs statement text.
 	pub(crate) async fn connect(
 		&self,
 		target: ConnectionTarget<'_>,
 		reason: impl Into<String>,
-	) -> Result<PgConnection, PgTestHarnessError> {
+	) -> Result<PgSession, PgTestHarnessError> {
+		self.open(
+			reason,
+			PgSession::connect(
+				&self.connection_url(target),
+				CLIENT_APPLICATION_NAME,
+				&DatabaseTls::Disabled,
+			),
+		)
+		.await
+	}
+
+	pub(crate) async fn connect_admin(
+		&self,
+		target: ConnectionTarget<'_>,
+	) -> Result<PgBouncerAdmin, PgTestHarnessError> {
+		self.open(
+			"could not connect to the PgBouncer admin console",
+			PgBouncerAdmin::connect(
+				&self.connection_url(target),
+				CLIENT_APPLICATION_NAME,
+				&DatabaseTls::Disabled,
+			),
+		)
+		.await
+	}
+
+	async fn open<T>(
+		&self,
+		reason: impl Into<String>,
+		connection: impl Future<Output = Result<T, DriverError>>,
+	) -> Result<T, PgTestHarnessError> {
 		let phase = PgTestHarnessPhase::ClientConnect;
-		if is_pgoptions_set() {
-			return Err(PgTestHarnessError::new(phase, PGOPTIONS_REJECTION));
-		}
-		let options = PgConnectOptions::new_without_pgpass()
-			.host(LOOPBACK_HOST)
-			.port(target.port)
-			.username(target.login.name())
-			.password(self.password(target.login))
-			.database(target.database)
-			.ssl_mode(PgSslMode::Disable)
-			.application_name(CLIENT_APPLICATION_NAME)
-			.extra_float_digits(None)
-			.disable_statement_logging();
-		match tokio::time::timeout(self.connect_timeout, PgConnection::connect_with(&options)).await
-		{
+		match tokio::time::timeout(self.connect_timeout, connection).await {
 			Ok(Ok(connection)) => Ok(connection),
 			Ok(Err(error)) => Err(PgTestHarnessError::with_source(phase, reason, error)),
 			Err(_) => Err(PgTestHarnessError::new(
@@ -170,11 +179,11 @@ impl HarnessClient {
 	}
 
 	/// Runs one statement of the harness's own under the query timeout.
-	pub(crate) async fn run_query<T>(
+	pub(crate) async fn run_query<T, E: Into<Box<dyn std::error::Error + Send + Sync>>>(
 		&self,
 		phase: PgTestHarnessPhase,
 		reason: &'static str,
-		query: impl Future<Output = Result<T, paranoid::sqlx::Error>>,
+		query: impl Future<Output = Result<T, E>>,
 	) -> Result<T, PgTestHarnessError> {
 		match tokio::time::timeout(self.query_timeout, query).await {
 			Ok(Ok(value)) => Ok(value),
@@ -190,10 +199,10 @@ impl HarnessClient {
 	/// work and closure fail, the work error includes the closure failure in its cleanup failures.
 	pub(crate) async fn close<T>(
 		&self,
-		connection: PgConnection,
+		close: impl Future<Output = Result<(), DriverError>>,
 		outcome: Result<T, PgTestHarnessError>,
 	) -> Result<T, PgTestHarnessError> {
-		let closed = match tokio::time::timeout(self.connect_timeout, connection.close()).await {
+		let closed = match tokio::time::timeout(self.connect_timeout, close).await {
 			Ok(Ok(())) => Ok(()),
 			Ok(Err(error)) => Err(PgTestHarnessError::with_source(
 				PgTestHarnessPhase::ClientClose,

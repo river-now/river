@@ -9,6 +9,7 @@ use crate::contract::constants as c;
 use crate::db::{Database, Write};
 use crate::error::ParanoidError;
 use crate::fleet::cache::cleanup::{CachePosition, reclaim_invalidated};
+use crate::fleet::gates::cleanup::{GatePosition, reclaim};
 use crate::installation::expiry::{ExpiryStep, expire_step, validate_limit};
 use crate::installation::mode::RuntimeMode;
 
@@ -22,6 +23,7 @@ pub struct CleanupCursor {
 #[derive(Clone)]
 enum Position {
 	Expiry { cutoff: i64, step: ExpiryStep },
+	Gates(GatePosition),
 	Invalidated(CachePosition),
 }
 
@@ -45,14 +47,15 @@ pub struct CleanupBatch {
 
 impl Paranoid {
 	/// Removes expired records and topic events, fully replenished rate
-	/// buckets, and cache entries that whole-cache invalidation made stale,
+	/// buckets, expired leases and permits, abandoned circuit outcomes, obsolete gate versions,
+	/// and cache entries that whole-cache invalidation made stale,
 	/// including entries without an expiry. During V1 coexistence, only
-	/// core raw records and rate buckets participate. V1 cache entries
-	/// become eligible after migration. Paranoid preserves fences, grants,
-	/// rate configurations, stream positions and queue history.
+	/// core raw records, gate versions, settlements and rate buckets participate. V1 cache entries
+	/// become eligible after migration. Paranoid preserves completed Once records, live claims,
+	/// active gate configurations, open circuits and failure streaks, stream positions and queue history.
 	///
 	/// Start with no cursor. Each call examines at most the requested number
-	/// of candidates in one table. The limit cannot exceed [`crate::kv::MAX_DELETE_BATCH_SIZE`].
+	/// of candidates. A version conversion may update activity before retiring a policy. The limit cannot exceed [`crate::kv::MAX_DELETE_BATCH_SIZE`].
 	/// Use a pool to release locks after each step.
 	/// Each step takes a fresh snapshot and skips locked rows. Expiry checks
 	/// use the initial database time as an upper bound. Invalidation checks
@@ -85,6 +88,18 @@ impl Paranoid {
 				position,
 			};
 			let (step, cutoff) = match after.map(|cursor| &cursor.position) {
+				Some(Position::Gates(position)) => {
+					let batch = reclaim(tx, &ctx.layout, position, limit).await?;
+					return Ok(CleanupBatch {
+						examined: batch.examined,
+						deleted: batch.deleted,
+						continuation: match batch.next {
+							Some(position) => Some(continuation(Position::Gates(position))),
+							None if mode == RuntimeMode::V1Coexisting => None,
+							None => Some(continuation(Position::Invalidated(CachePosition::First))),
+						},
+					});
+				}
 				Some(Position::Invalidated(position)) => {
 					let batch = reclaim_invalidated(tx, &ctx.layout, position, limit).await?;
 					return Ok(CleanupBatch {
@@ -112,7 +127,10 @@ impl Paranoid {
 				ExpiryStep::Legacy(_) => Some(ExpiryStep::Records(None)),
 				ExpiryStep::Records(_) => Some(ExpiryStep::Events(None)),
 				ExpiryStep::Events(_) => Some(ExpiryStep::Buckets(None)),
-				ExpiryStep::Buckets(_) => None,
+				ExpiryStep::Buckets(_) if mode == RuntimeMode::V1Coexisting => None,
+				ExpiryStep::Buckets(_) => Some(ExpiryStep::Leases(None)),
+				ExpiryStep::Leases(_) => Some(ExpiryStep::Permits(None)),
+				ExpiryStep::Permits(_) => None,
 			});
 			Ok(CleanupBatch {
 				examined: window.examined,
@@ -122,8 +140,9 @@ impl Paranoid {
 						step,
 						cutoff: window.cutoff,
 					})),
-					None if mode == RuntimeMode::V1Coexisting => None,
-					None => Some(continuation(Position::Invalidated(CachePosition::First))),
+					None => Some(continuation(Position::Gates(GatePosition::Settlements(
+						None,
+					)))),
 				},
 			})
 		})

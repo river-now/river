@@ -27,6 +27,7 @@ pub(crate) struct PublishedOutputFile {
 /// Optional development HTML and CSP fields injected into `dist/dev/metadata.json`.
 #[derive(Clone, Debug, Default, Serialize)]
 pub(crate) struct DevMetadataExtras {
+	pub(crate) revision: u64,
 	pub(crate) dev_head_html: Option<String>,
 	pub(crate) dev_body_html: Option<String>,
 	pub(crate) dev_csp: Option<DevCspMetadata>,
@@ -60,7 +61,7 @@ struct BuildIdInput<'a> {
 /// Inputs for [`assemble_metadata`].
 pub(crate) struct AssembleMetadataInput<'a> {
 	pub(crate) mode: RuntimeMode,
-	pub(crate) serve_url_path_prefix: &'a str,
+	pub(crate) asset_base_url: &'a str,
 	pub(crate) contract: &'a DeclarationContractFile,
 	pub(crate) public_assets: &'a StaticPublicAssetProjection,
 	pub(crate) emitted_files: &'a [PublishedOutputFile],
@@ -80,7 +81,7 @@ pub(crate) fn assemble_metadata(
 ) -> Result<ServerBuildMetadata, BuildError> {
 	let AssembleMetadataInput {
 		mode,
-		serve_url_path_prefix,
+		asset_base_url,
 		contract,
 		public_assets,
 		emitted_files,
@@ -144,7 +145,7 @@ pub(crate) fn assemble_metadata(
 		immediate_packs: &immediate_packs,
 		not_found_view: not_found_view.as_ref(),
 		runtime_mode,
-		serve_prefix: serve_url_path_prefix,
+		serve_prefix: asset_base_url,
 		version: BUILD_METADATA_FORMAT_VERSION,
 	};
 	let id_bytes = serde_json::to_vec(&id_payload).map_err(|err| {
@@ -157,8 +158,9 @@ pub(crate) fn assemble_metadata(
 		client_build_id,
 		declarations_hash: contract.declarations_hash.clone(),
 		runtime_mode,
-		static_public_assets_serve_url_path_prefix: serve_url_path_prefix.to_owned(),
+		asset_base_url: asset_base_url.to_owned(),
 		static_public_asset_file_names: files_by_name.keys().cloned().collect(),
+		required_public_assets: contract.contract.required_public_assets.clone(),
 		static_public_asset_urls: public_assets.urls_by_key.clone(),
 		critical_css,
 		dev_head_html: dev_extras.dev_head_html,
@@ -183,41 +185,74 @@ pub(crate) fn serialize_metadata_pretty(
 	Ok(json)
 }
 
-/// Revalidation can load new view URLs. The entry, shared dependencies,
-/// styles, error views and immediate packs can outlive a page commit.
+/// Revalidation loads new views and their own shared dependencies. The
+/// entry (including its dependencies), styles, error views and immediate
+/// packs can outlive a page commit and require a document reload.
 pub(crate) fn only_view_modules_changed(
 	before: &ServerBuildMetadata,
 	after: &ServerBuildMetadata,
 ) -> bool {
-	before.declarations_hash == after.declarations_hash
-		&& before.client_entry == after.client_entry
-		&& before.static_public_asset_urls == after.static_public_asset_urls
-		&& before.critical_css == after.critical_css
-		&& before.immediate_packs == after.immediate_packs
-		&& before.error_views == after.error_views
-		&& before.not_found_view == after.not_found_view
-		&& before.client_views.len() == after.client_views.len()
-		&& before.client_views != after.client_views
-		&& before.client_views.iter().all(|(pattern, old)| {
-			after.client_views.get(pattern).is_some_and(|new| {
-				old.dep_urls == new.dep_urls && old.css_bundle_urls == new.css_bundle_urls
-			})
-		})
+	if before.runtime_mode != RuntimeMode::Dev
+		|| after.runtime_mode != RuntimeMode::Dev
+		|| before.declarations_hash != after.declarations_hash
+		|| before.client_entry != after.client_entry
+		|| before.static_public_asset_urls != after.static_public_asset_urls
+		|| before.critical_css != after.critical_css
+		|| before.immediate_packs != after.immediate_packs
+		|| before.error_views != after.error_views
+		|| before.not_found_view != after.not_found_view
+		|| before.client_views.len() != after.client_views.len()
+		|| before.client_views == after.client_views
+	{
+		return false;
+	}
+
+	// Content-addressed importers must change with their dependencies.
+	// A replaced module must disappear from *all* owners, including packs
+	// or views retained outside the current route. Otherwise a singleton
+	// could survive under two identities in the same document.
+	let live_urls: BTreeSet<_> = std::iter::once(&after.client_entry)
+		.chain(after.client_views.values())
+		.chain(after.error_views.values())
+		.chain(&after.not_found_view)
+		.flat_map(|module| std::iter::once(&module.import_url).chain(&module.dep_urls))
+		.chain(
+			after
+				.immediate_packs
+				.values()
+				.flat_map(|pack| std::iter::once(&pack.import_url).chain(&pack.dep_urls)),
+		)
+		.collect();
+	before.client_views.iter().all(|(pattern, old)| {
+		let Some(new) = after.client_views.get(pattern) else {
+			return false;
+		};
+		if old.import_url == new.import_url {
+			return old == new;
+		}
+		if old.css_bundle_urls != new.css_bundle_urls || live_urls.contains(&old.import_url) {
+			return false;
+		}
+		let next_deps = new.dep_urls.iter().collect::<BTreeSet<_>>();
+		old.dep_urls
+			.iter()
+			.all(|url| next_deps.contains(url) || !live_urls.contains(url))
+	})
 }
 
 /// Return the CSS link replacements that an open document can apply.
-/// Mounted views retain error module URLs for later render failures, and
-/// packs retain their own asset references. Reload if either set changes.
+/// Require a stable script graph and stable style ordinals. The client
+/// can then remap all references, including error views and pending packs.
 pub(crate) fn compute_css_link_replacements(
 	before: &ServerBuildMetadata,
 	after: &ServerBuildMetadata,
 ) -> Option<Vec<(String, String)>> {
 	if before.declarations_hash != after.declarations_hash
-		|| before.error_views != after.error_views
+		|| before.error_views.len() != after.error_views.len()
 		|| before.static_public_asset_urls != after.static_public_asset_urls
 		|| before.critical_css != after.critical_css
 		|| before.client_views.len() != after.client_views.len()
-		|| before.immediate_packs != after.immediate_packs
+		|| before.immediate_packs.len() != after.immediate_packs.len()
 	{
 		return None;
 	}
@@ -231,17 +266,47 @@ pub(crate) fn compute_css_link_replacements(
 			return None;
 		}
 	}
+	for (pattern, old) in &before.error_views {
+		if !collect_module_diff(old, after.error_views.get(pattern)?, &mut replacements) {
+			return None;
+		}
+	}
+	for (id, old) in &before.immediate_packs {
+		let new = after.immediate_packs.get(id)?;
+		if old.import_url != new.import_url
+			|| old.dep_urls != new.dep_urls
+			|| old.styles != new.styles
+			|| !collect_style_diff(
+				&old.css_bundle_urls,
+				&new.css_bundle_urls,
+				&mut replacements,
+			) {
+			return None;
+		}
+	}
 	match (&before.not_found_view, &after.not_found_view) {
 		(None, None) => {}
 		(Some(old), Some(new)) if collect_module_diff(old, new, &mut replacements) => {}
 		_ => return None,
 	}
-	Some(
-		replacements
-			.into_iter()
-			.filter(|(old_url, new_url)| old_url != new_url)
-			.collect(),
-	)
+	let mut converged = BTreeSet::new();
+	for (old, new) in &replacements {
+		if old == new {
+			continue;
+		}
+		if let Some(target) = replacements.get(new) {
+			// Independent swaps keep the old link on failure. Moving it to
+			// a different cascade position requires a fresh document.
+			if target != new {
+				return None;
+			}
+			// The browser must distinguish A→B with an existing B from
+			// A→B with a new B, even before it knows a resident pack's URLs.
+			converged.insert(new.clone());
+		}
+	}
+	replacements.retain(|old, new| old != new || converged.contains(old));
+	Some(replacements.into_iter().collect())
 }
 
 fn collect_module_diff(
@@ -252,8 +317,13 @@ fn collect_module_diff(
 	if before.import_url != after.import_url || before.dep_urls != after.dep_urls {
 		return false;
 	}
-	let before = &before.css_bundle_urls;
-	let after = &after.css_bundle_urls;
+	collect_style_diff(&before.css_bundle_urls, &after.css_bundle_urls, out)
+}
+fn collect_style_diff(
+	before: &[String],
+	after: &[String],
+	out: &mut BTreeMap<String, String>,
+) -> bool {
 	if before.len() != after.len() {
 		return false;
 	}

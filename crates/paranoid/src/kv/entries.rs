@@ -8,8 +8,9 @@ use std::sync::Arc;
 use crate::contract::constants as c;
 use crate::db::{AccessMode, PgQualifiedTableName, Tx, Write};
 use crate::installation::context::RuntimeContext;
+use crate::installation::layout::NativeCollection;
 use crate::kv::Ttl;
-use crate::kv::raw::model::encryption::Namespace;
+
 use crate::kv::raw::model::types::{RecordContext, RecordDomain};
 use crate::records::{
 	RecordIdentity, RecordKey, RecordMetadata, RecordNamespace, StateTimestampMicros,
@@ -25,10 +26,12 @@ pub(crate) mod revision;
 /// Storage domain discriminator stored in `paranoid_kv.domain`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum KvDomain {
-	/// Installation core Raw KV (`domain = 0`, `namespace = b""`).
-	CoreRaw,
-	/// Application-named Raw KV (`domain = 1`, `namespace = RecordNamespace::as_bytes()`).
-	NamedRaw,
+	/// Raw bytes.
+	Raw,
+	/// Authenticated encrypted bytes.
+	EncryptedRaw,
+	/// Authenticated encrypted typed documents.
+	EncryptedDocument,
 	/// Typed versioned documents (`domain = 2`, `namespace = RecordNamespace::as_bytes()`).
 	Document,
 	/// A coalescing cache uses its name as the namespace and a bounded lease suffix or digest as the key.
@@ -38,8 +41,9 @@ pub(crate) enum KvDomain {
 impl KvDomain {
 	pub(crate) const fn as_i16(self) -> i16 {
 		match self {
-			Self::CoreRaw => c::KV_DOMAIN_CORE_RAW,
-			Self::NamedRaw => c::KV_DOMAIN_NAMED_RAW,
+			Self::Raw => c::KV_DOMAIN_RAW,
+			Self::EncryptedRaw => c::KV_DOMAIN_ENCRYPTED_RAW,
+			Self::EncryptedDocument => c::KV_DOMAIN_ENCRYPTED_DOCUMENT,
 			Self::Document => c::KV_DOMAIN_DOCUMENT,
 			Self::CacheEntry => c::KV_DOMAIN_CACHE_ENTRY,
 		}
@@ -113,81 +117,67 @@ pub(crate) static DOCUMENT_ENTRY_LABELS: EntryLabels = EntryLabels {
 	cleanup_expired: c::KV_DOCUMENT_CLEANUP_EXPIRED_LABEL,
 };
 
-#[derive(Clone)]
-pub(crate) enum EntryTargetKind {
-	CoreRaw,
-	NamedRaw(RecordNamespace),
-	Document { namespace: RecordNamespace },
-}
-
-/// Unified keyspace handle over `paranoid_kv` and legacy `0.0.1-pre.14` core raw storage.
+/// Address space for one collection, including its protection mode.
 #[derive(Clone)]
 pub(crate) struct Entries {
 	pub(crate) ctx: Arc<RuntimeContext>,
-	pub(crate) kind: EntryTargetKind,
+	pub(crate) reads: Option<primitives_rs::coherence::ReadCollector>,
+	domain: RecordDomain,
 	pub(crate) labels: &'static EntryLabels,
 }
-
 impl Entries {
-	pub(crate) fn raw(ctx: Arc<RuntimeContext>, namespace: Namespace) -> Self {
-		let kind = match namespace {
-			Namespace::Core => EntryTargetKind::CoreRaw,
-			Namespace::Named(namespace) => EntryTargetKind::NamedRaw(namespace),
+	pub(crate) fn new(ctx: Arc<RuntimeContext>, domain: RecordDomain) -> Self {
+		let labels = match domain {
+			RecordDomain::Raw(_) | RecordDomain::EncryptedRaw(_) => &RAW_ENTRY_LABELS,
+			RecordDomain::Document(_) | RecordDomain::EncryptedDocument(_) => {
+				&DOCUMENT_ENTRY_LABELS
+			}
 		};
 		Self {
 			ctx,
-			kind,
-			labels: &RAW_ENTRY_LABELS,
-		}
-	}
-
-	pub(crate) fn document(ctx: Arc<RuntimeContext>, namespace: RecordNamespace) -> Self {
-		Self {
-			ctx,
-			kind: EntryTargetKind::Document { namespace },
-			labels: &DOCUMENT_ENTRY_LABELS,
+			reads: None,
+			domain,
+			labels,
 		}
 	}
 
 	pub(crate) fn domain(&self) -> KvDomain {
-		match &self.kind {
-			EntryTargetKind::CoreRaw => KvDomain::CoreRaw,
-			EntryTargetKind::NamedRaw(_) => KvDomain::NamedRaw,
-			EntryTargetKind::Document { .. } => KvDomain::Document,
+		match self.domain {
+			RecordDomain::Raw(_) => KvDomain::Raw,
+			RecordDomain::EncryptedRaw(_) => KvDomain::EncryptedRaw,
+			RecordDomain::Document(_) => KvDomain::Document,
+			RecordDomain::EncryptedDocument(_) => KvDomain::EncryptedDocument,
+		}
+	}
+
+	pub(crate) fn namespace(&self) -> &RecordNamespace {
+		match &self.domain {
+			RecordDomain::Raw(namespace)
+			| RecordDomain::EncryptedRaw(namespace)
+			| RecordDomain::Document(namespace)
+			| RecordDomain::EncryptedDocument(namespace) => namespace,
 		}
 	}
 
 	pub(crate) fn namespace_bytes(&self) -> &[u8] {
-		match &self.kind {
-			EntryTargetKind::CoreRaw => b"",
-			EntryTargetKind::NamedRaw(namespace) | EntryTargetKind::Document { namespace, .. } => {
-				namespace.as_bytes()
-			}
-		}
+		self.namespace().as_bytes()
 	}
 
 	pub(crate) fn record_identity(&self, key: &RecordKey) -> Option<RecordIdentity> {
-		match &self.kind {
-			EntryTargetKind::Document { namespace, .. } => {
-				Some(RecordIdentity::new(namespace.clone(), key.clone()))
-			}
-			EntryTargetKind::CoreRaw | EntryTargetKind::NamedRaw(_) => None,
+		Some(RecordIdentity::new(self.namespace().clone(), key.clone()))
+	}
+
+	pub(crate) fn native_collection(&self) -> NativeCollection<'_> {
+		NativeCollection {
+			domain: self.domain().as_i16(),
+			namespace: self.namespace_bytes(),
 		}
 	}
 
 	pub(crate) fn record_context(&self) -> RecordContext {
-		let domain = match &self.kind {
-			EntryTargetKind::CoreRaw => RecordDomain::Raw(Namespace::Core),
-			EntryTargetKind::NamedRaw(namespace) => {
-				RecordDomain::Raw(Namespace::Named(namespace.clone()))
-			}
-			EntryTargetKind::Document { namespace, .. } => {
-				RecordDomain::Document(namespace.clone())
-			}
-		};
 		RecordContext {
 			installation_id: self.ctx.installation_id,
-			domain,
+			domain: self.domain.clone(),
 		}
 	}
 
@@ -196,12 +186,15 @@ impl Entries {
 	}
 
 	pub(crate) fn has_legacy_scope(&self) -> bool {
-		matches!(self.kind, EntryTargetKind::CoreRaw)
+		crate::upgrade::from_v1::kv::has_v1_raw_records(self.domain(), self.namespace_bytes())
 	}
 
-	pub(crate) fn uses_v1(&self, tx: &Tx<'_, impl AccessMode>) -> Result<bool, V1BridgeError> {
+	pub(crate) fn uses_v1(
+		&self,
+		tx: &Tx<'_, impl AccessMode>,
+	) -> Result<bool, crate::error::ParanoidError> {
 		if !self.has_legacy_scope() {
-			crate::upgrade::from_v1::detect::require_v2_storage(tx)?;
+			tx.storage_mode().require_v2_storage()?;
 		}
 		Ok(tx.storage_mode() == RuntimeMode::V1Coexisting)
 	}

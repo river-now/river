@@ -7,9 +7,11 @@ use super::{Error, Result, TypeDef, TypeIdentity, TypeRef, TypeRegistry};
 
 /// A concrete root and the definitions reachable from it.
 ///
-/// Every generic application has its own definition with substituted arguments.
-/// Applications with arguments that differ only in documentation share one
-/// definition. The root and the definitions contain no
+/// Transparent aliases resolve to their target without traversing the call stack.
+/// Every other generic application has its own definition with substituted arguments.
+/// Applications with arguments that differ only in forwarding aliases or
+/// documentation share one definition. Keys are local to this graph.
+/// The root and the definitions contain no
 /// [`TypeRef::Documented`] or [`TypeRef::Parameter`] expressions, and no
 /// [`TypeRef::Named`] reference in them has type arguments, although their
 /// type, [`TypeRef`], can express all three, so callers can inspect wire
@@ -27,23 +29,24 @@ pub struct TypeGraph {
 
 impl TypeGraph {
 	/// Resolve a concrete root using the collected definitions.
+	///
+	/// The concrete graph supports 64 levels of nested expansion and a
+	/// 64 MiB expansion budget per root. Every substituted occurrence counts.
+	/// This bounds both stack use and the memory cost of duplicating generic
+	/// arguments before materializing the concrete definitions.
 	pub fn new(root: TypeRef, registry: &TypeRegistry) -> Result<Self> {
 		let mut resolver = GraphResolver {
 			registry,
 			applications: BTreeMap::new(),
+			resolved_defs: BTreeMap::new(),
 			active_constructors: BTreeSet::new(),
+			budget: ExpansionBudget::new(),
+			aliases: BTreeMap::new(),
 		};
-		let root = resolver.resolve(&root)?;
-		let resolved_defs: BTreeMap<String, TypeDef> = resolver
-			.applications
-			.into_iter()
-			.map(|(key, application)| match application {
-				ApplicationResolution::Resolved(definition) => (key, definition),
-				ApplicationResolution::Resolving => {
-					unreachable!("a successful graph has no unresolved applications")
-				}
-			})
-			.collect();
+		let bindings = BTreeMap::new();
+		resolver.budget.reserve(&root, &bindings)?;
+		let root = resolver.resolve(&root, 0, &bindings)?;
+		let resolved_defs = resolver.resolved_defs;
 		let mut reachable = BTreeSet::new();
 		collect_reachable_keys(&root, &resolved_defs, &mut reachable);
 		Ok(Self {
@@ -56,52 +59,102 @@ impl TypeGraph {
 	}
 }
 
+pub(super) const MAX_EXPANSION_DEPTH: usize = 64;
+const MAX_EXPANSION_SIZE: usize = 64 * 1024 * 1024;
+
 struct GraphResolver<'a> {
 	registry: &'a TypeRegistry,
-	applications: BTreeMap<String, ApplicationResolution>,
-	// The constructor keys of the Resolving applications, one per constructor.
+	// Intern applications before descending into their bodies. Using a short
+	// graph-local key in resolved arguments keeps a shared application from
+	// embedding its entire transitive identity at every reference.
+	applications: BTreeMap<String, String>,
+	resolved_defs: BTreeMap<String, TypeDef>,
 	active_constructors: BTreeSet<String>,
+	budget: ExpansionBudget,
+	aliases: BTreeMap<usize, usize>,
 }
 
-enum ApplicationResolution {
-	Resolving,
-	Resolved(TypeDef),
-}
+impl<'registry> GraphResolver<'registry> {
+	// Resolve identity aliases iteratively, including generic A<T> = B<T>.
+	// Cache each traversed edge so a second reference costs one lookup.
+	fn definition<'a>(
+		&mut self,
+		mut key: &'a str,
+		mut name: &'a str,
+		arity: usize,
+	) -> Result<&'registry TypeDef>
+	where
+		'registry: 'a,
+	{
+		let mut seen = BTreeSet::new();
+		let target = loop {
+			let &index = self
+				.registry
+				.positions
+				.get(key)
+				.ok_or_else(|| Error::new(format!("missing definition {key}")))?;
+			let def = &self.registry.defs[index];
+			if name != def.name() {
+				return Err(Error::new(format!(
+					"reference {name} does not match definition {}",
+					def.name()
+				)));
+			}
+			if arity != def.type_params().len() {
+				return Err(Error::new(format!(
+					"{} expects {} type arguments, received {}",
+					def.name(),
+					def.type_params().len(),
+					arity
+				)));
+			}
+			if let Some(target) = self.aliases.get(&index) {
+				break *target;
+			}
+			let Some((next_key, next_name)) = def.forwarding_alias() else {
+				break index;
+			};
+			if !seen.insert(index) {
+				return Err(Error::new("recursive alias has no concrete type"));
+			}
+			if arity > 1 && def.type_params().iter().collect::<BTreeSet<_>>().len() != arity {
+				return Err(Error::new(format!(
+					"{} repeats a type parameter",
+					def.name()
+				)));
+			}
+			key = next_key;
+			name = next_name;
+		};
+		for index in seen {
+			self.aliases.insert(index, target);
+		}
+		Ok(&self.registry.defs[target])
+	}
 
-impl GraphResolver<'_> {
-	fn resolve(&mut self, reference: &TypeRef) -> Result<TypeRef> {
+	fn resolve(
+		&mut self,
+		reference: &TypeRef,
+		depth: usize,
+		bindings: &BTreeMap<&str, &TypeRef>,
+	) -> Result<TypeRef> {
+		if depth >= MAX_EXPANSION_DEPTH {
+			return Err(depth_error());
+		}
 		match reference {
 			TypeRef::Named {
 				key,
 				name,
 				type_args,
 			} => {
-				let registry = self.registry;
-				let def = registry
-					.positions
-					.get(key)
-					.map(|&index| &registry.defs[index])
-					.ok_or_else(|| Error::new(format!("missing definition {key}")))?;
-				if name != def.name() {
-					return Err(Error::new(format!(
-						"reference {name} does not match definition {}",
-						def.name()
-					)));
-				}
-				if type_args.len() != def.type_params().len() {
-					return Err(Error::new(format!(
-						"{} expects {} type arguments, received {}",
-						def.name(),
-						def.type_params().len(),
-						type_args.len()
-					)));
-				}
-				let type_args: Vec<TypeRef> = type_args.iter().map(remove_docs).collect();
+				let def = self.definition(key, name, type_args.len())?;
+				let (key, name) = (def.key(), def.name());
 				// Resolve arguments before their enclosing application so that a finite
 				// nested application, such as Page<Page<T>>, has its own definition.
-				for argument in &type_args {
-					self.resolve(argument)?;
-				}
+				let type_args = type_args
+					.iter()
+					.map(|argument| self.resolve(argument, depth + 1, bindings))
+					.collect::<Result<Vec<_>>>()?;
 				let identity = if type_args.is_empty() {
 					format!("C:{key}")
 				} else {
@@ -112,57 +165,123 @@ impl GraphResolver<'_> {
 					identity.push('>');
 					identity
 				};
-				let resolved = TypeRef::named_with_key(TypeIdentity {
-					registry_key: &identity,
-					export_name: name,
-				});
-				if self.applications.contains_key(&identity) {
-					return Ok(resolved);
+				let resolved = |graph_key: &str| {
+					TypeRef::named_with_key(TypeIdentity {
+						registry_key: graph_key,
+						export_name: name,
+					})
+				};
+				if let Some(graph_key) = self.applications.get(&identity) {
+					return Ok(resolved(graph_key));
 				}
 				if self.active_constructors.contains(key) {
 					return Err(Error::new(format!(
 						"recursive type {name} changes its arguments; concrete graph expansion does not support changing arguments on a recursive path"
 					)));
 				}
-				let body = def.instantiate(&type_args)?;
-				self.applications
-					.insert(identity.clone(), ApplicationResolution::Resolving);
-				self.active_constructors.insert(key.clone());
-				let result = self.resolve(&body);
-				self.active_constructors.remove(key);
-				match result {
-					Ok(body) => {
-						self.applications.insert(
-							identity.clone(),
-							ApplicationResolution::Resolved(TypeDef::new(
-								TypeIdentity {
-									registry_key: &identity,
-									export_name: name,
-								},
-								body,
-							)),
-						);
-						Ok(resolved)
-					}
-					Err(error) => {
-						self.applications.remove(&identity);
-						Err(error)
+				let mut local_bindings = BTreeMap::new();
+				for (parameter, argument) in def.type_params().iter().zip(&type_args) {
+					if local_bindings
+						.insert(parameter.as_str(), argument)
+						.is_some()
+					{
+						return Err(Error::new(format!(
+							"{name} repeats type parameter {parameter}"
+						)));
 					}
 				}
+				self.budget.reserve(def.type_ref(), &local_bindings)?;
+				let graph_key = self.applications.len().to_string();
+				self.applications.insert(identity, graph_key.clone());
+				self.active_constructors.insert(key.to_owned());
+				let body = self.resolve(def.type_ref(), depth + 1, &local_bindings)?;
+				self.active_constructors.remove(key);
+				let def = TypeDef::new(
+					TypeIdentity {
+						registry_key: &graph_key,
+						export_name: name,
+					},
+					body,
+				);
+				let reference = resolved(&graph_key);
+				self.resolved_defs.insert(graph_key, def);
+				Ok(reference)
 			}
-			TypeRef::Documented { type_ref, .. } => self.resolve(type_ref),
-			TypeRef::Parameter(name) => Err(Error::new(format!("unbound type parameter {name}"))),
-			_ => reference.try_map_children(&mut |nested| self.resolve(nested)),
+			TypeRef::Documented { type_ref, .. } => self.resolve(type_ref, depth + 1, bindings),
+			TypeRef::Parameter(name) => bindings
+				.get(name.as_str())
+				.copied()
+				.cloned()
+				.ok_or_else(|| Error::new(format!("unbound type parameter {name}"))),
+			_ => {
+				reference.try_map_children(&mut |nested| self.resolve(nested, depth + 1, bindings))
+			}
 		}
 	}
 }
 
-/// Returns `reference` without documentation wrappers at any depth.
-fn remove_docs(reference: &TypeRef) -> TypeRef {
-	reference.map_type_refs(&mut |nested| match nested {
-		TypeRef::Documented { type_ref, .. } => Some(remove_docs(type_ref)),
-		_ => None,
-	})
+pub(super) struct ExpansionBudget {
+	remaining: usize,
+}
+
+impl ExpansionBudget {
+	pub(super) fn new() -> Self {
+		Self {
+			remaining: MAX_EXPANSION_SIZE,
+		}
+	}
+
+	// A small template can duplicate a large argument thousands of times.
+	// Charge the tree that would be allocated, including string contents,
+	// while walking borrowed nodes, before cloning its first occurrence.
+	pub(super) fn reserve(
+		&mut self,
+		root: &TypeRef,
+		bindings: &BTreeMap<&str, &TypeRef>,
+	) -> Result<()> {
+		let mut pending = vec![(root, 1, true)];
+		while let Some((expression, depth, substitute)) = pending.pop() {
+			if depth > MAX_EXPANSION_DEPTH {
+				return Err(depth_error());
+			}
+			let (expression, substitute) = match expression {
+				TypeRef::Parameter(name) if substitute => (
+					bindings.get(name.as_str()).copied().unwrap_or(expression),
+					false,
+				),
+				other => (other, substitute),
+			};
+			let text = match expression {
+				TypeRef::Named { key, name, .. } => key.len() + name.len(),
+				TypeRef::Parameter(text)
+				| TypeRef::StringLiteral(text)
+				| TypeRef::Documented { docs: text, .. }
+				| TypeRef::WideInteger { rust_type: text } => text.len(),
+				TypeRef::Object(fields) => fields
+					.iter()
+					.map(|field| field.name().len() + field.docs().map_or(0, str::len))
+					.sum(),
+				TypeRef::Raw(parts) => parts
+					.iter()
+					.map(|part| match part {
+						RawTsPart::Text(text) => text.len(),
+						RawTsPart::TypeRef(_) => 0,
+					})
+					.sum(),
+				_ => 0,
+			};
+			self.remaining = self
+				.remaining
+				.checked_sub(std::mem::size_of::<TypeRef>() + text)
+				.ok_or_else(|| Error::new("concrete type exceeds the expansion size limit"))?;
+			expression.visit_children(&mut |child| pending.push((child, depth + 1, substitute)));
+		}
+		Ok(())
+	}
+}
+
+fn depth_error() -> Error {
+	Error::new("concrete type exceeds the nested expansion limit")
 }
 
 fn collect_reachable_keys(
@@ -170,14 +289,16 @@ fn collect_reachable_keys(
 	resolved: &BTreeMap<String, TypeDef>,
 	reachable: &mut BTreeSet<String>,
 ) {
-	reference.visit(&mut |nested| {
-		if let TypeRef::Named { key, .. } = nested
+	let mut pending = vec![reference];
+	while let Some(item) = pending.pop() {
+		if let TypeRef::Named { key, .. } = item
 			&& reachable.insert(key.clone())
 			&& let Some(def) = resolved.get(key)
 		{
-			collect_reachable_keys(def.type_ref(), resolved, reachable);
+			pending.push(def.type_ref());
 		}
-	});
+		item.visit_children(&mut |nested| pending.push(nested));
+	}
 }
 
 /*
@@ -197,7 +318,19 @@ fn write_identity(reference: &TypeRef, identity: &mut String) {
 		TypeRef::Bool => identity.push('b'),
 		TypeRef::String => identity.push('s'),
 		TypeRef::Number => identity.push('f'),
-		TypeRef::Integer => identity.push('i'),
+		TypeRef::Float32 => identity.push('g'),
+		TypeRef::Integer(_) | TypeRef::IntegerString(_) => {
+			identity.push('i');
+			write_identity_text(
+				&serde_json::to_string(reference).expect("numeric domain serializes"),
+				identity,
+			);
+		}
+		TypeRef::FixedArray { length, item } => {
+			identity.push('a');
+			write_identity_count(*length, identity);
+			write_identity(item, identity);
+		}
 		TypeRef::WideInteger { rust_type } => {
 			identity.push('w');
 			write_identity_text(rust_type, identity);

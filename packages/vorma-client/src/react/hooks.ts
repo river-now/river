@@ -1,10 +1,9 @@
 import { useAtomValue } from "@effect/atom-react/Hooks";
 import * as Effect from "effect/Effect";
 import * as Result from "effect/Result";
-import * as Stream from "effect/Stream";
 import { useEffect, useLayoutEffect, useRef, useMemo } from "react";
+import { urlSyncTarget } from "../browser/url-sync.ts";
 import type { AppContract, RuntimeApp } from "../engine/generated-types.ts";
-import type { RawTarget } from "../engine/generated-types.ts";
 import type {
 	InvalidTargetError,
 	LinkState,
@@ -13,7 +12,7 @@ import type {
 	NavTarget,
 	PageTarget,
 	SyncUrlOptions,
-	ViewPattern,
+	PagePattern,
 	VormaClientService,
 } from "../engine/public-client.ts";
 import { activeThemeAtom } from "../engine/theme.ts";
@@ -34,7 +33,7 @@ const INVALID_LINK_KEY = makeLinkAtomKey({
 /** Options accepted by `useUrlSync`. */
 export type UseUrlSyncOptions<
 	App extends AppContract,
-	Pattern extends ViewPattern<App> = ViewPattern<App>,
+	Pattern extends PagePattern<App> = PagePattern<App>,
 > = PageTarget<App, Pattern> &
 	Omit<SyncUrlOptions<App, never, never>, "targets"> & {
 		/** Disables synchronization while false. Defaults to true. */
@@ -76,7 +75,7 @@ export function useLinkState(
 	const linkKey = Result.isSuccess(resolved)
 		? makeLinkAtomKey({
 				href: resolved.success,
-				targetPattern: (target as RawTarget).pattern,
+				targetPattern: target.pattern,
 				rules,
 			})
 		: INVALID_LINK_KEY;
@@ -91,30 +90,12 @@ export function useLinkState(
  * state. Each distinct target uses the options in effect when it was supplied.
  * Set `enabled: false` to withdraw a pending update and pause synchronization.
  */
-export function useUrlSync<const Pattern extends ViewPattern<RuntimeApp>>(
+export function useUrlSync<const Pattern extends PagePattern<RuntimeApp>>(
 	options: UseUrlSyncOptions<RuntimeApp, Pattern>,
 ): void {
 	const { host } = useUiAdapterCtx();
-	const {
-		enabled = true,
-		debounceMillis,
-		replace,
-		scrollToTop,
-		scrollToHash,
-		skipWorkIndicator,
-		onErrorFn,
-		...target
-	} = options as RawTarget &
-		Omit<SyncUrlOptions<RuntimeApp, never, never>, "targets"> & {
-			readonly enabled?: boolean;
-			readonly onErrorFn?: (error: NavError) => void;
-		};
-
-	const resolved = host.client.toHref(target as NavTarget<RuntimeApp>);
-	const targetIdentity = Result.isSuccess(resolved)
-		? `href\0${resolved.success}`
-		: `invalid\0${resolved.failure.msg}`;
-
+	const { enabled = true, onErrorFn } = options;
+	const { identity, request } = urlSyncTarget(options);
 	const errorHandler = useRef(onErrorFn);
 	useLayoutEffect(() => {
 		errorHandler.current = onErrorFn;
@@ -127,30 +108,18 @@ export function useUrlSync<const Pattern extends ViewPattern<RuntimeApp>>(
 			return;
 		}
 		const fiber = Effect.runForkWith(host.getServices())(
-			Effect.catch(
-				host.client.syncUrl({
-					targets: Stream.make(target as PageTarget<RuntimeApp>),
-					...(debounceMillis === undefined ? {} : { debounceMillis }),
-					...(replace === undefined ? {} : { replace }),
-					...(scrollToTop === undefined ? {} : { scrollToTop }),
-					...(scrollToHash === undefined ? {} : { scrollToHash }),
-					...(skipWorkIndicator === undefined
-						? {}
-						: { skipWorkIndicator }),
-				}),
-				(error) => {
-					return Effect.sync(() => {
-						if (errorHandler.current !== undefined) {
-							errorHandler.current(error);
-						} else {
-							reportUnhandledNavError(host.client, error);
-						}
-					});
-				},
-			),
+			Effect.catch(host.client.syncUrl(request), (error) => {
+				return Effect.sync(() => {
+					if (errorHandler.current !== undefined) {
+						errorHandler.current(error);
+					} else {
+						reportUnhandledNavError(host.client, error);
+					}
+				});
+			}),
 		);
 		return () => {
 			fiber.interruptUnsafe();
 		};
-	}, [host, enabled, targetIdentity]);
+	}, [host, enabled, identity]);
 }

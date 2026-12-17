@@ -1,3 +1,4 @@
+use crate::coherence::{Access, Coherence, ReadSet, TaskInvalidation};
 use std::collections::{BTreeMap, HashMap};
 use std::hash::Hash;
 use std::sync::Arc;
@@ -24,9 +25,25 @@ pub(super) struct SharedCache<Input, Output, Failure> {
 type ExpiryKey = (Instant, u64);
 
 struct RetainedResult<Output> {
+	reads: ReadSet,
 	value: Arc<Output>,
 	expiry_key: Option<ExpiryKey>,
 	used_at: u64,
+}
+
+pub(super) struct RetainedLookup<Output> {
+	pub hit: Option<RetainedHit<Output>>,
+	pub expired_count: usize,
+}
+
+pub(super) struct RetainedHit<Output> {
+	pub value: Arc<Output>,
+	pub reads: ReadSet,
+}
+
+pub(super) struct RetentionCounts {
+	pub expired_count: usize,
+	pub evicted_count: usize,
 }
 
 /// Retention replaces the running registration atomically. Subsequent
@@ -75,12 +92,24 @@ impl<Input: Eq + Hash, Output, Failure> SharedCache<Input, Output, Failure> {
 		&mut self,
 		input: &Input,
 		now: Instant,
+		access: Access,
+		source: &Coherence,
 		removed: &mut Vec<Removed<Input, Output>>,
-	) -> (Option<Arc<Output>>, usize) {
-		let expired = self.remove_expired(now, removed);
-		let Some(SharedEntry::Retained(entry)) = self.values.get_mut(input) else {
-			return (None, expired);
+	) -> RetainedLookup<Output> {
+		let mut lookup = RetainedLookup {
+			hit: None,
+			expired_count: self.remove_expired(now, removed),
 		};
+		let Some(SharedEntry::Retained(entry)) = self.values.get_mut(input) else {
+			return lookup;
+		};
+		if !entry.reads.current_for_sharing(source) {
+			removed.push(self.remove(input).expect("retained result was present"));
+			return lookup;
+		}
+		if !access.covers(entry.reads.freshness(), source) {
+			return lookup;
+		}
 		let used_at = self.next_use;
 		self.next_use = used_at
 			.checked_add(1)
@@ -91,7 +120,11 @@ impl<Input: Eq + Hash, Output, Failure> SharedCache<Input, Output, Failure> {
 			.expect("retained result has a recency entry");
 		entry.used_at = used_at;
 		self.by_use.insert(used_at, key);
-		(Some(Arc::clone(&entry.value)), expired)
+		lookup.hit = Some(RetainedHit {
+			value: Arc::clone(&entry.value),
+			reads: entry.reads.clone(),
+		});
+		lookup
 	}
 
 	pub(super) fn retain_result(
@@ -99,12 +132,12 @@ impl<Input: Eq + Hash, Output, Failure> SharedCache<Input, Output, Failure> {
 		run_id: RunId,
 		insertion: RetainedResultInsertion<'_, Input, Output>,
 		removed: &mut Vec<Removed<Input, Output>>,
-	) -> Option<(usize, usize)> {
+	) -> Option<RetentionCounts> {
 		let RetainedResultInsertion {
 			input,
+			reads,
 			value,
 			now,
-			expires_at,
 			limit,
 		} = insertion;
 		let (key, SharedEntry::Running(running)) = self.values.get_key_value(input)? else {
@@ -114,17 +147,18 @@ impl<Input: Eq + Hash, Output, Failure> SharedCache<Input, Output, Failure> {
 			return None;
 		}
 		let key = Arc::clone(key);
-		let expired = self.remove_expired(now, removed);
+		let expired_count = self.remove_expired(now, removed);
 		let used_at = self.next_use;
 		self.next_use = used_at
 			.checked_add(1)
 			.expect("retention use identifiers exhausted");
-		let expiry_key = expires_at.map(|expiry| (expiry, used_at));
+		let expiry_key = reads.expires_at().map(|expiry| (expiry, used_at));
 		*self
 			.values
 			.get_mut(input)
 			.expect("running entries do not expire") = SharedEntry::Retained(RetainedResult {
 			value,
+			reads,
 			expiry_key,
 			used_at,
 		});
@@ -132,7 +166,7 @@ impl<Input: Eq + Hash, Output, Failure> SharedCache<Input, Output, Failure> {
 			self.by_expiry.insert(expiry, Arc::clone(&key));
 		}
 		self.by_use.insert(used_at, key);
-		let mut evicted = 0;
+		let mut evicted_count = 0;
 		if let RetentionLimit::Bounded(limit) = limit {
 			while self.by_use.len() > limit.get() {
 				let oldest = Arc::clone(
@@ -142,10 +176,13 @@ impl<Input: Eq + Hash, Output, Failure> SharedCache<Input, Output, Failure> {
 						.1,
 				);
 				removed.push(self.remove(&oldest).expect("recency entry has a result"));
-				evicted += 1;
+				evicted_count += 1;
 			}
 		}
-		Some((expired, evicted))
+		Some(RetentionCounts {
+			expired_count,
+			evicted_count,
+		})
 	}
 
 	pub(super) fn remove(&mut self, input: &Input) -> Option<Removed<Input, Output>> {
@@ -156,13 +193,27 @@ impl<Input: Eq + Hash, Output, Failure> SharedCache<Input, Output, Failure> {
 	pub(super) fn remove_where(
 		&mut self,
 		mut predicate_fn: impl FnMut(&Input) -> bool,
+		invalidation: TaskInvalidation,
 		removed: &mut Vec<Removed<Input, Output>>,
 	) {
 		// Complete each removal before invoking the predicate again, even
 		// when a later predicate invocation unwinds.
-		for (key, entry) in self.values.extract_if(|input, _| predicate_fn(input)) {
+		for (key, entry) in self.values.extract_if(|input, entry| {
+			if predicate_fn(input) {
+				return true;
+			}
+			match entry {
+				SharedEntry::Running(running) => running.reads.preserve_origin(invalidation),
+				SharedEntry::Retained(retained) => retained.reads.preserve_origin(invalidation),
+			}
+			false
+		}) {
 			removed.push(entry.unlink(key, &mut self.by_use, &mut self.by_expiry));
 		}
+	}
+
+	pub(super) fn has_retained(&self, input: &Input) -> bool {
+		matches!(self.values.get(input), Some(SharedEntry::Retained(_)))
 	}
 
 	pub(super) fn running(&self, input: &Input) -> Option<&RunningEntry<Output, Failure>> {
@@ -209,7 +260,6 @@ pub(crate) struct RetainedResultInsertion<'a, Input, Output> {
 	pub(crate) input: &'a Input,
 	pub(crate) value: Arc<Output>,
 	pub(crate) now: Instant,
-	/// `None` when the result never expires.
-	pub(crate) expires_at: Option<Instant>,
+	pub(crate) reads: ReadSet,
 	pub(crate) limit: RetentionLimit,
 }

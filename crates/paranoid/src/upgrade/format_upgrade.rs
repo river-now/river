@@ -14,7 +14,7 @@ use crate::installation::instances::{
 	InstanceFence, has_blocking_registrations, has_live_instances_below,
 };
 use crate::installation::layout::PgLayout;
-use crate::installation::mode::upgrade_state_json;
+use crate::installation::mode::{RecordedUpgrade, upgrade_state_json};
 
 pub(crate) async fn bound_transition_wait(tx: &mut Tx<'_, Write>) -> Result<(), ParanoidError> {
 	tx.exec(
@@ -102,6 +102,15 @@ fn phase<M: NativeMigration>(
 	protocol: i32,
 	state: Option<serde_json::Value>,
 ) -> Result<FormatUpgradePhase, ParanoidError> {
+	if let Some(value) = state.as_ref()
+		&& !matches!(
+			value[c::UPGRADE_STATE_FIELD_PHASE].as_str(),
+			Some(c::UPGRADE_PHASE_NATIVE_COPY | c::UPGRADE_PHASE_NATIVE_RETIRE)
+		) {
+		// A recognized migration owned by another driver is a precondition
+		// failure. Unknown state must retain the reader's typed rejection.
+		RecordedUpgrade::decode(Some(value))?;
+	}
 	match (protocol, state) {
 		(p, None) if p == M::SOURCE => Ok(FormatUpgradePhase::Prepare),
 		(p, None) if p == M::TARGET => Ok(FormatUpgradePhase::Complete),
@@ -153,25 +162,21 @@ pub async fn run_native_step<M: NativeMigration>(
 		)
 		.await?;
 		let sql = audited_sql!(
-			"SELECT min_protocol_version, upgrade_state FROM {table} \
-			 WHERE id OPERATOR(pg_catalog.=) 1 AND installation_id OPERATOR(pg_catalog.=) $1 \
-			 AND schema_version OPERATOR(pg_catalog.=) $2",
+			"SELECT schema_version, min_protocol_version, upgrade_state FROM {table} \
+			 WHERE id OPERATOR(pg_catalog.=) 1 AND installation_id OPERATOR(pg_catalog.=) $1",
 			table = &layout.installation,
 		);
-		let (protocol, state): (i32, Option<serde_json::Value>) = tx
+		let (schema_version, protocol, state): (i32, i32, Option<serde_json::Value>) = tx
 			.fetch_optional_as(
 				label,
-				owned_portable_query(sql)
-					.bind_validated(installation_id.as_bytes().as_slice())
-					.bind_validated(c::PARANOID_SCHEMA_VERSION),
+				owned_portable_query(sql).bind_validated(installation_id.as_bytes().as_slice()),
 			)
 			.await?
 			.ok_or_else(|| {
-				ParanoidError::config_mismatch(
-					"native upgrade requires the admitted installation and schema",
-				)
+				ParanoidError::config_mismatch("native upgrade requires the admitted installation")
 			})?;
 
+		crate::installation::check_schema_version(schema_version)?;
 		let (step, next) = match phase::<M>(protocol, state)? {
 			FormatUpgradePhase::Prepare => {
 				// Avoid queuing readers while older instances are still active.

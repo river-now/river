@@ -4,17 +4,23 @@ use crate::contract::StateDocumentWire;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use std::{borrow::Cow, fmt};
+use zeroize::Zeroizing;
 
 // The outer object adds one level to the 127 that serde_json accepts by default.
 const DEFAULT_ENVELOPE_MAX_DEPTH: usize = 128;
 
-fn check_depth(bytes: &[u8]) -> Result<(), StateDocumentError> {
-	if crate::serialization::limits::exceeds_max_nesting_depth(bytes, DEFAULT_ENVELOPE_MAX_DEPTH) {
+fn check_depth(bytes: &[u8], max_depth: usize) -> Result<(), StateDocumentError> {
+	if crate::serialization::limits::exceeds_max_nesting_depth(bytes, max_depth) {
 		return Err(StateDocumentError::TooDeep {
 			max: DEFAULT_ENVELOPE_MAX_DEPTH,
 		});
 	}
 	Ok(())
+}
+
+pub(super) fn check_payload(bytes: &[u8]) -> Result<(), StateDocumentError> {
+	std::str::from_utf8(bytes).map_err(|_| StateDocumentError::NonUtf8)?;
+	check_depth(bytes, DEFAULT_ENVELOPE_MAX_DEPTH - 1)
 }
 
 fn check_metadata(schema: &str, version: u32) -> Result<(), StateDocumentError> {
@@ -38,7 +44,7 @@ impl<'a> ParsedStateDocument<'a> {
 	/// borrowed unless it contains JSON escapes.
 	pub fn from_slice(bytes: &'a [u8]) -> Result<Self, StateDocumentError> {
 		let text = std::str::from_utf8(bytes).map_err(|_| StateDocumentError::NonUtf8)?;
-		check_depth(bytes)?;
+		check_depth(bytes, DEFAULT_ENVELOPE_MAX_DEPTH)?;
 		Self::parse(text)
 	}
 
@@ -87,14 +93,18 @@ pub fn encode_state_document<T: Serialize + ?Sized>(
 	state: &T,
 ) -> Result<Vec<u8>, StateDocumentError> {
 	check_metadata(schema, version)?;
-	let bytes = serde_json::to_vec(&StateDocumentWire {
-		schema: Cow::Borrowed(schema),
-		version,
-		state,
-	})
+	let mut bytes = Zeroizing::new(Vec::new());
+	serde_json::to_writer(
+		&mut *bytes,
+		&StateDocumentWire {
+			schema: Cow::Borrowed(schema),
+			version,
+			state,
+		},
+	)
 	.map_err(json_error)?;
-	check_depth(&bytes)?;
-	Ok(bytes)
+	check_depth(&bytes, DEFAULT_ENVELOPE_MAX_DEPTH)?;
+	Ok(std::mem::take(&mut *bytes))
 }
 
 /// An exact encoded JSON state document with parsed schema and version metadata.
@@ -113,7 +123,7 @@ impl EncodedStateDocument {
 	/// Inputs nested deeper than the default envelope depth limit are rejected with
 	/// [`StateDocumentError::TooDeep`].
 	pub fn from_raw(encoded: Box<RawValue>) -> Result<Self, StateDocumentError> {
-		check_depth(encoded.get().as_bytes())?;
+		check_depth(encoded.get().as_bytes(), DEFAULT_ENVELOPE_MAX_DEPTH)?;
 		Self::parse_raw(encoded)
 	}
 
@@ -132,7 +142,7 @@ impl EncodedStateDocument {
 	/// outside the root object is discarded.
 	pub fn from_encoded(encoded: Vec<u8>) -> Result<Self, StateDocumentError> {
 		let encoded = String::from_utf8(encoded).map_err(|_| StateDocumentError::NonUtf8)?;
-		check_depth(encoded.as_bytes())?;
+		check_depth(encoded.as_bytes(), DEFAULT_ENVELOPE_MAX_DEPTH)?;
 		let raw = RawValue::from_string(encoded).map_err(json_error)?;
 		Self::parse_raw(raw)
 	}

@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { createView, useUrlSync } from "../vorma.gen.ts";
+import { createView, useUrlSync } from "../vorma.gen.app.ts";
 
 export default createView({
 	pattern: "/about",

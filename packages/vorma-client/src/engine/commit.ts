@@ -4,7 +4,9 @@ import * as Exit from "effect/Exit";
 import * as Result from "effect/Result";
 import { compareValuesForStructuralEquality } from "primitives-ts/value-comparison";
 import type { SearchObjectShape } from "../protocol/search.ts";
+import { mergeSearchInput } from "../protocol/search.ts";
 import type { DocumentAttrs } from "../protocol/wire.ts";
+import { recordPreparedChain } from "./client-loaders.ts";
 import type {
 	CommittedFrame,
 	CoreSlices,
@@ -23,10 +25,37 @@ import type {
 } from "./host.ts";
 import { retainLayerResources } from "./layer-resources.ts";
 import type { PreparedPage } from "./prepare.ts";
+import { refreshCommittedViews } from "./refresh.ts";
+import { holdRouteCacheWrite, retireAllRouteCache } from "./route-cache.ts";
 import { checkScopeClosed } from "./runtime.ts";
 import { getCoreState, updateState } from "./state.ts";
 import { readDestination } from "./targets.ts";
 import type { CommitReason } from "./types.ts";
+
+/** Apply local search to the visible matches without changing the inputs that produced the loaders' outputs. */
+export function withClientOnlySearch(
+	prepared: PreparedPage,
+	url: URL,
+): PreparedPage {
+	return {
+		...prepared,
+		entries: prepared.entries.map((entry, index) => {
+			const record = prepared.records[index];
+			if (record?.clientOnlySearchShape === undefined) {
+				return entry;
+			}
+			const input = mergeSearchInput({
+				serverInput: record.searchInput,
+				clientOnlySearchShape: record.clientOnlySearchShape,
+				params: url.searchParams,
+			});
+			return {
+				...entry,
+				match: { ...entry.match, input } as AnyPatternMatch<RuntimeApp>,
+			};
+		}),
+	};
+}
 
 /** Only successful ancestors and the active error component contribute styles. */
 export function selectStylesheets(
@@ -135,12 +164,13 @@ function reuseEntry(entries: {
 		previous.layerResources === next.layerResources;
 	const sameLayerAddress =
 		previous.view === next.view &&
+		previous.hasClientLoader === next.hasClientLoader &&
 		params === prevMatch.params &&
 		splatValues === prevMatch.splatValues;
 	const keepPreviousResources =
 		resourceIdentityMatches ||
 		(sameLayerAddress &&
-			next.view?.clientLoader === undefined &&
+			!next.hasClientLoader &&
 			!next.layerResources.used);
 	const layerResources = keepPreviousResources
 		? previous.layerResources
@@ -158,6 +188,7 @@ function reuseEntry(entries: {
 			: nextMatch.clientOutput;
 	if (
 		previous.view === next.view &&
+		previous.hasClientLoader === next.hasClientLoader &&
 		params === prevMatch.params &&
 		splatValues === prevMatch.splatValues &&
 		input === prevMatch.input &&
@@ -177,6 +208,7 @@ function reuseEntry(entries: {
 			clientOutput,
 		} as AnyPatternMatch<RuntimeApp>,
 		view: next.view,
+		hasClientLoader: next.hasClientLoader,
 		layerResources,
 	};
 }
@@ -354,9 +386,10 @@ export function commitFrame(
 	const stylesheetsOnly = input.documentUpdate === "skip";
 	const current = previous?.stylesheets ?? prepared.stylesheets;
 	if (
-		!stylesheetsOnly ||
-		current.length !== stylesheets.length ||
-		stylesheets.some((sheet, index) => sheet !== current[index])
+		ctx.host.moduleDelivery !== "bundled" &&
+		(!stylesheetsOnly ||
+			current.length !== stylesheets.length ||
+			stylesheets.some((sheet, index) => sheet !== current[index]))
 	) {
 		const planned = ctx.host.planDocumentUpdate({
 			head: prepared.head,
@@ -389,7 +422,7 @@ export function commitFrame(
 		return Result.fail({ stage: "commit", cause: written.failure });
 	}
 	const entry = written.success;
-	if (documentPlan !== undefined) {
+	if (documentPlan !== undefined && ctx.host.moduleDelivery !== "bundled") {
 		const applied = ctx.host.applyDocumentUpdate(documentPlan);
 		if (Result.isFailure(applied)) {
 			return Result.fail({
@@ -442,7 +475,29 @@ export function commitFrame(
 		scrollIntent: input.scrollIntent ?? pendingScroll,
 	};
 
-	return publishFrame(ctx, frame, input);
+	if (
+		previous !== undefined &&
+		frame.assetBuildId !== previous.assetBuildId
+	) {
+		ctx.clientLoaderRegistry.clearDeployment();
+		ctx.immediatePacks.clear();
+		retireAllRouteCache(ctx, frame.cacheWrite);
+	}
+	const result = publishFrame(ctx, frame, input);
+	if (
+		Result.isSuccess(result) &&
+		frame.readSequence !== previous?.readSequence
+	) {
+		const current = getCoreState(ctx);
+		if (
+			current.lifecycle === "ready" &&
+			current.frame?.readSequence === frame.readSequence &&
+			current.frame.error === undefined
+		) {
+			recordPreparedChain(ctx.clientLoaderRegistry, frame);
+		}
+	}
+	return result;
 }
 
 /** A render failure retires layers just like navigation, without changing history. */
@@ -493,8 +548,15 @@ function publishFrame(
 		);
 	}
 
+	// Cleanup can synchronously invalidate the incoming read after its scope
+	// closes but before the frame becomes visible to invalidation.
+	const releaseWrite =
+		getCoreState(ctx).frame?.cacheWrite === frame.cacheWrite
+			? undefined
+			: holdRouteCacheWrite(ctx, frame.cacheWrite);
 	const published = Result.try(() => {
 		const extraFields = input.beforePublishFn?.();
+		refreshCommittedViews(frame.entries);
 		updateState(ctx, (state) => {
 			const lifecycle = input.stateFields.lifecycle ?? state.lifecycle;
 			if (lifecycle === "pre-boot" || lifecycle === "booting") {
@@ -509,6 +571,7 @@ function publishFrame(
 			};
 		});
 	});
+	releaseWrite?.();
 	if (Result.isFailure(published)) {
 		return Result.fail({
 			stage: "document",

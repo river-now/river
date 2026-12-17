@@ -1,47 +1,69 @@
-//! Versioned state encoding with explicit reader and writer registration.
+//! Versioned state with typed adjacent conversions and explicit writer selection.
 //!
-//! Each version's decoder converts encoded bytes into one working value type.
-//! Writers require an explicit version; registration order selects no writer.
-//! Byte representations carry no envelope. JSON documents record their schema,
-//! version, and state as fields of an object without converting the payload
-//! through a JSON value tree. Standalone document operations allow 128 nested
-//! containers including this outer object. Deserializing a nested
-//! [`EncodedStateDocument`] relies on the enclosing decoder's depth limit.
+//! Each version has one concrete wire type. [`StateSchema`] decodes the selected
+//! version then upgrades to the current type. [`StateChain`] uses the same
+//! [`StateStep`]s for boundaries that already have typed values.
+//! Byte representations carry no envelope. JSON documents record the schema,
+//! version, and payload without a JSON value tree. Standalone document operations
+//! allow 128 nested containers including the outer object. A nested
+//! [`EncodedStateDocument`] relies on its enclosing decoder's depth limit.
 //!
-//! This facility performs no I/O, migration scheduling, encryption, or runtime
-//! compatibility negotiation. A caller selects the writer that its storage or
-//! transport contract permits. Encoders determine their payload bytes; this
-//! facility does not promise canonical JSON or stable content hashes.
-//! Callers bound input before parsing and own their codec's resource use.
+//! The caller selects the explicit writer that storage or transport permits,
+//! bounds input before parsing, and owns codec resource use. Codecs and steps
+//! must be pure. This facility neither negotiates versions nor schedules I/O.
 //!
 //! ```
 //! use primitives_rs::serialization::versioned_state::{
-//!     StateRepresentationFormat, StateSchema, StateSchemaFields, StateVersion,
+//!     StateRepresentationFormat, StateSchema, StateStep, StateVersion,
 //! };
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
-//! let schema = StateSchema::new(StateSchemaFields {
-//!     identifier: "example.counter",
-//!     versions: vec![StateVersion {
-//!         version: 1,
-//!         format: StateRepresentationFormat::Json,
-//!         decoder: |bytes| serde_json::from_slice::<u64>(bytes),
-//!         encoder: Some(serde_json::to_vec::<u64>),
-//!     }],
-//! })?;
-//! let bytes = schema.encode_document(1, &42)?;
-//! let (version, value) = schema.decode_document(&bytes)?;
-//! assert_eq!((version, value), (1, 42));
+//! let schema = StateSchema::new("example.counter", StateVersion {
+//!     version: 1,
+//!     format: StateRepresentationFormat::Json,
+//!     decoder: |bytes| serde_json::from_slice::<u32>(bytes),
+//!     encoder: Some(serde_json::to_vec),
+//! })?.extend(StateVersion {
+//!     version: 2,
+//!     format: StateRepresentationFormat::Json,
+//!     decoder: |bytes| serde_json::from_slice::<u64>(bytes),
+//!     encoder: Some(serde_json::to_vec),
+//! }, StateStep::Upgrade { upgrade_fn: |counter| Ok(u64::from(counter)) })?;
+//! let bytes = schema.encode_document(2, &42)?;
+//! let document = schema.decode_document(&bytes)?;
+//! assert_eq!(document.version, 2);
+//! assert_eq!(document.value, 42);
 //! # Ok(())
 //! # }
 //! ```
 
 use serde_json::value::RawValue;
+use zeroize::Zeroizing;
 
+mod chain;
+pub use chain::{StateChain, StateStep};
 mod document;
 pub use document::{
 	EncodedStateDocument, ParsedStateDocument, StateDocumentError, encode_state_document,
 };
+
+/// The original representation version and the value after all upgrades.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct DecodedStateDocument<T> {
+	/// The version stored in the JSON envelope.
+	pub version: u32,
+	/// The value in the schema's current Rust type.
+	pub value: T,
+}
+
+impl<T> std::fmt::Debug for DecodedStateDocument<T> {
+	fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		formatter
+			.debug_struct("DecodedStateDocument")
+			.field("version", &self.version)
+			.finish_non_exhaustive()
+	}
+}
 
 /// A function that decodes one stored format into the value type.
 pub type StateDecoder<T, E> = fn(&[u8]) -> Result<T, E>;
@@ -76,7 +98,8 @@ pub struct StateVersion<T, E> {
 pub struct StateRepresentationCapability {
 	/// The representation encoding.
 	pub format: StateRepresentationFormat,
-	/// Whether this declaration contains an encoder for the representation.
+	/// Whether the target has an encoder and every reverse step is available.
+	/// Individual values can still be unrepresentable.
 	pub writable: bool,
 }
 
@@ -90,7 +113,11 @@ pub struct StateSchemaCapabilities<'a> {
 trait RegisteredSchemaCapabilities: Send + Sync {
 	fn identifier(&self) -> &'static str;
 	fn representation(&self, version: u32) -> Option<StateRepresentationCapability>;
-	fn visit_representations(&self, visit_fn: &mut dyn FnMut(u32, StateRepresentationCapability));
+	fn visit_representations(
+		&self,
+		reversible: bool,
+		visit_fn: &mut dyn FnMut(u32, StateRepresentationCapability),
+	);
 }
 
 impl StateSchemaCapabilities<'_> {
@@ -107,7 +134,7 @@ impl StateSchemaCapabilities<'_> {
 		&self,
 		mut visit_fn: impl FnMut(u32, StateRepresentationCapability),
 	) {
-		self.declaration.visit_representations(&mut visit_fn);
+		self.declaration.visit_representations(true, &mut visit_fn);
 	}
 	/// Tests whether both views borrow the same schema instance.
 	///
@@ -127,25 +154,13 @@ pub enum StateSchemaError<E> {
 	/// The schema identifier is empty.
 	#[error("state schema identifier must not be empty")]
 	EmptyIdentifier,
-	/// The schema has no versions.
-	#[error("state schema must register at least one representation")]
-	NoRepresentations,
-	/// A version number is zero.
-	#[error("state representation versions must be positive integers")]
-	VersionIsZero,
-	/// Two versions have the same number.
-	#[error("state representation version {version} is registered more than once")]
-	DuplicateVersion {
-		/// The repeated version.
-		version: u32,
-	},
 	/// The schema has no version with the stored version number.
 	#[error("stored state representation version {version} is not supported")]
 	UnsupportedReadVersion {
 		/// The unsupported stored version.
 		version: u32,
 	},
-	/// The explicitly selected writer version has no encoder.
+	/// The selected version is absent, lacks an encoder, or cannot be reached in reverse.
 	#[error("state representation version {version} has no supported writer")]
 	UnsupportedWriteVersion {
 		/// The selected version.
@@ -180,81 +195,237 @@ pub enum StateSchemaError<E> {
 		/// The parser's column number.
 		column: usize,
 	},
-	/// The app's decoder or encoder returned an error.
-	#[error("state codec failed")]
-	Codec(#[source] E),
+	/// A representation version was zero.
+	#[error("state representation versions must be positive integers")]
+	VersionIsZero,
+	/// A path must name its successive versions in strictly increasing order.
+	#[error("state representation version {current} must follow {previous} in increasing order")]
+	NonIncreasingVersion {
+		/// Last registered version.
+		previous: u32,
+		/// Invalid next version.
+		current: u32,
+	},
+	/// A representation decoder failed.
+	#[error("state decoder failed for version {version}")]
+	Decode {
+		/// Selected decoder.
+		version: u32,
+		/// The decoder's original error.
+		#[source]
+		source: E,
+	},
+	/// A representation encoder failed.
+	#[error("state encoder failed for version {version}")]
+	Encode {
+		/// Selected encoder.
+		version: u32,
+		/// The encoder's original error.
+		#[source]
+		source: E,
+	},
+	/// The application could not interpret a preceding value in the new model.
+	#[error("state upgrade from version {from} to {to} failed")]
+	Upgrade {
+		/// Preceding version.
+		from: u32,
+		/// Next version.
+		to: u32,
+		/// The conversion's original error.
+		#[source]
+		source: E,
+	},
+	/// The application rejected a projection into an older model.
+	#[error("state downgrade from version {from} to {to} failed")]
+	Downgrade {
+		/// Newer version.
+		from: u32,
+		/// Preceding version.
+		to: u32,
+		/// The conversion's original error.
+		#[source]
+		source: E,
+	},
+	/// The value recovered through the indicated step was semantically different.
+	#[error("state downgrade from version {from} to {to} lost information")]
+	LossyDowngrade {
+		/// Newer version.
+		from: u32,
+		/// Preceding version.
+		to: u32,
+	},
 }
 
-/// The stored formats of one app value type: an identifier and its versions.
+/// A checked encoder distinguishes a transport limit from a schema failure.
+#[derive(Debug, thiserror::Error)]
+pub enum StateWriteError<E, Rejection> {
+	/// The selected writer, decoder, or conversion failed.
+	#[error(transparent)]
+	Schema(#[from] StateSchemaError<E>),
+	/// The caller rejected the encoded payload before decoding it.
+	#[error("encoded state rejected by the destination")]
+	Rejected(#[source] Rejection),
+}
+
+/// One version's wire codec and the typed conversions from its predecessors.
+///
+/// Construct the schema at the oldest retained version and call [`Self::extend`]
+/// once per adjacent step. Retiring a prefix only changes the starting version.
+/// Retire readers only when no retained data or client can require them.
 pub struct StateSchema<T, E> {
 	identifier: &'static str,
-	versions: Vec<StateVersion<T, E>>,
+	current: StateVersion<T, E>,
+	history: Option<Box<dyn EarlierVersions<T, E>>>,
 }
 
 impl<T, E> RegisteredSchemaCapabilities for StateSchema<T, E> {
 	fn identifier(&self) -> &'static str {
 		self.identifier
 	}
+
 	fn representation(&self, version: u32) -> Option<StateRepresentationCapability> {
-		self.versions
-			.iter()
-			.find(|registered| registered.version == version)
-			.map(|registered| StateRepresentationCapability {
-				format: registered.format,
-				writable: registered.encoder.is_some(),
-			})
+		if version == self.current.version {
+			Some(self.current.capability())
+		} else {
+			let history = self.history.as_ref()?;
+			let mut capability = history.schema().representation(version)?;
+			capability.writable &= history.reversible();
+			Some(capability)
+		}
 	}
-	fn visit_representations(&self, visit_fn: &mut dyn FnMut(u32, StateRepresentationCapability)) {
-		for registered in &self.versions {
-			visit_fn(
-				registered.version,
-				StateRepresentationCapability {
-					format: registered.format,
-					writable: registered.encoder.is_some(),
-				},
-			);
+
+	fn visit_representations(
+		&self,
+		reversible: bool,
+		visit_fn: &mut dyn FnMut(u32, StateRepresentationCapability),
+	) {
+		if let Some(history) = &self.history {
+			history
+				.schema()
+				.visit_representations(reversible && history.reversible(), visit_fn);
+		}
+		let mut capability = self.current.capability();
+		capability.writable &= reversible;
+		visit_fn(self.current.version, capability);
+	}
+}
+
+impl<T, E> StateVersion<T, E> {
+	/// Resolves this concrete type's declared Serde shape for comparison with
+	/// a frozen contract. Check both phases and keep actual wire fixtures too.
+	/// A custom codec can emit different bytes from the type's declared shape.
+	#[cfg(feature = "tsgen")]
+	pub fn type_graph(
+		&self,
+		phase: crate::tsgen::TypePhase,
+	) -> crate::tsgen::Result<crate::tsgen::TypeGraph>
+	where
+		T: crate::tsgen::TsGen,
+	{
+		let mut registry = crate::tsgen::TypeRegistry::default();
+		T::collect_type_defs_for(phase, &mut registry)?;
+		crate::tsgen::TypeGraph::new(T::type_ref_for(phase), &registry)
+	}
+
+	fn capability(&self) -> StateRepresentationCapability {
+		StateRepresentationCapability {
+			format: self.format,
+			writable: self.encoder.is_some(),
 		}
 	}
 }
 
-/// The inputs of a state schema.
-pub struct StateSchemaFields<T, E> {
-	/// The schema's identifier, which JSON document operations include in the envelope.
-	pub identifier: &'static str,
-	/// The stored formats that the code reads, each with its version and its optional encoder.
-	pub versions: Vec<StateVersion<T, E>>,
+type Verified<T, E> = Result<(Zeroizing<Vec<u8>>, T), StateWriteError<E, ()>>;
+
+// Erase only the predecessor's type. Each edge still receives and returns its
+// exact Rust types. No intermediate serialization, downcast, or copied registry.
+trait EarlierVersions<T, E>: Send + Sync {
+	fn schema(&self) -> &dyn RegisteredSchemaCapabilities;
+	fn reversible(&self) -> bool;
+	fn decode(&self, version: u32, bytes: &[u8]) -> Result<T, StateSchemaError<E>>;
+	fn project(
+		&self,
+		version: u32,
+		value: &T,
+		check_fn: &mut dyn FnMut(&[u8]) -> Result<(), ()>,
+	) -> Verified<T, E>;
+}
+
+struct Predecessor<Old, New, E> {
+	schema: StateSchema<Old, E>,
+	transition: chain::Transition<Old, New, E>,
+}
+
+impl<Old, New, E> EarlierVersions<New, E> for Predecessor<Old, New, E> {
+	fn schema(&self) -> &dyn RegisteredSchemaCapabilities {
+		&self.schema
+	}
+
+	fn reversible(&self) -> bool {
+		self.transition.step.reversible()
+	}
+
+	fn decode(&self, version: u32, bytes: &[u8]) -> Result<New, StateSchemaError<E>> {
+		self.transition.upgrade(self.schema.decode(version, bytes)?)
+	}
+
+	fn project(
+		&self,
+		version: u32,
+		value: &New,
+		check_fn: &mut dyn FnMut(&[u8]) -> Result<(), ()>,
+	) -> Verified<New, E> {
+		self.transition.project(value, version, |older| {
+			self.schema.project(version, &older, check_fn)
+		})
+	}
 }
 
 impl<T, E> StateSchema<T, E> {
-	/// Checks that the identifier is not empty, that there is at least one version, and that
-	/// the versions are positive and unique.
-	pub fn new(fields: StateSchemaFields<T, E>) -> Result<Self, StateSchemaError<E>> {
-		let StateSchemaFields {
-			identifier,
-			versions,
-		} = fields;
+	/// Starts with one positive, concrete version. No writer is selected.
+	pub fn new(
+		identifier: &'static str,
+		first: StateVersion<T, E>,
+	) -> Result<Self, StateSchemaError<E>> {
 		if identifier.is_empty() {
 			return Err(StateSchemaError::EmptyIdentifier);
 		}
-		if versions.is_empty() {
-			return Err(StateSchemaError::NoRepresentations);
-		}
-		for (index, registered) in versions.iter().enumerate() {
-			if registered.version == 0 {
-				return Err(StateSchemaError::VersionIsZero);
-			}
-			if versions[..index]
-				.iter()
-				.any(|previous| previous.version == registered.version)
-			{
-				return Err(StateSchemaError::DuplicateVersion {
-					version: registered.version,
-				});
-			}
+		if first.version == 0 {
+			return Err(StateSchemaError::VersionIsZero);
 		}
 		Ok(Self {
 			identifier,
-			versions,
+			current: first,
+			history: None,
+		})
+	}
+
+	/// Adds one newer version without changing any preceding decoder.
+	/// Version tags must increase and may have gaps. Only the target encoder
+	/// and the intervening reverse steps determine writer availability.
+	pub fn extend<Next: 'static>(
+		self,
+		next: StateVersion<Next, E>,
+		step: StateStep<T, Next, E>,
+	) -> Result<StateSchema<Next, E>, StateSchemaError<E>>
+	where
+		T: 'static,
+		E: 'static,
+	{
+		let transition = chain::Transition::new(
+			chain::StepVersions {
+				previous: self.current.version,
+				current: next.version,
+			},
+			step,
+		)?;
+		Ok(StateSchema {
+			identifier: self.identifier,
+			current: next,
+			history: Some(Box::new(Predecessor {
+				schema: self,
+				transition,
+			})),
 		})
 	}
 
@@ -263,21 +434,87 @@ impl<T, E> StateSchema<T, E> {
 		self.identifier
 	}
 
-	/// Borrows a type-erased view of the actual reader and writer registrations.
+	/// Borrows the actual reader and writer registrations.
 	pub fn capabilities(&self) -> StateSchemaCapabilities<'_> {
 		StateSchemaCapabilities { declaration: self }
 	}
 
-	/// Invokes the selected decoder once to parse and transform the representation.
+	/// Decodes the selected wire type once and upgrades it to the current type.
 	pub fn decode(&self, version: u32, bytes: &[u8]) -> Result<T, StateSchemaError<E>> {
-		let registered = self.reader(version)?;
-		(registered.decoder)(bytes).map_err(StateSchemaError::Codec)
+		if self.current.version == version {
+			(self.current.decoder)(bytes)
+				.map_err(|source| StateSchemaError::Decode { version, source })
+		} else {
+			self.history
+				.as_ref()
+				.ok_or(StateSchemaError::UnsupportedReadVersion { version })?
+				.decode(version, bytes)
+		}
 	}
 
-	/// Writes the caller's selected version without substituting another representation.
+	/// Writes exactly the selected version. Verifies that its decoder accepts
+	/// the encoded bytes and checks semantic equality at each reverse step.
 	pub fn encode(&self, version: u32, value: &T) -> Result<Vec<u8>, StateSchemaError<E>> {
-		let (encode, _) = self.writer(version)?;
-		encode(value).map_err(StateSchemaError::Codec)
+		match self.encode_checked(version, value, |_| Ok::<_, std::convert::Infallible>(())) {
+			Ok(bytes) => Ok(bytes),
+			Err(StateWriteError::Schema(error)) => Err(error),
+			Err(StateWriteError::Rejected(never)) => match never {},
+		}
+	}
+
+	/// Validates size or transport constraints on the exact encoded bytes before
+	/// decoding them. A rejection skips verification and returns no payload.
+	pub fn encode_checked<R>(
+		&self,
+		version: u32,
+		value: &T,
+		mut check_fn: impl FnMut(&[u8]) -> Result<(), R>,
+	) -> Result<Vec<u8>, StateWriteError<E, R>> {
+		self.writer(version)?;
+		// Keep the caller's concrete error outside the type-erased history.
+		let mut rejection = None;
+		let result = self.project(version, value, &mut |bytes| {
+			check_fn(bytes).map_err(|error| rejection = Some(error))
+		});
+		match result {
+			Ok((mut bytes, _)) => Ok(std::mem::take(&mut *bytes)),
+			Err(StateWriteError::Schema(error)) => Err(StateWriteError::Schema(error)),
+			Err(StateWriteError::Rejected(())) => Err(StateWriteError::Rejected(
+				rejection.expect("a failed check recorded its error"),
+			)),
+		}
+	}
+
+	fn project(
+		&self,
+		version: u32,
+		value: &T,
+		check_fn: &mut dyn FnMut(&[u8]) -> Result<(), ()>,
+	) -> Verified<T, E> {
+		if self.current.version != version {
+			return self
+				.history
+				.as_ref()
+				.ok_or(StateSchemaError::UnsupportedWriteVersion { version })?
+				.project(version, value, check_fn);
+		}
+		let encoder = self
+			.current
+			.encoder
+			.ok_or(StateSchemaError::UnsupportedWriteVersion { version })?;
+		let bytes = Zeroizing::new(
+			encoder(value).map_err(|source| StateSchemaError::Encode { version, source })?,
+		);
+		check_fn(&bytes).map_err(StateWriteError::Rejected)?;
+		let decoded = self.decode(version, &bytes)?;
+		Ok((bytes, decoded))
+	}
+
+	fn writer(&self, version: u32) -> Result<StateRepresentationFormat, StateSchemaError<E>> {
+		self.representation(version)
+			.filter(|capability| capability.writable)
+			.map(|capability| capability.format)
+			.ok_or(StateSchemaError::UnsupportedWriteVersion { version })
 	}
 
 	/// Parses the strict envelope and exact schema identity without invoking a state reader.
@@ -295,51 +532,40 @@ impl<T, E> StateSchema<T, E> {
 	}
 
 	/// Parses a JSON envelope and returns its representation version and decoded value.
-	pub fn decode_document(&self, bytes: &[u8]) -> Result<(u32, T), StateSchemaError<E>> {
+	pub fn decode_document(
+		&self,
+		bytes: &[u8],
+	) -> Result<DecodedStateDocument<T>, StateSchemaError<E>> {
 		let document = self.parse_document(bytes)?;
-		let registered = self.reader(document.version())?;
+		let version = document.version();
+		let registered = self
+			.representation(version)
+			.ok_or(StateSchemaError::UnsupportedReadVersion { version })?;
 		if registered.format != StateRepresentationFormat::Json {
-			return Err(StateSchemaError::NotJsonRepresentation {
-				version: document.version(),
-			});
+			return Err(StateSchemaError::NotJsonRepresentation { version });
 		}
-		let value = (registered.decoder)(document.state()).map_err(StateSchemaError::Codec)?;
-		Ok((document.version(), value))
+		Ok(DecodedStateDocument {
+			version,
+			value: self.decode(version, document.state())?,
+		})
 	}
 
 	/// Encodes the selected writer's JSON state inside the schema/version envelope.
 	pub fn encode_document(&self, version: u32, value: &T) -> Result<Vec<u8>, StateSchemaError<E>> {
-		let (encode, format) = self.writer(version)?;
-		if format != StateRepresentationFormat::Json {
+		if self.writer(version)? != StateRepresentationFormat::Json {
 			return Err(StateSchemaError::NotJsonRepresentation { version });
 		}
-		let state = encode(value).map_err(StateSchemaError::Codec)?;
+		// The decoder may enforce its own recursion limit. Reject payloads
+		// that cannot fit inside the envelope before calling that decoder.
+		let state = match self.encode_checked(version, value, document::check_payload) {
+			Ok(bytes) => Zeroizing::new(bytes),
+			Err(StateWriteError::Schema(error)) => return Err(error),
+			Err(StateWriteError::Rejected(error)) => return Err(document_error(error)),
+		};
 		let state: &RawValue = serde_json::from_slice(&state)
 			.map_err(document::json_error)
 			.map_err(document_error)?;
 		encode_state_document(self.identifier, version, state).map_err(document_error)
-	}
-
-	fn reader(&self, version: u32) -> Result<&StateVersion<T, E>, StateSchemaError<E>> {
-		self.versions
-			.iter()
-			.find(|registered| registered.version == version)
-			.ok_or(StateSchemaError::UnsupportedReadVersion { version })
-	}
-
-	fn writer(
-		&self,
-		version: u32,
-	) -> Result<(StateEncoder<T, E>, StateRepresentationFormat), StateSchemaError<E>> {
-		self.versions
-			.iter()
-			.find(|registered| registered.version == version)
-			.and_then(|registered| {
-				registered
-					.encoder
-					.map(|encoder| (encoder, registered.format))
-			})
-			.ok_or(StateSchemaError::UnsupportedWriteVersion { version })
 	}
 }
 

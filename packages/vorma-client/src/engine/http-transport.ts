@@ -3,7 +3,12 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Result from "effect/Result";
 import type * as Scope from "effect/Scope";
-import { FETCH_MODE_NO_CORS } from "primitives-ts/__internal";
+import {
+	FETCH_MODE_NO_CORS,
+	FETCH_CACHE_NO_STORE,
+	HTTP_HEADER_LAST_EVENT_ID,
+	SSE_MEDIA_TYPE,
+} from "primitives-ts/__internal";
 import { fetchScoped } from "primitives-ts/http/fetch";
 import type { RedirectStatus } from "../protocol/contract.ts";
 import { HTTP_PROTOCOL } from "../protocol/contract.ts";
@@ -45,12 +50,41 @@ export function sendPreparedRequest(
 		readonly request: Request;
 		readonly requestKind: RequestKind;
 		readonly callId: ApiEndpointCallId | undefined;
+		readonly liveBody?: string;
 		readonly redirect?: RequestRedirect;
 		readonly onBeforeFetch?: () => boolean;
 	},
 ): Effect.Effect<PreparedRequestResult, never, Scope.Scope> {
 	return Effect.gen(function* () {
 		let request = input.request;
+		const headers = HTTP_PROTOCOL.requestHeaders;
+		const coherence = request.headers.get(headers.coherence);
+		const clientBuildId = request.headers.get(headers.clientBuildId);
+		const apiVersion = request.headers.get(
+			HTTP_PROTOCOL.requestHeaders.apiVersion,
+		);
+		const contractVersion = request.headers.get(
+			HTTP_PROTOCOL.requestHeaders.contractVersion,
+		);
+		const page =
+			contractVersion === null
+				? undefined
+				: {
+						request,
+						contractVersion,
+						runtimeVersion: request.headers.get(
+							HTTP_PROTOCOL.requestHeaders.runtimeVersion,
+						),
+					};
+		const stream =
+			request.headers.get(HTTP_PROTOCOL.requestHeaders.accept) ===
+			SSE_MEDIA_TYPE
+				? {
+						lastEventId: request.headers.get(
+							HTTP_HEADER_LAST_EVENT_ID,
+						),
+					}
+				: undefined;
 		const prepare = ctx.options.prepareRequestFn;
 		if (prepare !== undefined) {
 			const prepared = yield* Effect.exit(
@@ -83,10 +117,158 @@ export function sendPreparedRequest(
 				};
 			}
 		}
+		// Indices in the answer refer to the exact snapshot we submitted.
+		// Never let preparation reorder that snapshot or forward it elsewhere.
+		if (
+			request.headers.get(headers.coherence) !== coherence ||
+			(coherence !== null &&
+				(request.method !== input.request.method ||
+					new URL(request.url).origin !==
+						new URL(input.request.url).origin ||
+					request.headers.get(headers.clientBuildId) !==
+						clientBuildId)) ||
+			(input.liveBody !== undefined &&
+				(request.url !== input.request.url ||
+					request.headers.get(headers.contentType) !==
+						HTTP_PROTOCOL.mediaTypes.json))
+		) {
+			return {
+				kind: "failed",
+				cause: new TypeError(
+					"Request preparation changed the Vorma coherence contract.",
+				),
+			};
+		}
+		const liveBody = input.liveBody;
+		if (liveBody !== undefined) {
+			const prepared = Result.try(() => {
+				return new Request(request, {
+					method: HTTP_PROTOCOL.coherence.live.method,
+					body: liveBody,
+				});
+			});
+			if (Result.isFailure(prepared)) {
+				return { kind: "failed", cause: prepared.failure };
+			}
+			request = prepared.success;
+		}
+		return yield* sendScopedRequest({
+			...input,
+			request,
+			apiVersion,
+			page,
+			stream,
+			fetchFn: (outgoing) => ctx.host.fetch(outgoing),
+		});
+	});
+}
+
+/** Own the response body for the caller's entire scope. Check the final
+ * request after application hooks, immediately before dispatch. */
+export function sendScopedRequest(input: {
+	readonly request: Request;
+	readonly apiVersion: string | null;
+	readonly page?:
+		| {
+				readonly request: Request;
+				readonly contractVersion: string;
+				readonly runtimeVersion: string | null;
+		  }
+		| undefined;
+	readonly stream?: { readonly lastEventId: string | null } | undefined;
+	readonly fetchFn: (request: Request) => Promise<Response>;
+	readonly redirect?: RequestRedirect;
+	readonly onBeforeFetch?: () => boolean;
+}): Effect.Effect<PreparedRequestResult, never, Scope.Scope> {
+	return Effect.gen(function* () {
+		const { request } = input;
 		const sent = yield* Effect.exit(
 			fetchScoped({
 				request,
 				fetchFn: (outgoing) => {
+					if (
+						input.stream &&
+						(outgoing.headers.get(
+							HTTP_PROTOCOL.requestHeaders.accept,
+						) !== SSE_MEDIA_TYPE ||
+							outgoing.headers.get(HTTP_HEADER_LAST_EVENT_ID) !==
+								input.stream.lastEventId ||
+							outgoing.redirect !==
+								HTTP_PROTOCOL.fetch.redirect.error ||
+							outgoing.cache !== FETCH_CACHE_NO_STORE)
+					) {
+						return Promise.reject(
+							new TypeError(
+								"Request preparation changed the event stream cursor or delivery options.",
+							),
+						);
+					}
+					const page = input.page;
+					if (
+						page &&
+						(outgoing.headers.get(
+							HTTP_PROTOCOL.requestHeaders.contractVersion,
+						) !== page.contractVersion ||
+							outgoing.headers.get(
+								HTTP_PROTOCOL.requestHeaders.runtimeVersion,
+							) !== page.runtimeVersion ||
+							outgoing.headers.get(
+								HTTP_PROTOCOL.requestHeaders.protocolVersion,
+							) !== HTTP_PROTOCOL.version ||
+							outgoing.headers.has(
+								HTTP_PROTOCOL.requestHeaders.apiVersion,
+							) ||
+							outgoing.method !== page.request.method ||
+							[
+								HTTP_PROTOCOL.queryKeys.assetPreload,
+								HTTP_PROTOCOL.queryKeys.viewPayload,
+							].some((key) => {
+								const expected = new URL(
+									page.request.url,
+								).searchParams.getAll(key);
+								const actual = new URL(
+									outgoing.url,
+								).searchParams.getAll(key);
+								return (
+									expected.length !== actual.length ||
+									expected.some(
+										(value, index) =>
+											value !== actual[index],
+									)
+								);
+							}))
+					) {
+						return Promise.reject(
+							new TypeError(
+								"Request preparation changed the Vorma page protocol headers.",
+							),
+						);
+					}
+					if (
+						input.apiVersion !== null &&
+						(outgoing.headers.has(
+							HTTP_PROTOCOL.requestHeaders.contractVersion,
+						) ||
+							outgoing.headers.has(
+								HTTP_PROTOCOL.requestHeaders.runtimeVersion,
+							) ||
+							outgoing.headers.get(
+								HTTP_PROTOCOL.requestHeaders.apiVersion,
+							) !== input.apiVersion ||
+							outgoing.headers.get(
+								HTTP_PROTOCOL.requestHeaders.protocolVersion,
+							) !== HTTP_PROTOCOL.version ||
+							outgoing.headers.get(
+								HTTP_PROTOCOL.requestHeaders
+									.clientAcceptsRedirect,
+							) !== HTTP_PROTOCOL.headerFlagValue)
+					) {
+						return Promise.reject(
+							new TypeError(
+								"Request preparation changed the Vorma API protocol headers.",
+							),
+						);
+					}
 					// Request construction and preflight cancellation can fail
 					// before Vorma hands a mutation to the host.
 					if (input.onBeforeFetch?.() === false) {
@@ -94,7 +276,7 @@ export function sendPreparedRequest(
 							new DOMException("Call cancelled", "AbortError"),
 						);
 					}
-					return ctx.host.fetch(outgoing);
+					return input.fetchFn(outgoing);
 				},
 				...(input.redirect === undefined
 					? {}
@@ -114,7 +296,17 @@ export function sendPreparedRequest(
 						: Cause.squash(sent.cause),
 			};
 		}
-		return { kind: "ok", request, response: sent.value };
+		const response = sent.value;
+		// A custom Fetch host can return a stream independent of the request's
+		// signal. Relinquish unread replies on redirects and admission failures.
+		yield* Effect.addFinalizer(() => {
+			return Effect.sync(() => {
+				if (!response.bodyUsed && !response.body?.locked) {
+					void response.body?.cancel().catch(() => undefined);
+				}
+			});
+		});
+		return { kind: "ok", request, response };
 	});
 }
 

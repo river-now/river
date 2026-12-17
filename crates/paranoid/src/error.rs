@@ -13,7 +13,7 @@ use crate::db::{
 	BoundedTransactionFailure, DatabaseError, PgSqlState, RetryClassification, TransactionFailure,
 };
 use crate::invalid_input::InvalidInputError;
-use crate::records::{RawExpiredCleanupCommitted, RecordIdentity};
+use crate::records::{RecordExpiredCleanupCommitted, RecordIdentity};
 
 /// Whether a managed Fleet run confirmed release of its claim, lease, slot, or probe.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -37,7 +37,7 @@ pub enum ParanoidErrorKind {
 	CommitOutcomeUnknown,
 	/// The runtime is shutting down or stopped.
 	RuntimeStopped,
-	/// A stored row or table fence requires a newer `format_version` than this binary supports.
+	/// The stored representation or installation protocol is incompatible with this binary.
 	UnsupportedFormatVersion,
 	/// A configuration, key, cursor, duration, or request argument was invalid.
 	InvalidInput,
@@ -110,7 +110,7 @@ pub(crate) enum ParanoidCause {
 	},
 	Overflow {
 		message: Cow<'static, str>,
-		committed_prefix: Option<RawExpiredCleanupCommitted>,
+		committed_prefix: Option<RecordExpiredCleanupCommitted>,
 	},
 	Codec {
 		error: Box<dyn StdError + Send + Sync + 'static>,
@@ -148,7 +148,7 @@ pub(crate) enum ParanoidCause {
 		source: Option<Box<dyn StdError + Send + Sync + 'static>>,
 	},
 	CleanupBatch {
-		committed_prefix: RawExpiredCleanupCommitted,
+		committed_prefix: RecordExpiredCleanupCommitted,
 		source: Box<ParanoidError>,
 	},
 	Multiple {
@@ -250,7 +250,9 @@ impl ParanoidError {
 		})
 	}
 
-	pub(crate) fn cleanup_progress_overflow(committed_prefix: RawExpiredCleanupCommitted) -> Self {
+	pub(crate) fn cleanup_progress_overflow(
+		committed_prefix: RecordExpiredCleanupCommitted,
+	) -> Self {
 		Self::new(ParanoidCause::Overflow {
 			message: Cow::Borrowed("cleanup progress counter overflowed u64"),
 			committed_prefix: Some(committed_prefix),
@@ -258,7 +260,7 @@ impl ParanoidError {
 	}
 
 	pub(crate) fn cleanup_batch(
-		committed_prefix: RawExpiredCleanupCommitted,
+		committed_prefix: RecordExpiredCleanupCommitted,
 		source: ParanoidError,
 	) -> Self {
 		Self::new(ParanoidCause::CleanupBatch {
@@ -564,7 +566,7 @@ impl ParanoidError {
 
 	/// Returns cumulative totals of batches committed before a paced expired-record cleanup run
 	/// failed.
-	pub fn committed_prefix(&self) -> Option<RawExpiredCleanupCommitted> {
+	pub fn committed_prefix(&self) -> Option<RecordExpiredCleanupCommitted> {
 		match self.cause.as_ref() {
 			ParanoidCause::Overflow {
 				committed_prefix, ..

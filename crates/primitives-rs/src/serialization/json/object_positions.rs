@@ -97,15 +97,19 @@ impl JsonObjectPositions {
 			TypeRef::Intersection(parts) | TypeRef::Union(parts) | TypeRef::Tuple(parts) => {
 				parts.iter().any(|part| self.declares_object(part, named))
 			}
-			TypeRef::Nullable(inner) | TypeRef::Array(inner) => self.declares_object(inner, named),
+			TypeRef::Nullable(inner)
+			| TypeRef::Array(inner)
+			| TypeRef::FixedArray { item: inner, .. } => self.declares_object(inner, named),
 			TypeRef::Record(record) => self.declares_object(&record.value, named),
 			TypeRef::Undefined
 			| TypeRef::Null
 			| TypeRef::Unknown
 			| TypeRef::Bool
 			| TypeRef::String
+			| TypeRef::IntegerString(_)
 			| TypeRef::Number
-			| TypeRef::Integer
+			| TypeRef::Integer(_)
+			| TypeRef::Float32
 			| TypeRef::WideInteger { .. }
 			| TypeRef::FormData
 			| TypeRef::Blob
@@ -118,11 +122,9 @@ impl JsonObjectPositions {
 /// The verdict of one type position for one JSON value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Verdict {
-	/// Whether the value has the JSON shape that the position decodes: the
-	/// same kind of JSON value and, for an object, every field that the
-	/// position requires, with the value of each required field with a
-	/// string-literal type, such as an enum's tag. An array also has the shape
-	/// of an object because Serde decodes a struct from an array.
+	/// Whether the value and its declared children match their JSON kinds,
+	/// required fields, string literals and fixed sequence lengths. An array
+	/// also fits an object because Serde decodes a struct from an array.
 	fits: bool,
 	/// Whether the value has no array where the position declares an object.
 	admits: bool,
@@ -248,13 +250,15 @@ impl<'p> ValueCheck<'p> {
 fn check_leaf_without_children(leaf: &TypeRef, value: &ValueKind<'_>) -> Verdict {
 	let fits = match leaf {
 		TypeRef::Object(_) => matches!(value, ValueKind::Object | ValueKind::Array),
-		TypeRef::Array(_) | TypeRef::Tuple(_) => matches!(value, ValueKind::Array),
+		TypeRef::Array(_) | TypeRef::FixedArray { .. } | TypeRef::Tuple(_) => {
+			matches!(value, ValueKind::Array)
+		}
 		TypeRef::Record(_) => matches!(value, ValueKind::Object),
 		TypeRef::StringLiteral(literal) => {
 			matches!(value, ValueKind::String(text) if *text == literal.as_str())
 		}
-		TypeRef::String => matches!(value, ValueKind::String(_)),
-		TypeRef::Number | TypeRef::Integer | TypeRef::WideInteger { .. } => {
+		TypeRef::String | TypeRef::IntegerString(_) => matches!(value, ValueKind::String(_)),
+		TypeRef::Number | TypeRef::Integer(_) | TypeRef::Float32 | TypeRef::WideInteger { .. } => {
 			matches!(value, ValueKind::Number)
 		}
 		TypeRef::Bool => matches!(value, ValueKind::Bool),
@@ -356,6 +360,15 @@ impl<'p> GoalEvaluation<'_, 'p> {
 	}
 }
 
+fn sequence_item(leaf: &TypeRef, index: usize) -> Option<&TypeRef> {
+	match leaf {
+		TypeRef::Array(item) => Some(item),
+		TypeRef::FixedArray { item, length } if index < *length => Some(item),
+		TypeRef::Tuple(items) => items.get(index),
+		_ => None,
+	}
+}
+
 /// What one occurrence of a field gave the object leaf that declares it.
 #[derive(Clone, Copy)]
 struct FieldOccurrence {
@@ -410,14 +423,8 @@ impl<'de, 'p> Visitor<'de> for ValueCheck<'p> {
 		loop {
 			let mut goals: Vec<&TypeRef> = Vec::new();
 			for leaf in &leaves {
-				match leaf {
-					TypeRef::Array(item) => push_distinct(&mut goals, item),
-					TypeRef::Tuple(items) => {
-						if let Some(item) = items.get(index) {
-							push_distinct(&mut goals, item);
-						}
-					}
-					_ => {}
+				if let Some(item) = sequence_item(leaf, index) {
+					push_distinct(&mut goals, item);
 				}
 			}
 			let item_verdicts = if goals.is_empty() {
@@ -432,20 +439,23 @@ impl<'de, 'p> Visitor<'de> for ValueCheck<'p> {
 				break;
 			};
 			for (leaf, verdict) in leaves.iter().zip(&mut verdicts) {
-				let item = match leaf {
-					TypeRef::Array(item) => Some(&**item),
-					TypeRef::Tuple(items) => items.get(index),
-					_ => None,
-				};
-				if let Some(item) = item {
+				if let Some(item) = sequence_item(leaf, index) {
 					let position = goals
 						.iter()
 						.position(|goal| std::ptr::eq(*goal, item))
 						.expect("each item position is a goal");
+					verdict.fits &= item_verdicts[position].fits;
 					verdict.admits &= item_verdicts[position].admits;
 				}
 			}
 			index += 1;
+		}
+		for (leaf, verdict) in leaves.iter().zip(&mut verdicts) {
+			verdict.fits &= match leaf {
+				TypeRef::FixedArray { length, .. } => index == *length,
+				TypeRef::Tuple(items) => index == items.len(),
+				_ => true,
+			};
 		}
 		Ok(self.evaluate_goals(&ValueKind::Array, &LeafVerdicts { leaves, verdicts }))
 	}
@@ -508,7 +518,11 @@ impl<'de, 'p> Visitor<'de> for ValueCheck<'p> {
 							});
 						}
 					}
-					TypeRef::Record(record) => verdict.admits &= find(&record.value).admits,
+					TypeRef::Record(record) => {
+						let value = find(&record.value);
+						verdict.fits &= value.fits;
+						verdict.admits &= value.admits;
+					}
 					_ => {}
 				}
 			}
@@ -518,16 +532,13 @@ impl<'de, 'p> Visitor<'de> for ValueCheck<'p> {
 				continue;
 			};
 			*verdict = Verdict {
-				fits: declared.iter().zip(fields).all(|(field, occurrence)| {
-					match (field.presence(), field.type_ref(), occurrence) {
-						(FieldPresence::Optional, _, _) => true,
-						(FieldPresence::Required, _, None) => false,
-						(FieldPresence::Required, TypeRef::StringLiteral(_), Some(occurrence)) => {
-							occurrence.fits
-						}
-						(FieldPresence::Required, _, Some(_)) => true,
-					}
-				}),
+				fits: declared
+					.iter()
+					.zip(fields)
+					.all(|(field, occurrence)| match occurrence {
+						Some(value) => value.fits,
+						None => field.presence() == FieldPresence::Optional,
+					}),
 				admits: fields.iter().flatten().all(|occurrence| occurrence.admits),
 			};
 		}

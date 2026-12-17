@@ -115,8 +115,9 @@
 
 pub mod declarations;
 mod integer_string;
+pub(crate) mod recursive_aliases;
 mod type_graph;
-mod type_module;
+pub(crate) mod type_module;
 pub use type_graph::TypeGraph;
 pub mod render;
 
@@ -127,7 +128,9 @@ use std::fmt;
 pub use primitives_rs_macros::TsGen;
 
 pub use crate::tsgen::declarations::{
-	FieldDef, FieldPresence, RawTsPart, RecordType, TsGen, TypeDef, TypeIdentity, TypeRef,
+	Exported, ExportedField, ExportedTypeDef, ExportedTypeRef, FieldDef, FieldPresence,
+	IntegerDomain, IntegerStringDomain, RawTsPart, RecordType, TsGen, TypeDef, TypeIdentity,
+	TypeRef,
 };
 pub use crate::tsgen::integer_string::{IntegerString, WideInteger};
 pub use type_module::{ModuleError, PhaseNaming, TypeModule};
@@ -360,11 +363,21 @@ impl TsGen for serde_json::Value {
 }
 
 macro_rules! integer_type {
-	($($ty:ty),* $(,)?) => {
+	($($ty:ty => $nonzero:ty),* $(,)?) => {
 		$(
 			impl TsGen for $ty {
 				fn type_ref() -> TypeRef {
-					TypeRef::Integer
+					TypeRef::integer(i64::from(Self::MIN)..=i64::from(Self::MAX))
+				}
+			}
+			impl TsGen for $nonzero {
+				fn type_ref() -> TypeRef {
+					let minimum = i64::from(<$ty>::MIN);
+					TypeRef::Integer(IntegerDomain {
+						minimum: if minimum == 0 { 1 } else { minimum },
+						maximum: i64::from(<$ty>::MAX),
+						exclude_zero: minimum < 0,
+					})
 				}
 			}
 		)*
@@ -372,18 +385,12 @@ macro_rules! integer_type {
 }
 
 integer_type!(
-	i8,
-	i16,
-	i32,
-	u8,
-	u16,
-	u32,
-	std::num::NonZeroI8,
-	std::num::NonZeroI16,
-	std::num::NonZeroI32,
-	std::num::NonZeroU8,
-	std::num::NonZeroU16,
-	std::num::NonZeroU32
+	i8 => std::num::NonZeroI8,
+	i16 => std::num::NonZeroI16,
+	i32 => std::num::NonZeroI32,
+	u8 => std::num::NonZeroU8,
+	u16 => std::num::NonZeroU16,
+	u32 => std::num::NonZeroU32,
 );
 
 macro_rules! wide_integer_type {
@@ -416,7 +423,7 @@ wide_integer_type!(
 );
 
 macro_rules! number_type {
-	($($ty:ty),* $(,)?) => {
+	($($ty:ty => $shape:ident),* $(,)?) => {
 		$(
 			/// Declares `number`, which holds only for finite values:
 			/// `serde_json` writes `null` for NaN and for positive and
@@ -424,14 +431,14 @@ macro_rules! number_type {
 			/// this type.
 			impl TsGen for $ty {
 				fn type_ref() -> TypeRef {
-					TypeRef::Number
+					TypeRef::$shape
 				}
 			}
 		)*
 	};
 }
 
-number_type!(f32, f64);
+number_type!(f32 => Float32, f64 => Number);
 
 impl<T: TsGen> TsGen for Option<T> {
 	const DESERIALIZE_FIELD_PRESENCE: FieldPresence = FieldPresence::Optional;
@@ -471,15 +478,14 @@ impl<T: TsGen> TsGen for Vec<T> {
 	}
 }
 
-/// Declares `Array<T>`, which does not state the length: `serde_json` writes
-/// exactly `N` elements and its deserializer accepts only `N` elements.
+/// Declares exactly N elements using a bounded length constraint.
 impl<T: TsGen, const N: usize> TsGen for [T; N] {
 	fn type_ref() -> TypeRef {
-		TypeRef::array(T::type_ref())
+		TypeRef::fixed_array(T::type_ref(), N)
 	}
 
 	fn type_ref_for(phase: TypePhase) -> TypeRef {
-		TypeRef::array(T::type_ref_for(phase))
+		TypeRef::fixed_array(T::type_ref_for(phase), N)
 	}
 
 	fn collect_type_defs(registry: &mut TypeRegistry) -> Result<()> {

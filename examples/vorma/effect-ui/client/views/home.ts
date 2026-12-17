@@ -10,7 +10,7 @@ import {
 	callApiEndpointCommand,
 	createView,
 	viewPropsSchema,
-} from "../vorma.gen.ts";
+} from "../vorma.gen.app.ts";
 
 const PingQuery = UiAtom.share(
 	createQueryAtom({

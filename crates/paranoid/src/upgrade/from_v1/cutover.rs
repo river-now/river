@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use crate::contract::constants as c;
-use crate::db::audited_sql::PgStatementMicrosSql;
+use crate::db::audited_sql::{PgClockMicrosSql, PgStatementMicrosSql};
 use crate::db::{AccessMode, AuditedSqlBuilder, Tx, owned_portable_query, run_transaction_write};
 use crate::error::ParanoidError;
 use crate::installation::context::RuntimeContext;
@@ -36,11 +36,9 @@ pub(crate) async fn validate_snapshot_for_cutover(
 	snapshot: &V1ControlSnapshot,
 ) -> Result<(), ParanoidError> {
 	let v1 = &ctx.v1_layout;
-	if snapshot.installation_id != ctx.installation_id
-		|| snapshot.queue_recovery != ctx.queue_recovery
-	{
+	if snapshot.installation_id != ctx.installation_id {
 		return Err(ParanoidError::config_mismatch(
-			"V1 installation identity or queue recovery policy changed before cutover",
+			"V1 installation identity changed before cutover",
 		));
 	}
 	if snapshot
@@ -179,10 +177,39 @@ pub(crate) async fn perform_atomic_cutover(ctx: &Arc<RuntimeContext>) -> Result<
 		};
 		validate_snapshot_for_cutover(tx, ctx, &snapshot).await?;
 
+		let fence_sql = audited_sql!(
+			"UPDATE {table} \
+			 SET body = $3, updated_at = {clock} \
+			 WHERE namespace OPERATOR(pg_catalog.=) $1 \
+			   AND key OPERATOR(pg_catalog.=) $2 RETURNING updated_at",
+			table = &ctx.v1_layout.control,
+			clock = &PgClockMicrosSql,
+		);
+		let cutover_micros = tx
+			.fetch_optional_scalar::<i64>(
+				c::DB_UPGRADE_CUTOVER_LABEL,
+				owned_portable_query(fence_sql)
+					.bind_validated(c::V1_NAMESPACE_INSTALLATION)
+					.bind_validated(c::V1_CONTROL_RECORD_KEY)
+					.bind_validated(crate::contract::V1_CONTROL_FENCE.as_slice()),
+			)
+			.await?
+			.ok_or_else(|| ParanoidError::invalid_state(
+				"expected exactly one paranoid_control row while installing V2 cutover fence",
+			))?;
+
 		let upgrade_state = upgrade_state_json([
+			(c::UPGRADE_STATE_FIELD_CUTOVER_MICROS, serde_json::Value::from(cutover_micros)),
 			(
 				c::UPGRADE_STATE_FIELD_PHASE,
 				serde_json::Value::String(c::UPGRADE_PHASE_FROM_V1_MIGRATING.to_owned()),
+			),
+			(
+				c::UPGRADE_STATE_FIELD_QUEUE_RECOVERY,
+				serde_json::json!([
+					snapshot.queue_recovery.stale_threshold_micros(),
+					snapshot.queue_recovery.dead_letters().to_code()
+				]),
 			),
 			(
 				c::UPGRADE_STATE_FIELD_APP_SCOPES,
@@ -198,34 +225,10 @@ pub(crate) async fn perform_atomic_cutover(ctx: &Arc<RuntimeContext>) -> Result<
 			),
 		]);
 
-		let fence_sql = audited_sql!(
-			"UPDATE {table} \
-			 SET body = $3, updated_at = {clock} \
-			 WHERE namespace OPERATOR(pg_catalog.=) $1 \
-			   AND key OPERATOR(pg_catalog.=) $2",
-			table = &ctx.v1_layout.control,
-			clock = &PgStatementMicrosSql,
-		);
-		let updated = tx
-			.exec(
-				c::DB_UPGRADE_CUTOVER_LABEL,
-				owned_portable_query(fence_sql)
-					.bind_validated(c::V1_NAMESPACE_INSTALLATION)
-					.bind_validated(c::V1_CONTROL_RECORD_KEY)
-					.bind_validated(crate::contract::V1_CONTROL_FENCE.as_slice()),
-			)
-			.await?;
-		if updated.rows_affected() != 1 {
-			return Err(ParanoidError::invalid_state(
-				"expected exactly one paranoid_control row while installing V2 cutover fence",
-			));
-		}
-
 		insert_v2_installation_row(
 			tx,
 			&ctx.layout,
 			snapshot.installation_id,
-			snapshot.queue_recovery,
 			Some(&upgrade_state),
 		)
 		.await?;

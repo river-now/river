@@ -2,47 +2,54 @@
 
 use std::error::Error as StdError;
 use std::fmt;
-use std::num::NonZeroU32;
+
 use std::sync::Arc;
 
-use crate::db::{Database, Read, Write};
+use crate::db::{Database, Read, Tx, Write};
 use crate::error::{ParanoidError, TaskError};
-use crate::installation::context::RuntimeContext;
+
+use crate::kv::RecordValuePageEntry;
 use crate::kv::Ttl;
-use crate::kv::document::schema::{DocumentScope, DocumentWriter};
+use crate::kv::document::schema::{DocumentCodec, DocumentWriter};
 use crate::kv::document::state::{
-	DocumentConditionalWriteResult, DocumentLiveMutationCurrent, DocumentLiveOrInitMutationResult,
-	DocumentLiveOrInitValue, DocumentManyObservation, DocumentManyReadEntry,
-	DocumentManyReadRequest, DocumentManyReadResult, DocumentManySetRequest,
-	DocumentManyWriteResult, DocumentMutation, DocumentMutationCurrent, DocumentMutationOutcome,
-	DocumentMutationResult, DocumentRead, DocumentSlotRequest, DocumentSlotResult,
+	DocumentLiveMutationCurrent, DocumentLiveOrInitMutationResult, DocumentLiveOrInitValue,
+	DocumentMutation, DocumentMutationCurrent, DocumentMutationOutcome, DocumentMutationResult,
+	DocumentRead,
 };
-use crate::kv::entries::{Entries, LockedWrite, MetadataOp, MissingKeyPolicy, StoredEntry};
+use crate::kv::entries::{Entries, LockedWrite, MissingKeyPolicy, StoredEntry};
+use crate::kv::raw::model::encryption::RecordEncryption;
 use crate::kv::raw::model::types::{
-	ConditionalRawWriteResult, RawSlotResult, RecordDeleteBatchRequest, RecordDeleteBatchResult,
-	RecordKeyEntry, RecordKeySelection, RecordLiveCount, RecordPageOutcome, RecordPageRequest,
-	RecordSelectionDeleteRequest, RecordSelectionDeleteResult,
+	ConditionalRecordWriteResult, RecordPageOutcome, RecordPageRequest, RecordSlotResult,
 };
 use crate::kv::{RecordChange, RecordRevision, RecordSnapshot, RevisionOutcome};
-use crate::records::{
-	RecordHeaderObservation, RecordIdentity, RecordKey, RecordMetadata, StateTimestampMicros,
+use crate::kv::{
+	RecordManyObservation, RecordManyReadEntry, RecordManyReadRequest, RecordManyReadResult,
+	RecordManySetRequest, RecordManyWriteResult, RecordObservation, RecordSlotRequest,
+	RecordWriteResult,
 };
+use crate::records::{RecordIdentity, RecordKey, RecordMetadata, StateTimestampMicros};
+use primitives_rs::crypto::keysets::Keyset;
+use primitives_rs::secret_bytes::SecretBytes;
 
+pub(crate) mod lookup;
+pub(super) mod representation;
 pub(crate) mod schema;
 pub(crate) mod state;
 
-/// Cheap, owned, `Clone` handle for key-addressed typed documents in one [`DocumentScope`] backed
+/// Cheap, owned, `Clone` handle for key-addressed typed documents in one [`DocumentCodec`] backed
 /// by `paranoid_kv`.
 pub struct PgDocument<T, C, Mode = DocumentWriter> {
 	entries: Entries,
-	scope: DocumentScope<T, C, Mode>,
+	keyset: Option<Arc<Keyset>>,
+	codec: DocumentCodec<T, C, Mode>,
 }
 
 impl<T, C, Mode: Copy> Clone for PgDocument<T, C, Mode> {
 	fn clone(&self) -> Self {
 		Self {
 			entries: self.entries.clone(),
-			scope: self.scope.clone(),
+			keyset: self.keyset.clone(),
+			codec: self.codec.clone(),
 		}
 	}
 }
@@ -51,142 +58,36 @@ impl<T, C, Mode> fmt::Debug for PgDocument<T, C, Mode> {
 	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
 		formatter
 			.debug_struct("PgDocument")
-			.field("schema_identifier", &self.scope.schema_identifier())
+			.field("schema_identifier", &self.codec.schema_identifier())
 			.finish_non_exhaustive()
 	}
 }
 
 impl<T, C, Mode> PgDocument<T, C, Mode> {
-	pub(crate) fn new(ctx: Arc<RuntimeContext>, scope: DocumentScope<T, C, Mode>) -> Self {
-		let entries = Entries::document(ctx, scope.namespace().clone());
-		Self { entries, scope }
+	pub(super) fn new(
+		entries: Entries,
+		codec: DocumentCodec<T, C, Mode>,
+		keyset: Option<Arc<Keyset>>,
+	) -> Self {
+		Self {
+			entries,
+			codec,
+			keyset,
+		}
 	}
 
-	/// Returns this handle's [`DocumentScope`].
-	pub fn scope(&self) -> &DocumentScope<T, C, Mode> {
-		&self.scope
+	/// Returns the namespace containing these documents.
+	pub fn namespace(&self) -> &crate::kv::RecordNamespace {
+		self.entries.namespace()
 	}
 
-	// -----------------------------------------------------------------------
-	// Codec-free reads
-	// -----------------------------------------------------------------------
-
-	/// Returns whether `key` holds a live document without reading or decoding its body.
-	pub async fn exists(
-		&self,
-		database: impl Database<Read>,
-		key: &RecordKey,
-	) -> Result<bool, ParanoidError> {
-		self.entries.exists(database, key).await
-	}
-
-	/// Reads a document's metadata and the database clock without reading or decoding its body.
-	pub async fn get_header(
-		&self,
-		database: impl Database<Read>,
-		key: &RecordKey,
-	) -> Result<RecordHeaderObservation, ParanoidError> {
-		self.entries.get_header(database, key).await
-	}
-
-	/// Counts live documents matching `selection` in one statement without decoding bodies.
-	pub async fn count_live(
-		&self,
-		database: impl Database<Read>,
-		selection: &RecordKeySelection,
-	) -> Result<RecordLiveCount, ParanoidError> {
-		self.entries.count_live(database, selection).await
-	}
-
-	/// Reads one page of document keys and metadata (without bodies) in bytewise key order. An empty page may have a continuation.
-	pub async fn read_key_page(
-		&self,
-		database: impl Database<Read>,
-		request: &RecordPageRequest,
-	) -> Result<RecordPageOutcome<RecordKeyEntry>, ParanoidError> {
-		self.entries.read_key_page(database, request).await
+	/// Returns this handle's [`DocumentCodec`].
+	pub fn codec(&self) -> &DocumentCodec<T, C, Mode> {
+		&self.codec
 	}
 
 	fn record_identity(&self, key: &RecordKey) -> RecordIdentity {
-		RecordIdentity::new(self.scope.namespace().clone(), key.clone())
-	}
-}
-
-impl<T, C> PgDocument<T, C> {
-	/// Deletes `key` (whether live or expired) and returns whether a stored row was removed.
-	pub async fn delete(
-		&self,
-		database: impl Database<Write>,
-		key: &RecordKey,
-	) -> Result<bool, ParanoidError> {
-		self.entries.delete(database, key).await
-	}
-
-	/// Updates `updated_at` on a live document without changing its stored body, schema version,
-	/// or expiration.
-	pub async fn touch(
-		&self,
-		database: impl Database<Write>,
-		key: &RecordKey,
-	) -> Result<RecordMetadata, ParanoidError> {
-		self.entries
-			.update_metadata(database, key, MetadataOp::Touch)
-			.await
-	}
-
-	/// Replaces a live document's expiration with `ttl` counted from PostgreSQL's database clock.
-	pub async fn set_ttl(
-		&self,
-		database: impl Database<Write>,
-		key: &RecordKey,
-		ttl: Ttl,
-	) -> Result<RecordMetadata, ParanoidError> {
-		self.entries
-			.update_metadata(database, key, MetadataOp::SetTtl(ttl))
-			.await
-	}
-
-	/// Marks a live document expired at PostgreSQL's database clock while keeping its stored row
-	/// until cleanup or deletion removes it.
-	pub async fn expire(
-		&self,
-		database: impl Database<Write>,
-		key: &RecordKey,
-	) -> Result<RecordMetadata, ParanoidError> {
-		self.entries
-			.update_metadata(database, key, MetadataOp::Expire)
-			.await
-	}
-
-	/// Examines up to the requested number of expired rows. A zero count
-	/// can mean that all examined rows were locked. Use the installation
-	/// cleanup cursor to continue past locked windows.
-	pub async fn cleanup_expired(
-		&self,
-		database: impl Database<Write>,
-		limit: NonZeroU32,
-	) -> Result<u64, ParanoidError> {
-		self.entries.cleanup_expired(database, limit).await
-	}
-
-	/// Examines one bounded window. Follow the next request even when the
-	/// batch deletes nothing.
-	pub async fn delete_batch(
-		&self,
-		database: impl Database<Write>,
-		request: &RecordDeleteBatchRequest,
-	) -> Result<RecordDeleteBatchResult, ParanoidError> {
-		self.entries.delete_batch(database, request).await
-	}
-
-	/// Scans forward in one transaction. Locks accumulate until the transaction
-	/// ends. Concurrent inserts behind the cursor can survive the scan.
-	pub async fn delete_selection(
-		&self,
-		database: impl Database<Write>,
-		request: &RecordSelectionDeleteRequest,
-	) -> Result<RecordSelectionDeleteResult, ParanoidError> {
-		self.entries.delete_selection(database, request).await
+		RecordIdentity::new(self.namespace().clone(), key.clone())
 	}
 }
 
@@ -205,9 +106,12 @@ where
 		database: impl Database<Read>,
 		key: &RecordKey,
 	) -> Result<Option<RecordSnapshot<DocumentRead<T>>>, ParanoidError> {
-		self.entries
-			.snapshot(database, key, |entry| self.decode_stored(key, None, entry))
-			.await
+		let pending = self.entries.pending_read();
+		pending.finish(
+			self.entries
+				.snapshot(database, key, |entry| self.decode_stored(key, None, entry))
+				.await,
+		)
 	}
 
 	/// Reads and decodes one live document, or returns `None` when absent or expired.
@@ -216,10 +120,65 @@ where
 		database: impl Database<Read>,
 		key: &RecordKey,
 	) -> Result<Option<DocumentRead<T>>, ParanoidError> {
+		let pending = self.entries.pending_read();
 		let stored = self.entries.get(database, key).await?;
-		stored
+		pending.finish(
+			stored
+				.map(|entry| self.decode_stored(key, None, entry))
+				.transpose(),
+		)
+	}
+
+	/// Reads a live document with the statement's database time, including on a miss.
+	pub async fn get_observation(
+		&self,
+		database: impl Database<Read>,
+		key: &RecordKey,
+	) -> Result<RecordObservation<DocumentRead<T>>, ParanoidError> {
+		let pending = self.entries.pending_read();
+		let (entry, observed_at) = self.entries.observe(database, key).await?;
+		pending.finish(self.observation(key, entry, observed_at))
+	}
+
+	/// Retains a shared row lock on an existing document until the transaction ends.
+	/// An absent key has no row to lock.
+	pub async fn get_observation_with_lock(
+		&self,
+		tx: &mut Tx<'_, Write>,
+		key: &RecordKey,
+	) -> Result<RecordObservation<DocumentRead<T>>, ParanoidError> {
+		let (entry, observed_at) = self.entries.observe_for_share(tx, key).await?;
+		self.observation(key, entry, observed_at)
+	}
+
+	fn observation(
+		&self,
+		key: &RecordKey,
+		entry: Option<StoredEntry>,
+		observed_at: StateTimestampMicros,
+	) -> Result<RecordObservation<DocumentRead<T>>, ParanoidError> {
+		let live = entry
+			.filter(|entry| entry.metadata.is_live_at(observed_at))
 			.map(|entry| self.decode_stored(key, None, entry))
-			.transpose()
+			.transpose()?;
+		Ok(RecordObservation::new(live, observed_at))
+	}
+
+	/// Reads a page in bytewise key order. The byte limit covers stored keys and bodies.
+	pub async fn read_page(
+		&self,
+		database: impl Database<Read>,
+		request: &RecordPageRequest,
+	) -> Result<RecordPageOutcome<RecordValuePageEntry<DocumentRead<T>>>, ParanoidError> {
+		let pending = self.entries.pending_read();
+		pending.finish(
+			self.entries
+				.read_values(database, request, |key, entry| {
+					let value = self.decode_stored(&key, None, entry)?;
+					Ok(RecordValuePageEntry { key, value })
+				})
+				.await,
+		)
 	}
 
 	/// Reads and decodes every requested document in one set-based statement, returning entries in
@@ -227,13 +186,14 @@ where
 	pub async fn get_many(
 		&self,
 		database: impl Database<Read>,
-		request: &DocumentManyReadRequest,
-	) -> Result<DocumentManyReadResult<T>, ParanoidError> {
+		request: &RecordManyReadRequest,
+	) -> Result<RecordManyReadResult<DocumentRead<T>>, ParanoidError> {
+		let pending = self.entries.pending_read();
 		if !self.entries.ctx.lifecycle.is_running() {
 			return Err(ParanoidError::runtime_stopped());
 		}
 		if request.is_empty() {
-			return Ok(DocumentManyReadResult::Empty);
+			return pending.finish(Ok(RecordManyReadResult::Empty));
 		}
 		let (rows, observed_at) = self.entries.get_many(database, request.keys()).await?;
 		let mut entries = Vec::with_capacity(rows.len());
@@ -241,11 +201,11 @@ where
 			let doc = opt
 				.map(|entry| self.decode_stored(&key, Some(index), entry))
 				.transpose()?;
-			entries.push(DocumentManyReadEntry::new(key, doc));
+			entries.push(RecordManyReadEntry::new(key, doc));
 		}
-		Ok(DocumentManyReadResult::Observed(
-			DocumentManyObservation::new(entries, observed_at),
-		))
+		pending.finish(Ok(RecordManyReadResult::Observed(
+			RecordManyObservation::new(entries, observed_at),
+		)))
 	}
 
 	fn decode_stored(
@@ -254,25 +214,37 @@ where
 		input_index: Option<usize>,
 		entry: StoredEntry,
 	) -> Result<DocumentRead<T>, ParanoidError> {
-		let schema_version = entry.schema_version.ok_or_else(|| {
-			ParanoidError::corrupt_record(
+		let document = representation::Representation::parse(&self.entries, key, &entry)?;
+		let version = document.version.cast_unsigned();
+		let plaintext = document.open(&self.entries, key, self.keyset.as_deref())?;
+		let body = plaintext
+			.as_ref()
+			.map_or(document.payload, SecretBytes::expose_secret);
+		if document.identifier != self.codec.schema_identifier() {
+			return Err(ParanoidError::codec(
+				crate::kv::StateSchemaError::<C>::WrongSchema {
+					expected: self.codec.schema_identifier(),
+				},
 				Some(self.record_identity(key)),
-				"document row missing schema_version",
-			)
-		})?;
-		let version = u32::try_from(schema_version).map_err(|_| {
-			ParanoidError::corrupt_record(
+				input_index,
+				None,
+			));
+		}
+		let schema = self.codec.schema();
+		if schema
+			.capabilities()
+			.representation(version)
+			.is_some_and(|cap| {
+				crate::records::state_schema::format_code(cap.format) != document.format
+			}) {
+			return Err(ParanoidError::corrupt_record(
 				Some(self.record_identity(key)),
-				format!("document row has non-positive schema_version {schema_version}"),
-			)
+				"document format disagrees with the registered version",
+			));
+		}
+		let value = self.codec.schema().decode(version, body).map_err(|error| {
+			ParanoidError::codec(error, Some(self.record_identity(key)), input_index, None)
 		})?;
-		let value = self
-			.scope
-			.schema()
-			.decode(version, &entry.body)
-			.map_err(|error| {
-				ParanoidError::codec(error, Some(self.record_identity(key)), input_index, None)
-			})?;
 		Ok(DocumentRead {
 			schema_version: version,
 			value,
@@ -307,44 +279,29 @@ where
 		&self,
 		database: impl Database<Write>,
 		key: &RecordKey,
-		value: T,
+		value: impl std::borrow::Borrow<T>,
 		ttl: Ttl,
-	) -> Result<DocumentMutationOutcome, ParanoidError> {
-		let (schema_version, body) = self.encode_value(key, None, &value)?;
-		let written = self
-			.entries
+	) -> Result<RecordWriteResult, ParanoidError> {
+		let (schema_version, body) = self.encode_value(key, None, value.borrow())?;
+		self.entries
 			.set(database, key, Some(schema_version), &body, ttl)
-			.await?;
-		Ok(DocumentMutationOutcome::Written {
-			metadata: written.metadata(),
-		})
+			.await
 	}
 
 	/// Encodes, round-trip validates, and stores `value` only when `key` is absent or expired at
 	/// PostgreSQL's database clock. When a live document already exists, Paranoid returns
-	/// [`DocumentConditionalWriteResult::Existing`] without decoding the existing row.
+	/// [`ConditionalRecordWriteResult::Existing`] without decoding the existing row.
 	pub async fn set_if_absent(
 		&self,
 		database: impl Database<Write>,
 		key: &RecordKey,
-		value: T,
+		value: impl std::borrow::Borrow<T>,
 		ttl: Ttl,
-	) -> Result<DocumentConditionalWriteResult, ParanoidError> {
-		let (schema_version, body) = self.encode_value(key, None, &value)?;
-		let result = self
-			.entries
+	) -> Result<ConditionalRecordWriteResult, ParanoidError> {
+		let (schema_version, body) = self.encode_value(key, None, value.borrow())?;
+		self.entries
 			.set_if_absent(database, key, Some(schema_version), &body, ttl)
-			.await?;
-		Ok(match result {
-			ConditionalRawWriteResult::Created(written) => {
-				DocumentConditionalWriteResult::Created {
-					metadata: written.metadata(),
-				}
-			}
-			ConditionalRawWriteResult::Existing { observed_at } => {
-				DocumentConditionalWriteResult::Existing { observed_at }
-			}
-		})
+			.await
 	}
 
 	// -----------------------------------------------------------------------
@@ -366,31 +323,70 @@ where
 			DocumentMutationCurrent<'a, T>,
 		) -> Result<DocumentMutation<T>, F>,
 	) -> Result<DocumentMutationResult<T>, TaskError<F>> {
+		let (previous_live_value, outcome) = self
+			.mutate_owned(database, key, |current| {
+				let mutation = decide_mutation_fn(DocumentMutationCurrent {
+					live_document: current.value(),
+					observed_at: current.observed_at(),
+				})?;
+				Ok((mutation, current.into_parts().0.map(|read| read.value)))
+			})
+			.await?;
+		Ok(DocumentMutationResult {
+			previous_live_value,
+			outcome,
+		})
+	}
+
+	/// Passes ownership of the locked live document to the decision. The decision
+	/// can reuse its buffers and return an application result alongside the write.
+	pub async fn mutate_owned<F, R>(
+		&self,
+		database: impl Database<Write>,
+		key: &RecordKey,
+		decide_fn: impl FnOnce(
+			RecordObservation<DocumentRead<T>>,
+		) -> Result<(DocumentMutation<T>, R), F>,
+	) -> Result<(R, DocumentMutationOutcome), TaskError<F>> {
 		self.entries
 			.run_mutation(database, key, MissingKeyPolicy::Reserve, |slot| {
-				let observed_at = slot.observed_at;
-				let live_doc = match slot.row {
-					Some(entry) if entry.metadata.is_live_at(observed_at) => {
-						let read = self.decode_stored(key, None, entry)?;
-						Some(read)
-					}
-					_ => None,
-				};
-				let mutation = decide_mutation_fn(DocumentMutationCurrent {
-					live_document: live_doc.as_ref(),
-					observed_at,
-				})
-				.map_err(TaskError::callback)?;
-				let (previous_live_value, live_meta) = match live_doc {
-					Some(read) => (Some(read.value), Some(read.metadata)),
-					None => (None, None),
-				};
-				let (write_op, outcome) =
-					self.plan_document_mutation(key, live_meta, observed_at, mutation)?;
+				let current = self.observation(key, slot.row, slot.observed_at)?;
+				let metadata = current.value().map(|read| read.metadata);
+				let (mutation, result) = decide_fn(current).map_err(TaskError::callback)?;
+				let (write, outcome) =
+					self.plan_document_mutation(key, metadata, slot.observed_at, mutation)?;
+				Ok((write, (result, outcome)))
+			})
+			.await
+	}
+
+	/// Locks and changes a live document. Returns a not-found error without
+	/// invoking the callback when the document is absent or expired.
+	pub async fn mutate_live<F>(
+		&self,
+		database: impl Database<Write>,
+		key: &RecordKey,
+		decide_fn: impl FnOnce(&DocumentRead<T>, StateTimestampMicros) -> Result<DocumentMutation<T>, F>,
+	) -> Result<DocumentMutationResult<T>, TaskError<F>> {
+		self.entries
+			.run_mutation(database, key, MissingKeyPolicy::Observe, |slot| {
+				let current = self
+					.observation(key, slot.row, slot.observed_at)?
+					.into_parts()
+					.0
+					.ok_or_else(|| ParanoidError::not_found("document is absent or expired"))?;
+				let mutation =
+					decide_fn(&current, slot.observed_at).map_err(TaskError::callback)?;
+				let (write, outcome) = self.plan_document_mutation(
+					key,
+					Some(current.metadata),
+					slot.observed_at,
+					mutation,
+				)?;
 				Ok((
-					write_op,
+					write,
 					DocumentMutationResult {
-						previous_live_value,
+						previous_live_value: Some(current.value),
 						outcome,
 					},
 				))
@@ -492,13 +488,13 @@ where
 	pub async fn set_many(
 		&self,
 		database: impl Database<Write>,
-		request: DocumentManySetRequest<T>,
-	) -> Result<DocumentManyWriteResult, ParanoidError> {
+		request: RecordManySetRequest<T>,
+	) -> Result<RecordManyWriteResult, ParanoidError> {
 		if !self.entries.ctx.lifecycle.is_running() {
 			return Err(ParanoidError::runtime_stopped());
 		}
 		if request.is_empty() {
-			return Ok(DocumentManyWriteResult::Empty);
+			return Ok(RecordManyWriteResult::Empty);
 		}
 		let (keys, values, ttl) = request.into_parts();
 		let mut bodies = Vec::with_capacity(keys.len());
@@ -513,9 +509,9 @@ where
 			.entries
 			.set_many(database, &keys, schema_version, &bodies, ttl)
 			.await?;
-		Ok(DocumentManyWriteResult::Written {
+		Ok(RecordManyWriteResult::Written {
 			count,
-			metadata: written.metadata(),
+			outcome: written,
 		})
 	}
 
@@ -523,28 +519,16 @@ where
 	pub async fn acquire_slot(
 		&self,
 		database: impl Database<Write>,
-		request: DocumentSlotRequest<'_, T>,
-	) -> Result<DocumentSlotResult, ParanoidError> {
-		let selection = request.selection();
-		let value = request.value();
-		let result = self
-			.entries
-			.acquire_slot(database, selection, |selected_key| {
-				let (schema_version, body) =
+		request: RecordSlotRequest<&T>,
+	) -> Result<RecordSlotResult, ParanoidError> {
+		let (selection, value) = request.into_parts();
+		self.entries
+			.acquire_slot(database, &selection, |selected_key| {
+				let (version, body) =
 					self.encode_value(selected_key, selection.input_index(selected_key), value)?;
-				Ok((Some(schema_version), body))
+				Ok((Some(version), body))
 			})
-			.await?;
-		Ok(match result {
-			RawSlotResult::Empty => DocumentSlotResult::Empty,
-			RawSlotResult::Unavailable { observed_at } => {
-				DocumentSlotResult::Unavailable { observed_at }
-			}
-			RawSlotResult::Acquired { key, outcome } => DocumentSlotResult::Written {
-				key,
-				metadata: outcome.metadata(),
-			},
-		})
+			.await
 	}
 
 	// -----------------------------------------------------------------------
@@ -557,9 +541,31 @@ where
 		input_index: Option<usize>,
 		value: &T,
 	) -> Result<(i32, Vec<u8>), ParanoidError> {
-		self.scope.encode(value).map_err(|error| {
+		let (version, body) = self.codec.encode(value).map_err(|error| {
 			ParanoidError::codec(error, Some(self.record_identity(key)), input_index, None)
-		})
+		})?;
+		let format = self
+			.codec
+			.schema()
+			.capabilities()
+			.representation(version.cast_unsigned())
+			.expect("validated writer")
+			.format;
+		let mut stored = representation::header(self.codec.schema_identifier(), format)?;
+		if let Some(keyset) = &self.keyset {
+			let cipher = RecordEncryption::document(
+				keyset,
+				self.entries.ctx.installation_id,
+				self.namespace(),
+				key,
+				&stored,
+				version,
+			)?;
+			stored.extend_from_slice(&cipher.encrypt(body.expose_secret())?);
+		} else {
+			stored.extend_from_slice(body.expose_secret());
+		}
+		Ok((version, stored))
 	}
 
 	fn plan_document_mutation(

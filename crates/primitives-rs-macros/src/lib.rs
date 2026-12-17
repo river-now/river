@@ -56,11 +56,10 @@ use proc_macro::TokenStream;
 ///
 /// The TypeScript name of a named type is its Rust identifier. A
 /// container-level `#[serde(rename = "...")]` does not change that name
-/// because `serde_json` does not write a struct's or an enum's name. A
-/// derived type therefore cannot be rendered when its Rust identifier is a
-/// TypeScript reserved word or `Array`, `Record`, `Blob`, or `FormData`,
-/// which the generated references use for platform types, and such a type
-/// must be renamed.
+/// because `serde_json` does not write a struct's or an enum's name. Type
+/// names and type parameters cannot use TypeScript reserved words, the
+/// global namespace `globalThis`, or the platform types `Array`, `Record`,
+/// `Blob`, and `FormData`.
 ///
 /// # Enums
 ///
@@ -150,7 +149,7 @@ use proc_macro::TokenStream;
 /// field's type, such as `{ post_count: number } & User`. A flattened
 /// `Option<T>` field contributes `T | Record<never, never>` because `serde`
 /// writes no properties for `None`. A flattened map must have
-/// `serde_json::Value` values, which render as `Record<string, unknown>`.
+/// `serde_json::Value` values, which render as `{ [key in string]: unknown }`.
 /// TypeScript requires every property of an intersection with
 /// `Record<string, V>` to have type `V`, including the struct's other
 /// fields, so for a flattened map with other values,

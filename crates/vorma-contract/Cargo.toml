@@ -1,17 +1,26 @@
 [package]
 name = "vorma-contract"
-version = "0.86.0-pre.17"
+version = "0.86.0-pre.18"
 edition = "2024"
 rust-version = "1.94"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/samueljcook/osh"
 description = "Shared URL-path wire codec, protocol constants, and build, declaration, and HTTP/JSON wire types for Vorma crates."
 publish = false
-include = ["/Cargo.toml", "/LICENSE", "/src/**/*.rs", "!**/tests/**"]
+include = [
+	"/Cargo.toml",
+	"/LICENSE",
+	"/src/**/*.rs",
+	"/src/dev-client.js",
+	"!**/tests/**",
+]
 
 [dependencies]
-primitives-rs = { version = "0.0.1-pre.17", default-features = false, features = [
+blake3 = "1.8.5"
+primitives-rs = { version = "0.0.1-pre.18", default-features = false, features = [
+	"cross-origin-protection",
 	"path-matcher",
+	"tsgen",
 ] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["raw_value"] }

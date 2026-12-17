@@ -1,16 +1,20 @@
+import * as Equal from "effect/Equal";
 import * as Schema from "effect/Schema";
 import type * as Component from "effect/ui/Component";
 import type * as Html from "effect/ui/html/Html";
 import type * as View from "effect/ui/View";
+import type { LinkBehaviorProps } from "../browser/link.ts";
 import type { AppContract, RuntimeApp } from "../engine/generated-types.ts";
 import type {
 	NavTarget,
+	PagePattern,
 	ErrorViewPattern,
 	ViewPattern,
 } from "../engine/public-client.ts";
-import type { LinkBehaviorProps } from "../engine/ui-adapter-shared/link.ts";
+import { PATTERN_PROTOCOL } from "../protocol/contract.ts";
 import type {
 	ChildErrorProps,
+	RouteEntry,
 	DefaultErrorProps,
 	ErrorViewProps,
 	ClientLoaderFn,
@@ -23,18 +27,129 @@ import type {
 	ViewOptions as GenericViewOptions,
 	ViewProps as GenericViewProps,
 } from "../ui-adapter/index.ts";
-import type { EFFECT_UI_CONTRACT } from "./contract.ts";
+import { EFFECT_UI_CONTRACT } from "./contract.ts";
 
 /** Slot name declared by Effect UI layout views to render their matched child route. */
 export type OutletSlotName = typeof EFFECT_UI_CONTRACT.slotNames.outlet;
 
-/**
- * Wraps a TypeScript type as an Effect `Schema.Codec` backed by `Schema.Any`.
- * Values compare by identity and are passed through without runtime parsing.
- */
-export function opaqueSchema<Value>(): Schema.Codec<Value, unknown> {
-	return Schema.Any as unknown as Schema.Codec<Value, unknown>;
+// Route props contain a live scope and a retain function. Their identity
+// follows the committed entry. Never hash the resource graph or reconstruct
+// capabilities from a log, even for structurally identical route data.
+export class MountedViewProps {
+	readonly pattern;
+	readonly params;
+	readonly splatValues;
+	readonly input;
+	readonly serverOutput;
+	readonly clientOutput;
+	readonly scope;
+	readonly retainResource;
+	constructor(entry: RouteEntry) {
+		this.pattern = entry.pattern;
+		this.params = entry.params;
+		this.splatValues = entry.splatValues;
+		this.input = entry.input;
+		this.serverOutput = entry.serverOutput;
+		this.clientOutput = entry.clientOutput;
+		this.scope = entry.scope;
+		this.retainResource = entry.retainResource;
+		Equal.byReferenceUnsafe(this);
+	}
 }
+
+export function mountedPropsSchema(pattern?: string) {
+	return Schema.declare<MountedViewProps>(
+		(props): props is MountedViewProps => {
+			return (
+				props instanceof MountedViewProps &&
+				(pattern === undefined || props.pattern === pattern)
+			);
+		},
+		{ toEquivalence: () => Object.is },
+	);
+}
+
+const optionalBoolean = Schema.optional(Schema.Boolean);
+export const navOptionsFields = {
+	replace: optionalBoolean,
+	scrollToTop: optionalBoolean,
+	scrollToHash: optionalBoolean,
+	skipWorkIndicator: optionalBoolean,
+	forceServerPreparation: optionalBoolean,
+	historyState: Schema.optional(Schema.Unknown),
+};
+
+export const pathFields = {
+	pattern: Schema.String,
+	params: Schema.optional(Schema.Record(Schema.String, Schema.String)),
+	splatValues: Schema.optional(Schema.Array(Schema.String)),
+	input: Schema.optional(Schema.Unknown),
+};
+
+const forbidden = Schema.optionalKey(Schema.Never);
+const hrefTarget = {
+	href: Schema.String,
+	pattern: forbidden,
+	params: forbidden,
+	splatValues: forbidden,
+	hash: forbidden,
+	input: forbidden,
+};
+const pageTarget = {
+	...pathFields,
+	hash: Schema.optional(Schema.String),
+	href: forbidden,
+};
+
+export const NavigationTarget = Schema.Union([
+	Schema.Struct(hrefTarget),
+	Schema.Struct(pageTarget),
+]);
+
+export const NavigationRequest = Schema.Union([
+	Schema.Struct({ ...hrefTarget, ...navOptionsFields }),
+	Schema.Struct({ ...pageTarget, ...navOptionsFields }),
+]);
+
+const browserFailureFields = {
+	status: Schema.Number,
+	clientMsg: Schema.String,
+	cause: Schema.Unknown,
+};
+
+const ErrorProps = Schema.Struct({
+	error: Schema.Union([
+		Schema.Struct({
+			kind: Schema.Literal("declared-error"),
+			status: Schema.Number,
+			declaredError: Schema.Unknown,
+		}),
+		Schema.Struct({
+			kind: Schema.Literal("rejection"),
+			status: Schema.Number,
+			clientMsg: Schema.String,
+		}),
+		Schema.Struct({
+			kind: Schema.Literal("undeclared-failure"),
+			status: Schema.Number,
+		}),
+		Schema.Struct({
+			kind: Schema.Literal("client-loader-failure"),
+			pattern: Schema.String,
+			...browserFailureFields,
+		}),
+		Schema.Struct({
+			kind: Schema.Literal("render-failure"),
+			pattern: Schema.UndefinedOr(Schema.String),
+			...browserFailureFields,
+		}),
+		Schema.Struct({
+			kind: Schema.Literal("transport-failure"),
+			pattern: Schema.UndefinedOr(Schema.String),
+			...browserFailureFields,
+		}),
+	]),
+});
 
 /**
  * Props received by an Effect UI view component for `Pattern` and its
@@ -66,15 +181,11 @@ export type { DefaultErrorProps };
  * narrower prop schemas or wider optional fields compose cleanly with
  * `createView`'s generic inference while still rejecting incompatible props.
  */
-export type EffectUiViewComponent<Props, R = unknown> = {
-	readonly [Component.TypeId]: {
-		readonly _R: (_: never) => R;
-	};
-	/** Underlying Effect UI component definition metadata, including declared slots. */
-	readonly definition: Component.Definition.Any;
-	/** Component initialization function receiving the route view props. */
-	readonly init: (props: Props) => unknown;
-};
+export type EffectUiViewComponent<
+	Props,
+	R = unknown,
+> = Component.Mountable.Any &
+	Pick<Component.Mountable.Members<Props, unknown, R>, "init">;
 
 /** A pure HTML view reads the current props and explicitly places any child outlet. */
 export type ReadOnlyViewFn<
@@ -96,18 +207,13 @@ export type EffectUiErrorComponent<Props, R = unknown> =
 	| ReadOnlyViewFn<Props, never, R>;
 
 /** Runtime-erased Effect UI component stored inside a `ViewDef` or UI adapter context. */
-export type EffectUiRuntimeComponent = Component.Mountable<
-	unknown,
-	unknown,
-	unknown,
-	never
->;
+export type EffectUiRuntimeComponent = Component.Any;
 
 /**
  * Typed `props` schema helper for an Effect UI route view component.
  *
  * Pass the route pattern to infer `params`, `input`, and `serverOutput` from
- * `vorma.gen.ts` (ready output on `"blocking"` routes, `LayerDataState` on
+ * `vorma.gen.app.ts` (ready output on `"blocking"` routes, `LayerDataState` on
  * `"immediate"` routes with a server loader, or `undefined` on client-only
  * routes). When the view defines a `clientLoader`, pass that function as the
  * second argument to infer `clientOutput` automatically (also wrapped in
@@ -122,8 +228,10 @@ export function viewPropsSchema<
 	pattern: Pattern,
 	clientLoaderFn?: ClientLoaderFn<RuntimeApp, NoInfer<Pattern>, ClientOutput>,
 ): Schema.Codec<ViewProps<RuntimeApp, Pattern, ClientOutput>, unknown>;
-export function viewPropsSchema(): Schema.Codec<unknown, unknown> {
-	return opaqueSchema<unknown>();
+export function viewPropsSchema(
+	pattern: string,
+): Schema.Codec<unknown, unknown> {
+	return mountedPropsSchema(pattern);
 }
 
 /** Typed `props` schema helper for an Effect UI dedicated not-found view component. */
@@ -131,7 +239,7 @@ export function notFoundViewPropsSchema<ClientOutput = undefined>(
 	clientLoaderFn?: NotFoundClientLoaderFn<RuntimeApp, ClientOutput>,
 ): Schema.Codec<NotFoundViewProps<RuntimeApp, ClientOutput>, unknown>;
 export function notFoundViewPropsSchema(): Schema.Codec<unknown, unknown> {
-	return opaqueSchema<unknown>();
+	return mountedPropsSchema(PATTERN_PROTOCOL.notFoundPattern);
 }
 
 /** Options accepted by `@vorma/client/effect-ui`'s `createNotFoundView`. */
@@ -149,7 +257,7 @@ export function errorViewPropsSchema<
 	const Pattern extends ErrorViewPattern<RuntimeApp>,
 >(pattern: Pattern): Schema.Codec<ErrorViewProps<RuntimeApp, Pattern>, unknown>;
 export function errorViewPropsSchema(): Schema.Codec<unknown, unknown> {
-	return opaqueSchema<unknown>();
+	return ErrorProps;
 }
 
 /** Typed props for a layout's descendant error component. */
@@ -157,7 +265,7 @@ export function childErrorPropsSchema(): Schema.Codec<
 	ChildErrorProps,
 	unknown
 > {
-	return opaqueSchema<ChildErrorProps>();
+	return ErrorProps;
 }
 
 /** Typed `props` schema helper for `defaultErrorComponent`. */
@@ -165,7 +273,7 @@ export function defaultErrorPropsSchema(): Schema.Codec<
 	DefaultErrorProps<RuntimeApp>,
 	unknown
 > {
-	return opaqueSchema<DefaultErrorProps<RuntimeApp>>();
+	return ErrorProps;
 }
 
 /** Options accepted by `@vorma/client/effect-ui`'s `createView`. */
@@ -203,18 +311,46 @@ export type LinkDefaultHtmlProps = {
 	readonly rel?: string | undefined;
 	/** Additional default HTML attributes applied to every `Link` anchor. */
 	readonly attrs?:
-		| Readonly<Record<string, string | boolean | number | undefined>>
+		| (Readonly<Record<string, string | boolean | number | undefined>> &
+				Html.AriaAttributes &
+				Pick<Html.Attributes, "role"> & {
+					readonly style?: never;
+					readonly href?: never;
+				})
 		| undefined;
 };
 
-/** Default props shared by every `Link`; props or attributes on an individual `Link` take precedence. */
+export function checkDefaultLinkAttrs(
+	defaults: LinkDefaultHtmlProps | undefined,
+) {
+	for (const name of Object.keys(defaults?.attrs ?? {})) {
+		const lower = name.toLowerCase();
+		if (
+			lower === EFFECT_UI_CONTRACT.attrs.style ||
+			lower === EFFECT_UI_CONTRACT.attrs.href
+		) {
+			throw new TypeError(
+				`Link owns ${name}. Supply the destination with to and dynamic styles with style.`,
+			);
+		}
+	}
+}
+
+/** Each `Link` inherits these defaults for omitted and explicitly undefined props. */
 export type DefaultLinkProps = Partial<
 	LinkBehaviorProps & LinkDefaultHtmlProps
 >;
 
 /** Props accepted by the headless Effect UI `Link` component. */
-export type LinkProps<App extends AppContract> = NavTarget<App> &
-	LinkBehaviorProps & {
-		/** Optional explicit `aria-current` override when active. */
-		readonly "aria-current"?: Html.AriaAttributes["aria-current"];
-	};
+export type LinkProps<
+	App extends AppContract,
+	Pattern extends PagePattern<App> = PagePattern<App>,
+> = LinkBehaviorProps & {
+	/** A typed page or a raw href. The target can be forwarded intact. */
+	readonly to: NavTarget<App, Pattern>;
+	/** CSSOM overrides in declaration order. Undefined inherits a default. Use false or null to clear it. */
+	readonly style?: Html.Style | undefined;
+	/** Optional explicit `aria-current` override when active. */
+	readonly [EFFECT_UI_CONTRACT.attrs
+		.ariaCurrent]?: Html.AriaAttributes[typeof EFFECT_UI_CONTRACT.attrs.ariaCurrent];
+};

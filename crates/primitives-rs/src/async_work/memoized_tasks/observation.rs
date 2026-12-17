@@ -95,7 +95,8 @@ pub enum TaskEventKind {
 		/// Process-local identity of the removed task.
 		task_id: u64,
 	},
-	/// Runtime closure cancelled shared runs and cleared shared caches.
+	/// The runtime requested cancellation of shared runs and detached its caches.
+	/// Cleanup may still be in progress.
 	RuntimeClosed,
 }
 /// A bounded telemetry event. Concurrent events follow channel send order;

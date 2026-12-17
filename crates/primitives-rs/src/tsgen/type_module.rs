@@ -17,6 +17,9 @@ pub enum PhaseNaming {
 	/// disambiguate unrelated Rust types that share a simple name using their
 	/// shortest distinguishing module-path prefix.
 	SharedDisambiguated,
+	/// Preserve each phase exactly and resolve collisions without exposing
+	/// application module paths. Unambiguous names stay unchanged.
+	ExactDisambiguated,
 	/// Keep each phase exact and append the supplied suffix to each phase's name.
 	Separate {
 		/// Suffix for deserialize definitions, such as `Input`.
@@ -55,6 +58,8 @@ pub enum ModuleError {
 		/// Specific mismatch.
 		reason: String,
 	},
+	/// A recursive alias cannot be expressed within TypeScript's declaration rules.
+	RecursiveAlias(super::Error),
 	/// A definition contains an invalid TypeScript name or unsupported wire value.
 	Render {
 		/// Definition name, or `None` for a standalone reference.
@@ -78,6 +83,7 @@ impl std::fmt::Display for ModuleError {
 			Self::InvalidParameter { name, reason } => {
 				write!(f, "invalid type parameter {name}: {reason}")
 			}
+			Self::RecursiveAlias(error) => error.fmt(f),
 			Self::Render { name, source } => match name {
 				Some(name) => write!(f, "the type {name}: {source}"),
 				None => source.fmt(f),
@@ -89,6 +95,7 @@ impl std::error::Error for ModuleError {
 	fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
 		match self {
 			Self::Render { source, .. } => Some(source),
+			Self::RecursiveAlias(error) => Some(error),
 			_ => None,
 		}
 	}
@@ -107,6 +114,25 @@ pub struct TypeModule {
 	keys: BTreeMap<String, String>,
 }
 
+/// Render a complete set of resolved declarations in input order.
+pub fn render_resolved_module(definitions: &[TypeDef]) -> Result<Vec<String>, ModuleError> {
+	let aliases = super::recursive_aliases::recursive_alias_replacements(definitions)
+		.map_err(ModuleError::RecursiveAlias)?;
+	definitions
+		.iter()
+		.enumerate()
+		.map(|(index, def)| {
+			let mut source = String::new();
+			let def = aliases.get(&index).unwrap_or(def);
+			render_exported_type_def(def, &mut source).map_err(|source| ModuleError::Render {
+				name: Some(def.name().to_owned()),
+				source,
+			})?;
+			Ok(source)
+		})
+		.collect()
+}
+
 impl TypeModule {
 	/// Resolve all collected definitions with an explicit phase naming policy.
 	pub fn new(registry: TypeRegistry, phase_naming: PhaseNaming) -> Result<Self, ModuleError> {
@@ -117,7 +143,9 @@ impl TypeModule {
 			.collect();
 		let mut names = BTreeMap::new();
 		let mut groups = BTreeMap::<String, Vec<TypeDef>>::new();
-		if phase_naming == PhaseNaming::SharedDisambiguated {
+		if phase_naming == PhaseNaming::ExactDisambiguated {
+			assign_exact_names(&originals, &mut names, &mut groups);
+		} else if phase_naming == PhaseNaming::SharedDisambiguated {
 			assign_disambiguated_names(&originals, &mut names, &mut groups);
 		} else {
 			for def in originals.values() {
@@ -224,8 +252,7 @@ impl TypeModule {
 			));
 		}
 		for def in &module.definitions {
-			let mut checked = String::new();
-			render_exported_type_def(def, &mut checked).map_err(|source| ModuleError::Render {
+			super::render::validate_type_def(def).map_err(|source| ModuleError::Render {
 				name: Some(def.name().to_owned()),
 				source,
 			})?;
@@ -252,13 +279,7 @@ impl TypeModule {
 
 	/// Render every definition as an exported declaration, preserving documentation.
 	pub fn render(&self) -> Result<String, ModuleError> {
-		let mut source = String::new();
-		for def in &self.definitions {
-			render_exported_type_def(def, &mut source).map_err(|source| ModuleError::Render {
-				name: Some(def.name().to_owned()),
-				source,
-			})?;
-		}
+		let mut source = render_resolved_module(&self.definitions)?.concat();
 		if source.is_empty() {
 			source.push_str("export {};\n");
 		}
@@ -336,6 +357,48 @@ fn rename_references(
 		)),
 		_ => None,
 	})
+}
+
+fn assign_exact_names(
+	originals: &BTreeMap<String, TypeDef>,
+	names: &mut BTreeMap<String, String>,
+	groups: &mut BTreeMap<String, Vec<TypeDef>>,
+) {
+	let mut counts = BTreeMap::new();
+	for def in originals.values() {
+		*counts.entry(def.name()).or_insert(0usize) += 1;
+	}
+	let mut reserved = counts
+		.keys()
+		.map(|name| name.to_string())
+		.collect::<BTreeSet<_>>();
+	let mut next_by_base = BTreeMap::new();
+	for def in originals.values() {
+		let name = if counts[def.name()] == 1 {
+			def.name().to_owned()
+		} else {
+			let phase = match split_phase_key(def.key()) {
+				Some((_, TypePhase::Deserialize)) => "Input",
+				Some((_, TypePhase::Serialize)) => "Output",
+				None => "",
+			};
+			let base = format!("{}{phase}", def.name());
+			let next = next_by_base.entry(base.clone()).or_insert(1usize);
+			loop {
+				let candidate = if *next == 1 {
+					base.clone()
+				} else {
+					format!("{base}_{next}")
+				};
+				*next += 1;
+				if reserved.insert(candidate.clone()) {
+					break candidate;
+				}
+			}
+		};
+		names.insert(def.key().to_owned(), name.clone());
+		groups.insert(name, vec![def.clone()]);
+	}
 }
 
 fn assign_disambiguated_names(

@@ -5,6 +5,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import * as Option from "effect/Option";
 import type * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import * as Result from "effect/Result";
 import * as Scope from "effect/Scope";
@@ -13,16 +14,19 @@ import { getErrorMsg } from "primitives-ts/error-msgs";
 import { preloadAssetsEffect } from "./asset-preload.ts";
 import { clientStateAtom, coreStateAtom } from "./atoms.ts";
 import { awaitReady, closeBootMetadata, settleBoot } from "./boot-metadata.ts";
+import type { AdmittedBootstrap } from "./boot.ts";
 import { bootClient } from "./boot.ts";
 import { createClientCache } from "./client-cache.ts";
 import { createClientLoaderRegistry } from "./client-loaders.ts";
+import { invalidateMountedRecords } from "./coherence.ts";
 import {
 	interruptFrameCommitWaiters,
 	releaseAllUnreleasedOutputs,
 } from "./commit.ts";
 import { INITIAL_CORE_STATE } from "./core-state.ts";
 import type { ClientCtx, RendererBinding } from "./ctx.ts";
-import { callApiEndpointEffect } from "./endpoints.ts";
+import { registerClientService } from "./ctx.ts";
+import { callApiEndpointEffect, streamApiEndpointOnCtx } from "./endpoints.ts";
 import type { RevalidationError } from "./errors.ts";
 import {
 	AssetPreloadError,
@@ -30,11 +34,7 @@ import {
 	NavError,
 	PrefetchError,
 } from "./errors.ts";
-import {
-	createClientEvents,
-	registerNavFailureReporter,
-	reportFailure,
-} from "./events.ts";
+import { createClientEvents, reportFailure } from "./events.ts";
 import { INITIAL_FRESHNESS, retireDemand } from "./freshness.ts";
 import type { RuntimeApp } from "./generated-types.ts";
 import type {
@@ -46,6 +46,7 @@ import type { NavigationHost } from "./host.ts";
 import { checkHistoryDelta } from "./host.ts";
 import { createImmediatePackRegistry } from "./immediate-packs.ts";
 import { cancelActiveImmediateReconciliation } from "./immediate-reconciliation.ts";
+import { createLiveInvalidation } from "./live-invalidation.ts";
 import { closeActiveCandidate, restartPendingNav, startNav } from "./nav.ts";
 import { evictQueryCache, refreshActiveQueries } from "./queries.ts";
 import { closeRendererEffect } from "./renderer-ownership.ts";
@@ -73,6 +74,7 @@ import {
 import type {
 	SharedClientOptions,
 	InvalidateClientDataOptions,
+	RevalidationOptions,
 	NavOptions,
 	NavResult,
 	PrefetchResult,
@@ -90,6 +92,7 @@ document singletons or module-level mutable globals.
 */
 
 export function createClientCtx(input: {
+	readonly clientContract: ClientCtx["clientContract"];
 	readonly host: NavigationHost<any>;
 	readonly registry: AtomRegistry.AtomRegistry;
 	readonly services?: Context.Context<never>;
@@ -124,6 +127,26 @@ export function createClientCtx(input: {
 				source: "redirect",
 				read: redirectInput.read,
 			});
+		},
+		clientContract: input.clientContract,
+		restartPendingNav: () => restartPendingNav(ctx),
+		invalidatedRecords: new WeakSet(),
+		firstReusableSequence: 0,
+		syncLiveInvalidation: createLiveInvalidation(() => ctx),
+		replacePendingPageReads: () => {
+			const needsFreshPage =
+				ctx.activeImmediateReconciliation !== undefined ||
+				ctx.activeRevalidation !== undefined;
+			cancelActiveImmediateReconciliation(ctx);
+			cancelActiveRevalidation(ctx, { abandonRunningAttempt: true });
+			if (needsFreshPage) {
+				registerRevalidationDemand(ctx, {
+					immediate: false,
+					skipWorkIndicator: true,
+					waiter: undefined,
+				});
+			}
+			restartPendingNav(ctx);
 		},
 		host: input.host,
 		options: input.options,
@@ -188,6 +211,7 @@ function advanceGeneration(ctx: ClientCtx): void {
 		documentScope: previous.documentScope,
 		getServices: previous.getServices,
 	};
+	ctx.syncLiveInvalidation();
 	closeScope(previous.scope);
 	evictQueryCache(ctx);
 	ctx.clientLoaderRegistry.clearConfirmedPaths();
@@ -204,7 +228,9 @@ function advanceGeneration(ctx: ClientCtx): void {
 
 export type ManagedClient = {
 	readonly client: VormaClientService<RuntimeApp>;
-	readonly boot: () => Effect.Effect<void, ClientBootError>;
+	readonly boot: (
+		admitted?: AdmittedBootstrap,
+	) => Effect.Effect<void, ClientBootError>;
 	readonly dispose: () => void;
 	readonly disposeEffect: () => Effect.Effect<void>;
 };
@@ -399,9 +425,9 @@ export function createManagedClientFromCtx(ctx: ClientCtx): ManagedClient {
 		});
 	}
 
-	function revalidate(options?: {
-		readonly skipWorkIndicator?: boolean;
-	}): Effect.Effect<RevalidationResult, RevalidationError> {
+	function revalidate(
+		options?: RevalidationOptions,
+	): Effect.Effect<RevalidationResult, RevalidationError> {
 		return Effect.gen(function* () {
 			yield* awaitReady(ctx);
 			return yield* requestRevalidation({
@@ -433,15 +459,23 @@ export function createManagedClientFromCtx(ctx: ClientCtx): ManagedClient {
 					evictRouteCacheSelection(ctx, selection);
 				}
 				const endpoints = new Set(options.endpoints);
+				const currentFrame = getCoreState(ctx).frame;
+				const selectedPage =
+					currentFrame !== undefined &&
+					// A local edit changes the visible destination but keeps the
+					// data of the original read. Both select this mounted page.
+					(checkSelectedPage(selection, currentFrame) ||
+						selection.destinations.has(
+							currentFrame.cacheWrite.destination,
+						));
 				if (options.skipRevalidate === true) {
+					if (selectedPage) {
+						invalidateMountedRecords(ctx);
+					}
 					evictQueryCache(ctx, endpoints);
 					return { kind: "revalidated" as const };
 				}
-				const currentFrame = getCoreState(ctx).frame;
-				if (
-					currentFrame !== undefined &&
-					checkSelectedPage(selection, currentFrame)
-				) {
+				if (selectedPage) {
 					return yield* requestRevalidation({
 						immediate: true,
 						skipWorkIndicator: false,
@@ -449,7 +483,7 @@ export function createManagedClientFromCtx(ctx: ClientCtx): ManagedClient {
 					});
 				}
 				return yield* Effect.flatten(
-					awaitFreshReads(refreshActiveQueries(ctx, endpoints)),
+					awaitFreshReads(refreshActiveQueries(ctx, { endpoints })),
 				);
 			}
 			advanceGeneration(ctx);
@@ -526,6 +560,9 @@ export function createManagedClientFromCtx(ctx: ClientCtx): ManagedClient {
 		prefetch,
 		preloadAssets,
 		toHref: toTargetHref,
+		streamApiEndpoint: ((call: RawApiEndpointCall, options) => {
+			return streamApiEndpointOnCtx(ctx, call, options);
+		}) as VormaClientService<RuntimeApp>["streamApiEndpoint"],
 		callApiEndpoint: (call) => {
 			return callApiEndpointEffect(ctx, call as RawApiEndpointCall, {
 				endsWithGeneration: true,
@@ -536,13 +573,20 @@ export function createManagedClientFromCtx(ctx: ClientCtx): ManagedClient {
 		trackWork: (effect) => trackWorkOnCtx(ctx, effect),
 		events: ctx.clientEvents.events,
 		syncUrl: (options) => syncUrlOnCtx(ctx, options),
-		getState: Effect.sync(() => ctx.registry.get(clientStateAtom)),
+		getState: Effect.sync(() => {
+			return getCoreState(ctx).lifecycle === "disposed"
+				? Option.none()
+				: ctx.registry.get(clientStateAtom);
+		}),
 	};
-	registerNavFailureReporter(client, (error) => {
-		reportFailure(ctx, "nav", error);
+	registerClientService(client, {
+		ctx,
+		reportNavFailureFn: (error) => reportFailure(ctx, "nav", error),
 	});
 
-	function boot(): Effect.Effect<void, ClientBootError> {
+	function boot(
+		admitted?: AdmittedBootstrap,
+	): Effect.Effect<void, ClientBootError> {
 		return Effect.suspend(() => {
 			if (getCoreState(ctx).lifecycle !== "pre-boot") {
 				return Effect.fail(
@@ -563,7 +607,7 @@ export function createManagedClientFromCtx(ctx: ClientCtx): ManagedClient {
 				};
 			});
 			return ctx.runtime.provideServices(
-				bootClient(ctx).pipe(Effect.onError(disposeEffect)),
+				bootClient(ctx, admitted).pipe(Effect.onError(disposeEffect)),
 			);
 		});
 	}

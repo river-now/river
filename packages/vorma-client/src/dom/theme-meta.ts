@@ -1,4 +1,5 @@
 import {
+	DOCUMENT_PROTOCOL,
 	THEME_META_LIGHT_ATTR,
 	THEME_META_DARK_ATTR,
 	THEME_PREFERENCE_DARK,
@@ -12,7 +13,10 @@ export function applyThemeMeta(meta: HTMLMetaElement): void {
 	const content = meta.getAttribute(
 		dark ? THEME_META_DARK_ATTR : THEME_META_LIGHT_ATTR,
 	);
-	if (content !== null && meta.getAttribute("content") !== content) {
+	if (
+		content !== null &&
+		meta.getAttribute(DOCUMENT_PROTOCOL.attrs.content) !== content
+	) {
 		meta.content = content;
 	}
 }
