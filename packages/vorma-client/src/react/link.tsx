@@ -13,6 +13,7 @@ import type {
 	TouchEvent,
 } from "react";
 import {
+	checkHoverPointer,
 	computeLinkStateAttrsFromSnapshot,
 	createLinkInteraction,
 	pickDefinedNavOptions,
@@ -21,7 +22,7 @@ import {
 import type { LinkBehavior, LinkBehaviorProps } from "../browser/link.ts";
 import type { AppContract, RuntimeApp } from "../engine/generated-types.ts";
 import type { NavTarget, PagePattern } from "../engine/public-client.ts";
-import { DOCUMENT_PROTOCOL } from "../protocol/contract.ts";
+import { DOCUMENT_PROTOCOL, POINTER_TYPES } from "../protocol/contract.ts";
 import {
 	linkSnapshotAtomFamily,
 	makeLinkAtomKey,
@@ -178,12 +179,16 @@ export function Link(props: LinkProps<RuntimeApp>): ReactElement {
 	}
 
 	function handlePointerEnter(event: PointerEvent<HTMLAnchorElement>): void {
-		interaction.startIntent("pointer");
+		if (checkHoverPointer(event.pointerType)) {
+			interaction.startIntent("hover");
+		}
 		onPointerEnter?.(event);
 	}
 
 	function handlePointerLeave(event: PointerEvent<HTMLAnchorElement>): void {
-		interaction.endIntent("pointer");
+		if (checkHoverPointer(event.pointerType)) {
+			interaction.endIntent("hover");
+		}
 		onPointerLeave?.(event);
 	}
 
@@ -203,12 +208,12 @@ export function Link(props: LinkProps<RuntimeApp>): ReactElement {
 	}
 
 	function handlePointerCancel(event: PointerEvent<HTMLAnchorElement>): void {
-		interaction.cancelPointer();
+		interaction.cancelPointer(event.pointerType);
 		onPointerCancel?.(event);
 	}
 
 	function handleTouchCancel(event: TouchEvent<HTMLAnchorElement>): void {
-		interaction.cancelPointer();
+		interaction.cancelPointer(POINTER_TYPES.touch);
 		onTouchCancel?.(event);
 	}
 

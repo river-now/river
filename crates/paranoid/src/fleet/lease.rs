@@ -39,7 +39,7 @@ pub const MAX_HOLDER_ID_LEN: usize = 512;
 /// Minimum accepted positive lease duration.
 pub const MIN_CLAIM_DURATION: StdDuration = StdDuration::from_secs(1);
 
-/// Longest claim whose expiry fits the database clock's supported range.
+/// Longest claim duration that the database clock supports.
 pub const MAX_CLAIM_DURATION: StdDuration = c::MAX_DATABASE_DELAY;
 
 const LEASE_TOKEN_LEN: usize = 32;
@@ -90,11 +90,7 @@ impl PgLease {
 		&self,
 		database: impl Database<Read>,
 	) -> Result<Option<PgLeaseHolder>, ParanoidError> {
-		let _work = self
-			.ctx
-			.lifecycle
-			.enter_work()
-			.ok_or_else(ParanoidError::runtime_stopped)?;
+		let _work = self.ctx.lifecycle.enter_database_work(&database)?;
 		fetch_live_lease_holder_detached_in_domain(
 			database,
 			&self.ctx.layout,
@@ -149,13 +145,9 @@ impl PgLease {
 		&self,
 		database: impl Database<Write>,
 		duration: ClaimDuration,
-		before_commit: impl FnOnce(&mut Tx<'_, Write>, Option<PgLeaseClaim>) -> R,
+		before_commit_fn: impl FnOnce(&mut Tx<'_, Write>, Option<PgLeaseClaim>) -> R,
 	) -> Result<R, ParanoidError> {
-		let _work = self
-			.ctx
-			.lifecycle
-			.enter_work()
-			.ok_or_else(ParanoidError::runtime_stopped)?;
+		let _work = self.ctx.lifecycle.enter_database_work(&database)?;
 		let holder_id = HolderPrefix::generate_holder_id_for_prefix(&self.ctx.holder_prefix)?;
 		let lease_token = Token::generate()?;
 		let usable_until = duration.deadline()?;
@@ -204,7 +196,7 @@ impl PgLease {
 			},
 			async |tx, row| validate_lease_grant(tx, &ctx.layout, domain, key, row).await,
 			|tx, acquired| {
-				before_commit(
+				before_commit_fn(
 					tx,
 					acquired.map(|(fencing_token, expires_at)| {
 						PgLeaseClaim::from_parts(
@@ -266,11 +258,7 @@ impl PgLease {
 		duration: ClaimDuration,
 		next_token: Token,
 	) -> Result<Option<PgLeaseClaim>, ParanoidError> {
-		let _work = self
-			.ctx
-			.lifecycle
-			.enter_work()
-			.ok_or_else(ParanoidError::runtime_stopped)?;
+		let _work = self.ctx.lifecycle.enter_database_work(&database)?;
 		if claim.key() != &self.key {
 			return Ok(None);
 		}

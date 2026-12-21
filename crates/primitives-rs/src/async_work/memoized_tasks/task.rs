@@ -1,7 +1,7 @@
 use super::observation::{
 	ObservationGuard, ObservationKind, ObservedOutcome, TaskEventKind, TaskInfo, emit,
 };
-use crate::coherence::{Access, AccessPlan, Freshness, ReadCollector, ReadSet, Reuse};
+use crate::coherence::{Access, AccessPlan, Freshness, PendingRead, ReadCollector, ReadSet, Reuse};
 use std::any::Any;
 use std::collections::HashMap;
 use std::fmt;
@@ -20,8 +20,9 @@ use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, Span};
 
 use super::runtime::{
-	ClearCache, CtxRole, RunCtx, RunId, RunRole, RuntimeState, TaskCtx, TaskIdentity, WaitGuard,
-	WaitPath, allocate_id, lock,
+	ClearCache, CtxRole, CtxState, MemoizationBudget, MemoizedSlot, RunCtx, RunId, RunRole,
+	RuntimeState, ScopeSharing, TaskCtx, TaskIdentity, TaskScope, WaitGuard, WaitPath, allocate_id,
+	lock,
 };
 use super::shared_cache::{RetainedResultInsertion, SharedCache};
 
@@ -42,15 +43,6 @@ pub enum RetentionTtl {
 	Forever,
 }
 
-/// How many completed successful results a shared task keeps in one runtime.
-#[derive(Clone, Copy, Debug)]
-pub enum RetentionLimit {
-	/// Evicts the least recently used results above this limit.
-	Bounded(NonZeroUsize),
-	/// Keeps any number of results.
-	Unbounded,
-}
-
 /// How task contexts in one runtime share work when the caller can validate
 /// its freshness. Without a sharing policy, a task memoizes its outcomes
 /// within each context only.
@@ -64,8 +56,9 @@ pub enum TaskSharing {
 	RetainResults {
 		/// How long a successful result is kept after its run completes.
 		ttl: RetentionTtl,
-		/// How many successful results are kept.
-		result_limit: RetentionLimit,
+		/// Maximum successful results across all bindings of this task in one runtime.
+		/// Insertion evicts the least recently used results when necessary.
+		result_limit: NonZeroUsize,
 	},
 }
 
@@ -89,13 +82,15 @@ pub struct SharedTaskPanic {
 	pub task: TaskInfo,
 }
 
-/// An application failure, a cancellation, or a dependency cycle.
+/// A task failure or a reason that the runtime could not complete the call.
 #[derive(Debug)]
 pub enum Error<Failure> {
 	/// The body failed. Every caller of the run receives the same failure.
 	Failed(Arc<Failure>),
 	/// The call was cancelled. A cancellation is never memoized or retained.
 	Cancelled,
+	/// The runtime reached its pending call limit. The body did not start for this call.
+	AtCapacity,
 	/// The call would make runs wait on one another forever.
 	Cycle {
 		/// Where the task that the rejected call tried to run was defined.
@@ -108,6 +103,7 @@ impl<Failure> Clone for Error<Failure> {
 		match self {
 			Self::Failed(error) => Self::Failed(Arc::clone(error)),
 			Self::Cancelled => Self::Cancelled,
+			Self::AtCapacity => Self::AtCapacity,
 			Self::Cycle { task_location } => Self::Cycle { task_location },
 		}
 	}
@@ -131,6 +127,7 @@ impl<Failure: fmt::Display> fmt::Display for Error<Failure> {
 		match self {
 			Self::Failed(error) => error.fmt(formatter),
 			Self::Cancelled => formatter.write_str("task cancelled"),
+			Self::AtCapacity => formatter.write_str("task runtime reached its pending call limit"),
 			Self::Cycle { task_location } => write!(
 				formatter,
 				"task cycle detected while resolving the task defined at {task_location}"
@@ -144,9 +141,12 @@ impl<Failure: fmt::Debug + fmt::Display> std::error::Error for Error<Failure> {}
 /// Input-keyed asynchronous work. Calls with equal input in one task context
 /// can share a run and reuse its outcome while the dependencies remain valid.
 ///
-/// A task body reads the application state from [`TaskCtx::state`]. Every
-/// caller-dependent fact such as a viewer or a tenant belongs in the input.
-/// Record dependencies on mutable data through [`TaskCtx::reads`].
+/// Before calling [`Task::run`], ensure that equal inputs within the scope's
+/// binding authorize the same work, intermediate data, success and failure.
+/// Include any remaining variation in the input. Use [`TaskScope::isolated`]
+/// when equivalence is unknown. A body cannot undo an earlier join.
+/// Read mutable data through [`TaskCtx::reader`]. The application must cover
+/// captured handles and globals too.
 ///
 /// A task is usually a static in a `std::sync::LazyLock`.
 pub struct Task<State, Input, Output, Failure> {
@@ -223,8 +223,15 @@ where
 	/// Resolves an input by returning a memoized outcome, joining a run
 	/// in progress, or starting a run. Each run executes as its
 	/// own Tokio task in the tracing span of the call that started it.
+	/// A caller can join a run only while its validation covers the run and
+	/// every pending nested task. An observed source deadline prevents new
+	/// joins until the result can be checked against the source clock.
+	/// Callers that already joined continue to share the outcome.
+	///
 	/// Dropping the returned future ends this caller's part in the run, and
-	/// the run stops when its last caller leaves.
+	/// the run stops when its last caller leaves. An interrupted call preserves
+	/// the earliest source deadline observed by the run and its nested tasks
+	/// as a retry hint without certifying the caller's result.
 	///
 	/// # Panics
 	/// When the body panics, every caller still waiting on the run unwinds.
@@ -234,17 +241,29 @@ where
 	/// start another run even if the prior one performed effects before it
 	/// panicked.
 	pub async fn run(&self, ctx: &TaskCtx<State>, input: Input) -> Result<Arc<Output>, Failure> {
+		let mut pending = ctx.reads().pending();
 		let observation = ObservationGuard::new(
 			&ctx.state.runtime.events,
 			self.info(),
 			ObservationKind::Call,
 		);
+		let Some(_active_call) = ctx.state.runtime.admit_call() else {
+			if let Some(observation) = observation {
+				observation.finish(ObservedOutcome::AtCapacity);
+			}
+			return Err(Error::AtCapacity);
+		};
+		// Keep the caller's input alive until both cache locks have been released.
+		let input = SharedInput {
+			scope: ctx.state.sharing.clone(),
+			input,
+		};
 		let span = Span::current();
 		let outcome = match &ctx.role {
-			CtxRole::Root => {
+			CtxRole::Root | CtxRole::Isolated => {
 				self.select_local_run(ctx, &input, &span)
 					.await
-					.into_outcome(self.location)
+					.into_outcome(self.location, &mut pending)
 					.await
 			}
 			CtxRole::Run(run) => {
@@ -260,31 +279,31 @@ where
 				};
 				// Polling the selection first starts a new run before cancellation is
 				// observed, so the run's cleanup guard always exists.
-				let outcome = tokio::select! {
+				tokio::select! {
 					biased;
-					outcome = selection.into_outcome(self.location) => outcome,
+					outcome = selection.into_outcome(self.location, &mut pending) => outcome,
 					() = run.cancel.cancelled() => {
 						if let Some(observation) = observation {
 							observation.finish(ObservedOutcome::Cancelled);
 						}
 						return Err(Error::Cancelled);
 					}
-				};
-				if matches!(outcome, RunOutcome::Settled(..)) && run.cancel.is_cancelled() {
-					if let Some(observation) = observation {
-						observation.finish(ObservedOutcome::Cancelled);
-					}
-					return Err(Error::Cancelled);
 				}
-				outcome
 			}
 		};
 		match outcome {
 			RunOutcome::Settled(outcome, reads) => {
 				if let Some(reads) = &reads {
 					ctx.reads().inherit(reads);
-				} else {
-					ctx.reads().unprovable();
+				}
+				if matches!(&ctx.role, CtxRole::Run(run) if run.cancel.is_cancelled()) {
+					if let Some(observation) = observation {
+						observation.finish(ObservedOutcome::Cancelled);
+					}
+					return Err(Error::Cancelled);
+				}
+				if reads.is_some() {
+					pending.complete();
 				}
 				if let Some(observation) = observation {
 					observation.finish(classify_outcome(&outcome));
@@ -292,7 +311,6 @@ where
 				outcome
 			}
 			RunOutcome::Panicked(panic) => {
-				ctx.reads().unprovable();
 				if let Some(observation) = observation {
 					observation.finish(ObservedOutcome::Panicked);
 				}
@@ -331,7 +349,7 @@ where
 			// validation that can cover it, then recheck under the lock.
 			if !matches!(
 				lock(cache).entries.get(input),
-				Some(LocalEntry::Done(_, reads)) if runtime.coherence.can_validate(reads, freshness)
+				Some(LocalEntry::Done { reads, .. }) if runtime.coherence.can_validate(reads, freshness)
 			) {
 				return None;
 			}
@@ -342,9 +360,10 @@ where
 	async fn select_local_run(
 		&self,
 		ctx: &TaskCtx<State>,
-		input: &Input,
+		shared_input: &SharedInput<Input>,
 		span: &Span,
 	) -> RunSelection<Output, Failure> {
+		let input = &shared_input.input;
 		let runtime = &ctx.state.runtime;
 		let caller = ctx.role.run_id();
 		let cache = ctx
@@ -373,7 +392,7 @@ where
 		}
 		let entry = local.entries.get(input);
 		let mut isolated = matches!(access, Access::Bypass);
-		if let Some(LocalEntry::Done(outcome, reads)) = entry
+		if let Some(LocalEntry::Done { outcome, reads, .. }) = entry
 			&& runtime.coherence.is_current(reads)
 		{
 			if access.covers(reads.freshness(), &runtime.coherence) {
@@ -404,14 +423,15 @@ where
 			}
 		}
 		let (run_id, wait) = runtime.new_run(caller);
-		let shared = if let Some(sharing) = self.sharing {
+		let request_only = matches!(shared_input.scope, ScopeSharing::RequestOnly);
+		let shared = if let Some(sharing) = self.sharing.filter(|_| !request_only) {
 			if isolated {
 				None
 			} else {
 				self.select_shared(
 					SharedCall {
 						ctx,
-						input,
+						input: shared_input,
 						span,
 						access,
 						run_id,
@@ -427,13 +447,32 @@ where
 		// Every joiner must observe changes to that body's live collector.
 		let (reads, body) = match shared {
 			Some(RunSelection::Outcome(outcome, reads)) => {
-				removed_local = local.entries.remove_entry(input);
-				local.entries.insert(
-					input.clone(),
-					LocalEntry::Done(outcome.clone(), reads.clone()),
-				);
-				drop(local);
-				drop(removed_local);
+				// Replacing a stale outcome uses the slot that it already occupies.
+				if let Some(LocalEntry::Done {
+					outcome: previous_outcome,
+					reads: previous_reads,
+					..
+				}) = local.entries.get_mut(input)
+				{
+					*previous_reads = reads.clone();
+					let discarded = std::mem::replace(previous_outcome, outcome.clone());
+					drop(local);
+					drop(discarded);
+				} else {
+					removed_local = local.entries.remove_entry(input);
+					if let Some(slot) = ctx.state.memoization.reserve() {
+						local.entries.insert(
+							input.clone(),
+							LocalEntry::Done {
+								outcome: outcome.clone(),
+								reads: reads.clone(),
+								_slot: slot,
+							},
+						);
+					}
+					drop(local);
+					drop(removed_local);
+				}
 				return RunSelection::Outcome(outcome, reads);
 			}
 			Some(selection @ (RunSelection::Cycle(_) | RunSelection::Cancelled)) => {
@@ -441,28 +480,31 @@ where
 			}
 			Some(RunSelection::Wait { reads, run, wait }) => (reads, await_run(run, wait).boxed()),
 			None => {
-				isolated |= self.sharing.is_some();
+				isolated |= self.sharing.is_some() && !request_only;
 				let reads = self.collect_reads(runtime, input, access);
-				let body = spawn_body(BodyRun {
-					task: self.info(),
-					sharing: self.sharing,
-					body_fn: Arc::clone(&self.body_fn),
-					ctx: RunCtx {
-						reads: reads.clone(),
-						state: Arc::clone(&ctx.state),
-						run: RunRole {
-							access,
-							run_id,
-							cancel: if self.sharing.is_some() {
-								runtime.cancel.child_token()
-							} else {
-								CancellationToken::new()
+				let body = spawn_body(
+					BodyRun {
+						task: self.info(),
+						sharing: self.sharing,
+						body_fn: Arc::clone(&self.body_fn),
+						ctx: RunCtx {
+							reads: reads.clone(),
+							state: Arc::clone(&ctx.state),
+							run: RunRole {
+								access,
+								run_id,
+								cancel: if self.sharing.is_some() {
+									runtime.cancel.child_token()
+								} else {
+									CancellationToken::new()
+								},
 							},
 						},
+						input: input.clone(),
+						span: span.clone(),
 					},
-					input: input.clone(),
-					span: span.clone(),
-				})
+					|_| {},
+				)
 				.boxed();
 				(reads, body)
 			}
@@ -472,7 +514,14 @@ where
 		} else {
 			LocalRegistration::Memoize(input.clone())
 		};
-		let run = run_local(Arc::clone(&cache), run_id, registration, body).boxed();
+		let run = run_local(
+			Arc::clone(&cache),
+			ctx.state.memoization.clone(),
+			run_id,
+			registration,
+			body,
+		)
+		.boxed();
 		let (entry, selection) = start_run(run_id, wait, run, reads);
 		if isolated {
 			local.isolated.insert(
@@ -511,12 +560,13 @@ where
 	fn select_shared(
 		&self,
 		call: SharedCall<'_, State, Input>,
-		removed: &mut Vec<super::shared_cache::Removed<Input, Output>>,
+		removed: &mut Vec<super::shared_cache::Removed<SharedInput<Input>, Output>>,
 	) -> Option<RunSelection<Output, Failure>> {
 		let runtime = &call.ctx.state.runtime;
+		let input = call.input;
 		let Some(cache) = runtime
 			.shared_caches
-			.get_or_create::<Mutex<SharedCache<Input, Output, Failure>>>(&self.identity)
+			.get_or_create::<Mutex<RuntimeCache<Input, Output, Failure>>>(&self.identity)
 		else {
 			return Some(RunSelection::Cancelled);
 		};
@@ -526,7 +576,7 @@ where
 		}
 		if matches!(call.sharing, TaskSharing::RetainResults { .. }) {
 			let lookup = shared.get_retained(
-				call.input,
+				input,
 				Instant::now(),
 				call.access,
 				&runtime.coherence,
@@ -545,11 +595,11 @@ where
 				emit(&runtime.events, self.info(), TaskEventKind::RetainedHit);
 				return Some(RunSelection::Outcome(Ok(hit.value), hit.reads));
 			}
-			if shared.has_retained(call.input) {
+			if shared.has_retained(input) {
 				return None;
 			}
 		}
-		if let Some(entry) = shared.running(call.input) {
+		if let Some(entry) = shared.running(input) {
 			match join_run(entry, runtime, Some(call.run_id), call.access) {
 				Join::Selected(selection) => {
 					emit(
@@ -568,13 +618,17 @@ where
 			}
 		}
 		let (run_id, wait) = runtime.new_run(Some(call.run_id));
-		let reads = self.collect_reads(runtime, call.input, call.access);
+		let reads = self.collect_reads(runtime, &input.input, call.access);
 		let future = run_shared(SharedRun {
 			task: self.info(),
 			cache: Arc::clone(&cache),
 			ctx: RunCtx {
 				reads: reads.clone(),
-				state: Arc::clone(&call.ctx.state),
+				state: CtxState::independent(
+					runtime,
+					&call.ctx.state.app_state,
+					input.scope.clone(),
+				),
 				run: RunRole {
 					access: call.access,
 					run_id,
@@ -584,23 +638,20 @@ where
 			run_id,
 			body_fn: Arc::clone(&self.body_fn),
 			sharing: call.sharing,
-			input: call.input.clone(),
+			input: input.clone(),
 			span: call.span.clone(),
 		})
 		.boxed();
 		let (entry, selection) = start_run(run_id, wait, future, reads);
-		removed.extend(shared.remove(call.input));
-		shared.start_run(call.input.clone(), entry);
+		removed.extend(shared.remove(input));
+		shared.start_run(input.clone(), entry);
 		Some(selection)
 	}
 
-	/// Removes this input's memoized outcome and run registrations in the
-	/// context and its shared state in the runtime. A run in progress may
-	/// still finish for its callers, but it cannot restore the removed entries.
-	/// Results derived from that input become stale even if it was evicted.
-	/// Other contexts retain their own direct memoized outcomes. Invalidate
-	/// the underlying domain keys to cover those outcomes too.
-	pub fn invalidate(&self, ctx: &TaskCtx<State>, input: &Input) {
+	/// Invalidate this input and all derived results in every scope and binding
+	/// of this runtime. An existing run can finish for its callers, but no
+	/// subsequent lookup can reuse it. Other scopes drop stale entries lazily.
+	pub fn invalidate(&self, ctx: &TaskScope<State>, input: &Input) {
 		let runtime = &ctx.state.runtime;
 		let key = runtime.task_input(&self.identity, input);
 		self.invalidate_entries(ctx, |local, shared| {
@@ -611,7 +662,11 @@ where
 					.isolated
 					.extract_if(|_, active| &active.input == input)
 					.collect::<Vec<_>>(),
-				shared.and_then(|cache| cache.remove(input)),
+				shared.map(|cache| {
+					let mut removed = Vec::new();
+					cache.remove_where(|key| &key.input == input, None, &mut removed);
+					removed
+				}),
 			)
 		});
 	}
@@ -620,13 +675,15 @@ where
 	/// progress may still finish for its callers, but it cannot store its
 	/// result afterward. Derived results can outlive the child inputs needed
 	/// to evaluate the predicate, so this invalidates every result derived
-	/// from this task. Unselected inputs of the task itself stay available.
+	/// from this task. Unselected entries in this scope and in shared
+	/// storage stay available. Other scopes must recheck their local entries.
+	/// An entry that the predicate could not inspect becomes stale.
 	///
 	/// The predicate runs once per distinct input under this task's cache
 	/// locks. It must be cheap and must not call this task.
 	pub fn invalidate_where(
 		&self,
-		ctx: &TaskCtx<State>,
+		ctx: &TaskScope<State>,
 		mut predicate_fn: impl FnMut(&Input) -> bool,
 	) {
 		let runtime = &ctx.state.runtime;
@@ -647,7 +704,11 @@ where
 				selected
 			};
 			if let Some(shared) = shared {
-				shared.remove_where(&mut select_once, invalidation, &mut removed_shared);
+				shared.remove_where(
+					|key| select_once(&key.input),
+					Some(invalidation),
+					&mut removed_shared,
+				);
 			}
 			removed_isolated.extend(local.isolated.extract_if(|_, active| {
 				let selected = select_once(&active.input);
@@ -665,7 +726,7 @@ where
 					.unwrap_or_else(|| predicate_fn(input));
 				if !selected {
 					match entry {
-						LocalEntry::Done(_, reads) => reads.preserve_origin(invalidation),
+						LocalEntry::Done { reads, .. } => reads.preserve_origin(invalidation),
 						LocalEntry::Running(running) => running.reads.preserve_origin(invalidation),
 					}
 				}
@@ -676,7 +737,7 @@ where
 
 	/// Removes every input's entries for this task in the context and in the
 	/// runtime.
-	pub fn invalidate_all(&self, ctx: &TaskCtx<State>) {
+	pub fn invalidate_all(&self, ctx: &TaskScope<State>) {
 		let runtime = &ctx.state.runtime;
 		self.invalidate_entries(ctx, |local, shared| {
 			runtime
@@ -691,10 +752,10 @@ where
 	// intervene between the revision change and the cache edits.
 	fn invalidate_entries<Removed>(
 		&self,
-		ctx: &TaskCtx<State>,
+		ctx: &TaskScope<State>,
 		mut invalidate_fn: impl FnMut(
 			&mut LocalEntries<Input, Output, Failure>,
-			Option<&mut SharedCache<Input, Output, Failure>>,
+			Option<&mut RuntimeCache<Input, Output, Failure>>,
 		) -> Removed,
 	) {
 		let runtime = &ctx.state.runtime;
@@ -705,7 +766,7 @@ where
 		let shared = self.sharing.and_then(|_| {
 			runtime
 				.shared_caches
-				.get_or_create::<Mutex<SharedCache<Input, Output, Failure>>>(&self.identity)
+				.get_or_create::<Mutex<RuntimeCache<Input, Output, Failure>>>(&self.identity)
 		});
 		let removed = {
 			let mut local = lock(&local);
@@ -785,7 +846,11 @@ impl<Input, Output, Failure> Default for LocalEntries<Input, Output, Failure> {
 
 enum LocalEntry<Output, Failure> {
 	Running(RunningEntry<Output, Failure>),
-	Done(Outcome<Output, Failure>, ReadSet),
+	Done {
+		outcome: Outcome<Output, Failure>,
+		reads: ReadSet,
+		_slot: MemoizedSlot,
+	},
 }
 
 /// A cache's weak registration for a run. Shared future ownership determines
@@ -826,11 +891,15 @@ impl<Output, Failure> RunSelection<Output, Failure> {
 	async fn into_outcome(
 		self,
 		task_location: &'static Location<'static>,
+		pending: &mut PendingRead,
 	) -> RunOutcome<Output, Failure> {
 		match self {
 			Self::Outcome(outcome, reads) => RunOutcome::Settled(outcome, Some(reads)),
 			Self::Cancelled => RunOutcome::Settled(Err(Error::Cancelled), None),
-			Self::Wait { run, wait, .. } => await_run(run, wait).await,
+			Self::Wait { run, wait, reads } => {
+				pending.track_task(reads);
+				await_run(run, wait).await
+			}
 			Self::Cycle(run) => {
 				drop(run);
 				RunOutcome::Settled(Err(Error::Cycle { task_location }), None)
@@ -905,6 +974,7 @@ enum LocalRegistration<Input> {
 
 async fn run_local<Input: Eq + Hash, Output, Failure>(
 	cache: Arc<LocalCache<Input, Output, Failure>>,
+	memoization: Arc<MemoizationBudget>,
 	run_id: RunId,
 	registration: LocalRegistration<Input>,
 	body: BoxFuture<'static, RunOutcome<Output, Failure>>,
@@ -917,21 +987,36 @@ async fn run_local<Input: Eq + Hash, Output, Failure>(
 	let outcome = body.await;
 	if let LocalRegistration::Memoize(input) = &guard.registration
 		&& let RunOutcome::Settled(settled, Some(reads)) = &outcome
-		&& !matches!(settled, Err(Error::Cancelled | Error::Cycle { .. }))
-	{
+		&& !matches!(
+			settled,
+			Err(Error::Cancelled | Error::AtCapacity | Error::Cycle { .. })
+		) {
 		let mut local = lock(&guard.cache);
 		if let Some(entry) = local.entries.get_mut(input)
 			&& matches!(entry, LocalEntry::Running(current) if current.run_id == run_id)
+			&& let Some(slot) = memoization.reserve()
 		{
-			*entry = LocalEntry::Done(settled.clone(), reads.clone());
+			*entry = LocalEntry::Done {
+				outcome: settled.clone(),
+				reads: reads.clone(),
+				_slot: slot,
+			};
 		}
 	}
 	outcome
 }
 
+#[derive(Clone, Eq, PartialEq, Hash)]
+struct SharedInput<Input> {
+	scope: ScopeSharing,
+	input: Input,
+}
+
+type RuntimeCache<Input, Output, Failure> = SharedCache<SharedInput<Input>, Output, Failure>;
+
 struct SharedCall<'a, State, Input> {
 	ctx: &'a TaskCtx<State>,
-	input: &'a Input,
+	input: &'a SharedInput<Input>,
 	span: &'a Span,
 	run_id: RunId,
 	access: Access,
@@ -940,12 +1025,12 @@ struct SharedCall<'a, State, Input> {
 
 struct SharedRun<State, Input: Eq + Hash, Output, Failure> {
 	task: TaskInfo,
-	cache: Arc<Mutex<SharedCache<Input, Output, Failure>>>,
+	cache: Arc<Mutex<RuntimeCache<Input, Output, Failure>>>,
 	ctx: RunCtx<State>,
 	run_id: RunId,
 	body_fn: TaskBody<State, Input, Output, Failure>,
 	sharing: TaskSharing,
-	input: Input,
+	input: SharedInput<Input>,
 	span: Span,
 }
 
@@ -958,64 +1043,69 @@ where
 	Output: Send + Sync + 'static,
 	Failure: Send + Sync + 'static,
 {
-	let _cleanup = SharedRunGuard {
-		cache: Arc::clone(&run.cache),
-		input: run.input.clone(),
+	let registration = SharedRunGuard {
+		cache: run.cache,
+		input: run.input,
 		run_id: run.run_id,
 	};
 	let runtime = Arc::clone(&run.ctx.state.runtime);
-	let outcome = spawn_body(BodyRun {
-		task: run.task,
-		sharing: Some(run.sharing),
-		body_fn: run.body_fn,
-		ctx: run.ctx,
-		input: run.input.clone(),
-		span: run.span,
-	})
-	.await;
-	if let (
-		TaskSharing::RetainResults { result_limit, .. },
-		RunOutcome::Settled(Ok(value), Some(reads)),
-	) = (run.sharing, &outcome)
-	{
-		let mut removed = Vec::new();
-		let mut cache = lock(&run.cache);
-		let now = Instant::now();
-		if !runtime.shared_execution_is_closed()
-			&& reads.current_for_sharing(&runtime.coherence)
-			&& let Some(counts) = cache.retain_result(
-				run.run_id,
-				RetainedResultInsertion {
-					input: &run.input,
-					value: Arc::clone(value),
-					now,
-					reads: reads.clone(),
-					limit: result_limit,
-				},
-				&mut removed,
-			) {
-			if counts.expired_count > 0 {
-				emit(
-					&runtime.events,
-					run.task,
-					TaskEventKind::ResultsExpired {
-						count: counts.expired_count,
-					},
-				);
+	spawn_body(
+		BodyRun {
+			task: run.task,
+			sharing: Some(run.sharing),
+			body_fn: run.body_fn,
+			ctx: run.ctx,
+			input: registration.input.input.clone(),
+			span: run.span,
+		},
+		move |outcome| {
+			// The body can finish while every waiter is suspended. End sharing
+			// or publish the retained result before another scope can join it.
+			if let (
+				TaskSharing::RetainResults { result_limit, .. },
+				RunOutcome::Settled(Ok(value), Some(reads)),
+			) = (run.sharing, outcome)
+			{
+				let mut removed = Vec::new();
+				let mut cache = lock(&registration.cache);
+				let now = Instant::now();
+				if !runtime.shared_execution_is_closed()
+					&& runtime.coherence.is_current(reads)
+					&& let Some(counts) = cache.retain_result(
+						registration.run_id,
+						RetainedResultInsertion {
+							input: &registration.input,
+							value: Arc::clone(value),
+							now,
+							reads: reads.clone(),
+							limit: result_limit,
+						},
+						&mut removed,
+					) {
+					if counts.expired_count > 0 {
+						emit(
+							&runtime.events,
+							run.task,
+							TaskEventKind::ResultsExpired {
+								count: counts.expired_count,
+							},
+						);
+					}
+					emit(&runtime.events, run.task, TaskEventKind::ResultRetained);
+					if counts.evicted_count > 0 {
+						emit(
+							&runtime.events,
+							run.task,
+							TaskEventKind::ResultsEvicted {
+								count: counts.evicted_count,
+							},
+						);
+					}
+				}
 			}
-			emit(&runtime.events, run.task, TaskEventKind::ResultRetained);
-			if counts.evicted_count > 0 {
-				emit(
-					&runtime.events,
-					run.task,
-					TaskEventKind::ResultsEvicted {
-						count: counts.evicted_count,
-					},
-				);
-			}
-		}
-	}
-	outcome
+		},
+	)
+	.await
 }
 
 /// One execution of a body: its context, its input, and the tracing span of
@@ -1033,6 +1123,7 @@ struct BodyRun<State, Input, Output, Failure> {
 /// on separate threads.
 async fn spawn_body<State, Input, Output, Failure>(
 	run: BodyRun<State, Input, Output, Failure>,
+	finish_fn: impl FnOnce(&RunOutcome<Output, Failure>) + Send + 'static,
 ) -> RunOutcome<Output, Failure>
 where
 	State: Send + Sync + 'static,
@@ -1046,7 +1137,14 @@ where
 	let span = run.span.clone();
 	let owned = BodyExecution {
 		state: BodyExecutionState::Running {
-			join: tokio::spawn(execute_body(run).instrument(span)),
+			join: tokio::spawn(
+				async move {
+					let outcome = execute_body(run).await;
+					finish_fn(&outcome);
+					outcome
+				}
+				.instrument(span),
+			),
 			cancel: cancel_on_abort,
 		},
 	};
@@ -1135,17 +1233,24 @@ where
 			RunOutcome::Settled(Err(Error::Cancelled), None)
 		}
 		Ok(outcome) => {
-			let mut proof = reads.snapshot();
-			// A parent inherits the same deadline even when this call could
-			// not use the runtime's shared slot.
+			// A local waiter can still join through the live collector before
+			// the first waiter stores the outcome. Apply the same deadline to
+			// the collector and to every parent that inherits its proof.
 			if outcome.is_ok()
 				&& let Some(TaskSharing::RetainResults {
 					ttl: RetentionTtl::ExpiresAfter(ttl),
 					..
 				}) = sharing
-				&& let Some(proof) = &mut proof
+				&& let Some(deadline) = Instant::now().checked_add(ttl)
 			{
-				proof.limit_expiry(Instant::now().checked_add(ttl));
+				reads.expire_at(deadline);
+			}
+			let proof = match &outcome {
+				Err(Error::AtCapacity | Error::Cancelled | Error::Cycle { .. }) => None,
+				_ => reads.snapshot(),
+			};
+			if proof.is_none() {
+				reads.unprovable();
 			}
 			RunOutcome::Settled(outcome.map(Arc::new), proof)
 		}
@@ -1238,6 +1343,7 @@ fn classify_outcome<T, E>(outcome: &Result<T, E>) -> ObservedOutcome {
 		Ok(_) => ObservedOutcome::Succeeded,
 		Err(Error::Failed(_)) => ObservedOutcome::Failed,
 		Err(Error::Cancelled) => ObservedOutcome::Cancelled,
+		Err(Error::AtCapacity) => ObservedOutcome::AtCapacity,
 		Err(Error::Cycle { .. }) => ObservedOutcome::Cycle,
 	}
 }

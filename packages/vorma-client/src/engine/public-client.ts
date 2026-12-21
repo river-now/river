@@ -8,6 +8,7 @@ export {
 	EndpointStreamRedirectedError,
 } from "./endpoint-stream.ts";
 export type { ClientBindings } from "../bindings.ts";
+export { bindEndpointCall } from "./endpoint-binding.ts";
 export type {
 	BrandedErrorView,
 	BrandedView,
@@ -54,6 +55,7 @@ export type {
 	ApiEndpointIdentity,
 	StreamApiEndpointCall,
 	ApiEndpointSelector,
+	EndpointArguments,
 	StaticPublicAssetName,
 	TransitionMode,
 	ErrorViewPattern,
@@ -74,6 +76,7 @@ export type {
 } from "./generated-types.ts";
 export {
 	buildSkewAtom,
+	clientRuntime,
 	clientStateAtom,
 	getLinkStateAtom,
 	getPatternMatchAtom,
@@ -88,9 +91,10 @@ export {
 	goBackInHistory,
 	callApiEndpoint,
 	streamApiEndpoint,
-	clientRuntime,
+	watchProjection,
 	goForwardInHistory,
 	traverseHistory,
+	endSession,
 	invalidateClientData,
 	navigate,
 	observeClientEvents,
@@ -138,7 +142,6 @@ export {
 	type HostHistoryEntry,
 	type HostHistoryPosition,
 	type HostHistoryWrite,
-	type HostPointerModality,
 	type HostResidentImmediatePack,
 	type HostScrollPosition,
 	type HostScrollTarget,

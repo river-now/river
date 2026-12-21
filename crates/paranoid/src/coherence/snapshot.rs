@@ -8,7 +8,7 @@ use crate::ParanoidError;
 use crate::contract::constants as c;
 use crate::db::audited_sql::PgClockMicrosSql;
 use crate::db::bytea::Bytea;
-use crate::db::{Pool, Write, owned_portable_query};
+use crate::db::{Database, Read, owned_portable_query};
 use crate::installation::context::RuntimeContext;
 use primitives_rs::coherence::{CheckpointRead, DependencyKey};
 use primitives_rs::id::time_sortable::SortableId;
@@ -24,6 +24,7 @@ pub(super) struct Checkpoint {
 
 pub(super) struct Snapshot {
 	text: String,
+	lower: u64,
 	upper: u64,
 	in_flight: Vec<u64>,
 }
@@ -57,6 +58,7 @@ impl Snapshot {
 		}
 		Some(Self {
 			text,
+			lower,
 			upper,
 			in_flight,
 		})
@@ -75,9 +77,36 @@ impl Snapshot {
 	fn sees(&self, writer: u64) -> bool {
 		writer < self.upper && self.in_flight.binary_search(&writer).is_err()
 	}
+
+	// PostgreSQL omits the current transaction from its own snapshot. A
+	// validating worker can already have a low XID from locking the row and
+	// can still make writes after this statement. A future proof must revisit it.
+	fn exclude_owner(&mut self, owner: u64) {
+		if owner < self.upper
+			&& let Err(position) = self.in_flight.binary_search(&owner)
+		{
+			self.in_flight.insert(position, owner);
+			self.lower = self.lower.min(owner);
+			self.text = format!(
+				"{}:{}:{}",
+				self.lower,
+				self.upper,
+				self.in_flight
+					.iter()
+					.map(u64::to_string)
+					.collect::<Vec<_>>()
+					.join(",")
+			);
+		}
+	}
 }
 
 impl Checkpoint {
+	pub(super) fn covered_by(&self, bytes: &[u8]) -> bool {
+		Self::decode(bytes, self.installation)
+			.is_some_and(|later| later.snapshot.covers(&self.snapshot))
+	}
+
 	pub(super) fn fresh_at(&self, source_micros: i64) -> bool {
 		(0..(2 * RETENTION_MICROS)).contains(&source_micros.saturating_sub(self.source_micros))
 	}
@@ -92,25 +121,66 @@ impl Checkpoint {
 		.concat()
 	}
 
-	fn decode(bytes: &[u8], installation: SortableId) -> Option<Self> {
+	pub(super) fn decode(bytes: &[u8], installation: SortableId) -> Option<Self> {
 		let snapshot = bytes
 			.strip_prefix(&c::COHERENCE_VERSION.to_be_bytes())?
 			.strip_prefix(installation.as_bytes())?;
-		let (issued, snapshot) = snapshot.split_at_checked(size_of::<i64>())?;
+		let (source_micros_bytes, snapshot) = snapshot.split_at_checked(size_of::<i64>())?;
 		Some(Self {
 			installation,
 			snapshot: Snapshot::parse(str::from_utf8(snapshot).ok()?.to_owned())?,
-			source_micros: i64::from_be_bytes(issued.try_into().ok()?),
+			source_micros: i64::from_be_bytes(source_micros_bytes.try_into().ok()?),
 		})
 	}
 }
 
 pub(super) type Changes = BTreeSet<DependencyKey>;
 
+type SnapshotRow = (
+	String,
+	String,
+	String,
+	i64,
+	Vec<i32>,
+	Vec<Bytea>,
+	bool,
+	Option<String>,
+);
+
+pub(super) enum ChangeStatus {
+	Unchanged,
+	Changed,
+	Unavailable,
+}
+
 pub(super) struct Observation {
 	pub(super) checkpoint: Checkpoint,
 	// A gap or an event count above the limit prevents validation of that snapshot.
 	pub(super) changes: Vec<Option<Changes>>,
+}
+
+impl Observation {
+	pub(super) fn status(
+		&self,
+		index: usize,
+		earlier: &Checkpoint,
+		keys: &[DependencyKey],
+		expires_at_source_micros: Option<i64>,
+	) -> ChangeStatus {
+		let source_micros = self.checkpoint.source_micros;
+		let Some(delta) = &self.changes[index] else {
+			return ChangeStatus::Unavailable;
+		};
+		if !earlier.fresh_at(source_micros)
+			|| expires_at_source_micros.is_some_and(|expiry_micros| source_micros >= expiry_micros)
+		{
+			ChangeStatus::Unavailable
+		} else if keys.iter().any(|key| delta.contains(key)) {
+			ChangeStatus::Changed
+		} else {
+			ChangeStatus::Unchanged
+		}
+	}
 }
 
 impl Storage {
@@ -120,7 +190,7 @@ impl Storage {
 	pub(super) async fn observe(
 		&self,
 		ctx: &RuntimeContext,
-		pool: &Pool<Write>,
+		database: impl Database<Read>,
 		starts: &[&Snapshot],
 	) -> Result<Observation, ParanoidError> {
 		let snapshots: Vec<_> = starts.iter().map(|start| start.text.clone()).collect();
@@ -145,7 +215,7 @@ impl Storage {
 			  ARRAY(SELECT position FROM complete), \
 			  ARRAY(SELECT pg_catalog.xid8send(writer) OPERATOR(pg_catalog.||) payload FROM {events} \
 			   WHERE ctid OPERATOR(pg_catalog.=) ANY(ARRAY(SELECT pg_catalog.unnest(ids) FROM complete)) LIMIT {limit}), \
-			  {in_recovery} FROM status",
+			  {in_recovery}, pg_catalog.pg_current_xact_id_if_assigned()::pg_catalog.text FROM status",
 			in_recovery = &crate::db::audited_sql::PgInRecoverySql,
 			clock = &PgClockMicrosSql,
 			events = &self.events,
@@ -153,39 +223,48 @@ impl Storage {
 			state = &self.state,
 			version = &c::COHERENCE_VERSION,
 		);
-		let pool = ctx.native_pool::<crate::db::Read>(&pool).ok_or_else(|| {
-			ParanoidError::precondition_failed("coherence requires native V2 storage")
-		})?;
-		let (current, retained_from, retained_writer, source_micros, complete, rows, in_recovery): (
-			String,
-			String,
-			String,
-			i64,
-			Vec<i32>,
-			Vec<Bytea>,
-			bool,
-		) = ctx
-			.mode
-			.read_optional_native_point(
-				&ctx.layout,
-				pool,
-				c::COHERENCE_REFRESH_LABEL,
-				None,
-				owned_portable_query(query).bind_validated(snapshots),
-			)
+		let query = owned_portable_query(query).bind_validated(snapshots);
+		let label = c::COHERENCE_REFRESH_LABEL;
+		let (
+			current,
+			retained_from,
+			retained_writer,
+			source_micros,
+			complete,
+			rows,
+			in_recovery,
+			owner,
+		): SnapshotRow = if let Some(pool) = ctx.native_pool(&database) {
+			ctx.mode
+				.read_optional_native_point(&ctx.layout, pool, label, None, query)
+				.await?
+		} else if database.standalone_pool().is_none() {
+			ctx.read(database, label, async |tx| {
+				Ok(tx.fetch_optional_as(label, query).await?)
+			})
 			.await?
-			.ok_or_else(|| ParanoidError::unsupported_version("missing coherence protocol"))?;
+		} else {
+			return Err(ParanoidError::precondition_failed(
+				"coherence requires native V2 storage",
+			));
+		}
+		.ok_or_else(|| ParanoidError::unsupported_version("missing coherence protocol"))?;
 		if in_recovery {
 			return Err(ParanoidError::precondition_failed(
 				"coherence requires a primary database",
 			));
 		}
 		let malformed = || ParanoidError::invalid_state("invalid coherence observation");
-		let checkpoint = Checkpoint {
+		let mut checkpoint = Checkpoint {
 			installation: ctx.installation_id,
 			snapshot: Snapshot::parse(current).ok_or_else(malformed)?,
 			source_micros,
 		};
+		if let Some(owner) = owner {
+			checkpoint
+				.snapshot
+				.exclude_owner(owner.parse().ok().ok_or_else(malformed)?);
+		}
 		let mut floor = Snapshot::parse(retained_from).ok_or_else(malformed)?;
 		// The maintenance transaction itself was never eligible for removal.
 		let owner = retained_writer.parse::<u64>().map_err(|_| malformed())?;
@@ -263,17 +342,17 @@ impl Storage {
 				});
 		}
 		if let Ok(observation) = self.observe(ctx, &ctx.app_pool, &starts).await {
-			let source_micros = observation.checkpoint.source_micros;
 			for (index, checkpoint) in &checkpoints {
 				let read = &reads[*index];
-				let changes = &observation.changes[positions[&checkpoint.snapshot.text]];
-				valid[*index] = checkpoint.fresh_at(source_micros)
-					&& read
-						.expires_at_source_micros
-						.is_none_or(|expiry_micros| source_micros < expiry_micros)
-					&& changes
-						.as_ref()
-						.is_some_and(|delta| read.keys.iter().all(|key| !delta.contains(key)));
+				valid[*index] = matches!(
+					observation.status(
+						positions[&checkpoint.snapshot.text],
+						checkpoint,
+						read.keys,
+						read.expires_at_source_micros,
+					),
+					ChangeStatus::Unchanged
+				);
 			}
 		}
 		valid

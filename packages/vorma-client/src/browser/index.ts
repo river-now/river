@@ -1,3 +1,4 @@
+import * as Effect from "effect/Effect";
 /**
  * `@vorma/client/browser` provides the browser DOM `NavigationHost`
  * (`createBrowserHost`) backed by `window`, `document`, `history`,
@@ -5,11 +6,10 @@
  * runtime hooks under `HOST_HOOKS_SYMBOL` on `globalThis` and `document`.
  * Applications importing this entry must declare `effect` 4.2.1 or later.
  */
-
-import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Result from "effect/Result";
 import * as Scope from "effect/Scope";
+import { captureFetchTransport } from "primitives-ts/__internal";
 import { onWindowFocus } from "primitives-ts/browser/focus";
 import { onDocumentVisibilityChange } from "primitives-ts/browser/visibility";
 import {
@@ -44,10 +44,16 @@ import {
 	updateDevStylesheets,
 } from "../dom/stylesheets.ts";
 import { installDocumentTheme } from "../dom/theme.ts";
+import {
+	checkReturnedToDepartedEntry,
+	sameHistoryEntry,
+} from "../engine/history.ts";
 import type {
 	BrowserNavigationHost,
 	HostDocumentPlan,
 	HostHistoryEntry,
+	HostHistoryFailure,
+	HostUnsettledTraversal,
 	HostResidentImmediatePack,
 	HostStylesheetSet,
 	NavigationHost,
@@ -67,14 +73,16 @@ import {
 	HOST_HOOKS_SYMBOL,
 	LINK_INTERACTION_EVENTS,
 	POINTER_TYPES,
+	TOUCH_PREFETCH_GRACE_MILLIS,
 	THEME_CONFIG_ATTR,
 	THEME_SCRIPT_SELECTOR,
 } from "../protocol/contract.ts";
 import { createRandomId } from "../random-id.ts";
 import {
 	cancelBrowserTraversal,
-	checkReturnedToDepartedEntry,
+	returnToBrowserEntry,
 	transitionBrowserHostNavState,
+	pendingHistoryReturn,
 } from "./history-return.ts";
 import type {
 	BrowserHostNavEvent,
@@ -197,7 +205,7 @@ function createDevRuntime() {
 			return true;
 		}
 		// Only the script owns the URL history. A direct host edit has no
-		// coordinator to request a fresh document when we decline the edit.
+		// coordinator to request a fresh document if the client declines the edit.
 		if (
 			!callbacks?.handoff ||
 			callbacks.handoff !==
@@ -206,10 +214,7 @@ function createDevRuntime() {
 		) {
 			if (!requestedReload) {
 				requestedReload = true;
-				const reload = loadDocument({ kind: "reload" });
-				if (Result.isFailure(reload)) {
-					throw reload.failure;
-				}
+				window.location.reload();
 			}
 			return false;
 		}
@@ -334,7 +339,8 @@ function registerRuntimeHooks(scope: Scope.Scope, input: RuntimeClient) {
 export type BrowserHostOptions = {
 	/** Optional explicit mount root element; defaults to `#vorma-root`. */
 	readonly rootElement?: HTMLElement;
-	/** Optional custom HTTP fetch function; defaults to `globalThis.fetch`. */
+	/** The host uses the browser's Fetch implementation by default. A custom transport
+	 * must honor cache-only requests without using the network. */
 	readonly fetchFn?: (request: Request) => Promise<Response>;
 	/** Optional custom dynamic module loader; defaults to native `import(url)`. */
 	readonly loadModuleFn?: (url: string) => Promise<unknown>;
@@ -393,10 +399,20 @@ function writeHistoryEntry({
 	historyEntry,
 }: Parameters<NavigationHost["writeHistoryEntry"]>[0]): Result.Result<
 	HostHistoryEntry,
-	unknown
+	HostHistoryFailure
 > {
-	if (historyEntry.kind === "keep") {
-		return Result.succeed(historyEntry.entry);
+	const read = readBrowserHistoryEntry();
+	if (Result.isFailure(read)) {
+		return Result.fail(read.failure);
+	}
+	const entry = read.success;
+	if (
+		historyEntry.expected !== undefined &&
+		!sameHistoryEntry({ expected: historyEntry.expected, observed: entry })
+	) {
+		return Result.fail({
+			cause: new Error("The history entry changed before the write."),
+		});
 	}
 	if (historyEntry.kind === "write") {
 		return writeBrowserHistoryEntry({
@@ -406,11 +422,6 @@ function writeHistoryEntry({
 			entryKey: createRandomId(),
 		});
 	}
-	const read = readBrowserHistoryEntry();
-	if (Result.isFailure(read)) {
-		return Result.fail(read.failure);
-	}
-	const entry = read.success;
 	if (historyEntry.kind === "boot") {
 		return writeBrowserHistoryEntry({
 			href: entry.href,
@@ -431,7 +442,8 @@ function writeHistoryEntry({
 
 /**
  * Creates a lazy browser `NavigationHost<HTMLElement>`. Calling this function
- * touches no DOM globals until a client boots against it.
+ * reads the supplied settings once. The host accesses the DOM only at boot
+ * or when the caller uses a DOM operation.
  *
  * `@vorma/client/react` and `@vorma/client/effect-ui` call `createBrowserHost`
  * automatically when `options.host` is omitted. Call this directly when wiring
@@ -441,6 +453,13 @@ function writeHistoryEntry({
 export function createBrowserHost(
 	options?: BrowserHostOptions,
 ): BrowserNavigationHost<HTMLElement> {
+	const {
+		rootElement,
+		loadModuleFn,
+		resolveResidentView,
+		residentImmediatePacks,
+	} = options ?? {};
+	const fetchFn = captureFetchTransport(options)?.fetchFn;
 	let navState: BrowserHostNavState = { kind: "idle" };
 	let scrollRestoration: ScrollRestorationState = { kind: "idle" };
 	function stopScrollRestoration(): void {
@@ -453,7 +472,7 @@ export function createBrowserHost(
 		resolveMountTarget: (override) => {
 			const element =
 				override ??
-				options?.rootElement ??
+				rootElement ??
 				document.getElementById(ELEMENT_IDS.root);
 			if (element === null) {
 				return Result.fail({
@@ -491,7 +510,18 @@ export function createBrowserHost(
 		readHistoryEntry: () => readBrowserHistoryEntry(),
 
 		writeHistoryEntry: (input) => {
+			const previous = navState;
 			const written = writeHistoryEntry(input);
+			if (
+				Result.isSuccess(written) &&
+				navState === previous &&
+				(previous.kind === "interrupted-write" ||
+					previous.kind === "refused-load")
+			) {
+				navState = transitionBrowserHostNavState(previous, {
+					kind: "clear",
+				});
+			}
 			// A pending restoration belongs to the entry that it restores.
 			if (
 				Result.isSuccess(written) &&
@@ -515,63 +545,158 @@ export function createBrowserHost(
 			});
 		},
 
-		leaveDocument: ({ load, pendingNav, unsettledTraversal }) => {
-			const previousNavState = navState;
-			if (pendingNav !== undefined && unsettledTraversal !== undefined) {
-				navState = transitionBrowserHostNavState(navState, {
-					kind: "leave-document",
-					nav: pendingNav,
-					unsettledTraversal,
+		leaveDocument: ({ load, unsettledTraversal }) => {
+			const handoff = navState;
+			if (handoff.kind === "returning-history") {
+				return Result.fail({
+					cause: new Error(
+						"History has not returned to the mounted entry.",
+					),
 				});
 			}
-			const left = loadDocument(load);
-			if (Result.isFailure(left)) {
-				navState = previousNavState;
+			const pending =
+				unsettledTraversal === undefined
+					? undefined
+					: pendingHistoryReturn(handoff, unsettledTraversal);
+			const prior = pending ?? unsettledTraversal;
+			if (
+				prior !== undefined &&
+				(pending !== undefined || prior.placement !== undefined)
+			) {
+				const current = readBrowserHistoryEntry();
+				if (Result.isFailure(current)) {
+					return Result.fail({ cause: current.failure });
+				}
+				if (
+					!sameHistoryEntry({
+						expected: prior.arrived,
+						observed: current.success,
+					})
+				) {
+					return Result.fail({
+						cause: new Error("The pending history entry changed."),
+					});
+				}
 			}
-			return left;
+			const result = loadDocument(
+				load,
+				({ placement, departed, arrived }) => {
+					if (navState !== handoff) {
+						return { kind: "superseded" };
+					}
+					// The core requests one rollback for the whole movement.
+					// A push changes the distance. Restoring a replacement can
+					// change the state revision at the original position.
+					if (unsettledTraversal !== undefined) {
+						if (
+							(pending !== undefined ||
+								unsettledTraversal.placement !== undefined) &&
+							!sameHistoryEntry({
+								expected: (pending ?? unsettledTraversal)
+									.arrived,
+								observed: departed,
+							})
+						) {
+							return { kind: "superseded" };
+						}
+						navState = transitionBrowserHostNavState(navState, {
+							kind: "interrupt-write",
+							traversal: unsettledTraversal,
+							arrived,
+							placement,
+						});
+						return { kind: "deferred" };
+					}
+					if (placement === "replace") {
+						return { kind: "settled" };
+					}
+					return returnToBrowserEntry({
+						departed,
+						distance: -1,
+						getStateFn: () => navState,
+						setStateFn: (next) => {
+							navState = next;
+						},
+					});
+				},
+			);
+			// If unloading is blocked, a later link must inherit the whole
+			// movement, including a push that discarded the forward branch.
+			function combineMovement(
+				movement: HostUnsettledTraversal,
+			): HostUnsettledTraversal {
+				return prior === undefined
+					? movement
+					: {
+							departed: prior.departed,
+							arrived: movement.arrived,
+							placement:
+								prior.placement === "push"
+									? "push"
+									: movement.placement,
+						};
+			}
+			if (Result.isSuccess(result)) {
+				return result.success === undefined
+					? result
+					: Result.succeed(combineMovement(result.success));
+			}
+			const { cause, unrestored } = result.failure;
+			if (unrestored !== undefined && !("arrived" in unrestored)) {
+				return prior?.placement === "push"
+					? Result.fail({
+							cause,
+							unrestored: { ...unrestored, placement: "push" },
+						})
+					: result;
+			}
+			const traversal =
+				unrestored === undefined
+					? undefined
+					: combineMovement(unrestored);
+			const refused = unsettledTraversal ?? traversal;
+			if (refused !== undefined && navState === handoff) {
+				navState = transitionBrowserHostNavState(navState, {
+					kind: "refuse-load",
+					traversal: refused,
+				});
+			}
+			return traversal === undefined
+				? result
+				: Result.fail({ cause, unrestored: traversal });
 		},
 
 		reloadDocument: () => {
+			if (navState.kind === "returning-history") {
+				return Result.fail(
+					new Error("History has not returned to the mounted entry."),
+				);
+			}
 			return Result.try(() => {
 				window.location.reload();
 			});
 		},
 
-		clearPendingHostState: () => {
-			navState = transitionBrowserHostNavState(navState, {
-				kind: "clear",
-			});
-		},
-
 		checkReturningHistory: () => navState.kind === "returning-history",
 
-		getLeavingNav: () =>
-			navState.kind === "leaving-document" ? navState.nav : undefined,
-
-		getLeavingTraversal: () => {
-			return navState.kind === "leaving-document"
-				? navState.unsettledTraversal
-				: undefined;
-		},
-
 		fetch: (request) => {
-			return options?.fetchFn !== undefined
-				? options.fetchFn(request)
+			return fetchFn !== undefined
+				? fetchFn(request)
 				: globalThis.fetch(request);
 		},
 
 		loadModule: (url) => {
-			return options?.loadModuleFn !== undefined
-				? options.loadModuleFn(url)
+			return loadModuleFn !== undefined
+				? loadModuleFn.call(options, url)
 				: importDynamicModule(url);
 		},
 
-		...(options?.resolveResidentView === undefined
+		...(resolveResidentView === undefined
 			? {}
-			: { resolveResidentView: options.resolveResidentView }),
-		...(options?.residentImmediatePacks === undefined
+			: { resolveResidentView: resolveResidentView.bind(options) }),
+		...(residentImmediatePacks === undefined
 			? {}
-			: { residentImmediatePacks: options.residentImmediatePacks }),
+			: { residentImmediatePacks }),
 
 		readInitialHead: () => readDocumentHead(),
 
@@ -610,9 +735,7 @@ export function createBrowserHost(
 		}),
 		preloadModules: (urls, background) => {
 			const entry =
-				options?.loadModuleFn === undefined
-					? background?.importUrl
-					: undefined;
+				loadModuleFn === undefined ? background?.importUrl : undefined;
 			preloadModules(
 				entry === undefined ? urls : [entry, ...urls],
 				background?.priority ?? ASSET_REQUEST_PRIORITY.auto,
@@ -753,7 +876,7 @@ export function createBrowserHost(
 					hasLiveHost: runtime.clients.size > 1,
 					referencedBundles: collectReferencedStylesheets(
 						input.bootstrapStylesheets,
-						options?.residentImmediatePacks,
+						residentImmediatePacks,
 					),
 				});
 				if (handoff === undefined) {
@@ -789,32 +912,23 @@ export function createBrowserHost(
 								return;
 							}
 						}
+						navState = transitionBrowserHostNavState(navState, {
+							kind: "clear",
+						});
 						handlers.onTraversal();
 					}
 					function handleBrowserPageshow(
 						event: PageTransitionEvent,
 					): void {
 						if (event.persisted) {
-							handlers.onPageShowPersisted({
-								currentHref: window.location.href,
+							navState = transitionBrowserHostNavState(navState, {
+								kind: "clear",
 							});
+							handlers.onTraversal();
 						}
 					}
 					function handleBrowserPagehide(): void {
 						handlers.onPageHide();
-					}
-					function handleTouchStart(): void {
-						handlers.onPointerModalityChange("touch");
-					}
-					function handlePointerInput(event: PointerEvent): void {
-						if (event.pointerType === POINTER_TYPES.touch) {
-							handlers.onPointerModalityChange("touch");
-						} else if (
-							event.pointerType === POINTER_TYPES.mouse ||
-							event.pointerType === POINTER_TYPES.pen
-						) {
-							handlers.onPointerModalityChange("other");
-						}
 					}
 					const restoreScrollRestoration = setScrollRestoration(
 						DOCUMENT_PROTOCOL.manualScrollRestoration,
@@ -831,27 +945,10 @@ export function createBrowserHost(
 						DOM_EVENT_PAGEHIDE,
 						handleBrowserPagehide,
 					);
-					window.addEventListener(
-						LINK_INTERACTION_EVENTS.touchStart,
-						handleTouchStart,
-						{
-							passive: true,
-						},
-					);
-					window.addEventListener(
-						LINK_INTERACTION_EVENTS.pointerDown,
-						handlePointerInput,
-					);
-					window.addEventListener(
-						LINK_INTERACTION_EVENTS.pointerMove,
-						handlePointerInput,
-					);
 					return {
 						handleBrowserPopstate,
 						handleBrowserPageshow,
 						handleBrowserPagehide,
-						handleTouchStart,
-						handlePointerInput,
 						restoreScrollRestoration,
 					};
 				}),
@@ -859,8 +956,6 @@ export function createBrowserHost(
 					handleBrowserPopstate,
 					handleBrowserPageshow,
 					handleBrowserPagehide,
-					handleTouchStart,
-					handlePointerInput,
 					restoreScrollRestoration,
 				}) => {
 					return Effect.sync(() => {
@@ -876,21 +971,8 @@ export function createBrowserHost(
 							DOM_EVENT_PAGEHIDE,
 							handleBrowserPagehide,
 						);
-						window.removeEventListener(
-							LINK_INTERACTION_EVENTS.touchStart,
-							handleTouchStart,
-						);
-						window.removeEventListener(
-							LINK_INTERACTION_EVENTS.pointerDown,
-							handlePointerInput,
-						);
-						window.removeEventListener(
-							LINK_INTERACTION_EVENTS.pointerMove,
-							handlePointerInput,
-						);
 						restoreScrollRestoration();
 						stopScrollRestoration();
-						handlers.onPointerModalityChange("other");
 						navState = { kind: "idle" };
 					});
 				},
@@ -922,36 +1004,77 @@ export function createBrowserHost(
 		},
 
 		attachTouchCancelGuard: (onCancelFn) => {
-			window.addEventListener(SCROLL_EVENT, onCancelFn, {
+			const events = LINK_INTERACTION_EVENTS;
+			const guard = new AbortController();
+			const options = {
 				passive: true,
 				capture: true,
-			});
+				signal: guard.signal,
+			};
+			type Gesture =
+				| { readonly kind: "contact" }
+				| { readonly kind: "awaiting-click"; readonly task: number };
+			let gesture: Gesture = { kind: "contact" };
+
+			// Browsers can dispatch a tap's click in a later task. A drag
+			// or a prevented touch can end without a click or a cancel event.
+			// Expiry releases only the prefetch. It never activates a link.
+			function finishContact(): void {
+				if (gesture.kind === "contact") {
+					gesture = {
+						kind: "awaiting-click",
+						task: window.setTimeout(
+							onCancelFn,
+							TOUCH_PREFETCH_GRACE_MILLIS,
+						),
+					};
+				}
+			}
+			function startContact(): void {
+				if (gesture.kind === "awaiting-click") {
+					onCancelFn();
+				}
+			}
+			window.addEventListener(SCROLL_EVENT, onCancelFn, options);
+			window.addEventListener(DOM_EVENT_PAGEHIDE, onCancelFn, options);
+			window.addEventListener(events.touchCancel, onCancelFn, options);
+			window.addEventListener(events.touchEnd, finishContact, options);
+			window.addEventListener(events.touchStart, startContact, options);
 			window.addEventListener(
-				LINK_INTERACTION_EVENTS.pointerCancel,
-				onCancelFn,
-				{
-					passive: true,
+				events.pointerDown,
+				(event) => {
+					if (event.pointerType === POINTER_TYPES.touch) {
+						startContact();
+					}
 				},
+				options,
 			);
 			window.addEventListener(
-				LINK_INTERACTION_EVENTS.touchCancel,
-				onCancelFn,
-				{
-					passive: true,
+				events.pointerUp,
+				(event) => {
+					if (event.pointerType === POINTER_TYPES.touch) {
+						finishContact();
+					}
 				},
+				options,
+			);
+			window.addEventListener(
+				events.pointerCancel,
+				(event) => {
+					if (
+						event.pointerType !== POINTER_TYPES.mouse &&
+						event.pointerType !== POINTER_TYPES.pen
+					) {
+						onCancelFn();
+					}
+				},
+				options,
 			);
 			return () => {
-				window.removeEventListener(SCROLL_EVENT, onCancelFn, {
-					capture: true,
-				});
-				window.removeEventListener(
-					LINK_INTERACTION_EVENTS.pointerCancel,
-					onCancelFn,
-				);
-				window.removeEventListener(
-					LINK_INTERACTION_EVENTS.touchCancel,
-					onCancelFn,
-				);
+				guard.abort();
+				if (gesture.kind === "awaiting-click") {
+					window.clearTimeout(gesture.task);
+				}
 			};
 		},
 	};

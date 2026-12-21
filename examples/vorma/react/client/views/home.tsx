@@ -4,6 +4,10 @@ import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { useState } from "react";
 import { unconfirmedNoteMessage } from "../../../contract.ts";
 import {
+	"GET /api/ping" as ping,
+	"POST /api/note" as saveNote,
+} from "../vorma.gen.app.ts";
+import {
 	createQueryAtom,
 	createView,
 	useVormaClient,
@@ -13,11 +17,7 @@ type NoteState =
 	| { kind: "idle" | "sending" | "unconfirmed" }
 	| { kind: "received"; text: string };
 
-const pingQueryAtom = createQueryAtom({
-	kind: "query",
-	method: "GET",
-	pattern: "/api/ping",
-});
+const pingQueryAtom = createQueryAtom(ping());
 
 export default createView({
 	pattern: "/_index",
@@ -35,12 +35,11 @@ export default createView({
 			setNote({ kind: "sending" });
 			Effect.runFork(
 				client
-					.callApiEndpoint({
-						kind: "mutation",
-						method: "POST",
-						pattern: "/api/note",
-						input: { text: "hello" },
-					})
+					.callApiEndpoint(
+						saveNote({
+							input: { text: "hello" },
+						}),
+					)
 					.pipe(
 						Effect.match({
 							onSuccess: (result) => {

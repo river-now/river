@@ -7,13 +7,16 @@ import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
+import {
+	createJoinableScope,
+	FETCH_CACHE_ONLY_IF_CACHED,
+} from "primitives-ts/__internal";
 import { getErrorMsg } from "primitives-ts/error-msgs";
 import type { RedirectStatus } from "../protocol/contract.ts";
 import { HTTP_PROTOCOL } from "../protocol/contract.ts";
 import {
 	activeTokens,
 	encodeTokenHeader,
-	invalidateMountedRecords,
 	readUnaffectedTokens,
 } from "./coherence.ts";
 import { streamEndpoint } from "./endpoint-stream.ts";
@@ -21,6 +24,7 @@ import type {
 	ApiEndpointEvent,
 	ApiEndpointStreamError,
 	ApiEndpointStreamOptions,
+	StreamSubscription,
 } from "./endpoint-stream.ts";
 import type { BuiltRequest } from "./endpoint-transport.ts";
 export type { BuiltRequest } from "./endpoint-transport.ts";
@@ -30,9 +34,13 @@ import {
 	awaitReady,
 	getBootMetadata,
 } from "./boot-metadata.ts";
+import { prepareNavRetirement } from "./candidate-slot.ts";
 import type { ClientCtx, EndpointInterruption, EndpointRun } from "./ctx.ts";
 import {
+	captureEndpointCall,
+	endpointPreparationError,
 	decodeEndpointResponse,
+	followEndpointRedirects,
 	encodeEndpointRequest,
 } from "./endpoint-transport.ts";
 import type {
@@ -50,12 +58,30 @@ import { publishEvent } from "./events.ts";
 import type { RuntimeApp } from "./generated-types.ts";
 import type { RawApiEndpointCall } from "./generated-types.ts";
 import { sendPreparedRequest } from "./http-transport.ts";
-import { evictQueryCache } from "./queries.ts";
-import { registerWriteRevalidation } from "./revalidation.ts";
-import { retireAllRouteCache } from "./route-cache.ts";
-import { checkScopeClosed, closeScope } from "./runtime.ts";
-import { getCoreState, updateState } from "./state.ts";
+import { retirePendingNavRead } from "./nav.ts";
+import { createStreamOperations } from "./projection.ts";
+import {
+	prepareQueryRetirement,
+	refreshActiveQueries,
+	retireSelectedQueries,
+} from "./queries.ts";
+import type { RetiredQueries } from "./queries.ts";
+import type { QueryTransport } from "./query-decisions.ts";
+import { canDispatchQuery } from "./query-decisions.ts";
+import {
+	captureNavigationIntent,
+	registerWriteRevalidation,
+	retireMountedPageReads,
+} from "./revalidation.ts";
+import { prepareRouteRetirement, retireRouteReads } from "./route-cache.ts";
+import { checkScopeClosed, closeScope, runCleanup } from "./runtime.ts";
+import {
+	getCoreState,
+	updateState,
+	syncDeferredMutationRefresh,
+} from "./state.ts";
 import { checkNavigableOrigin } from "./targets.ts";
+import { installClientEvent } from "./transitions.ts";
 import type {
 	ApiEndpointCallId,
 	ApiEndpointSettlement,
@@ -66,10 +92,10 @@ import type {
 
 /*
 The generated types restrict endpoint calls to declared combinations of kind,
-method, and pattern. Mutations that start after the first commit schedule
-revalidation on success. With coherence enabled, Vorma also revalidates if
-a mutation fails or is cancelled after dispatch because it may have committed.
-The application can opt out for a call with `skipAutoRevalidate`.
+method, and pattern. Vorma revalidates after a dispatched mutation
+that may have committed, even on failure or cancellation.
+The application can defer background reads with `skipAutoRevalidate`.
+Every possible write still invalidates affected data.
 Calls require a matching protocol and endpoint contract across builds.
 
 An initial client loader can await an endpoint call, so calls can start as
@@ -78,12 +104,20 @@ no page to revalidate. Mutations that start during boot only evict cached
 results after dispatch. An in-app redirect waits until the first commit.
 */
 
+type RedirectRefresh = {
+	readonly generation: ClientCtx["generation"];
+	readonly afterSequence: number;
+	readonly retiredQueries: RetiredQueries;
+};
+
 type MutationRefresh =
 	| { readonly kind: "none" }
 	| { readonly kind: "evict" }
 	| {
 			readonly kind: "revalidate";
-			readonly register: (afterSequence?: number) => RevalidationEffect;
+			readonly register: (
+				redirect?: RedirectRefresh,
+			) => RevalidationEffect;
 	  };
 
 type EndpointExit = Exit.Exit<
@@ -92,9 +126,109 @@ type EndpointExit = Exit.Exit<
 >;
 type RevalidationEffect = Effect.Effect<RevalidationResult, RevalidationError>;
 
-function retirePageData(ctx: ClientCtx): void {
-	invalidateMountedRecords(ctx);
-	retireAllRouteCache(ctx);
+function retireWriteReads(
+	ctx: ClientCtx,
+	mode: "deferred" | "departed" | "redirect",
+) {
+	// A redirect replaces the pending navigation, but a cancelled redirect
+	// leaves the current page mounted. Revoke its pre-write loaders before
+	// the redirect or any release callback can observe their results.
+	const retirement = installClientEvent(ctx, {
+		kind: "invalidate",
+		mounted: {
+			readSequence: getCoreState(ctx).frame?.readSequence,
+			skipRevalidate: false,
+		},
+		generation: "keep",
+		records: mode === "redirect" ? "retire" : { deferred: Symbol() },
+		queries: prepareQueryRetirement(
+			mode === "redirect" ? undefined : "pending",
+		),
+		navigation: prepareNavRetirement(
+			ctx,
+			mode === "departed" ? "cancel" : "restart",
+		),
+		routes: prepareRouteRetirement(),
+	});
+	// Retirement changes the read's permission, but keeps the navigation
+	// intent. Capture it before observers can submit a replacement.
+	const ownsIntent = captureNavigationIntent(ctx);
+	const finishMounted = retireMountedPageReads(
+		ctx,
+		{ skipRevalidate: false },
+		retirement,
+	);
+	const finishNav = retirePendingNavRead(ctx, retirement.navigation);
+	const releaseRoutes = retireRouteReads(
+		ctx,
+		undefined,
+		undefined,
+		retirement.routes,
+	);
+	const retiredQueries = retireSelectedQueries(
+		ctx,
+		mode === "redirect" ? undefined : "pending",
+		retirement.queries,
+	);
+	ctx.syncLiveInvalidation();
+	releaseRoutes();
+	finishMounted();
+	return {
+		retiredQueries,
+		ownsIntent,
+		resumePendingNavigation: finishNav,
+	};
+}
+
+/** Preserve reads that the application already requested. A redirect starts
+ * its own page read immediately after eviction. */
+function deferWriteRefresh(
+	ctx: ClientCtx,
+	call: RawApiEndpointCall,
+	navigation: "preserve" | "departed",
+): void {
+	if (getCoreState(ctx).lifecycle === "disposed") {
+		return;
+	}
+	const freshness = ctx.decisions.freshness.state;
+	if (
+		navigation === "preserve" &&
+		(ctx.decisions.reconciliation !== undefined ||
+			(freshness.kind === "outstanding" &&
+				freshness.attempt.phase !== "failed"))
+	) {
+		// An earlier demand still needs a fresh page and query results.
+		registerWriteRevalidation(ctx, {
+			skipWorkIndicator: true,
+			waiter: undefined,
+		});
+		return;
+	}
+	const retired = retireWriteReads(
+		ctx,
+		navigation === "preserve" ? "deferred" : "departed",
+	);
+	if (navigation === "departed") {
+		for (const query of retired.retiredQueries.queries) {
+			query.finishRetirement();
+		}
+	} else {
+		refreshActiveQueries(ctx, retired.retiredQueries);
+	}
+	retired.resumePendingNavigation?.();
+	publishDeferredRefresh(ctx, call);
+}
+
+function publishDeferredRefresh(
+	ctx: ClientCtx,
+	call: RawApiEndpointCall,
+): void {
+	syncDeferredMutationRefresh(ctx);
+	publishEvent(ctx, {
+		kind: "mutation-refresh-deferred",
+		method: call.method,
+		pattern: call.pattern,
+	});
 }
 
 function describeSettlement(exit: EndpointExit): ApiEndpointSettlement {
@@ -163,10 +297,13 @@ function removeCallState(ctx: ClientCtx, callId: ApiEndpointCallId): void {
  */
 export function callApiEndpointEffect(
 	ctx: ClientCtx,
-	call: RawApiEndpointCall,
+	source: RawApiEndpointCall,
 	options: {
 		readonly endsWithGeneration: boolean;
-		readonly onStart?: (callId: ApiEndpointCallId) => void;
+		readonly queryTransport?: QueryTransport;
+		readonly bypassCache?: boolean | undefined;
+		readonly includeQueryWorkFn?: (callId: ApiEndpointCallId) => boolean;
+		readonly onSourceHeadersFn?: (headers: Headers) => void;
 		readonly builtRequest?: Result.Result<BuiltRequest, string>;
 	},
 ): Effect.Effect<ApiEndpointSuccess<RuntimeApp>, ApiEndpointError<RuntimeApp>> {
@@ -183,8 +320,29 @@ export function callApiEndpointEffect(
 			resume(Effect.interrupt);
 			return;
 		}
+		const generation = ctx.generation;
+		const captured = Result.try({
+			try: () => captureEndpointCall(source),
+			catch: endpointPreparationError,
+		});
+		if (Result.isFailure(captured)) {
+			resume(Effect.fail(captured.failure));
+			return;
+		}
+		const call = captured.success;
+		if (
+			ctx.decisions.lifecycle === "disposed" ||
+			(options.endsWithGeneration &&
+				call.kind === "query" &&
+				generation !== ctx.generation)
+		) {
+			resume(Effect.interrupt);
+			return;
+		}
 		const callId = createRandomId() as ApiEndpointCallId;
-		options.onStart?.(callId);
+		const includeWork =
+			options.includeQueryWorkFn?.(callId) ??
+			call.skipWorkIndicator !== true;
 		const scope = Scope.forkUnsafe(ctx.scope, "sequential");
 		type CallState =
 			| { readonly kind: "preparing" }
@@ -208,9 +366,23 @@ export function callApiEndpointEffect(
 		let submitted: ReadonlyArray<string> | undefined;
 		let unaffectedTokens: ReadonlySet<string> | undefined;
 
+		// A synchronous observer can invalidate a query before the caller
+		// receives its cancellation callback. Check again at every dispatch.
+		function ownsTransport(): boolean {
+			return (
+				!checkScopeClosed(scope) &&
+				ctx.decisions.lifecycle !== "disposed" &&
+				(options.queryTransport === undefined ||
+					canDispatchQuery(
+						ctx.decisions.queries,
+						options.queryTransport,
+					))
+			);
+		}
+
 		function getInterruptedExit(): EndpointExit | undefined {
 			if (callState.kind !== "interrupted") {
-				return undefined;
+				return ownsTransport() ? undefined : Exit.interrupt();
 			}
 			switch (callState.cause) {
 				case "superseded":
@@ -283,9 +455,10 @@ export function callApiEndpointEffect(
 			});
 		}
 		const refresh: MutationRefresh =
-			call.kind !== "mutation" || call.skipAutoRevalidate === true
+			call.kind !== "mutation"
 				? { kind: "none" }
-				: lifecycleAtCall === "ready"
+				: lifecycleAtCall === "ready" &&
+					  call.skipAutoRevalidate !== true
 					? {
 							kind: "revalidate",
 							register: registerCallRevalidationDemand,
@@ -302,7 +475,7 @@ export function callApiEndpointEffect(
 				pattern: call.pattern,
 				href: undefined,
 				phase: "preparing" as const,
-				skipWorkIndicator: call.skipWorkIndicator === true,
+				skipWorkIndicator: !includeWork,
 			};
 			return {
 				...state,
@@ -318,10 +491,18 @@ export function callApiEndpointEffect(
 			  } = { kind: "unregistered" };
 
 		function registerCallRevalidationDemand(
-			afterSequence?: number,
+			redirect?: RedirectRefresh,
 		): RevalidationEffect {
 			if (revalidationState.kind === "registered") {
 				return revalidationState.effect;
+			}
+			if (
+				redirect !== undefined &&
+				redirect.generation !== ctx.decisions.generation
+			) {
+				const effect = Effect.succeed({ kind: "cancelled" as const });
+				revalidationState = { kind: "registered", effect };
+				return effect;
 			}
 			const completion = Deferred.makeUnsafe<
 				RevalidationResult,
@@ -342,7 +523,7 @@ export function callApiEndpointEffect(
 				waiter: (exit) => {
 					Deferred.doneUnsafe(completion, exit);
 				},
-				...(afterSequence === undefined ? {} : { afterSequence }),
+				...redirect,
 			});
 			return effect;
 		}
@@ -367,13 +548,10 @@ export function callApiEndpointEffect(
 			if (
 				Exit.isFailure(exit) &&
 				wasDispatched &&
-				refresh.kind !== "none" &&
-				(refresh.kind === "evict" ||
-					getCoreState(ctx).frame?.coherence !== undefined ||
-					submitted !== undefined)
+				refresh.kind !== "none"
 			) {
-				// Losing the response (including local cancellation) does not
-				// establish rollback. Never apply a partial invalidation here.
+				// A transport can repeat a POST within one Fetch call. Even a
+				// direct refusal leaves earlier transmissions unaccounted for.
 				unaffectedTokens = undefined;
 				if (
 					refresh.kind === "revalidate" &&
@@ -381,42 +559,25 @@ export function callApiEndpointEffect(
 				) {
 					refresh.register();
 				} else {
-					evictQueryCache(ctx);
-					retirePageData(ctx);
+					deferWriteRefresh(ctx, call, "preserve");
 				}
 			}
 			if (
 				Exit.isSuccess(exit) &&
+				exit.value.kind !== "redirect" &&
 				wasDispatched &&
 				refresh.kind !== "none"
 			) {
-				const isLeavingApplication =
-					exit.value.kind === "redirect" &&
-					!checkNavigableOrigin(
-						new URL(exit.value.href),
-						ctx.host.getCurrentHref(),
-					);
-				if (refresh.kind === "evict") {
-					// Startup calls must not automatically run initial loaders again.
-					// Still discard answers read before the mutation settled. A local
-					// redirect already retired route caches before its own page read.
-					evictQueryCache(ctx);
-					if (
-						exit.value.kind !== "redirect" ||
-						isLeavingApplication
-					) {
-						retirePageData(ctx);
-					}
-				} else if (getCoreState(ctx).lifecycle === "ready") {
-					const revalidationEffect = isLeavingApplication
-						? Effect.succeed<RevalidationResult>({
-								kind: "cancelled",
-							})
-						: refresh.register();
+				if (
+					refresh.kind === "revalidate" &&
+					ctx.decisions.lifecycle === "ready"
+				) {
 					settled = Exit.succeed({
 						...exit.value,
-						revalidation: Option.some(revalidationEffect),
+						revalidation: Option.some(refresh.register()),
 					} as ApiEndpointSuccess<RuntimeApp>);
+				} else {
+					deferWriteRefresh(ctx, call, "preserve");
 				}
 			}
 			removeCallState(ctx, callId);
@@ -469,6 +630,10 @@ export function callApiEndpointEffect(
 					);
 				}
 				setCallState(ctx, callId, { href: built.success.href });
+				const cancelled = getInterruptedExit();
+				if (cancelled !== undefined) {
+					return cancelled;
+				}
 				const request = built.success.request;
 				if (
 					refresh.kind === "revalidate" &&
@@ -486,18 +651,27 @@ export function callApiEndpointEffect(
 				}
 				const sent = yield* sendPreparedRequest(ctx, {
 					request,
-					...(submitted === undefined
-						? {}
-						: { redirect: HTTP_PROTOCOL.fetch.redirect.error }),
+					bypassCache:
+						options.bypassCache ||
+						call.cachePolicy !==
+							HTTP_PROTOCOL.cachePolicy.publicReuse,
+					redirect: HTTP_PROTOCOL.fetch.redirect.error,
 					requestKind: call.kind,
 					callId,
-					onBeforeFetch: () => {
-						if (callState.kind !== "preparing") {
+					onBeforeFetchFn: () => {
+						if (
+							callState.kind !== "preparing" ||
+							!ownsTransport()
+						) {
 							return false;
 						}
 						callState = { kind: "dispatched" };
-						setCallState(ctx, callId, { phase: "sent" });
 						return true;
+					},
+					onFetchStartedFn: () => {
+						if (callState.kind === "dispatched") {
+							setCallState(ctx, callId, { phase: "sent" });
+						}
 					},
 				});
 				if (sent.kind !== "ok") {
@@ -506,12 +680,30 @@ export function callApiEndpointEffect(
 						toTransportFailureExit(sent.cause)
 					);
 				}
-				const classified = yield* classifyResponse(ctx, {
-					response: sent.response,
-					call,
+				options.onSourceHeadersFn?.(sent.response.headers);
+				const resolved = yield* followEndpointRedirects({
+					sent,
+					apiVersion: call.apiVersion,
 					callId,
-
-					sentRequestUrl: sent.request.url,
+					sendFn: (request) => {
+						return sendPreparedRequest(ctx, {
+							request,
+							requestKind: "query",
+							callId,
+							bypassCache: true,
+							onBeforeFetchFn: ownsTransport,
+						});
+					},
+				});
+				if (Exit.isFailure(resolved)) {
+					return Exit.failCause(resolved.cause);
+				}
+				const classified = yield* classifyResponse(ctx, {
+					...resolved.value,
+					cacheOnly:
+						sent.request.cache === FETCH_CACHE_ONLY_IF_CACHED,
+					watchedIntent: options.queryTransport?.redirectIntent,
+					call,
 					scope,
 					getInterruptedExitFn: getInterruptedExit,
 					refresh,
@@ -520,7 +712,7 @@ export function callApiEndpointEffect(
 					submitted !== undefined &&
 					Exit.isSuccess(classified) &&
 					classified.value.kind === "success" &&
-					!sent.response.redirected &&
+					!resolved.value.followed &&
 					sent.response.headers.get(
 						HTTP_PROTOCOL.responseHeaders.clientBuildId,
 					) === getBootMetadata(ctx).clientBuildId
@@ -604,22 +796,21 @@ function classifyResponse(
 		readonly callId: ApiEndpointCallId;
 
 		readonly sentRequestUrl: string;
+		readonly cacheOnly: boolean;
+		readonly watchedIntent: QueryTransport["redirectIntent"] | undefined;
+		readonly apiVersion: string;
+		readonly followed?: boolean;
 		readonly scope: Scope.Closeable;
 		readonly getInterruptedExitFn: () => EndpointExit | undefined;
 		readonly refresh: MutationRefresh;
 	},
 ): Effect.Effect<EndpointExit> {
 	return Effect.gen(function* () {
-		const { response, call, callId } = input;
+		const { call } = input;
 		if (checkScopeClosed(input.scope)) {
 			return input.getInterruptedExitFn() ?? Exit.interrupt();
 		}
-		const decoded = yield* decodeEndpointResponse({
-			response,
-			callId,
-			apiVersion: getBootMetadata(ctx).apiVersion,
-			sentRequestUrl: input.sentRequestUrl,
-		});
+		const decoded = yield* decodeEndpointResponse(input);
 		if (checkScopeClosed(input.scope)) {
 			return input.getInterruptedExitFn() ?? Exit.interrupt();
 		}
@@ -627,9 +818,22 @@ function classifyResponse(
 			return Exit.failCause(decoded.cause);
 		}
 		if (decoded.value.kind === "redirect") {
+			if (input.cacheOnly) {
+				return Exit.fail(
+					new EndpointTransportError({
+						callId: input.callId,
+						phase: "sent",
+						msg: "A cache-only request cannot start a navigation.",
+						cause: decoded.value.href,
+					}),
+				);
+			}
 			return startRedirect(ctx, {
 				...decoded.value,
+				watchedIntent: input.watchedIntent,
 				call,
+				scope: input.scope,
+				getInterruptedExitFn: input.getInterruptedExitFn,
 				refresh: input.refresh,
 			});
 		}
@@ -640,14 +844,19 @@ function classifyResponse(
 function startRedirect(
 	ctx: ClientCtx,
 	input: {
+		readonly watchedIntent: QueryTransport["redirectIntent"] | undefined;
 		readonly callId: ApiEndpointCallId;
 		readonly href: string;
 		readonly redirectStatus: RedirectStatus | undefined;
+		readonly scope: Scope.Closeable;
+		readonly getInterruptedExitFn: () => EndpointExit | undefined;
 		readonly call: RawApiEndpointCall;
 		readonly refresh: MutationRefresh;
 	},
 ): EndpointExit {
-	const sequenceBeforeRead = ctx.lastSequence;
+	let ownsIntent = captureNavigationIntent(ctx);
+	let resumePendingNavigation: (() => void) | undefined;
+	let redirectRefresh: RedirectRefresh | undefined;
 	const needsFreshRead =
 		input.refresh.kind !== "none" &&
 		checkNavigableOrigin(new URL(input.href), ctx.host.getCurrentHref());
@@ -657,24 +866,54 @@ function startRedirect(
 		read: needsFreshRead ? ("own" as const) : ("shared" as const),
 	};
 	if (needsFreshRead) {
-		evictQueryCache(ctx);
-		retirePageData(ctx);
+		const generation = ctx.decisions.generation;
+		const afterSequence = ctx.decisions.sequence;
+		const retired = retireWriteReads(
+			ctx,
+			input.refresh.kind === "evict" ? "deferred" : "redirect",
+		);
+		ownsIntent = retired.ownsIntent;
+		resumePendingNavigation = retired.resumePendingNavigation;
+		if (input.refresh.kind === "evict") {
+			refreshActiveQueries(ctx, retired.retiredQueries);
+			publishDeferredRefresh(ctx, input.call);
+		} else {
+			redirectRefresh = {
+				generation,
+				afterSequence,
+				retiredQueries: retired.retiredQueries,
+			};
+		}
+	}
+	// The completed write still retires earlier reads. Callers can supersede
+	// this endpoint or navigate elsewhere during release of those reads.
+	if (checkScopeClosed(input.scope)) {
+		resumePendingNavigation?.();
+		for (const query of redirectRefresh?.retiredQueries.queries ?? []) {
+			query.finishRetirement();
+		}
+		return input.getInterruptedExitFn() ?? Exit.interrupt();
+	}
+	function startIfCurrent(): Effect.Effect<NavResult, NavError> {
+		// A passive subscription cannot replace a queued or newer navigation.
+		const watched = input.watchedIntent;
+		return ownsIntent() &&
+			(watched === undefined ||
+				(ctx.decisions.navigation.kind === "idle" &&
+					watched === ctx.decisions.navigationIntent))
+			? ctx.startRedirectNav(redirectInput)
+			: Effect.succeed({ kind: "superseded" });
 	}
 	const lifecycle = getCoreState(ctx).lifecycle;
 	let nav: Effect.Effect<NavResult, NavError>;
 	if (lifecycle === "pre-boot" || lifecycle === "booting") {
 		const redirect = ctx.runtime.forkInScope(
 			ctx.scope,
-			Effect.andThen(awaitReady(ctx), () =>
-				ctx.startRedirectNav(redirectInput),
-			),
+			Effect.andThen(awaitReady(ctx), startIfCurrent),
 		);
 		nav = redirect === undefined ? Effect.interrupt : Fiber.join(redirect);
 	} else {
-		nav = ctx.startRedirectNav(redirectInput);
-	}
-	if (needsFreshRead && input.refresh.kind === "revalidate") {
-		input.refresh.register(sequenceBeforeRead);
+		nav = startIfCurrent();
 	}
 	if (input.call.kind === "query") {
 		return Exit.fail(
@@ -686,39 +925,71 @@ function startRedirect(
 			}),
 		);
 	}
+	const { refresh, call } = input;
+	let revalidation = Option.none<RevalidationEffect>();
+	if (needsFreshRead) {
+		if (refresh.kind === "revalidate") {
+			revalidation = Option.some(refresh.register(redirectRefresh));
+		}
+		// An accepted navigation owns the fresh read. Otherwise the previous
+		// navigation or an outstanding refresh must resume after eviction.
+		resumePendingNavigation?.();
+	} else if (lifecycle === "ready") {
+		// The host can refuse a departure. In that case the write still
+		// requires a refresh of the mounted page and its watched queries.
+		const response = ctx.runtime.forkInScope(
+			ctx.scope,
+			Effect.flatMap(Effect.exit(nav), (result): RevalidationEffect => {
+				const departed =
+					Exit.isSuccess(result) &&
+					result.value.kind === "document-nav";
+				if (!departed && refresh.kind === "revalidate") {
+					return refresh.register();
+				}
+				deferWriteRefresh(
+					ctx,
+					call,
+					departed ? "departed" : "preserve",
+				);
+				return Effect.succeed({ kind: "cancelled" });
+			}),
+		);
+		if (refresh.kind === "revalidate") {
+			revalidation = Option.some(
+				response === undefined
+					? Effect.interrupt
+					: Fiber.join(response),
+			);
+		}
+	} else {
+		deferWriteRefresh(ctx, call, "preserve");
+	}
 	return Exit.succeed({
 		kind: "redirect",
 		callId: input.callId,
 		href: input.href,
 		redirectStatus: input.redirectStatus,
 		nav,
-		revalidation: Option.none(),
+		revalidation,
 	} as ApiEndpointSuccess<RuntimeApp>);
 }
 
-/** A long-lived feed belongs to its consuming scope and the mounted client.
- * It survives unrelated navigations and does not keep the work indicator on. */
-export function streamApiEndpointOnCtx(
+/** End a subscription when either its consumer or the client closes.
+ * Pull on demand so that a paused consumer never causes a read ahead. */
+function subscribeInClientScope<A, E>(
 	ctx: ClientCtx,
-	call: RawApiEndpointCall,
-	options?: ApiEndpointStreamOptions,
-): Stream.Stream<ApiEndpointEvent<unknown>, ApiEndpointStreamError<unknown>> {
+	openFn: () => Stream.Stream<A, E>,
+): Stream.Stream<A, E> {
 	return Stream.fromPull(
 		Effect.gen(function* () {
-			const startedReady = getCoreState(ctx).lifecycle === "ready";
-			if (!(yield* awaitBootMetadata(ctx))) {
-				return yield* Effect.interrupt;
-			}
-			// Both owners can retire the transport while a downstream consumer
-			// is paused. A background merge would read ahead of that consumer.
-			const scope = yield* Effect.acquireRelease(
-				Effect.sync(() => Scope.forkUnsafe(ctx.scope, "sequential")),
-				(lifetime, exit) => Scope.close(lifetime, exit),
+			const { scope, close } = yield* Effect.acquireRelease(
+				Effect.sync(() => createJoinableScope(ctx.runtime.taskScope)),
+				(subscription, exit) => subscription.close(exit),
 			);
 			const run: EndpointRun = {
 				endsWithGeneration: false,
 				interrupt: () => {
-					closeScope(scope);
+					runCleanup(close(Exit.void));
 					return undefined;
 				},
 			};
@@ -728,22 +999,76 @@ export function streamApiEndpointOnCtx(
 					ctx.endpointRuns.delete(run);
 				}),
 			);
-			if (getCoreState(ctx).lifecycle === "disposed") {
+			if (
+				checkScopeClosed(scope) ||
+				ctx.decisions.lifecycle === "disposed"
+			) {
 				return yield* Effect.interrupt;
 			}
 			ctx.endpointRuns.add(run);
+			const stream = openFn();
+			const pull = yield* ctx.runtime.runTask(
+				Scope.provide(Stream.toPull(stream), scope),
+				scope,
+			);
+			return ctx.runtime.runTask(pull, scope);
+		}),
+	).pipe(Stream.scoped);
+}
+
+/** A long-lived feed belongs to its consuming scope and the mounted client.
+ * It survives unrelated navigations and does not keep the work indicator on. */
+export function createClientStreamOperations(
+	ctx: ClientCtx,
+	interceptFn?: (
+		subscription: StreamSubscription,
+		options?: ApiEndpointStreamOptions,
+	) =>
+		| Stream.Stream<
+				ApiEndpointEvent<unknown>,
+				ApiEndpointStreamError<unknown>
+		  >
+		| undefined,
+) {
+	return createStreamOperations<RuntimeApp>(
+		(subscription, options) => {
+			return (
+				interceptFn?.(subscription, options) ??
+				streamApiEndpointOnCtx(ctx, subscription, options)
+			);
+		},
+		(openFn) => subscribeInClientScope(ctx, openFn),
+	);
+}
+
+function streamApiEndpointOnCtx(
+	ctx: ClientCtx,
+	subscription: StreamSubscription,
+	options?: ApiEndpointStreamOptions,
+): Stream.Stream<ApiEndpointEvent<unknown>, ApiEndpointStreamError<unknown>> {
+	const { call } = subscription;
+	// A mutation that starts before boot must retire the first page proof
+	// even if boot completes before the fiber opens the connection.
+	const startedReady = getCoreState(ctx).lifecycle === "ready";
+	return Stream.unwrap(
+		Effect.gen(function* () {
+			const scope = yield* Effect.scope;
+			if (
+				!(yield* awaitBootMetadata(ctx)) ||
+				ctx.decisions.lifecycle === "disposed"
+			) {
+				return yield* Effect.interrupt;
+			}
 			let dispatch: "preparing" | "sent" | "complete" = "preparing";
 			function refreshMutation(): void {
 				if (
 					call.kind !== "mutation" ||
-					call.skipAutoRevalidate ||
 					getCoreState(ctx).lifecycle === "disposed"
 				) {
 					return;
 				}
-				if (!startedReady) {
-					evictQueryCache(ctx);
-					retirePageData(ctx);
+				if (!startedReady || call.skipAutoRevalidate === true) {
+					deferWriteRefresh(ctx, call, "preserve");
 				} else {
 					registerWriteRevalidation(ctx, {
 						skipWorkIndicator: false,
@@ -754,30 +1079,33 @@ export function streamApiEndpointOnCtx(
 			yield* Scope.addFinalizer(
 				scope,
 				Effect.sync(() => {
-					if (
-						dispatch === "sent" &&
-						(!startedReady ||
-							getCoreState(ctx).frame?.coherence !== undefined)
-					) {
+					if (dispatch === "sent") {
 						refreshMutation();
 					}
 				}),
 			);
-			const stream = streamEndpoint(
+			return streamEndpoint(
 				{
-					...getBootMetadata(ctx),
-					baseHref: ctx.host.getCurrentHref(),
+					getTargetFn: () => {
+						return {
+							...getBootMetadata(ctx),
+							baseHref: ctx.host.getCurrentHref(),
+						};
+					},
 					sendFn: (input) => {
 						return sendPreparedRequest(ctx, {
 							...input,
-							onBeforeFetch: () => {
-								if (!input.onBeforeFetch()) {
+							onBeforeFetchFn: () => {
+								if (
+									checkScopeClosed(scope) ||
+									!input.onBeforeFetchFn()
+								) {
 									return false;
 								}
 								dispatch = "sent";
 								return true;
 							},
-							requestKind: call.kind,
+							requestKind: input.followed ? "query" : call.kind,
 						});
 					},
 					onCompleteFn: () => {
@@ -785,19 +1113,9 @@ export function streamApiEndpointOnCtx(
 						refreshMutation();
 					},
 				},
-				call,
+				subscription,
 				options,
 			);
-			const pull = yield* Scope.provide(Stream.toPull(stream), scope);
-			return Effect.suspend(() => {
-				if (checkScopeClosed(scope)) {
-					return Effect.interrupt;
-				}
-				return Effect.flatMap(
-					Effect.forkIn(pull, scope, { startImmediately: true }),
-					Fiber.join,
-				);
-			});
 		}),
-	).pipe(Stream.scoped);
+	);
 }

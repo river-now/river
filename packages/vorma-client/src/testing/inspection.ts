@@ -37,11 +37,17 @@ export type FailureInspection = {
 	readonly status?: number;
 };
 
-/** State of one loader on a mounted layer. Only immediate loaders can be pending or fail in place. */
+/** State of one loader on a mounted layer. Only immediate loaders can be idle,
+ * remain pending, or fail in place. */
 export type LoaderInspection =
 	| {
-			/** No loader, pending output, settled output, or retained output being refreshed. */
-			readonly phase: "none" | "pending" | "ready" | "revalidating";
+			/** No loader, awaiting retry, loading, settled, or refreshing a retained output. */
+			readonly phase:
+				| "none"
+				| "idle"
+				| "pending"
+				| "ready"
+				| "revalidating";
 	  }
 	| {
 			/** The view remains mounted with an in-place loader error. */
@@ -62,7 +68,7 @@ export type LayerInspection = {
 	readonly clientLoader: LoaderInspection;
 };
 
-/** The page currently committed to the renderer. */
+/** The page that the renderer committed. */
 export type PageInspection = {
 	/** Operation that committed this page. */
 	readonly commitReason: CommitReason;
@@ -91,7 +97,7 @@ type EndpointCounts = {
 /**
  * A point-in-time JSON projection of the client. Declared patterns are public.
  * The projection excludes destinations, parameters, history, outputs, error
- * messages, causes, headers, call IDs and executable capabilities.
+ * messages, causes, headers, call IDs, and executable capabilities.
  */
 export type ClientInspection = (
 	| {
@@ -112,7 +118,7 @@ export type ClientInspection = (
 		| { readonly phase: "idle" }
 		| { readonly phase: "pending"; readonly source: NavSource }
 	) & { readonly lastResult?: NavOutcome };
-	/** Scheduled, active or suspended revalidation and its most recent settlement. */
+	/** Scheduled, active, or suspended revalidation and its most recent settlement. */
 	readonly revalidation: {
 		/** Current revalidation demand. */
 		readonly phase: RevalidationState["phase"];
@@ -166,6 +172,8 @@ function inspectLoader(input: {
 	}
 	const state = input.stateFn() as LayerDataState<unknown>;
 	switch (state.kind) {
+		case "idle":
+			return { phase: "idle" };
 		case "pending":
 			return { phase: "pending" };
 		case "ready":
@@ -323,7 +331,7 @@ function readSource<App extends AppContract>(
 /**
  * Read an explicit client's current inspection state. Vorma owns the state
  * atom throughout the client's lifetime and releases it with its registry.
- * No application callback, network operation or subscription is started.
+ * No application callback, network operation, or subscription is started.
  */
 export function inspectClient<App extends AppContract>(
 	client: VormaClientService<App>,

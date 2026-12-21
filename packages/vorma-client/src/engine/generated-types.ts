@@ -1,6 +1,7 @@
 import type * as Effect from "effect/Effect";
 import type {
 	FETCH_CACHE_NO_STORE,
+	FETCH_CACHE_ONLY_IF_CACHED,
 	HTTP_METHOD_GET,
 	ReadableFetchMode,
 	FetchRequestOptions,
@@ -92,8 +93,11 @@ export type PageError<DeclaredError = unknown> =
  * (for `props.serverOutput` when the route has a server loader and for
  * `props.clientOutput` when the view defines a `clientLoader`).
  *
- * - `pending`: the view committed without cached data, and
- *   the initial load is in progress.
+ * - `pending`: the view has no data and its initial load or a replacement
+ *   page read is scheduled or running.
+ * - `idle`: invalidation stopped the load before any value arrived and
+ *   no replacement read is pending.
+ *   Call `retryFn()` to request a fresh page while this layer remains mounted.
  * - `ready`: data is available to render. When `revalidating` is `true`, Vorma
  *   committed retained cached data immediately (stale-while-revalidate) or is
  *   refreshing the route in the background; keep rendering `data` and show an
@@ -104,7 +108,13 @@ export type PageError<DeclaredError = unknown> =
  *   or the application fallback at the failed position.
  */
 export type LayerDataState<Value, Error = PageError> =
-	/** No data is available yet because the initial load is still in progress. */
+	/** Invalidation stopped the load before a value became available. */
+	| {
+			readonly kind: "idle";
+			/** Request the current page again if this output is still visible. */
+			readonly retryFn: () => void;
+	  }
+	/** The initial load or a replacement page read is pending. */
 	| { readonly kind: "pending" }
 	/** Data is available for rendering, optionally while a background refresh is in progress. */
 	| {
@@ -162,6 +172,8 @@ type RuntimeView = {
 };
 
 type RuntimeApiEndpoint = {
+	readonly apiVersion: string;
+	readonly cachePolicy: ResponseCachePolicy;
 	readonly responseKind: ApiResponseKind;
 	readonly kind: "query" | "mutation";
 	readonly input: unknown;
@@ -509,14 +521,27 @@ type RuntimePageTarget = {
 	readonly hash?: string | undefined;
 };
 
-/** Fetch options for a declared endpoint. Vorma sets the method, body, and cancellation signal. */
+/** Vorma sets the method, body, and cancellation signal. Endpoints that
+ * prohibit reuse always bypass the HTTP cache. A cache-only request cannot
+ * refresh invalidated data, follow an endpoint redirect, or start navigation. */
 export type ApiEndpointRequestOptions = Omit<
 	FetchRequestOptions,
-	"method" | "body" | "signal" | "mode"
+	"method" | "body" | "signal" | "mode" | "redirect"
 > & {
+	/** The selected endpoint determines the HTTP method. */
+	readonly method?: never;
+	/** Vorma encodes the declared input. */
+	readonly body?: never;
+	/** Interrupt the calling Effect to cancel a request. */
+	readonly signal?: never;
+	/** Endpoint redirects must pass through Vorma's version checks. */
+	readonly redirect?: typeof HTTP_PROTOCOL.fetch.redirect.error | undefined;
 	/** The request mode must permit Vorma's protocol headers. */
 	readonly mode?: ReadableFetchMode | undefined;
 };
+
+type ResponseCachePolicy =
+	(typeof HTTP_PROTOCOL.cachePolicy)[keyof typeof HTTP_PROTOCOL.cachePolicy];
 
 type ApiEndpointKind = "query" | "mutation";
 type ApiResponseKind = "json" | "event-stream";
@@ -560,11 +585,25 @@ type ApiEndpointInputField<Contract, Method extends string> = Contract extends {
 				readonly formInput?: never;
 			};
 
-type ApiEndpointCommon = {
+type ApiEndpointCommon<
+	Policy extends ResponseCachePolicy = ResponseCachePolicy,
+> = {
 	/** When true, excludes this endpoint call from the client work indicator. */
 	readonly skipWorkIndicator?: boolean | undefined;
 	/** Native Fetch request options merged into the endpoint request. */
-	readonly requestOptions?: ApiEndpointRequestOptions | undefined;
+	readonly requestOptions?:
+		| (Policy extends typeof HTTP_PROTOCOL.cachePolicy.noStore
+				? ApiEndpointRequestOptions & {
+						/** This endpoint always requires a fresh response. */
+						readonly cache?:
+							| Exclude<
+									RequestCache,
+									typeof FETCH_CACHE_ONLY_IF_CACHED
+							  >
+							| undefined;
+					}
+				: ApiEndpointRequestOptions)
+		| undefined;
 	/**
 	 * A later call with the same key stops the client from waiting for this call.
 	 * A mutation that reached the server can still commit, even after the later
@@ -587,22 +626,32 @@ type ApiEndpointCallFor<
 		? RawApiEndpointCall & {
 				/** Intent declared by the server for this endpoint. */
 				readonly kind: Kind;
+				readonly responseKind: ResponseKind;
 			}
 		: Identity extends `${infer Method} ${infer Pattern}`
 			? Identity extends keyof ApiEndpointContracts<App>
 				? ApiEndpointContracts<App>[Identity] extends {
 						/** Intent declared by the server for this endpoint. */
 						readonly kind: infer DeclaredKind extends Kind;
+						readonly apiVersion: infer Version extends string;
+						readonly cachePolicy: infer Policy extends
+							ResponseCachePolicy;
 						readonly responseKind: ResponseKind;
 					}
-					? ApiEndpointCommon & {
+					? ApiEndpointCommon<Policy> & {
 							/** Intent declared by the server for this endpoint. */
 							readonly kind: DeclaredKind;
+							/** Exact revision of the selected endpoint. */
+							readonly apiVersion: Version;
+							/** The endpoint's cache policy. */
+							readonly cachePolicy: Policy;
+							/** Selects a buffered response or a stream of events. */
+							readonly responseKind: ResponseKind;
 							/** HTTP method declared by the endpoint. */
 							readonly method: Method;
 							/** Registered endpoint path pattern. */
 							readonly pattern: Pattern;
-							/** Suppress this mutation's automatic eviction and revalidation, including after failure or cancellation. Live updates remain independent. */
+							/** Defer background refresh. Vorma still invalidates cached data and restarts pending reads. */
 							readonly skipAutoRevalidate?: DeclaredKind extends "mutation"
 								? boolean | undefined
 								: never;
@@ -615,6 +664,29 @@ type ApiEndpointCallFor<
 					: never
 				: never
 			: never;
+
+type EndpointOptions<
+	App extends ApiContract,
+	Identity extends ApiEndpointIdentity<App>,
+> = Omit<
+	ApiEndpointContracts<App>[Identity] extends {
+		readonly responseKind: "event-stream";
+	}
+		? StreamApiEndpointCall<App, Identity>
+		: AnyApiEndpointCall<App, Identity>,
+	keyof EndpointDescriptor
+>;
+
+/** Callers supply only the fields that the selected operation needs. */
+export type EndpointArguments<
+	App extends ApiContract,
+	Identity extends ApiEndpointIdentity<App>,
+	Restrictions = unknown,
+> = EndpointOptions<App, Identity> & Restrictions extends infer Options
+	? Record<never, never> extends Options
+		? [options?: Options]
+		: [options: Options]
+	: never;
 
 /** Typed descriptor for invoking a declared query API endpoint. */
 export type QueryApiEndpointCall<
@@ -684,42 +756,77 @@ type ApiEndpointHints<App extends ApiContract> =
 				? { readonly method: Method; readonly pattern: Pattern }
 				: never;
 
+// Inferring the complete descriptor preserves unions when the alternatives
+// require different fields. Keep excess fields out of the selected operation's
+// object arguments even when a literal also supplies every required key.
+type EndpointObjectFields<Value> = Value extends
+	| ReadonlyArray<unknown>
+	| FormData
+	? never
+	: Value extends object
+		? keyof Value & string
+		: never;
+
+type EndpointShape<Call, Declared> = Declared & {
+	readonly [Key in keyof Call]: Key extends keyof Declared
+		? Key extends "input" | "formInput" | "params" | "requestOptions"
+			? unknown extends Declared[Key]
+				? unknown
+				: Exclude<
+							EndpointObjectFields<Call[Key]>,
+							EndpointObjectFields<Declared[Key]>
+					  > extends never
+					? unknown
+					: never
+			: unknown
+		: never;
+};
+
 export type CheckedApiEndpointCall<
 	App extends ApiContract,
 	Call extends ApiEndpointSelector,
 	ResponseKind extends ApiResponseKind = "json",
 > =
-	string extends ApiEndpointIdentity<App>
-		? Call & RawApiEndpointCall
-		: ApiEndpointSelector & {
-				readonly [Key in keyof Call]: Key extends "method" | "pattern"
-					? Call[Key] & ApiEndpointHints<App>[Key]
-					: Key extends "kind"
-						? Call[Key]
-						: Key extends keyof RawApiEndpointCall
-							? unknown
-							: never;
-			} & (Call extends ApiEndpointHints<App>
-					? ApiEndpointCallFor<
-							App,
-							Call["kind"],
-							`${Call["method"]} ${Call["pattern"]}`,
-							ResponseKind
-						>
-					: Call["method"] extends ApiEndpointHints<App>["method"]
-						? { readonly pattern: never }
-						: Call["pattern"] extends ApiEndpointHints<App>["pattern"]
-							? { readonly method: never }
-							: never);
+	IsAny<Call> extends true
+		? never
+		: string extends ApiEndpointIdentity<App>
+			? Call &
+					RawApiEndpointCall & { readonly responseKind: ResponseKind }
+			: Call &
+					ApiEndpointHints<App> &
+					(Call extends ApiEndpointHints<App>
+						? EndpointShape<
+								Call,
+								ApiEndpointCallFor<
+									App,
+									Call["kind"],
+									`${Call["method"]} ${Call["pattern"]}`,
+									ResponseKind
+								>
+							>
+						: Call["method"] extends ApiEndpointHints<App>["method"]
+							? { readonly pattern: never }
+							: Call["pattern"] extends ApiEndpointHints<App>["pattern"]
+								? { readonly method: never }
+								: never);
 
-/** The runtime form of an endpoint call. */
-export type RawApiEndpointCall = ApiEndpointCommon & {
+/** The generated module supplies every field of the endpoint descriptor. */
+export type EndpointDescriptor = {
+	/** Version of the operation in the generated calling module. */
+	readonly apiVersion: string;
+	/** The endpoint's cache policy. */
+	readonly cachePolicy: ResponseCachePolicy;
+	/** Response transport selected by the declaration. */
+	readonly responseKind: ApiResponseKind;
 	/** Intent declared by the server for this endpoint. */
 	readonly kind: ApiEndpointKind;
 	/** Declared HTTP request method. */
 	readonly method: string;
 	/** Declared path pattern, before substitution. */
 	readonly pattern: string;
+};
+
+export type RawEndpointOptions = ApiEndpointCommon & {
 	/** Decoded values for named path segments. */
 	readonly params?: Readonly<Record<string, string>> | undefined;
 	/** Decoded segments for a trailing wildcard. */
@@ -728,9 +835,12 @@ export type RawApiEndpointCall = ApiEndpointCommon & {
 	readonly input?: unknown;
 	/** Form fields or a FormData instance, instead of input. */
 	readonly formInput?: unknown;
-	/** Suppress this mutation's automatic eviction and revalidation, including after failure or cancellation. Live updates remain independent. */
+	/** Defer background refresh. Vorma still invalidates cached data and restarts pending reads. */
 	readonly skipAutoRevalidate?: boolean | undefined;
 };
+
+/** The runtime form of an endpoint call. */
+export type RawApiEndpointCall = EndpointDescriptor & RawEndpointOptions;
 
 type ContractOf<
 	App extends ApiContract,

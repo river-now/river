@@ -1,19 +1,20 @@
-import { defineRule, type ESTree } from "@oxlint/plugins";
+import type { ESTree } from "@oxlint/plugins";
+import { defineRule } from "@oxlint/plugins";
 import { MESSAGE_IDS, RULE_NAMES } from "../../contract.ts";
+import type { NamedIdentifier } from "./shared.ts";
 import {
 	getPropertyName,
-	type NamedIdentifier,
 	testInsideExternalDeclaration,
+	withoutLeadingUnderscores,
 } from "./shared.ts";
 
 export const RULE_NAME = RULE_NAMES.convertibleNamingConvention;
 
-const { valueName: VALUE_MSG_ID, typeName: TYPE_MSG_ID } =
-	MESSAGE_IDS.convertibleNamingConvention;
-
-function withoutLeadingUnderscores(name: string): string {
-	return name.replace(/^_+/, "");
-}
+const {
+	valueName: VALUE_MSG_ID,
+	typeName: TYPE_MSG_ID,
+	typeParameterName: TYPE_PARAMETER_MSG_ID,
+} = MESSAGE_IDS.convertibleNamingConvention;
 
 function testConvertibleValueName(name: string): boolean {
 	const bare = withoutLeadingUnderscores(name);
@@ -22,8 +23,7 @@ function testConvertibleValueName(name: string): boolean {
 		// `_$`) has no alphabetic words to case.
 		bare === "" ||
 		bare === "$" ||
-		(/^[a-z][a-zA-Z0-9]*$/.test(bare) && !/[A-Z]{2}/.test(bare)) ||
-		(/^[A-Z][a-zA-Z0-9]*$/.test(bare) && !/[A-Z]{2}/.test(bare)) ||
+		(/^[a-zA-Z][a-zA-Z0-9]*$/.test(bare) && !/[A-Z]{2}/.test(bare)) ||
 		/^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$/.test(bare) ||
 		/^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*$/.test(bare)
 	);
@@ -126,12 +126,13 @@ export const rule = defineRule({
 				"Owned name `{{name}}` must use unambiguous camel, Pascal, or snake casing.",
 			[TYPE_MSG_ID]:
 				"Type-like name `{{name}}` must use strict PascalCase without consecutive capitals.",
+			[TYPE_PARAMETER_MSG_ID]:
+				"Type parameter `{{name}}` must use strict PascalCase (or `T` followed by strict PascalCase) without consecutive capitals.",
 		},
 	},
 	create(ctx) {
 		function checkValue(node: NamedIdentifier) {
 			if (
-				node.name !== "this" &&
 				!testConvertibleValueName(node.name) &&
 				!testInsideExternalDeclaration(node)
 			) {
@@ -163,7 +164,7 @@ export const rule = defineRule({
 			) {
 				ctx.report({
 					node,
-					messageId: TYPE_MSG_ID,
+					messageId: TYPE_PARAMETER_MSG_ID,
 					data: { name: node.name },
 				});
 			}
@@ -198,6 +199,8 @@ export const rule = defineRule({
 					break;
 				case "TSParameterProperty":
 					checkBinding(node.parameter);
+					break;
+				default:
 					break;
 			}
 		}

@@ -8,7 +8,7 @@ use tokio::runtime::Handle;
 use tokio::sync::{Notify, oneshot, watch};
 
 use crate::ParanoidError;
-use crate::db::{Pool, Write};
+use crate::db::{AccessMode, Database, Pool, Tx, Write};
 use crate::installation::instances::delete_instance;
 use crate::installation::layout::PgLayout;
 
@@ -55,7 +55,34 @@ pub(crate) struct RuntimeLifecycle {
 	instance_id: SortableId,
 }
 
+/// Only a runtime that owns the outer transaction can admit callbacks
+/// for the rest of that transaction. A storage admission on an application
+/// transaction does not grant permission to start more work during shutdown.
+struct AdmittedCallback(Arc<RuntimeLifecycle>);
+
 impl RuntimeLifecycle {
+	pub(crate) fn admit_callback(self: &Arc<Self>, tx: &mut Tx<'_, Write>) {
+		assert!(
+			tx.retained::<RuntimeWorkGuard>()
+				.any(|guard| guard.belongs_to(self)),
+			"a draining callback requires a transaction guard for this runtime"
+		);
+		tx.retain_resource(AdmittedCallback(self.clone()));
+	}
+
+	/// Reuse the callback's work guard only on the same transaction and runtime.
+	pub(crate) fn enter_database_work<M: AccessMode>(
+		self: &Arc<Self>,
+		database: &impl Database<M>,
+	) -> Result<Option<RuntimeWorkGuard>, ParanoidError> {
+		if database.retains::<AdmittedCallback>(|owner| Arc::ptr_eq(self, &owner.0)) {
+			return Ok(None);
+		}
+		self.enter_work()
+			.map(Some)
+			.ok_or_else(ParanoidError::runtime_stopped)
+	}
+
 	pub(crate) fn new(
 		executor: Handle,
 		background_pool: Pool<Write>,
@@ -350,12 +377,12 @@ impl PgRuntimeShutdown {
 /// If the transaction was pending before that release, repeat it after the transaction ends.
 pub(crate) async fn return_after_claim_transaction<F: Future<Output = ()>>(
 	mut ended: oneshot::Receiver<()>,
-	release: impl Fn() -> F,
+	release_fn: impl Fn() -> F,
 ) {
 	let was_pending = matches!(ended.try_recv(), Err(oneshot::error::TryRecvError::Empty));
-	release().await;
+	release_fn().await;
 	if was_pending {
 		let _ = ended.await;
-		release().await;
+		release_fn().await;
 	}
 }

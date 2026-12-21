@@ -2,13 +2,15 @@
 //! a failure, each built with its HTTP metadata. Every handler returns
 //! `Result<Success, TerminalOutcome<DeclaredError>>`.
 //!
-//! Each value is a builder. Methods that start with `set_` replace an earlier
+//! Set conditional metadata before [`ConditionalGet::respond_with`] seals a
+//! generated validator. Builder methods starting with `set_` replace an earlier
 //! value of the same kind, such as a status, a header's values, or a cookie
 //! with the same name, path, and domain. Methods that start with `add_` add to
 //! what came before, such as another value of a header or another head element.
-//! Header changes apply in call order.
+//! Header changes apply in call order. Vorma keeps all `Vary` selectors and
+//! prohibits storage if contributors supply different `Cache-Control` values.
 //!
-//! Each value also has methods that read what its builder methods collected,
+//! Each builder also has methods that read what its methods collected,
 //! such as `status`, `headers`, `cookies`, and `output` so that a test can
 //! call a handler and check the value that it returned. A reading method
 //! reports this one value's contributions. The response of a request merges
@@ -33,7 +35,7 @@ use crate::pattern::{ApiPatternParams, ViewPatternParams, ViewPatternSearch};
 /// earlier results.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum HeaderChange {
-	/// Replaces every value that the header has so far with this value.
+	/// Replace prior values while preserving restrictions on response reuse.
 	Set {
 		name: HeaderName,
 		value: HeaderValue,
@@ -51,13 +53,18 @@ impl HeaderChange {
 	/// added value is its own field line, so values that cannot share one
 	/// line stay intact.
 	pub(crate) fn apply_to(&self, headers: &mut HeaderMap) {
-		match self {
-			Self::Set { name, value } => {
-				headers.insert(name.clone(), value.clone());
+		let (Self::Set { name, value } | Self::Add { name, value }) = self;
+		// A later handler cannot remove selectors or relax an earlier cache policy.
+		if name == http::header::CACHE_CONTROL
+			&& let Some(prior) = headers.get(name)
+		{
+			if prior != value {
+				crate::http_cache::prevent_storage(headers);
 			}
-			Self::Add { name, value } => {
-				headers.append(name.clone(), value.clone());
-			}
+		} else if name == http::header::VARY || matches!(self, Self::Add { .. }) {
+			headers.append(name, value.clone());
+		} else {
+			headers.insert(name, value.clone());
 		}
 	}
 }
@@ -123,14 +130,17 @@ impl ResponseMeta {
 		}
 	}
 
-	fn make_invalid(&mut self, problem: String) {
+	pub(crate) fn make_invalid(&mut self, problem: String) {
 		self.headers_and_cookies = ResponseMetaState::Invalid { problem };
 	}
 
 	fn headers(&self) -> Result<HeaderMap, InvalidResultError> {
+		self.headers_after(HeaderMap::new())
+	}
+
+	fn headers_after(&self, mut headers: HeaderMap) -> Result<HeaderMap, InvalidResultError> {
 		match &self.headers_and_cookies {
 			ResponseMetaState::Valid { header_changes, .. } => {
-				let mut headers = HeaderMap::new();
 				for change in header_changes {
 					change.apply_to(&mut headers);
 				}
@@ -188,11 +198,13 @@ impl StdError for InvalidResultError {}
 macro_rules! response_meta_methods {
 	($type:ty $(, $($generic:ident),+)?) => {
 		impl$(<$($generic),+>)? $type {
-			/// Replaces the header's values with this value. The name and value
+			/// Replaces this field, except that Vorma keeps every `Vary` selector
+			/// and prohibits storage for different `Cache-Control` values.
+			/// The name and value
 			/// accept anything that converts to a header name or value, as
 			/// `http`'s response builder does. An invalid name or value makes the
 			/// result invalid and Vorma answers 500. Leave `Content-Length` and
-            /// `Transfer-Encoding` to the host server.
+			/// `Transfer-Encoding` to the host server.
 			pub fn set_header<Name, Value>(mut self, name: Name, value: Value) -> Self
 			where
 				Name: TryInto<HeaderName>,
@@ -205,8 +217,8 @@ macro_rules! response_meta_methods {
 				self
 			}
 
-			/// Adds a value to the header and keeps its existing values. The name
-			/// and value convert as they do for `set_header`.
+			/// Add a value while preserving earlier values. Different `Cache-Control`
+			/// values prohibit storage. The same conversions apply as for `set_header`.
 			pub fn add_header<Name, Value>(mut self, name: Name, value: Value) -> Self
 			where
 				Name: TryInto<HeaderName>,
@@ -441,13 +453,240 @@ impl<Output> Respond<Output> {
 status_method!(Respond<Output>, Output);
 response_meta_methods!(Respond<Output>, Output);
 
-/// A typed sequence of server-sent events. Headers and cookies are finalized
-/// before the producer runs. Later failures cannot change the HTTP response.
+/// Immutable input for [conditional GETs](crate::ApiEndpointCtx::conditional_get).
+/// Only Vorma can capture it after middleware completes. The default used for
+/// direct handler tests always requires the output, even with a matching tag.
+#[derive(Clone, Default)]
+pub struct ConditionalRequest(Option<std::sync::Arc<ConditionalMetadata>>);
+
+struct ConditionalMetadata {
+	request_headers: HeaderMap,
+	version: HeaderValue,
+	middleware_headers: HeaderMap,
+}
+
+impl ConditionalRequest {
+	pub(crate) fn capture(
+		endpoint: &crate::MatchedApiEndpoint,
+		request: &http::request::Parts,
+		middleware: &crate::outcome::Contribution,
+	) -> Self {
+		use http::header::{CACHE_CONTROL, SET_COOKIE};
+		if endpoint.method != http::Method::GET
+			|| endpoint.request_policy.cache != crate::ResponseCachePolicy::PublicReuse
+			|| endpoint.response_kind != crate::ApiEndpointResponseKind::Json
+			|| request
+				.headers
+				.contains_key(vorma_contract::contract::COHERENCE_HEADER)
+			|| crate::http_cache::requests_typed_stream(&request.headers)
+			|| middleware
+				.status
+				.is_some_and(|status| status != StatusCode::OK)
+			|| !middleware.cookies.is_empty()
+		{
+			return Self::default();
+		}
+		// Replay only the fields relevant to reuse. The endpoint's changes
+		// will continue this same ordered replay before deciding on a 304.
+		let mut headers = HeaderMap::new();
+		for change in &middleware.header_changes {
+			let (HeaderChange::Set { name, .. } | HeaderChange::Add { name, .. }) = change;
+			if *name == CACHE_CONTROL
+				|| *name == SET_COOKIE
+				|| crate::http_cache::REPRESENTATION_HEADERS.contains(name)
+			{
+				change.apply_to(&mut headers);
+			}
+		}
+		if crate::http_cache::prohibits_storage(&headers) {
+			return Self::default();
+		}
+		// A retained builder needs neither the credentials nor the extensions
+		// of the original request.
+		let mut request_headers = HeaderMap::new();
+		for name in [http::header::ACCEPT_LANGUAGE, http::header::IF_NONE_MATCH] {
+			for value in request.headers.get_all(&name) {
+				request_headers.append(name.clone(), value.clone());
+			}
+		}
+		Self(Some(std::sync::Arc::new(ConditionalMetadata {
+			request_headers,
+			version: endpoint.version.clone(),
+			middleware_headers: headers,
+		})))
+	}
+}
+
+/// A successful GET and its conditional response share one set of headers. Create this with [`crate::ApiEndpointCtx::conditional_get`].
+#[must_use]
+pub struct ConditionalGet {
+	meta: ResponseMeta,
+	conditional_request: ConditionalRequest,
+	revision: Vec<u8>,
+}
+
+response_meta_methods!(ConditionalGet);
+
+/// A generated validator and its selected representation. Vorma checks the
+/// issuing request when the handler returns. Set all metadata on
+/// [`ConditionalGet`] before deciding whether to compute the body.
+///
+/// ```compile_fail
+/// fn change_language(reply: vorma::ConditionalResponse<String>, language: http::HeaderValue) {
+///     reply.set_header(http::header::CONTENT_LANGUAGE, language);
+/// }
+/// ```
+#[derive(Debug)]
+#[must_use]
+pub struct ConditionalResponse<Output> {
+	// Retaining a result must not keep request headers or extensions alive.
+	issued_for: std::sync::Weak<ConditionalMetadata>,
+	representation: EndpointRepresentation<Output>,
+}
+
+#[derive(Debug)]
+pub(crate) enum EndpointRepresentation<Output> {
+	Respond(Respond<Output>),
+	NotModified(NotModified),
+}
+
+impl<Output> ConditionalResponse<Output> {
+	pub(crate) fn verify(
+		self,
+		request: &ConditionalRequest,
+	) -> Option<EndpointRepresentation<Output>> {
+		let issued = self.issued_for.upgrade()?;
+		std::sync::Arc::ptr_eq(&issued, request.0.as_ref()?).then_some(self.representation)
+	}
+}
+
+impl<State, Params, Input> crate::ApiEndpointCtx<State, Params, Input> {
+	/// Validate an existing, authorized GET representation by a cheap content
+	/// revision. Vorma binds a weak ETag to the protocol, endpoint version,
+	/// revision, request language preferences and effective representation
+	/// headers from middleware and this builder. The revision must distinguish
+	/// all other variants, including changes in meaning. Use this only
+	/// for public, interchangeable results. Never include personal identifiers
+	/// or credentials in a revision.
+	///
+	/// Evaluate access and any write preconditions first. Only `If-None-Match`
+	/// can establish a match. A date alone cannot identify the wire version.
+	/// Set cache policy and additional `Vary` fields on the returned builder
+	/// so that a 304 carries the same policy as the corresponding 200.
+	pub fn conditional_get(&self, revision: impl AsRef<[u8]>) -> ConditionalGet {
+		use http::Method;
+		let mut meta = ResponseMeta::default();
+		if !matches!(self.request_parts.method, Method::GET | Method::HEAD)
+			|| self.request_policy.cache == crate::ResponseCachePolicy::NoStore
+		{
+			meta.make_invalid(
+				"conditional GET requires a GET endpoint that permits caching".into(),
+			);
+		}
+		ConditionalGet {
+			meta,
+			conditional_request: self.conditional_request.clone(),
+			revision: revision.as_ref().to_vec(),
+		}
+	}
+}
+
+impl ConditionalGet {
+	/// Compute the output only when the caller does not hold this revision.
+	/// Vorma owns the ETag on both responses. A generated validator seals
+	/// the response metadata and belongs to this request alone.
+	pub async fn respond_with<Output: 'static, DeclaredError, Fut>(
+		self,
+		output_fn: impl FnOnce() -> Fut,
+	) -> Result<ApiEndpointResult<Output>, TerminalOutcome<DeclaredError>>
+	where
+		Fut: Future<Output = Result<Output, TerminalOutcome<DeclaredError>>>,
+	{
+		let mut meta = self.meta;
+		let cookies = meta.cookies().map_err(TerminalOutcome::internal)?;
+		if let Some(verified) = self.conditional_request.0
+			&& cookies.is_empty()
+		{
+			let mut headers = meta
+				.headers_after(verified.middleware_headers.clone())
+				.map_err(TerminalOutcome::internal)?;
+			if !crate::http_cache::prohibits_storage(&headers) {
+				if std::any::TypeId::of::<Output>() == std::any::TypeId::of::<()>() {
+					headers.insert(
+						crate::finalize::NO_OUTPUT_HEADER,
+						HeaderValue::from_static(vorma_contract::contract::HEADER_FLAG_VALUE),
+					);
+				} else {
+					crate::finalize::prepare_json_content_type(&mut headers)
+						.map_err(TerminalOutcome::internal)?;
+				}
+				let validator = crate::http_cache::endpoint_etag(
+					&verified.version,
+					&self.revision,
+					crate::http_cache::ValidatorHeaders {
+						request: &verified.request_headers,
+						representation: &headers,
+					},
+				);
+				let unchanged = primitives_rs::http::conditional_responses::if_none_match_matches(
+					&verified.request_headers,
+					&validator,
+				);
+				meta.change_header(http::header::ETAG, validator, |name, value| {
+					HeaderChange::Set { name, value }
+				});
+				let representation = if unchanged {
+					EndpointRepresentation::NotModified(NotModified { meta })
+				} else {
+					EndpointRepresentation::Respond(Respond {
+						output: output_fn().await?,
+						meta,
+					})
+				};
+				return Ok(ApiEndpointResult::Conditional(ConditionalResponse {
+					issued_for: std::sync::Arc::downgrade(&verified),
+					representation,
+				}));
+			}
+		}
+		Ok(Respond {
+			output: output_fn().await?,
+			meta,
+		}
+		.into())
+	}
+}
+
+pub(crate) enum EventStreamStart {
+	Produce(crate::event_stream::PendingEventStream),
+	Redirect {
+		target: ApiEndpointTarget,
+		status: RedirectStatus,
+	},
+}
+
+/// A typed sequence of server-sent events or an endpoint redirect before
+/// opening it. Headers and cookies are finalized before the producer runs.
+/// Later failures cannot change the HTTP response.
 #[must_use]
 pub struct EventStream<Event, DeclaredError = NoDeclaredError> {
-	pub(crate) pending: crate::event_stream::PendingEventStream,
+	pub(crate) start: EventStreamStart,
 	pub(crate) meta: ResponseMeta,
 	pub(crate) types: std::marker::PhantomData<fn(Event, DeclaredError)>,
+}
+
+impl<Event, DeclaredError> EventStream<Event, DeclaredError> {
+	/// Answer with an [endpoint redirect](ApiEndpointRedirect) before opening a stream.
+	/// A typed client requests a fresh GET stream without forwarding the cursor.
+	/// The destination must authorize a new snapshot for a projection. Producer
+	/// options are invalid on a redirect.
+	pub fn redirect(target: ApiEndpointTarget, status: RedirectStatus) -> Self {
+		Self {
+			start: EventStreamStart::Redirect { target, status },
+			meta: ResponseMeta::default(),
+			types: std::marker::PhantomData,
+		}
+	}
 }
 
 response_meta_methods!(EventStream<Event, DeclaredError>, Event, DeclaredError);
@@ -605,7 +844,7 @@ impl PageTarget {
 
 /// An endpoint given by one of the application's API patterns, with its
 /// params and, for a follow-up `GET` request, its search input. Two targets
-/// are equal when they have the same pattern, params, and search input.
+/// are equal when their pattern, params and search input agree.
 #[derive(Clone, Debug, PartialEq)]
 #[must_use]
 pub struct ApiEndpointTarget {
@@ -701,13 +940,17 @@ impl Redirect {
 
 response_meta_methods!(Redirect);
 
-/// An endpoint redirect: an endpoint call receives another of the
-/// application's endpoints' responses. It is a 3xx response that the caller's
-/// HTTP client follows. A 303 response turns any method except `HEAD` into
-/// `GET`, a 302 response turns `POST` into `GET`, and 307 and 308 responses
-/// keep the method and the body. The target endpoint must have the redirecting
-/// endpoint's output and declared-error types, and its input type when the
-/// body is sent again; otherwise the result is invalid.
+/// A typed call receives an explicit destination and its exact version.
+/// Declare the GET query with [`crate::ApiEndpoint::allow_redirect_to`]
+/// and give both endpoints the same [`crate::ApiReplyContract`].
+/// Use a 303 after a write.
+/// A destination refusal says nothing about whether that write committed.
+///
+/// An ordinary call receives an HTTP redirect to a destination that accepts
+/// ordinary callers. Both endpoints must share a [reply contract](crate::ApiEndpoint::reply_contract)
+/// or omit it and have identical transport, output and declared error types.
+/// A 303 switches to GET, a 302 switches POST to GET, and 307 and 308 preserve
+/// the method and body. Forwarding a body requires identical input types.
 #[derive(Debug)]
 #[must_use]
 pub struct ApiEndpointRedirect {
@@ -740,17 +983,16 @@ impl ApiEndpointRedirect {
 response_meta_methods!(ApiEndpointRedirect);
 
 /// A `304 Not Modified` answer from a `GET` API endpoint. Vorma sends it
-/// without a body, with its protocol headers and the headers and cookies set
-/// on it. Any other endpoint method makes the result invalid: Vorma reports it
-/// and answers 500.
+/// without a body. A 304 requires exactly one ETag that matches the request's
+/// `If-None-Match`. Vorma reports an error and answers 500 for other methods,
+/// cookies, submitted proofs and operations that prohibit storage.
 ///
-/// Its purpose is a handler that checks a cheap validator, such as a version
-/// number, before it does its work. The handler compares the request's
-/// `If-None-Match` header with the validator, for example with
-/// `primitives_rs::http::conditional_responses::if_none_match_matches`, and
-/// returns `NotModified::new()` with the validator's
-/// `ETag` header when they match. The browser's HTTP cache then answers the
-/// call with its stored body.
+/// Prefer [`crate::ApiEndpointCtx::conditional_get`] for a cheap content revision.
+/// When authoring a 304 directly, authorize the request first. Check a validator
+/// for this exact representation, including its protocol and endpoint version.
+/// Ignore `If-Modified-Since` when `If-None-Match` is present or the date cannot
+/// identify the right variant. Include the same validators, cache policy,
+/// `Vary` and other required metadata as on the corresponding successful reply.
 ///
 /// Vorma's browser client can read this answer only when the browser's HTTP
 /// cache revalidated the call: the browser sent the `If-None-Match` header
@@ -760,11 +1002,8 @@ response_meta_methods!(ApiEndpointRedirect);
 /// gives the client the 304 itself, which has no body that the client can
 /// read.
 ///
-/// An `ETag` computed from a response body belongs in the host server's
-/// middleware, such as Primitives' `EtagLayer`, which wraps Vorma's handler.
-/// Include `x-vorma-client-build-id` in its additional representation headers
-/// so that a changed browser build invalidates otherwise identical bodies.
-/// Such middleware saves only transfer because the handler has already done its work.
+/// For a body-derived ETag, wrap the service with [`crate::http_cache::etag_layer`].
+/// This saves transfer after the handler has done its work.
 #[derive(Debug, Default)]
 #[must_use]
 pub struct NotModified {
@@ -788,6 +1027,8 @@ response_meta_methods!(NotModified);
 pub enum ApiEndpointResult<Output> {
 	/// Responds with output.
 	Respond(Respond<Output>),
+	/// A representation bound to this request by [`ConditionalGet::respond_with`].
+	Conditional(ConditionalResponse<Output>),
 	/// Answers with another of the application's endpoints instead.
 	Redirect(ApiEndpointRedirect),
 	/// Answers 304 without a body.

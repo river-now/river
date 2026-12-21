@@ -1,6 +1,6 @@
 [package]
 name = "paranoid"
-version = "0.0.1-pre.17"
+version = "0.0.1-pre.18"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT OR Apache-2.0"
@@ -37,7 +37,7 @@ futures-util = { version = "0.3.34", default-features = false, features = [
 percent-encoding = "2.3.2"
 rustls = { version = "0.23.48", default-features = false }
 rustls-pki-types = "1.16.0"
-primitives-rs = { version = "0.0.1-pre.18", default-features = false, features = [
+primitives-rs = { version = "0.0.1-pre.19", default-features = false, features = [
 	"byte-encoding",
 	"byte-prefix-range",
 	"coherence",
@@ -48,6 +48,7 @@ primitives-rs = { version = "0.0.1-pre.18", default-features = false, features =
 	"rate-limit",
 	"record-identity",
 	"secret-bytes",
+	"state-machine",
 	"tokio-time",
 	"versioned-state",
 ] }

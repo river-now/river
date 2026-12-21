@@ -22,6 +22,11 @@ export function checkAllowedNavProtocol(url: URL): boolean {
 	);
 }
 
+export type ResolvedTarget = {
+	readonly href: string;
+	readonly target: RawTarget;
+};
+
 /**
  * Turns a target into a validated href, or an error message. A raw href must
  * parse as a URL and use an allowed link scheme (`http:`, `https:`, `mailto:`,
@@ -31,6 +36,27 @@ export function resolveTargetHref(
 	target: RawTarget,
 	baseHref: string = DEFAULT_BASE_HREF,
 ): Result.Result<string, string> {
+	return Result.map(
+		resolveTarget(target, baseHref),
+		(resolved) => resolved.href,
+	);
+}
+
+/** Keep the encoded URL and its inputs together across asynchronous dispatch. */
+export function resolveTarget(
+	target: RawTarget,
+	baseHref: string,
+): Result.Result<ResolvedTarget, string> {
+	const resolved = Result.try(() => readTarget(target, baseHref));
+	return Result.isSuccess(resolved)
+		? resolved.success
+		: Result.fail("the target could not be read");
+}
+
+function readTarget(
+	target: RawTarget,
+	baseHref: string,
+): Result.Result<ResolvedTarget, string> {
 	const href = target.href;
 	if (href !== undefined) {
 		if (typeof href !== "string") {
@@ -45,21 +71,26 @@ export function resolveTargetHref(
 				`a target does not accept a ${url.success.protocol} URL`,
 			);
 		}
-		return Result.succeed(href);
+		return Result.succeed({ href, target: { href } });
 	}
-	if (typeof target.pattern !== "string") {
+	const pattern = target.pattern;
+	if (typeof pattern !== "string") {
 		return Result.fail("a target needs an href or a pattern");
 	}
+	const { params, splatValues, input, hash } = target;
 	const built = buildHref({
 		kind: "view",
-		pattern: target.pattern,
-		params: target.params,
-		splatValues: target.splatValues,
-		search: { kind: "input", input: target.input },
-		hash: target.hash,
+		pattern,
+		params,
+		splatValues,
+		search: { kind: "input", input },
+		hash,
 	});
 	return Result.isSuccess(built)
-		? Result.succeed(built.success)
+		? Result.succeed({
+				href: built.success,
+				target: { pattern, params, splatValues, input, hash },
+			})
 		: Result.fail(built.failure.msg);
 }
 

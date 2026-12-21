@@ -1,4 +1,4 @@
-export const DIST_DIR_NAME = "dist";
+const DIST_DIR_NAME = "dist";
 
 export const BASE_IGNORE_PATTERNS = [
 	"**/node_modules/**",
@@ -18,6 +18,7 @@ export const MESSAGE_IDS = {
 	convertibleNamingConvention: {
 		valueName: "value_name",
 		typeName: "type_name",
+		typeParameterName: "type_parameter_name",
 	},
 	noCommonBooleanFunctionPrefixes: {
 		reservedBooleanPrefix: "reserved_boolean_prefix",

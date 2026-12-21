@@ -11,25 +11,25 @@ use std::sync::Arc;
 use bytes::Bytes;
 use futures_util::future::{self, BoxFuture, FutureExt};
 use http::Method;
-use primitives_rs::async_work::memoized_tasks::TaskCtx;
+use primitives_rs::async_work::memoized_tasks::TaskScope;
 use primitives_rs::tsgen::{self as tsgen, TsGen, TypePhase, TypeRef, TypeRegistry};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use vorma_contract::contract::{MiddlewareContract, MiddlewarePath};
 
+use crate::access::{Access, AccessInfo, CheckInput, Public, PublicAccess, Rule};
 use crate::ctx::{
 	ApiEndpointCtx, HandlerFacts, RequestFacts, ServerNotFoundLoaderCtx, ServerViewLoaderCtx,
 	TaskMiddlewareCtx,
 };
+use crate::execution::ViewPreparation;
 use crate::form::{FormBody, FormInput};
 use crate::outcome::{
-	ApiEndpointTypes, EndpointSuccess, HandlerLabel, Outcome, RedirectingApiEndpoint,
+	ApiEndpointTypes, EndpointSuccess, HandlerLabel, Outcome, RespondingApiEndpoint,
 	from_api_endpoint_result, from_server_view_loader_result, from_task_middleware_result,
 	invalid_input_outcome, invalid_server_result_outcome,
 };
-use crate::pattern::{
-	ApiPatternParams, DecodedMatch, ParamDecodeError, ViewPatternParams, ViewPatternSearch,
-};
+use crate::pattern::{ApiPatternParams, DecodedMatch, ViewPatternParams, ViewPatternSearch};
 use crate::result::{ApiEndpointResult, Continue, Render, RequestRejected, TerminalOutcome};
 use crate::search::{
 	ParsedSearch, SearchShape, SearchShapeError, derive_client_only_search_shape,
@@ -41,33 +41,32 @@ use primitives_rs::http::form_data::{
 use primitives_rs::serialization::json::JsonObjectPositions;
 use vorma_contract::contract::TransitionMode;
 
-fn map_param_decode_error<Params>(
-	result: Result<Params, ParamDecodeError>,
-	label: &HandlerLabel,
-	on_invalid_fn: impl FnOnce() -> Outcome,
-) -> Result<Params, Box<Outcome>> {
-	match result {
-		Ok(params) => Ok(params),
-		Err(ParamDecodeError::Invalid { .. }) => Err(Box::new(on_invalid_fn())),
-		Err(error) => Err(Box::new(invalid_server_result_outcome(
-			label,
-			&error.to_string(),
-		))),
-	}
-}
-
 /// One handler invocation's request-scoped inputs.
 pub(crate) struct Invocation<State, Input> {
 	pub(crate) state: Arc<State>,
 	pub(crate) facts: Arc<RequestFacts>,
-	pub(crate) task_ctx: TaskCtx<State>,
+	pub(crate) task_ctx: TaskScope<State>,
+	#[cfg(feature = "coherence")]
+	pub(crate) evidence: crate::coherence::Evidence,
 	pub(crate) decoded_match: DecodedMatch,
 	pub(crate) input: Input,
 	/// What the handler's reports name.
 	pub(crate) label: HandlerLabel,
 }
 
-type HandlerInvoker<Input> = Arc<dyn Fn(Input) -> BoxFuture<'static, Outcome> + Send + Sync>;
+impl<State, Input> Invocation<State, Input> {
+	fn check_input(&self) -> CheckInput<State> {
+		CheckInput {
+			request_parts: self.facts.request_parts.clone(),
+			middleware_extensions: self.facts.middleware_extensions.clone(),
+			checks: self.facts.checks.clone(),
+			tasks: self.task_ctx.clone(),
+		}
+	}
+}
+
+type HandlerInvoker<Input, Output = Outcome> =
+	Arc<dyn Fn(Input) -> BoxFuture<'static, Output> + Send + Sync>;
 
 /// The TypeScript types of one handler's input, output, and declared errors.
 /// `None` when the handler has no input or no output.
@@ -169,6 +168,8 @@ impl<State> ApiEndpoint<State> {
 impl<State> TaskMiddleware<State> {
 	pub(crate) fn filter_contract(&self) -> MiddlewareContract {
 		MiddlewareContract {
+			request_revision: self.request_revision,
+			allows_response_reuse: self.allows_response_reuse,
 			methods: self
 				.methods
 				.as_ref()
@@ -186,18 +187,21 @@ impl<State> TaskMiddleware<State> {
 
 /// A server view loader's compiled metadata and handler invoker.
 pub(crate) struct ServerViewLoader<State> {
+	pub(crate) rule: Arc<Rule<State>>,
 	#[cfg(feature = "coherence")]
 	pub(crate) reusable: bool,
 	pub(crate) derive_search_shape_fn: fn() -> Result<Option<SearchShape>, SearchShapeError>,
 	/// Whether a search value's fields decode as this loader's input.
 	pub(crate) is_search_input_valid_fn: fn(serde_json::Value) -> bool,
 	pub(crate) collect_types_fn: CollectTypes,
-	pub(crate) invoke_handler_fn: HandlerInvoker<Invocation<State, ParsedSearch>>,
+	pub(crate) invoke_handler_fn:
+		HandlerInvoker<Invocation<State, Result<ParsedSearch, ()>>, ViewPreparation>,
 }
 
 impl<State> Clone for ServerViewLoader<State> {
 	fn clone(&self) -> Self {
 		Self {
+			rule: self.rule.clone(),
 			#[cfg(feature = "coherence")]
 			reusable: self.reusable,
 			derive_search_shape_fn: self.derive_search_shape_fn,
@@ -391,77 +395,121 @@ impl<State: Send + Sync + 'static> View<State> {
 	/// declarations) must have exactly one owner. Vorma ignores unrecognized keys
 	/// unless [`Self::reject_unknown_search_params`] is enabled.
 	#[track_caller]
-	pub fn new<Params, Input, Output, DeclaredError, HandlerFn, Fut>(handler: HandlerFn) -> Self
+	pub fn new<Params, Input, Output, DeclaredError, HandlerFn, Fut, G>(
+		access: impl Into<Access<State, Params, Input, G>>,
+		handler: HandlerFn,
+	) -> Self
 	where
+		G: Send + Sync + 'static,
 		Params: ViewPatternParams,
 		Input: DeserializeOwned + TsGen,
 		Output: Serialize + TsGen,
 		DeclaredError: Serialize + TsGen,
-		HandlerFn: Fn(ServerViewLoaderCtx<State, Params, Input>) -> Fut + Send + Sync + 'static,
+		HandlerFn: Fn(ServerViewLoaderCtx<State, Params, Input, G>) -> Fut + Send + Sync + 'static,
 		Fut: Future<Output = Result<Render<Output>, TerminalOutcome<DeclaredError>>>
 			+ Send
 			+ 'static,
 	{
 		let pattern = Params::PATTERN;
+		let access = Arc::new(access.into());
+		let rule = access.rule.clone();
 		let handler = Arc::new(handler);
 		let json_objects =
 			JsonObjectPositions::of::<Input>().map(|positions| positions.map(Arc::new));
-		let invoke_handler =
-			move |invocation: Invocation<State, ParsedSearch>| -> BoxFuture<'static, Outcome> {
-				let handler = Arc::clone(&handler);
-				let json_objects = json_objects.clone();
-				// Decoding and the handler run inside the returned future, where
-				// execution captures a panic, including one before the first await.
-				async move {
-					let label = invocation.label;
-					let json_objects = match json_objects {
-						Ok(positions) => positions,
-						Err(error) => {
-							return invalid_server_result_outcome(&label, &error.to_string());
+		let invoke_handler = move |invocation: Invocation<State, Result<ParsedSearch, ()>>| {
+			let access = access.clone();
+			let handler = Arc::clone(&handler);
+			let json_objects = json_objects.clone();
+			// Decoding and the handler run inside the returned future, where
+			// execution captures a panic, including one before the first await.
+			async move {
+				let prepared = match access.prepare(invocation.check_input()).await {
+					Ok(prepared) => prepared,
+					Err(failure) => return failure.into(),
+				};
+				let label = invocation.label;
+				let json_objects = match json_objects {
+					Ok(positions) => positions,
+					Err(error) => {
+						return ViewPreparation::invalid_server_result(&label, &error.to_string());
+					}
+				};
+				let params = match Params::from_decoded_match(invocation.decoded_match) {
+					Ok(params) => params,
+					Err(error) if error.is_invalid_input() => return ViewPreparation::InvalidInput,
+					Err(error) => {
+						return ViewPreparation::invalid_server_result(&label, &error.to_string());
+					}
+				};
+				let Ok(search) = invocation.input else {
+					return ViewPreparation::InvalidInput;
+				};
+				let input = match search.raw_json {
+					Some(raw) => {
+						if let Some(objects) = json_objects.as_deref()
+							&& !objects.admits(raw.as_bytes())
+						{
+							return ViewPreparation::InvalidInput;
 						}
-					};
-					let params = match map_param_decode_error(
-						Params::from_decoded_match(invocation.decoded_match),
-						&label,
-						invalid_input_outcome,
-					) {
-						Ok(params) => params,
-						Err(outcome) => return *outcome,
-					};
-					let input = match invocation.input.raw_json {
-						Some(raw) => {
-							if let Some(objects) = json_objects.as_deref()
-								&& !objects.admits(raw.as_bytes())
-							{
-								return invalid_input_outcome();
-							}
-							match serde_json::from_slice::<Input>(raw.as_bytes()) {
-								Ok(input) => input,
-								Err(_) => return invalid_input_outcome(),
-							}
-						}
-						None => match serde_json::from_value::<Input>(invocation.input.value) {
+						match serde_json::from_slice::<Input>(raw.as_bytes()) {
 							Ok(input) => input,
-							Err(_) => return invalid_input_outcome(),
-						},
-					};
-					let facts = invocation.facts;
-					let ctx = facts.to_server_view_loader_ctx(HandlerFacts {
-						state: invocation.state,
-						params,
-						input,
-						pattern,
-						task_ctx: invocation.task_ctx,
-					});
-					from_server_view_loader_result(
-						&label,
-						handler(ctx).await,
-						&*facts.target_resolver,
-						facts.response_target(),
-					)
+							Err(_) => return ViewPreparation::InvalidInput,
+						}
+					}
+					None => match serde_json::from_value::<Input>(search.value) {
+						Ok(input) => input,
+						Err(_) => return ViewPreparation::InvalidInput,
+					},
+				};
+				let authorized = match prepared.authorize(&params, &input).await {
+					Ok(authorized) => authorized,
+					Err(failure) => return failure.into(),
+				};
+				ViewPreparation::Authorized {
+					validity: authorized
+						.conditions
+						.as_ref()
+						.map(|conditions| conditions.reads.clone()),
+					loader: async move {
+						if matches!(
+							&invocation.facts.kind,
+							crate::ctx::RequestKind::Page {
+								mode: crate::PageRequestMode::AssetPreload(_),
+								..
+							}
+						) {
+							return Outcome::skipped_loader();
+						}
+						#[cfg(feature = "coherence")]
+						if invocation
+							.evidence
+							.authorize(&access.rule.info, &authorized)
+						{
+							return Outcome::skipped_loader();
+						}
+						let facts = invocation.facts;
+						let task_ctx =
+							authorized.handler_scope(&access.rule, invocation.task_ctx, &facts);
+						let ctx = facts.to_server_view_loader_ctx(HandlerFacts {
+							grant: authorized.grant,
+							state: invocation.state,
+							params,
+							input,
+							pattern,
+							task_ctx,
+						});
+						from_server_view_loader_result(
+							&label,
+							handler(ctx).await,
+							&*facts.target_resolver,
+							facts.response_target(),
+						)
+					}
+					.boxed(),
 				}
-				.boxed()
-			};
+			}
+			.boxed()
+		};
 		Self {
 			location: Location::caller(),
 			pattern,
@@ -472,6 +520,7 @@ impl<State: Send + Sync + 'static> View<State> {
 			kind: ViewDeclarationKind::ServerLoader {
 				client_view_file: None,
 				server: ServerViewLoader {
+					rule,
 					#[cfg(feature = "coherence")]
 					reusable: false,
 					derive_search_shape_fn: derive_view_search_shape::<Input>,
@@ -484,7 +533,8 @@ impl<State: Send + Sync + 'static> View<State> {
 	}
 
 	/// Declare a data-only loader eligible for verified conditional reuse.
-	/// Middleware still runs on every request and must authorize access.
+	/// Vorma runs middleware and the declared policy before accepting a proof.
+	/// A protected result needs a complete visibility scope for every grant.
 	/// Record every mutable input through `ctx.task_ctx.reads()`, including
 	/// absences and conditions leading to a redirect or failure. Mark the
 	/// collector unprovable when reading untracked state. Vorma can skip
@@ -492,34 +542,35 @@ impl<State: Send + Sync + 'static> View<State> {
 	/// in middleware or an ordinary view. Client loaders run normally.
 	#[cfg(feature = "coherence")]
 	#[track_caller]
-	pub fn reusable<Params, Input, Output, DeclaredError, HandlerFn, Fut>(
+	pub fn reusable<Params, Input, Output, DeclaredError, HandlerFn, Fut, G>(
+		access: impl Into<Access<State, Params, Input, G>>,
 		handler: HandlerFn,
 	) -> Self
 	where
+		G: Send + Sync + 'static,
 		Params: ViewPatternParams,
 		Input: DeserializeOwned + TsGen,
 		Output: Serialize + TsGen,
 		DeclaredError: Serialize + TsGen,
-		HandlerFn: Fn(crate::coherence::DataLoaderCtx<State, Params, Input>) -> Fut
+		HandlerFn: Fn(crate::coherence::DataLoaderCtx<State, Params, Input, G>) -> Fut
 			+ Send
 			+ Sync
 			+ 'static,
 		Fut: Future<Output = Result<Output, TerminalOutcome<DeclaredError>>> + Send + 'static,
 	{
-		let mut view = Self::new(move |ctx: ServerViewLoaderCtx<State, Params, Input>| {
-			let data = crate::coherence::DataLoaderCtx {
-				binding: ctx
-					.middleware_extensions
-					.get::<crate::coherence::Binding>()
-					.cloned(),
-				state: ctx.state,
-				params: ctx.params,
-				input: ctx.input,
-				task_ctx: ctx.task_ctx,
-			};
-			let result = handler(data);
-			async move { result.await.map(Render::new) }
-		});
+		let mut view = Self::new(
+			access,
+			move |ctx: ServerViewLoaderCtx<State, Params, Input, G>| {
+				let data = crate::coherence::DataLoaderCtx {
+					grant: ctx.grant,
+					params: ctx.params,
+					input: ctx.input,
+					task_ctx: ctx.task_ctx.into_reader(),
+				};
+				let result = handler(data);
+				async move { result.await.map(Render::new) }
+			},
+		);
 		let ViewDeclarationKind::ServerLoader { server, .. } = &mut view.kind else {
 			unreachable!("new always creates a server loader")
 		};
@@ -530,19 +581,25 @@ impl<State: Send + Sync + 'static> View<State> {
 	/// Declares a server view loader with a search input type fixed at compile time to
 	/// [`ViewPatternSearch::Search`], matching [`crate::PageTarget::with_search`].
 	#[track_caller]
-	pub fn new_typed<Params, Output, DeclaredError, HandlerFn, Fut>(handler: HandlerFn) -> Self
+	pub fn new_typed<Params, Output, DeclaredError, HandlerFn, Fut, G>(
+		access: impl Into<Access<State, Params, Params::Search, G>>,
+		handler: HandlerFn,
+	) -> Self
 	where
+		G: Send + Sync + 'static,
 		Params: ViewPatternSearch,
 		Params::Search: DeserializeOwned + TsGen,
 		Output: Serialize + TsGen,
 		DeclaredError: Serialize + TsGen,
-		HandlerFn:
-			Fn(ServerViewLoaderCtx<State, Params, Params::Search>) -> Fut + Send + Sync + 'static,
+		HandlerFn: Fn(ServerViewLoaderCtx<State, Params, Params::Search, G>) -> Fut
+			+ Send
+			+ Sync
+			+ 'static,
 		Fut: Future<Output = Result<Render<Output>, TerminalOutcome<DeclaredError>>>
 			+ Send
 			+ 'static,
 	{
-		Self::new::<Params, Params::Search, Output, DeclaredError, HandlerFn, Fut>(handler)
+		Self::new(access, handler)
 	}
 
 	/// Declares the error component for failures at this position. The module
@@ -597,6 +654,15 @@ impl<State: Send + Sync + 'static> View<State> {
 	/// a server view loader or client-only search declaration on the matched route
 	/// chain (excluding Vorma's transport parameters `vorma-json` and `vorma-assets`).
 	///
+	/// Typed input and access failures on the matched chain, including a
+	/// dedicated not-found loader, take precedence in route order. Earlier
+	/// loaders can still contribute or redirect. Otherwise the first strict
+	/// view rejects unknown keys without running its loader or later loaders.
+	///
+	/// Whether keys are recognized or unknown, checks start concurrently.
+	/// From the first strict view onward, each loader waits for descendant
+	/// checks. A grant that expires while waiting fails access at that view.
+	/// An earlier failure or redirect cancels later work.
 	/// By default, unrecognized query keys (such as UTM or OAuth parameters)
 	/// are ignored during typed search decoding.
 	pub fn reject_unknown_search_params(mut self) -> Self {
@@ -623,7 +689,7 @@ impl<State: Send + Sync + 'static> View<State> {
 	/// TypeScript types shape the view's props:
 	///
 	/// - **Props shape:** When the route has a server loader, `props.serverOutput`
-	///   has type `LayerDataState<Output, PageError>` (`pending`, `ready` with
+	///   has type `LayerDataState<Output, PageError>` (`idle` with `retryFn`, `pending`, `ready` with
 	///   `revalidating`, or `error` with `retryFn`). When the view defines a
 	///   `clientLoader`, `props.clientOutput` also uses `LayerDataState`. When
 	///   the route is declared with [`Self::client_only`], `props.serverOutput`
@@ -648,7 +714,10 @@ impl<State: Send + Sync + 'static> View<State> {
 	/// can navigate offline when it can resolve the route locally and no other
 	/// position in the chain needs the server.
 	#[track_caller]
-	pub fn client_only<Params: ViewPatternParams>(file: impl Into<PathBuf>) -> Self {
+	pub fn client_only<Params: ViewPatternParams>(
+		_access: Public,
+		file: impl Into<PathBuf>,
+	) -> Self {
 		Self {
 			location: Location::caller(),
 			pattern: Params::PATTERN,
@@ -663,13 +732,15 @@ impl<State: Send + Sync + 'static> View<State> {
 
 /// A dedicated not-found view loader's compiled metadata and handler invoker.
 pub(crate) struct ServerNotFoundLoader<State> {
+	pub(crate) rule: Arc<Rule<State>>,
 	pub(crate) collect_types_fn: CollectTypes,
-	pub(crate) invoke_handler_fn: HandlerInvoker<Invocation<State, ()>>,
+	pub(crate) invoke_handler_fn: HandlerInvoker<Invocation<State, ()>, ViewPreparation>,
 }
 
 impl<State> Clone for ServerNotFoundLoader<State> {
 	fn clone(&self) -> Self {
 		Self {
+			rule: self.rule.clone(),
 			collect_types_fn: self.collect_types_fn,
 			invoke_handler_fn: Arc::clone(&self.invoke_handler_fn),
 		}
@@ -751,29 +822,67 @@ impl<State> NotFoundView<State> {
 impl<State: Send + Sync + 'static> NotFoundView<State> {
 	/// Declares a dedicated not-found view with a Rust server loader.
 	#[track_caller]
-	pub fn new<Output, DeclaredError, HandlerFn, Fut>(handler: HandlerFn) -> Self
+	pub fn new<Output, DeclaredError, HandlerFn, Fut, G>(
+		access: impl Into<Access<State, (), (), G>>,
+		handler: HandlerFn,
+	) -> Self
 	where
+		G: Send + Sync + 'static,
 		Output: Serialize + TsGen,
 		DeclaredError: Serialize + TsGen,
-		HandlerFn: Fn(ServerNotFoundLoaderCtx<State>) -> Fut + Send + Sync + 'static,
+		HandlerFn: Fn(ServerNotFoundLoaderCtx<State, G>) -> Fut + Send + Sync + 'static,
 		Fut: Future<Output = Result<Render<Output>, TerminalOutcome<DeclaredError>>>
 			+ Send
 			+ 'static,
 	{
+		let access = Arc::new(access.into());
+		let rule = access.rule.clone();
 		let handler = Arc::new(handler);
 		let invoke_handler =
-			move |invocation: Invocation<State, ()>| -> BoxFuture<'static, Outcome> {
+			move |invocation: Invocation<State, ()>| -> BoxFuture<'static, ViewPreparation> {
 				let handler = Arc::clone(&handler);
+				let access = access.clone();
 				async move {
-					let facts = invocation.facts;
-					let ctx =
-						facts.to_server_not_found_loader_ctx(invocation.state, invocation.task_ctx);
-					from_server_view_loader_result(
-						&invocation.label,
-						handler(ctx).await,
-						&*facts.target_resolver,
-						facts.response_target(),
-					)
+					let prepared = match access.prepare(invocation.check_input()).await {
+						Ok(prepared) => prepared,
+						Err(failure) => return failure.into(),
+					};
+					let authorized = match prepared.authorize(&(), &()).await {
+						Ok(authorized) => authorized,
+						Err(failure) => return failure.into(),
+					};
+					ViewPreparation::Authorized {
+						validity: authorized
+							.conditions
+							.as_ref()
+							.map(|conditions| conditions.reads.clone()),
+						loader: async move {
+							if matches!(
+								&invocation.facts.kind,
+								crate::ctx::RequestKind::Page {
+									mode: crate::PageRequestMode::AssetPreload(_),
+									..
+								}
+							) {
+								return Outcome::skipped_loader();
+							}
+							let facts = invocation.facts;
+							let task_ctx =
+								authorized.handler_scope(&access.rule, invocation.task_ctx, &facts);
+							let ctx = facts.to_server_not_found_loader_ctx(
+								authorized.grant,
+								invocation.state,
+								task_ctx,
+							);
+							from_server_view_loader_result(
+								&invocation.label,
+								handler(ctx).await,
+								&*facts.target_resolver,
+								facts.response_target(),
+							)
+						}
+						.boxed(),
+					}
 				}
 				.boxed()
 			};
@@ -783,6 +892,7 @@ impl<State: Send + Sync + 'static> NotFoundView<State> {
 			kind: NotFoundViewKind::ServerLoader {
 				client_view_file: None,
 				server: ServerNotFoundLoader {
+					rule,
 					collect_types_fn: collect_types::<(), Output, DeclaredError>,
 					invoke_handler_fn: Arc::new(invoke_handler),
 				},
@@ -811,7 +921,7 @@ impl<State: Send + Sync + 'static> NotFoundView<State> {
 
 	/// Declares a client-only not-found view with no Rust server loader.
 	#[track_caller]
-	pub fn client_only(file: impl Into<PathBuf>) -> Self {
+	pub fn client_only(_access: Public, file: impl Into<PathBuf>) -> Self {
 		Self {
 			location: Location::caller(),
 			error_view_file: None,
@@ -821,6 +931,11 @@ impl<State: Send + Sync + 'static> NotFoundView<State> {
 }
 
 pub use vorma_contract::contract::{ApiEndpointInputKind, ApiEndpointKind};
+
+pub(crate) struct ApiEndpointInvocationInput {
+	pub(crate) source: ApiEndpointInputSource,
+	pub(crate) validation: Result<(), InputError>,
+}
 
 /// An endpoint's raw input, read according to its input kind.
 #[doc(hidden)]
@@ -1089,13 +1204,30 @@ impl<Form: DeserializeOwned + TsGen> ApiEndpointInput for FormInput<Form> {
 	}
 }
 
+#[derive(Clone)]
+pub(crate) enum RedirectVersion {
+	Primary,
+	Exact(String),
+}
+
 /// An API endpoint: one method and pattern that answers with data.
+///
+/// Middleware and request prerequisites precede response format and cursor
+/// errors. When the path and query identify the resource without a body,
+/// resource authorization also precedes those errors and unknown-key rejection.
+/// An invalid response format or cursor never causes a body read.
 ///
 /// The handler runs in its own Tokio task, so a `tokio::task_local!` value that
 /// the host sets is not visible to it. Per-request values that the host
 /// computes travel in the request's extensions, which the context's `request_parts`
 /// holds.
 pub struct ApiEndpoint<State> {
+	pub(crate) rule: Arc<Rule<State>>,
+	pub(crate) semantic_revision: Option<std::num::NonZeroU64>,
+	pub(crate) reply_contract: Option<crate::ApiReplyContract>,
+	pub(crate) redirects: Vec<(&'static str, RedirectVersion)>,
+	pub(crate) request_policy: crate::EndpointRequestPolicy,
+	pub(crate) additional: Vec<(String, Self)>,
 	#[cfg(feature = "coherence")]
 	pub(crate) tracked: bool,
 	/// Where the application declared the endpoint.
@@ -1117,13 +1249,25 @@ pub struct ApiEndpoint<State> {
 	pub(crate) reject_unknown_search_params: bool,
 	pub(crate) types: ApiEndpointTypes,
 	pub(crate) collect_types_fn: CollectTypes,
-	pub(crate) invoke_handler_fn: HandlerInvoker<Invocation<State, ApiEndpointInputSource>>,
+	pub(crate) invoke_handler_fn: HandlerInvoker<Invocation<State, ApiEndpointInvocationInput>>,
+}
+
+impl<State> ApiEndpoint<State> {
+	pub(crate) fn access(&self) -> &AccessInfo {
+		&self.rule.info
+	}
 }
 
 impl<State> Clone for ApiEndpoint<State> {
 	fn clone(&self) -> Self {
 		Self {
+			rule: self.rule.clone(),
 			location: self.location,
+			semantic_revision: self.semantic_revision,
+			reply_contract: self.reply_contract.clone(),
+			redirects: self.redirects.clone(),
+			request_policy: self.request_policy,
+			additional: self.additional.clone(),
 			kind: self.kind,
 			#[cfg(feature = "coherence")]
 			tracked: self.tracked,
@@ -1176,30 +1320,33 @@ impl<State: Send + Sync + 'static> ApiEndpoint<State> {
 	/// `GET` endpoint pattern and a view pattern that can match one path and
 	/// are equally specific.
 	#[track_caller]
-	pub fn new<Params, Input, Output, DeclaredError, HandlerFn, Fut>(
+	pub fn new<Params, Input, Output, DeclaredError, HandlerFn, Fut, G>(
+		access: impl Into<Access<State, Params, Input, G>>,
 		kind: ApiEndpointKind,
 		method: Method,
 		handler: HandlerFn,
 	) -> Self
 	where
+		G: Send + Sync + 'static,
 		Params: ApiPatternParams,
 		Input: ApiEndpointInput,
 		Output: Serialize + TsGen + 'static,
 		DeclaredError: Serialize + TsGen + 'static,
-		HandlerFn: Fn(ApiEndpointCtx<State, Params, Input>) -> Fut + Send + Sync + 'static,
+		HandlerFn: Fn(ApiEndpointCtx<State, Params, Input, G>) -> Fut + Send + Sync + 'static,
 		Fut: Future<Output = Result<ApiEndpointResult<Output>, TerminalOutcome<DeclaredError>>>
 			+ Send
 			+ 'static,
 	{
-		Self::declare(kind, method, handler)
+		Self::declare(access, kind, method, handler)
 	}
 
 	/// Declares a typed server-sent event endpoint. Queries and mutations have
 	/// the same input, middleware, and cross-origin rules as [`Self::new`].
-	/// Complete authorization before returning the stream. A producer can send
-	/// declared failures after headers, but cannot redirect or change status.
+	/// A public producer controls its own reads and can queue events. Use
+	/// [`Self::protected_projection`] for data that requires continuing access.
 	#[track_caller]
 	pub fn event_stream<Params, Input, Event, DeclaredError, HandlerFn, Fut>(
+		access: impl PublicAccess,
 		kind: ApiEndpointKind,
 		method: Method,
 		handler: HandlerFn,
@@ -1218,21 +1365,23 @@ impl<State: Send + Sync + 'static> ApiEndpoint<State> {
 			> + Send
 			+ 'static,
 	{
-		Self::declare(kind, method, handler)
+		Self::declare(access, kind, method, handler)
 	}
 
 	#[track_caller]
-	fn declare<Params, Input, Success, DeclaredError, HandlerFn, Fut>(
+	pub(crate) fn declare<Params, Input, Success, DeclaredError, HandlerFn, Fut, G>(
+		access: impl Into<Access<State, Params, Input, G>>,
 		kind: ApiEndpointKind,
 		method: Method,
 		handler: HandlerFn,
 	) -> Self
 	where
+		G: Send + Sync + 'static,
 		Params: ApiPatternParams,
 		Input: ApiEndpointInput,
 		Success: EndpointSuccess + 'static,
 		DeclaredError: Serialize + TsGen + 'static,
-		HandlerFn: Fn(ApiEndpointCtx<State, Params, Input>) -> Fut + Send + Sync + 'static,
+		HandlerFn: Fn(ApiEndpointCtx<State, Params, Input, G>) -> Fut + Send + Sync + 'static,
 		Fut: Future<Output = Result<Success, TerminalOutcome<DeclaredError>>> + Send + 'static,
 	{
 		let types = ApiEndpointTypes {
@@ -1241,11 +1390,9 @@ impl<State: Send + Sync + 'static> ApiEndpoint<State> {
 			output: TypeId::of::<Success::Output>(),
 			declared_error: TypeId::of::<DeclaredError>(),
 		};
-		let redirecting = Arc::new(RedirectingApiEndpoint {
-			method: method.clone(),
-			types,
-		});
 		let pattern = Params::PATTERN;
+		let access = Arc::new(access.into());
+		let rule = access.rule.clone();
 		let handler = Arc::new(handler);
 		let json_objects = if matches!(
 			Input::__input_kind(&method),
@@ -1255,28 +1402,47 @@ impl<State: Send + Sync + 'static> ApiEndpoint<State> {
 		} else {
 			Ok(None)
 		};
-		let invoke_handler = move |invocation: Invocation<State, ApiEndpointInputSource>| -> BoxFuture<'static, Outcome> {
-			let redirecting = Arc::clone(&redirecting);
+		let invoke_handler = move |invocation: Invocation<State, ApiEndpointInvocationInput>| {
+			let crate::ctx::RequestKind::ApiEndpoint { matched, .. } = &invocation.facts.kind
+			else {
+				unreachable!("endpoint invocation requires a selected endpoint");
+			};
+			let responding = RespondingApiEndpoint {
+				conditional_request: invocation.facts.conditional_request.clone(),
+				request_policy: matched.request_policy,
+				method: matched.method.clone(),
+				pattern: matched.pattern,
+				typed_version: invocation
+					.facts
+					.request_parts
+					.headers
+					.contains_key(crate::finalize::API_VERSION_HEADER)
+					.then(|| matched.version.clone()),
+			};
+			let access = access.clone();
 			let handler = Arc::clone(&handler);
 			let json_objects = json_objects.clone();
 			async move {
+				let prepared = match access.prepare(invocation.check_input()).await {
+					Ok(prepared) => prepared,
+					Err(failure) => return failure.into(),
+				};
 				let label = invocation.label;
 				let json_objects = match json_objects {
 					Ok(positions) => positions,
 					Err(error) => return invalid_server_result_outcome(&label, &error.to_string()),
 				};
-				let params = match map_param_decode_error(
-					Params::from_decoded_match(invocation.decoded_match),
-					&label,
-					|| input_failure_outcome(&label, InputError::Invalid),
-				) {
+				let params = match Params::from_decoded_match(invocation.decoded_match) {
 					Ok(params) => params,
-					Err(outcome) => return *outcome,
+					Err(error) if error.is_invalid_input() => {
+						return input_failure_outcome(&label, InputError::Invalid);
+					}
+					Err(error) => return invalid_server_result_outcome(&label, &error.to_string()),
 				};
 				// The input type's own decoding then reads the same bytes so that it keeps
 				// rejecting what it rejects, such as a repeated field.
 				if let Some(objects) = json_objects.as_deref() {
-					let bytes = match &invocation.input {
+					let bytes = match &invocation.input.source {
 						ApiEndpointInputSource::Json(bytes) => Some(bytes.as_ref()),
 						ApiEndpointInputSource::Search {
 							raw_json: Some(raw),
@@ -1290,20 +1456,34 @@ impl<State: Send + Sync + 'static> ApiEndpoint<State> {
 						return input_failure_outcome(&label, InputError::Invalid);
 					}
 				}
-				let input = match Input::__decode(invocation.input).await {
+				let input = match Input::__decode(invocation.input.source).await {
 					Ok(input) => input,
 					Err(error) => return input_failure_outcome(&label, error),
 				};
+				let authorized = match prepared.authorize(&params, &input).await {
+					Ok(authorized) => authorized,
+					Err(failure) => return failure.into(),
+				};
+				if let Err(error) = invocation.input.validation {
+					return input_failure_outcome(&label, error);
+				}
+				#[cfg(feature = "coherence")]
+				invocation
+					.evidence
+					.authorize(&access.rule.info, &authorized);
+				let task_ctx =
+					authorized.handler_scope(&access.rule, invocation.task_ctx, &invocation.facts);
 				let ctx = invocation.facts.to_api_endpoint_ctx(HandlerFacts {
+					grant: authorized.grant,
 					state: invocation.state,
 					params,
 					input,
 					pattern,
-					task_ctx: invocation.task_ctx,
+					task_ctx,
 				});
 				from_api_endpoint_result(
 					&label,
-					&redirecting,
+					&responding,
 					handler(ctx).await,
 					&*invocation.facts.target_resolver,
 				)
@@ -1312,6 +1492,15 @@ impl<State: Send + Sync + 'static> ApiEndpoint<State> {
 		};
 		Self {
 			location: Location::caller(),
+			semantic_revision: None,
+			reply_contract: None,
+			redirects: Vec::new(),
+			request_policy: crate::EndpointRequestPolicy {
+				cache: rule.cache,
+				..Default::default()
+			},
+			rule,
+			additional: Vec::new(),
 			kind,
 			method,
 			pattern,
@@ -1336,16 +1525,145 @@ impl<State: Send + Sync + 'static> ApiEndpoint<State> {
 		}
 	}
 
-	/// Participate in selective invalidation for JSON endpoints. Queries must
-	/// return an output other than `()` and record all dependencies through
-	/// their task context. Mutations may omit their output.
-	/// Mutations must capture every transaction's outcome in its write
-	/// collector and invalidate the same source on commit. An unknown or
-	/// unconfirmed outcome requires the browser to revalidate everything.
-	#[cfg(feature = "coherence")]
-	pub fn track_dependencies(mut self) -> Self {
-		self.tracked = true;
+	/// Change this revision when an operation changes meaning without changing
+	/// its wire shape. Examples include changes to defaults, path parameters,
+	/// custom decoders, unknown fields or the order of overlapping untagged
+	/// alternatives. Omission denotes the original meaning. Never reuse a
+	/// revision for incompatible semantics.
+	///
+	/// If endpoints share a [reply contract](Self::reply_contract), use its
+	/// revision for changes to result semantics such as units or stream cursors.
+	/// An input-only change does not require a new reply revision.
+	pub fn semantic_revision(mut self, revision: std::num::NonZeroU64) -> Self {
+		self.semantic_revision = Some(revision);
 		self
+	}
+
+	/// Declare the shared meaning of a redirect source or destination.
+	/// A given meaning and revision must always have the same output, declared
+	/// errors and transport, including stream event and cursor semantics.
+	/// Vorma checks structural wire shapes independently of Rust type names.
+	/// Typed redirects require a shared contract. Ordinary HTTP redirects can
+	/// omit it on both endpoints when the transport, output and declared error
+	/// types match exactly. Forwarding a body always requires identical input types.
+	pub fn reply_contract(mut self, contract: crate::ApiReplyContract) -> Self {
+		self.reply_contract = Some(contract);
+		self
+	}
+
+	/// Permit a typed redirect to this GET query's primary declaration. Both
+	/// endpoints must declare the same [`Self::reply_contract`]. Loading
+	/// verifies the binding. The concrete URL must also reach that query.
+	/// The follow-up request runs its own middleware and access checks.
+	pub fn allow_redirect_to<Params: ApiPatternParams>(mut self) -> Self {
+		self.redirects
+			.push((Params::PATTERN, RedirectVersion::Primary));
+		self
+	}
+
+	/// Permit a typed redirect to a specific version of a GET query. This
+	/// applies the same checks as [`Self::allow_redirect_to`] and keeps the
+	/// destination version fixed when the primary query changes. Declare a
+	/// destination only once per source pattern and version.
+	pub fn allow_redirect_to_version<Params: ApiPatternParams>(
+		mut self,
+		version: impl Into<String>,
+	) -> Self {
+		self.redirects
+			.push((Params::PATTERN, RedirectVersion::Exact(version.into())));
+		self
+	}
+
+	/// Require a matching typed contract before middleware runs. By default,
+	/// ordinary HTTP requests can also call the primary declaration.
+	pub fn typed_only(mut self) -> Self {
+		self.request_policy.admission = crate::EndpointAdmission::TypedOnly;
+		self
+	}
+
+	/// Serve another complete request and reply contract on this route.
+	/// Supply the endpoint digest from the frozen client declaration. Loading
+	/// fails if the digest, including current shared request requirements,
+	/// differs. Only the primary handler is exported or accessible to ordinary
+	/// HTTP requests. The additional handler must enforce the same current
+	/// permissions and reach the same domain operation. Each version defines
+	/// its input encoding and response transport. All versions share admission,
+	/// origin protection, applicable limits and reuse policy.
+	///
+	/// Apply an older edit under its original concurrency precondition and
+	/// preserve fields that the older client cannot name. Before committing,
+	/// ensure that the selected version can represent every possible outcome,
+	/// including declared errors. A lost reply can still leave a caller
+	/// uncertain about the outcome.
+	pub fn also_serve(mut self, frozen_version: impl Into<String>, endpoint: Self) -> Self {
+		self.additional.push((frozen_version.into(), endpoint));
+		self
+	}
+
+	/// Track a JSON query for selective invalidation. Return an output other
+	/// than `()` and read mutable data through the task context. Vorma runs
+	/// the query even when a previous result has a valid proof.
+	#[cfg(feature = "coherence")]
+	#[track_caller]
+	pub fn tracked_query<Params, Input, Output, DeclaredError, HandlerFn, Fut, G>(
+		access: impl Into<Access<State, Params, Input, G>>,
+		method: Method,
+		handler: HandlerFn,
+	) -> Self
+	where
+		G: Send + Sync + 'static,
+		Params: ApiPatternParams,
+		Input: ApiEndpointInput,
+		Output: Serialize + TsGen + 'static,
+		DeclaredError: Serialize + TsGen + 'static,
+		HandlerFn: Fn(crate::coherence::DataLoaderCtx<State, Params, Input, G>) -> Fut
+			+ Send
+			+ Sync
+			+ 'static,
+		Fut: Future<Output = Result<ApiEndpointResult<Output>, TerminalOutcome<DeclaredError>>>
+			+ Send
+			+ 'static,
+	{
+		let mut endpoint = Self::query(
+			access,
+			method,
+			move |ctx: ApiEndpointCtx<State, Params, Input, G>| {
+				handler(crate::coherence::DataLoaderCtx {
+					grant: ctx.grant,
+					params: ctx.params,
+					input: ctx.input,
+					task_ctx: ctx.task_ctx.into_reader(),
+				})
+			},
+		);
+		endpoint.tracked = true;
+		endpoint
+	}
+
+	/// Track a JSON mutation for selective invalidation. Capture each transaction
+	/// in the write collector and invalidate the source on commit. An uncertain
+	/// outcome or failed validation requires the browser to revalidate all results.
+	#[cfg(feature = "coherence")]
+	#[track_caller]
+	pub fn tracked_mutation<Params, Input, Output, DeclaredError, HandlerFn, Fut, G>(
+		access: impl Into<Access<State, Params, Input, G>>,
+		method: Method,
+		handler: HandlerFn,
+	) -> Self
+	where
+		G: Send + Sync + 'static,
+		Params: ApiPatternParams,
+		Input: ApiEndpointInput,
+		Output: Serialize + TsGen + 'static,
+		DeclaredError: Serialize + TsGen + 'static,
+		HandlerFn: Fn(ApiEndpointCtx<State, Params, Input, G>) -> Fut + Send + Sync + 'static,
+		Fut: Future<Output = Result<ApiEndpointResult<Output>, TerminalOutcome<DeclaredError>>>
+			+ Send
+			+ 'static,
+	{
+		let mut endpoint = Self::new(access, ApiEndpointKind::Mutation, method, handler);
+		endpoint.tracked = true;
+		endpoint
 	}
 
 	/// Declares a `GET` query API endpoint. Rejects [`FormInput`] at compile
@@ -1357,100 +1675,110 @@ impl<State: Send + Sync + 'static> ApiEndpoint<State> {
 	/// maps, tagged enums, and non-scalar arrays). Unrecognized query keys are
 	/// ignored by default unless [`Self::reject_unknown_search_params`] is set.
 	#[track_caller]
-	pub fn get_query<Params, Input, Output, DeclaredError, HandlerFn, Fut>(
+	pub fn get_query<Params, Input, Output, DeclaredError, HandlerFn, Fut, G>(
+		access: impl Into<Access<State, Params, Input, G>>,
 		handler: HandlerFn,
 	) -> Self
 	where
+		G: Send + Sync + 'static,
 		Params: ApiPatternParams,
 		Input: DeserializeOwned + TsGen + Send + 'static,
 		Output: Serialize + TsGen + 'static,
 		DeclaredError: Serialize + TsGen + 'static,
-		HandlerFn: Fn(ApiEndpointCtx<State, Params, Input>) -> Fut + Send + Sync + 'static,
+		HandlerFn: Fn(ApiEndpointCtx<State, Params, Input, G>) -> Fut + Send + Sync + 'static,
 		Fut: Future<Output = Result<ApiEndpointResult<Output>, TerminalOutcome<DeclaredError>>>
 			+ Send
 			+ 'static,
 	{
-		Self::new(ApiEndpointKind::Query, Method::GET, handler)
+		Self::new(access, ApiEndpointKind::Query, Method::GET, handler)
 	}
 
 	/// Declares a query API endpoint with the given HTTP method.
 	#[track_caller]
-	pub fn query<Params, Input, Output, DeclaredError, HandlerFn, Fut>(
+	pub fn query<Params, Input, Output, DeclaredError, HandlerFn, Fut, G>(
+		access: impl Into<Access<State, Params, Input, G>>,
 		method: Method,
 		handler: HandlerFn,
 	) -> Self
 	where
+		G: Send + Sync + 'static,
 		Params: ApiPatternParams,
 		Input: ApiEndpointInput,
 		Output: Serialize + TsGen + 'static,
 		DeclaredError: Serialize + TsGen + 'static,
-		HandlerFn: Fn(ApiEndpointCtx<State, Params, Input>) -> Fut + Send + Sync + 'static,
+		HandlerFn: Fn(ApiEndpointCtx<State, Params, Input, G>) -> Fut + Send + Sync + 'static,
 		Fut: Future<Output = Result<ApiEndpointResult<Output>, TerminalOutcome<DeclaredError>>>
 			+ Send
 			+ 'static,
 	{
-		Self::new(ApiEndpointKind::Query, method, handler)
+		Self::new(access, ApiEndpointKind::Query, method, handler)
 	}
 
 	/// Declares a `POST` mutation API endpoint with JSON (or empty `()`) input.
 	/// Use [`Self::form_mutation`] for endpoints accepting [`FormInput`].
 	#[track_caller]
-	pub fn post_mutation<Params, Input, Output, DeclaredError, HandlerFn, Fut>(
+	pub fn post_mutation<Params, Input, Output, DeclaredError, HandlerFn, Fut, G>(
+		access: impl Into<Access<State, Params, Input, G>>,
 		handler: HandlerFn,
 	) -> Self
 	where
+		G: Send + Sync + 'static,
 		Params: ApiPatternParams,
 		Input: DeserializeOwned + TsGen + Send + 'static,
 		Output: Serialize + TsGen + 'static,
 		DeclaredError: Serialize + TsGen + 'static,
-		HandlerFn: Fn(ApiEndpointCtx<State, Params, Input>) -> Fut + Send + Sync + 'static,
+		HandlerFn: Fn(ApiEndpointCtx<State, Params, Input, G>) -> Fut + Send + Sync + 'static,
 		Fut: Future<Output = Result<ApiEndpointResult<Output>, TerminalOutcome<DeclaredError>>>
 			+ Send
 			+ 'static,
 	{
-		Self::new(ApiEndpointKind::Mutation, Method::POST, handler)
+		Self::new(access, ApiEndpointKind::Mutation, Method::POST, handler)
 	}
 
 	/// Declares a mutation API endpoint with the given HTTP method and JSON
 	/// (or empty `()`) input. Use [`Self::form_mutation`] for [`FormInput`].
 	#[track_caller]
-	pub fn mutation<Params, Input, Output, DeclaredError, HandlerFn, Fut>(
+	pub fn mutation<Params, Input, Output, DeclaredError, HandlerFn, Fut, G>(
+		access: impl Into<Access<State, Params, Input, G>>,
 		method: Method,
 		handler: HandlerFn,
 	) -> Self
 	where
+		G: Send + Sync + 'static,
 		Params: ApiPatternParams,
 		Input: DeserializeOwned + TsGen + Send + 'static,
 		Output: Serialize + TsGen + 'static,
 		DeclaredError: Serialize + TsGen + 'static,
-		HandlerFn: Fn(ApiEndpointCtx<State, Params, Input>) -> Fut + Send + Sync + 'static,
+		HandlerFn: Fn(ApiEndpointCtx<State, Params, Input, G>) -> Fut + Send + Sync + 'static,
 		Fut: Future<Output = Result<ApiEndpointResult<Output>, TerminalOutcome<DeclaredError>>>
 			+ Send
 			+ 'static,
 	{
-		Self::new(ApiEndpointKind::Mutation, method, handler)
+		Self::new(access, ApiEndpointKind::Mutation, method, handler)
 	}
 
 	/// Declares a mutation API endpoint with [`FormInput`] input and its
 	/// required [`FormInputLimits`] so that form limits cannot be omitted.
 	#[track_caller]
-	pub fn form_mutation<Params, Form, Output, DeclaredError, HandlerFn, Fut>(
+	pub fn form_mutation<Params, Form, Output, DeclaredError, HandlerFn, Fut, G>(
+		access: impl Into<Access<State, Params, FormInput<Form>, G>>,
 		method: Method,
 		limits: FormInputLimits,
 		handler: HandlerFn,
 	) -> Self
 	where
+		G: Send + Sync + 'static,
 		Params: ApiPatternParams,
 		Form: DeserializeOwned + TsGen + Send + 'static,
 		Output: Serialize + TsGen + 'static,
 		DeclaredError: Serialize + TsGen + 'static,
 		HandlerFn:
-			Fn(ApiEndpointCtx<State, Params, FormInput<Form>>) -> Fut + Send + Sync + 'static,
+			Fn(ApiEndpointCtx<State, Params, FormInput<Form>, G>) -> Fut + Send + Sync + 'static,
 		Fut: Future<Output = Result<ApiEndpointResult<Output>, TerminalOutcome<DeclaredError>>>
 			+ Send
 			+ 'static,
 	{
-		Self::new(ApiEndpointKind::Mutation, method, handler).set_form_input_limits(limits)
+		Self::new(access, ApiEndpointKind::Mutation, method, handler).set_form_input_limits(limits)
 	}
 
 	/// Sets the largest request body, in bytes, that Vorma reads for this
@@ -1528,6 +1856,8 @@ pub(crate) fn endpoint_requires_cross_origin_protection(
 /// holds, and middleware can attach typed values for downstream handlers with
 /// [`Continue::set_extension`].
 pub struct TaskMiddleware<State> {
+	pub(crate) allows_response_reuse: bool,
+	pub(crate) request_revision: Option<std::num::NonZeroU64>,
 	/// Where the application declared the middleware.
 	pub(crate) location: &'static Location<'static>,
 	/// `None` until [`Self::set_patterns`] or [`Self::set_subtrees`] sets them:
@@ -1556,6 +1886,8 @@ impl<State> Clone for TaskMiddleware<State> {
 		Self {
 			location: self.location,
 			patterns: self.patterns.clone(),
+			request_revision: self.request_revision,
+			allows_response_reuse: self.allows_response_reuse,
 			methods: self.methods.clone(),
 			allow_unused: self.allow_unused,
 			invoke_handler_fn: Arc::clone(&self.invoke_handler_fn),
@@ -1611,10 +1943,34 @@ impl<State: Send + Sync + 'static> TaskMiddleware<State> {
 		Self {
 			location: Location::caller(),
 			patterns: None,
+			request_revision: None,
+			allows_response_reuse: false,
 			methods: None,
 			allow_unused: false,
 			invoke_handler_fn: Arc::new(invoke_handler),
 		}
+	}
+
+	/// Allow callers to share a response that includes this middleware's
+	/// contribution. All effects of running or skipping the middleware must
+	/// be interchangeable for those callers. This includes any extensions
+	/// that the middleware supplies to handlers. Each server loader and
+	/// query must also permit reuse.
+	pub fn allow_response_reuse(mut self) -> Self {
+		self.allows_response_reuse = true;
+		self
+	}
+
+	/// Version a client-visible request requirement such as a required
+	/// tenant header. The revision affects every endpoint, page contract
+	/// and subscription the filters can select. Update it when the requirement
+	/// changes. Give distinct requirements distinct revisions when replacing
+	/// rules or moving them between filters. Access changes alone belong to
+	/// current authorization policy. Update the coherence policy version
+	/// when authorization bindings change.
+	pub fn request_revision(mut self, revision: std::num::NonZeroU64) -> Self {
+		self.request_revision = Some(revision);
+		self
 	}
 
 	/// Runs the middleware only for requests with a path that matches one of

@@ -189,8 +189,23 @@ fn render_generated_client_runtime_facade(
 			UI_ADAPTER_MODULE_SPECIFIER,
 		),
 	};
-	code.push_str(&crate::tsgen::render_client_contract(&contract.contract)?);
-	code.push_str(&format!("\nimport {{ {name} as $create }} from \"{source}\";\nexport const {name} = input => $create({{ ...input, clientContract }});\n"));
+	let versions = contract
+		.contract
+		.client_contract()
+		.map_err(|error| BuildError::Contract(error.to_string()))?;
+	code.push_str(&crate::tsgen::render_client_contract(&versions));
+	code.push_str(&crate::tsgen::render_endpoint_bindings(
+		&contract.contract,
+		&versions,
+		crate::tsgen::EndpointModule::BrowserFacade,
+	));
+	let arguments = match ui_adapter {
+		UiAdapter::React | UiAdapter::EffectUi => "clientContract, input",
+		UiAdapter::Custom => {
+			"{ clientContract, uiAdapter: input.uiAdapter, options: input.options, scheduleTask: input.scheduleTask }"
+		}
+	};
+	code.push_str(&format!("\nimport {{ {name} as $create }} from \"{source}\";\nexport const {name} = input => $create({arguments});\n"));
 	Ok(code)
 }
 
@@ -207,9 +222,11 @@ impl Plugin for VormaGeneratedClientModulePlugin {
 		if self.client_module.matches(Path::new(args.id)) {
 			return Ok(Some(HookLoadOutput {
 				code: self.facade_code.as_ref().into(),
+				// This synthetic module includes every endpoint before tree shaking.
+				// Map only the application modules that import its bindings.
+				map: Some(Default::default()),
 				side_effects: Some(HookSideEffects::False),
 				module_type: Some(ModuleType::Js),
-				..Default::default()
 			}));
 		}
 		Ok(None)
@@ -223,8 +240,9 @@ impl Plugin for VormaGeneratedClientModulePlugin {
 /// so edits that change only TypeScript types, comments, or line numbers would
 /// otherwise change the emitted chunk bytes (via an updated sourcemap URL or
 /// inline map) without changing the immutable chunk filename.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct VormaSourcemapHashPlugin {
+	client_module: GeneratedModulePath,
 	inline: bool,
 	source_hashes: Arc<Mutex<BTreeMap<String, [u8; 32]>>>,
 	refresh: Option<Arc<Mutex<RefreshPass>>>,
@@ -263,6 +281,12 @@ impl Plugin for VormaSourcemapHashPlugin {
 		_ctx: SharedTransformPluginContext,
 		args: &HookTransformArgs<'_>,
 	) -> HookTransformReturn {
+		// The emitted code already identifies the selected operations. The
+		// generated module has no original source in the map to hash.
+		let path = Path::new(args.id);
+		if path == self.client_module.lexical || path == self.client_module.canonical {
+			return Ok(None);
+		}
 		let hash = *blake3::hash(args.code.as_bytes()).as_bytes();
 		self.source_hashes
 			.lock()
@@ -625,7 +649,8 @@ pub(crate) async fn bundle_client(
 					VormaSourcemapHashPlugin {
 						inline: matches!(sourcemap, Some(SourceMapType::Inline)),
 						refresh: refresh.clone(),
-						..Default::default()
+						client_module: client_module.clone(),
+						source_hashes: Default::default(),
 					},
 				));
 			}
@@ -1060,6 +1085,7 @@ fn emit_immediate_packs(
 				&view.pattern,
 				(
 					true,
+					view.requires_server_read,
 					view.search_shape.as_ref(),
 					view.client_only_search_shape.as_ref(),
 				),
@@ -1068,7 +1094,7 @@ fn emit_immediate_packs(
 		.chain(body.client_views.iter().map(|view| {
 			(
 				&view.pattern,
-				(false, None, view.client_only_search_shape.as_ref()),
+				(false, false, None, view.client_only_search_shape.as_ref()),
 			)
 		}))
 		.collect();
@@ -1079,7 +1105,8 @@ fn emit_immediate_packs(
 		let (css_bundle_urls, styles) = pack.stylesheet_mapping(sources);
 		let vorma_contract::packs::PackStyleSources { views, error_views } = sources;
 		for (pattern, &resolution) in &pack.routes {
-			let (has_server_loader, search_shape, client_only_search_shape) = declarations[pattern];
+			let (has_server_loader, requires_server_read, search_shape, client_only_search_shape) =
+				declarations[pattern];
 			let compiled = vorma_contract::compile_view_pattern(pattern)
 				.map_err(|error| BuildError::Contract(error.to_string()))?;
 			let target = compiled.as_pattern();
@@ -1091,6 +1118,7 @@ fn emit_immediate_packs(
 			}
 			let error = error_views.get(pattern);
 			let route = ImmediatePackRouteWire {
+				requires_server_read,
 				error_view: error.map(|module| vorma_contract::wire::ErrorViewWire {
 					pattern,
 					import_url: &module.import_url,

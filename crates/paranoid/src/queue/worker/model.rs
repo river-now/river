@@ -7,8 +7,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::db::{Tx, Write};
-use crate::error::ParanoidError;
+use crate::db::BorrowedTx;
 use crate::fleet::{ClaimDuration, PgAcquireRetryInterval};
 use crate::installation::context::RuntimeContext;
 
@@ -27,7 +26,7 @@ pub type RetryBackoffFn = Arc<dyn Fn(u32, &JobFailure) -> Duration + Send + Sync
 pub enum RetryPolicy {
 	/// Wait a constant delay before every retry.
 	Fixed {
-		/// Positive retry delay whose largest jittered value fits in `MAX_RETRY_BACKOFF`.
+		/// Use a positive delay that stays within `MAX_RETRY_BACKOFF` even at maximum jitter.
 		delay: Duration,
 		/// Symmetric jitter fraction between zero and one inclusive.
 		jitter_fraction: f64,
@@ -175,7 +174,7 @@ impl NewestJobHeartbeat {
 
 pub(super) type JobFinalizer = Box<
 	dyn for<'a, 'tx> FnOnce(
-			&'a mut Tx<'tx, Write>,
+			BorrowedTx<'a, 'tx>,
 		) -> futures_core::future::BoxFuture<'a, Result<(), JobFailure>>
 		+ Send,
 >;
@@ -239,22 +238,8 @@ pub struct WorkerRunLoopSummary {
 	pub lost_ownership_count: u64,
 }
 
-/// Handle controlling and observing a running Queue worker.
-///
-/// Dropping the handle requests a graceful stop without waiting for completion. Call
-/// [`stop_and_wait`](Self::stop_and_wait) or [`wait`](Self::wait) to observe the worker's summary
-/// or terminal error.
-#[must_use = "call stop_and_wait or request_stop followed by wait so the worker lifecycle is observed"]
-pub struct WorkerHandle {
-	pub(in crate::queue) worker_shutdown_signal: RuntimeCancellationSignal,
-	pub(in crate::queue) task: WorkerTaskState,
-}
-
-pub(in crate::queue) enum WorkerTaskState {
-	Running(tokio::task::JoinHandle<Result<WorkerRunLoopSummary, ParanoidError>>),
-	Finished(Result<WorkerRunLoopSummary, ParanoidError>),
-	Consumed,
-}
+/// Controls a queue worker and observes its shutdown summary.
+pub type WorkerHandle = crate::installation::supervision::WorkerHandle<WorkerRunLoopSummary>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::queue) enum ProcessedJobOutcome {
@@ -454,13 +439,4 @@ impl Drop for ActiveHeartbeatRegistration {
 	}
 }
 
-#[derive(Clone)]
-pub(in crate::queue) struct RuntimeCancellationSignal {
-	pub(in crate::queue) state: tokio::sync::watch::Sender<CancellationState>,
-}
-
-#[derive(Clone, Copy)]
-pub(in crate::queue) enum CancellationState {
-	Available,
-	Requested,
-}
+pub(in crate::queue) use crate::installation::supervision::RuntimeCancellationSignal;

@@ -11,6 +11,7 @@ import type { CommitFailure } from "./commit.ts";
 import type { CommittedFrame } from "./core-state.ts";
 import type { ClientCtx } from "./ctx.ts";
 import type { RuntimeApp } from "./generated-types.ts";
+import type { HostHistoryFailure } from "./host.ts";
 import type { PreparedPage } from "./prepare.ts";
 import { checkScopeClosed } from "./runtime.ts";
 import { getCoreState } from "./state.ts";
@@ -18,7 +19,7 @@ import type { CommitReason, PageState } from "./types.ts";
 import type {
 	BeforeLeaveFn,
 	BeforePageCommitCtx,
-	RendererNeutralViewDef,
+	RuntimeViewDef,
 } from "./views.ts";
 import { CancelPageCommit } from "./views.ts";
 
@@ -34,11 +35,10 @@ export type PageCommitDecision =
 	| { readonly kind: "committed"; readonly frame: CommittedFrame }
 	| { readonly kind: "cancelled" }
 	| { readonly kind: "superseded" }
-	| {
+	| ({
 			readonly kind: "failure";
 			readonly stage: "commit";
-			readonly cause: unknown;
-	  }
+	  } & HostHistoryFailure)
 	| {
 			readonly kind: "failure";
 			readonly stage: "document";
@@ -198,7 +198,7 @@ export function runBeforeLeaveHooks(
 }
 
 type HookTarget = {
-	readonly view: RendererNeutralViewDef;
+	readonly view: RuntimeViewDef;
 	readonly presence: "leaving" | "arriving" | "staying";
 };
 
@@ -296,8 +296,11 @@ export function runPageCommit(
 			if (committed === undefined) {
 				return { kind: "superseded" };
 			}
-			return Result.isSuccess(committed)
-				? { kind: "committed", frame: committed.success }
+			if (Result.isSuccess(committed)) {
+				return { kind: "committed", frame: committed.success };
+			}
+			return committed.failure.stage === "superseded"
+				? { kind: "superseded" }
 				: { kind: "failure", ...committed.failure };
 		}
 		const commitPageFn = ctx.options.commitPageFn;

@@ -37,6 +37,7 @@ import type {
 	TransitionMode,
 } from "./generated-types.ts";
 import type { NavigationHost } from "./host.ts";
+import type { WatchProjection } from "./projection.ts";
 import type { BeforeLeaveFn, CancelPageCommit } from "./views.ts";
 
 /*
@@ -125,7 +126,7 @@ export type NavResult =
 	  }
 	/** A newer navigation replaced this navigation before it committed. */
 	| { readonly kind: "superseded" }
-	/** A transition hook or `commitPageFn` cancelled the commit. */
+	/** A transition hook, `commitPageFn` or explicit invalidation without a fresh read cancelled the commit. */
 	| { readonly kind: "cancelled" }
 	/** Another origin, a refused build, or a response that is not Vorma's triggered a full document navigation. */
 	| {
@@ -152,7 +153,10 @@ export type RevalidationFailureReason = "page" | "query" | "build-skew";
 export type RevalidationResult =
 	/** Revalidation completed and refreshed active data. */
 	| { readonly kind: "revalidated" }
-	/** A transition hook or `commitPageFn` cancelled committing the refreshed page. */
+	/** The refresh stopped before all selected reads completed. This includes
+	 * a cancelled commit, invalidation or document departure. If the browser
+	 * accepted departure during Back or Forward, page refreshes stay cancelled
+	 * until a navigation settles the entry. Independent queries can still run. */
 	| { readonly kind: "cancelled" };
 
 // Endpoint call success outcomes
@@ -341,6 +345,9 @@ export type ClientState<App extends AppContract> = {
 	readonly lastNavResult: Exit.Exit<NavResult, NavError> | undefined;
 	/** Active revalidation lifecycle state. */
 	readonly revalidation: RevalidationState;
+	/** A mutation deferred background reads. A successful full revalidation
+	 * that starts after the last such mutation clears this flag. */
+	readonly hasDeferredMutationRefresh: boolean;
 	/** Active route prefetches identified by destination URL. */
 	readonly prefetches: ReadonlyArray<{ readonly href: string }>;
 	/** Active query and mutation endpoint calls. */
@@ -380,6 +387,10 @@ export type ApiEndpointSettlement =
 
 /** Event emitted on `VormaClientService.events`. */
 export type ClientEvent =
+	/** A possible write retired cached results. Call revalidate to refresh the displayed data. */
+	| (Pick<ActiveApiEndpointCall, "method" | "pattern"> & {
+			readonly kind: "mutation-refresh-deferred";
+	  })
 	/** The subscriber missed events. The next event is the oldest one still available. */
 	| {
 			readonly kind: "events-missed";
@@ -404,7 +415,7 @@ export type ClientEvent =
 
 /** Context passed to `PrepareRequestFn` before Vorma dispatches a request. */
 export type PrepareRequestCtx = {
-	/** Outgoing `Request` constructed by Vorma. */
+	/** A copy of the outgoing request. You can edit its headers in place. */
 	readonly request: Request;
 	/** Kind of Vorma request being prepared. */
 	readonly requestKind: RequestKind;
@@ -413,10 +424,13 @@ export type PrepareRequestCtx = {
 };
 
 /**
- * Return the request that Vorma should send, for example with an authorization
- * header added. Preserve Vorma's protocol headers. Requests carrying proofs must
- * keep their method and origin. Live subscriptions must also keep their URL
- * and content type. Vorma always sends its original subscription body.
+ * Return a prepared request, for example with an authorization header.
+ * Preserve the method, Vorma headers, Accept and Last-Event-ID, including
+ * their absence. Page and asset requests must keep Vorma's query keys and
+ * values. Requests carrying coherence proofs must stay on the same origin.
+ * Preserve cache-only and no-store restrictions. For endpoints and live
+ * subscriptions, also preserve the server URL and content type. Vorma
+ * sends the original payload with the prepared headers and options.
  */
 export type PrepareRequestFn<R = never> = (
 	ctx: PrepareRequestCtx,
@@ -464,7 +478,10 @@ export type RevalidateOnWindowFocusOptions = {
 	 * A window focus revalidates a page once this much time has passed since
 	 * its server answer was first prepared. A local navigation uses the oldest
 	 * loader output that it reuses, or its own preparation time if it reuses none.
-	 * Must be finite and zero or more; boot fails otherwise.
+	 * Must be finite and zero or more. Boot fails otherwise. A positive
+	 * threshold requires a known elapsed time. If the clock fails, Vorma
+	 * reports the failure and skips focus refresh until it can establish
+	 * that age. Zero requires no clock reading.
 	 */
 	readonly focusRevalidateStaleMillis: number;
 	/** Excludes window-focus revalidations from activating the work indicator when true. */
@@ -485,7 +502,13 @@ export type NavOptions = {
 	readonly scrollToTop?: boolean | undefined;
 	/** False disables hash scrolling independently of scrolling to the top. */
 	readonly scrollToHash?: boolean | undefined;
-	/** Must be structured-cloneable. */
+	/** Must be structured-cloneable. Store metadata alongside binary data
+	 * because cloning discards custom properties on buffers and their views.
+	 * Repeating a push to the current URL keeps the existing entry when
+	 * Vorma can verify identical state. Opaque values such as Blobs and Errors,
+	 * and shared or resizable buffers, cannot establish equality across clones.
+	 * In that case a push adds an entry and a restored clone is handled as an
+	 * independent traversal. */
 	readonly historyState?: unknown;
 	/** Excludes this navigation from activating the work indicator when true. */
 	readonly skipWorkIndicator?: boolean | undefined;
@@ -500,8 +523,15 @@ export type NavOptions = {
  * acquire resources from the new generation. Use a client Effect service for
  * state that must survive full invalidation.
  *
- * Filtered invalidation refreshes only the selected data. It preserves the
- * resource generation, as does ordinary revalidation.
+ * Filtered invalidation refreshes only the selected data. If a pending
+ * navigation matches, Vorma reads the page again before it can commit. Vorma
+ * checks route patterns when the server identifies them. Filtered invalidation
+ * and ordinary revalidation preserve the resource generation.
+ *
+ * After invalidation, later page and query GETs from this running client
+ * revalidate HTTP cache entries, including for inactive destinations.
+ * Each new client starts with the server's HTTP freshness policy. Require
+ * revalidation or no storage for account-sensitive data across reloads.
  */
 export type InvalidateClientDataOptions = {
 	/** Specific destination hrefs for which cached blocking page entries and immediate layer entries are invalidated. */
@@ -511,7 +541,8 @@ export type InvalidateClientDataOptions = {
 	/** Endpoint patterns for which cached query entries and active `createQueryAtom` queries are invalidated. */
 	readonly endpoints?: ReadonlyArray<string> | undefined;
 	/**
-	 * Evicts matching data without starting page or query requests. Full
+	 * Evicts matching data without starting page or query requests. Vorma
+	 * cancels a matching pending navigation and discards late replies. Full
 	 * invalidation also resets watched queries to idle. The mounted page
 	 * stays visible until the application replaces it.
 	 */
@@ -521,13 +552,18 @@ export type InvalidateClientDataOptions = {
 /** Options of `createQueryAtom`. */
 export type QueryAtomOptions = {
 	/**
-	 * Reuses a settled query answer for this many milliseconds before
-	 * refetching. Must be finite and 0 or greater, or `Infinity` to cache
-	 * until explicit invalidation, revalidation, generation change, disposal,
-	 * or cache eviction. Defaults to 0.
+	 * Vorma reuses a settled query answer for this many milliseconds before
+	 * refetching. The default is 0. A finite delay must be nonnegative.
+	 * Set the delay to `Infinity` to cache until explicit invalidation,
+	 * revalidation, a generation change, disposal, or cache eviction.
+	 * Only queries that explicitly allow public response reuse can share work
+	 * or cache answers. A request preparation hook disables both.
 	 */
 	readonly staleTimeMillis?: number;
-	/** Keeps the previous answer while refreshing the same query within a session. Defaults to true. */
+	/** By default, Vorma keeps a reusable answer while refreshing the same
+	 * query within a session. The endpoint and response must allow reuse.
+	 * A request preparation hook prevents reuse. Set this option to false
+	 * to withhold the stale answer during refresh. */
 	readonly staleWhileRevalidate?: boolean;
 };
 
@@ -535,13 +571,13 @@ export type QueryAtomOptions = {
 export type SyncUrlOptions<App extends AppContract, E = never, R = never> = {
 	/** Stream of page targets to synchronize into the browser URL. */
 	readonly targets: Stream.Stream<PageTarget<App>, E, R>;
-	/** Delay before synchronizing URL updates; must be finite and between 0 and 2,147,483,647 milliseconds. Defaults to 0. */
+	/** The delay before URL updates must be finite and between 0 and 2,147,483,647 milliseconds. The default is 0. */
 	readonly debounceMillis?: number;
-	/** Defaults to true. */
+	/** By default, Vorma replaces the current history entry. */
 	readonly replace?: boolean;
-	/** Defaults to false. */
+	/** Set this option to true to scroll to the top. The default is false. */
 	readonly scrollToTop?: boolean;
-	/** Defaults to false. */
+	/** Set this option to true to scroll to the fragment target. The default is false. */
 	readonly scrollToHash?: boolean;
 	/** Excludes URL-sync navigations from activating the work indicator when true. */
 	readonly skipWorkIndicator?: boolean;
@@ -570,7 +606,12 @@ export type SharedClientOptions<
 		unknown,
 		VormaClient | AtomRegistry.AtomRegistry | NoInfer<Services>
 	>;
-	/** Optional hook that transforms each outgoing request before Vorma sends it. */
+	/**
+	 * Transforms each outgoing request before Vorma sends it. Query atoms
+	 * cannot share unprepared requests because the hook can change identity.
+	 * When the application observes a change of account or loss of access,
+	 * call `endSession()` to retire the client and remove its displayed data.
+	 */
 	readonly prepareRequestFn?: PrepareRequestFn<
 		VormaClient | NoInfer<Services>
 	>;
@@ -663,16 +704,21 @@ export type VormaClientService<App extends AppContract> = {
 	 * the first commit automatically revalidates unless `skipAutoRevalidate`
 	 * is set. With coherence enabled, the server checks proofs for mounted
 	 * routes and active queries. Vorma keeps results that the server confirms
-	 * are current and refreshes the rest. On pages with coherence enabled,
-	 * Vorma also refreshes if a dispatched mutation fails or is cancelled
-	 * because the mutation may have committed.
+	 * are current and refreshes the rest. After failure or cancellation,
+	 * Vorma refreshes whenever the write may have committed, even without
+	 * coherence. Fetch may send a mutation more than once without a redirect.
+	 * A version refusal covers only the transmission that the server rejected.
+	 * Operations that require at most one effect need server-side deduplication.
+	 * A refresh can finish before a late commit. If the application later
+	 * confirms the write, call `invalidateClientData` again. A status query
+	 * alone never triggers a refresh.
 	 *
-	 * Mutations started before the first commit only evict cached results
-	 * on success, failure, or cancellation after dispatch, even if they finish
-	 * after boot.
-	 * To refresh the displayed page after an early write, explicitly
-	 * revalidate after boot. `skipAutoRevalidate` disables this call's
-	 * automatic eviction and revalidation. Live updates remain independent.
+	 * Vorma defers background refresh for mutations that start before the
+	 * first commit, even if they finish after boot. Call `revalidate` after
+	 * boot to refresh displayed data. `skipAutoRevalidate` also defers
+	 * background refresh for mutations that start after the first commit.
+	 * Vorma still evicts old results and restarts affected pending reads.
+	 * Watch for `mutation-refresh-deferred` to refresh displayed data explicitly.
 	 */
 	readonly callApiEndpoint: <const Call extends ApiEndpointSelector>(
 		call: CheckedApiEndpointCall<App, Call>,
@@ -682,18 +728,31 @@ export type VormaClientService<App extends AppContract> = {
 	>;
 	/**
 	 * Pulls a declared stream until completion or cancellation. A mutation
-	 * started before the first commit only evicts cached results after
-	 * dispatch, even on failure or cancellation. Later mutations revalidate
-	 * on completion. On pages with coherence enabled, they also revalidate
-	 * after failure or cancellation following dispatch. `skipAutoRevalidate`
-	 * suppresses both eviction and revalidation for this stream.
+	 * that starts before the first commit defers background refresh.
+	 * Later mutations revalidate on completion and after any failure or
+	 * cancellation after dispatch, including a direct version refusal.
+	 * `skipAutoRevalidate` defers background refresh. Vorma still evicts old results and
+	 * restarts affected pending reads.
 	 */
 	readonly streamApiEndpoint: StreamEndpointOperation<App>;
+	/** Follow an authorized projection, reauthorizing on each reconnect. */
+	readonly watchProjection: WatchProjection<App>;
 	/** Revalidates the active page and subscribed queries. */
 	readonly revalidate: (
 		options?: RevalidationOptions,
 	) => Effect.Effect<RevalidationResult, RevalidationError>;
-	/** Invalidates matching client caches and optionally triggers revalidation. */
+	/** Permanently retire this client on an observed account change or loss
+	 * of access. Remove the mounted page and retire active reads, subscriptions
+	 * and cached results even when the next request fails. Start another
+	 * session from a fresh document. Application code must signal the change
+	 * in every affected tab and clear data that it keeps outside Vorma.
+	 * This effect returns after the client withdraws its state and starts
+	 * teardown. Finalizers can end their own session. The owning scope waits
+	 * for the browser program, unmount, and resource cleanup before releasing
+	 * application services, then waits for service cleanup to finish.
+	 * Code that runs in the client scope can be interrupted by this call. */
+	readonly endSession: () => Effect.Effect<void>;
+	/** Refresh data within the same session. Use endSession for account changes. */
 	readonly invalidateClientData: (
 		options?: InvalidateClientDataOptions,
 	) => Effect.Effect<RevalidationResult, RevalidationError>;

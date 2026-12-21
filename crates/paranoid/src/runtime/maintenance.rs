@@ -11,7 +11,10 @@ use crate::error::ParanoidError;
 use crate::fleet::cache::cleanup::{CachePosition, reclaim_invalidated};
 use crate::fleet::gates::cleanup::{GatePosition, reclaim};
 use crate::installation::expiry::{ExpiryStep, expire_step, validate_limit};
+use crate::installation::layout::check_relation_pair;
 use crate::installation::mode::RuntimeMode;
+use crate::machine::cleanup as machines;
+use crate::mutation::cleanup as mutations;
 
 /// A position in a cleanup pass for one installation.
 #[derive(Clone)]
@@ -22,7 +25,19 @@ pub struct CleanupCursor {
 
 #[derive(Clone)]
 enum Position {
-	Expiry { cutoff: i64, step: ExpiryStep },
+	Expiry {
+		cutoff_micros: i64,
+		step: ExpiryStep,
+	},
+	Machines {
+		cutoff_micros: i64,
+		step: machines::Position,
+		mutations: bool,
+	},
+	Mutations {
+		cutoff_micros: i64,
+		step: mutations::Position,
+	},
 	Gates(GatePosition),
 	Invalidated(CachePosition),
 }
@@ -46,13 +61,17 @@ pub struct CleanupBatch {
 }
 
 impl Paranoid {
-	/// Removes expired records and topic events, fully replenished rate
+	/// Removes expired records, mutation windows and receipts, machine checkpoints, signal receipts and topic events, fully replenished rate
 	/// buckets, expired leases and permits, abandoned circuit outcomes, obsolete gate versions,
 	/// and cache entries that whole-cache invalidation made stale,
 	/// including entries without an expiry. During V1 coexistence, only
 	/// core raw records, gate versions, settlements and rate buckets participate. V1 cache entries
 	/// become eligible after migration. Paranoid preserves completed Once records, live claims,
 	/// active gate configurations, open circuits and failure streaks, stream positions and queue history.
+	///
+	/// When cleanup first observes a committed terminal machine or operation,
+	/// it starts the retention interval. A later pass can remove the result
+	/// after that interval expires and all reservations end.
 	///
 	/// Start with no cursor. Each call examines at most the requested number
 	/// of candidates. A version conversion may update activity before retiring a policy. The limit cannot exceed [`crate::kv::MAX_DELETE_BATCH_SIZE`].
@@ -69,10 +88,7 @@ impl Paranoid {
 		after: Option<&CleanupCursor>,
 	) -> Result<CleanupBatch, ParanoidError> {
 		let ctx = &self.ctx;
-		let _work = ctx
-			.lifecycle
-			.enter_work()
-			.ok_or_else(ParanoidError::runtime_stopped)?;
+		let _work = ctx.lifecycle.enter_database_work(&database)?;
 		if after.is_some_and(|cursor| cursor.installation != ctx.installation_id) {
 			return Err(ParanoidError::invalid_input(
 				"after",
@@ -87,7 +103,47 @@ impl Paranoid {
 				installation: ctx.installation_id,
 				position,
 			};
-			let (step, cutoff) = match after.map(|cursor| &cursor.position) {
+			let (step, cutoff_micros) = match after.map(|cursor| &cursor.position) {
+				Some(Position::Machines {
+					cutoff_micros,
+					step,
+					mutations,
+				}) => {
+					let batch = machines::reclaim(tx, ctx, step, *cutoff_micros, limit).await?;
+					return Ok(CleanupBatch {
+						examined: batch.examined,
+						deleted: batch.deleted,
+						continuation: Some(continuation(match batch.next {
+							Some(step) => Position::Machines {
+								cutoff_micros: *cutoff_micros,
+								step,
+								mutations: *mutations,
+							},
+							None if *mutations => Position::Mutations {
+								cutoff_micros: *cutoff_micros,
+								step: mutations::Position::first(),
+							},
+							None => Position::Gates(GatePosition::Settlements(None)),
+						})),
+					});
+				}
+				Some(Position::Mutations {
+					cutoff_micros,
+					step,
+				}) => {
+					let batch = mutations::reclaim(tx, ctx, step, *cutoff_micros, limit).await?;
+					return Ok(CleanupBatch {
+						examined: batch.examined,
+						deleted: batch.deleted,
+						continuation: Some(continuation(match batch.next {
+							Some(step) => Position::Mutations {
+								cutoff_micros: *cutoff_micros,
+								step,
+							},
+							None => Position::Gates(GatePosition::Settlements(None)),
+						})),
+					});
+				}
 				Some(Position::Gates(position)) => {
 					let batch = reclaim(tx, &ctx.layout, position, limit).await?;
 					return Ok(CleanupBatch {
@@ -110,7 +166,10 @@ impl Paranoid {
 							.map(|next| continuation(Position::Invalidated(next))),
 					});
 				}
-				Some(Position::Expiry { step, cutoff }) => (step, Some(*cutoff)),
+				Some(Position::Expiry {
+					step,
+					cutoff_micros,
+				}) => (step, Some(*cutoff_micros)),
 				None => (&ExpiryStep::Legacy(None), None),
 			};
 			let step = match step {
@@ -119,7 +178,7 @@ impl Paranoid {
 				}
 				_ => step,
 			};
-			let window = expire_step(tx, ctx, step, limit, cutoff).await?;
+			let window = expire_step(tx, ctx, step, limit, cutoff_micros).await?;
 			let next = window.last.or_else(|| match step {
 				ExpiryStep::Legacy(_) if mode == RuntimeMode::V1Coexisting => {
 					Some(ExpiryStep::Buckets(None))
@@ -138,8 +197,29 @@ impl Paranoid {
 				continuation: match next {
 					Some(step) => Some(continuation(Position::Expiry {
 						step,
-						cutoff: window.cutoff,
+						cutoff_micros: window.cutoff_micros,
 					})),
+					None if mode == RuntimeMode::V2Native => {
+						let (machines, mutations) = check_relation_pair(
+							tx,
+							[&machines::protocol(ctx), &mutations::protocol(ctx)],
+						)
+						.await?;
+						Some(continuation(if machines {
+							Position::Machines {
+								cutoff_micros: window.cutoff_micros,
+								step: machines::Position::first(),
+								mutations,
+							}
+						} else if mutations {
+							Position::Mutations {
+								cutoff_micros: window.cutoff_micros,
+								step: mutations::Position::first(),
+							}
+						} else {
+							Position::Gates(GatePosition::Settlements(None))
+						}))
+					}
 					None => Some(continuation(Position::Gates(GatePosition::Settlements(
 						None,
 					)))),

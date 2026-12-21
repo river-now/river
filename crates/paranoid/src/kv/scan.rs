@@ -29,7 +29,28 @@ pub(super) struct ScanSource<'a> {
 	pub(super) namespace: Vec<u8>,
 }
 
-pub(super) type CountRow = (i64, Option<i16>, Option<i16>, i64, Option<i64>);
+pub(super) struct CountRow {
+	pub live_count: i64,
+	pub min_format_version: Option<i16>,
+	pub max_format_version: Option<i16>,
+	pub observed_at_micros: i64,
+	pub has_expired_records: bool,
+	pub first_live_expiry_micros: Option<i64>,
+}
+
+impl crate::db::FromRow for CountRow {
+	fn from_row(row: &PgRow) -> Result<Self, crate::db::DriverError> {
+		Ok(Self {
+			live_count: row.try_get(0)?,
+			min_format_version: row.try_get(1)?,
+			max_format_version: row.try_get(2)?,
+			observed_at_micros: row.try_get(3)?,
+			has_expired_records: row.try_get(4)?,
+			first_live_expiry_micros: row.try_get(5)?,
+		})
+	}
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum ScanProjection {
 	Keys,
@@ -128,7 +149,9 @@ impl<'a> ScanSource<'a> {
 				)::pg_catalog.int8, \
 				pg_catalog.min(r.format_version), \
 				pg_catalog.max(r.format_version), \
-				observation.now_micros, pg_catalog.min(r.expires_at) \
+				observation.now_micros, \
+				pg_catalog.bool_or(r.expires_at IS NOT NULL AND r.expires_at OPERATOR(pg_catalog.<=) observation.now_micros), \
+				pg_catalog.min(r.expires_at) FILTER (WHERE r.expires_at OPERATOR(pg_catalog.>) observation.now_micros) \
 			 FROM observation \
 			 LEFT JOIN ",
 		);

@@ -37,6 +37,8 @@ pub enum ObservedOutcome {
 	Failed,
 	/// Cancellation or the last caller's departure stopped the operation.
 	Cancelled,
+	/// The runtime could not admit another pending call.
+	AtCapacity,
 	/// A dependency cycle rejected the operation.
 	Cycle,
 	/// A task panic interrupted the operation.

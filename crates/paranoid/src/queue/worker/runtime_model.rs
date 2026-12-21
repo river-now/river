@@ -1,16 +1,15 @@
-//! Methods on [`JobFailure`], [`JobExecutionCtx`], [`RuntimeCancellationSignal`], and
+//! Methods on [`JobFailure`], [`JobExecutionCtx`], and
 //! [`TaskRegistry`].
 
 use std::fmt;
 use std::sync::Arc;
 
-use crate::db::{Pool, Write};
+use crate::db::{BorrowedTx, Pool, Write};
 use crate::error::{ParanoidError, ParanoidErrorKind};
 use crate::invalid_input::InvalidInputError;
 
 use super::model::{
-	CancellationState, JobCompletion, JobExecutionCtx, JobFailure, RegisteredTask, RetryPolicy,
-	RuntimeCancellationSignal, TaskRegistry,
+	JobCompletion, JobExecutionCtx, JobFailure, RegisteredTask, RetryPolicy, TaskRegistry,
 };
 use crate::queue::job_model::JobId;
 use crate::queue::names::{TaskName, WorkerOwnerId};
@@ -149,41 +148,6 @@ impl JobExecutionCtx {
 	}
 }
 
-impl Default for RuntimeCancellationSignal {
-	fn default() -> Self {
-		Self::new()
-	}
-}
-
-impl RuntimeCancellationSignal {
-	pub(in crate::queue) fn new() -> Self {
-		let (state, _) = tokio::sync::watch::channel(CancellationState::Available);
-		Self { state }
-	}
-
-	pub(in crate::queue) fn request_cancellation(&self) -> bool {
-		self.state.send_if_modified(|state| match state {
-			CancellationState::Available => {
-				*state = CancellationState::Requested;
-				true
-			}
-			CancellationState::Requested => false,
-		})
-	}
-
-	pub(in crate::queue) fn is_cancellation_requested(&self) -> bool {
-		matches!(*self.state.borrow(), CancellationState::Requested)
-	}
-
-	pub(in crate::queue) async fn wait_until_cancellation_requested(&self) {
-		self.state
-			.subscribe()
-			.wait_for(|state| matches!(state, CancellationState::Requested))
-			.await
-			.expect("cancellation signal retains a sender");
-	}
-}
-
 impl TaskRegistry {
 	/// Creates an empty task registry.
 	pub fn new() -> Self {
@@ -226,7 +190,7 @@ impl TaskRegistry {
 		retry_policy: RetryPolicy,
 		handler: F,
 		finalize_fn: impl for<'a, 'tx> Fn(
-			&'a mut crate::db::Tx<'tx, Write>,
+			BorrowedTx<'a, 'tx>,
 			O,
 		)
 			-> futures_core::future::BoxFuture<'a, Result<(), JobFailure>>

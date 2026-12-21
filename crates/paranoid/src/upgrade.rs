@@ -105,10 +105,7 @@ pub(crate) async fn inspect_upgrade(
 	ctx: &Arc<RuntimeContext>,
 	database: impl Database<Read>,
 ) -> Result<PgUpgradeStatus, ParanoidError> {
-	let _work = ctx
-		.lifecycle
-		.enter_work()
-		.ok_or_else(ParanoidError::runtime_stopped)?;
+	let _work = ctx.lifecycle.enter_database_work(&database)?;
 
 	inspect_upgrade_detached(
 		database,

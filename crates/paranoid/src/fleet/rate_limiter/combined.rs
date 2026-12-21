@@ -67,10 +67,7 @@ impl PgRateLimiter {
 			));
 		};
 		let ctx = &first.limiter.ctx;
-		let _work = ctx
-			.lifecycle
-			.enter_work()
-			.ok_or_else(ParanoidError::runtime_stopped)?;
+		let _work = ctx.lifecycle.enter_database_work(&database)?;
 		let mut requests = Vec::with_capacity(charges.len());
 		for &PgRateLimitCharge { limiter, input } in charges {
 			if !Arc::ptr_eq(ctx, &limiter.ctx) {

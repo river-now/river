@@ -1,5 +1,8 @@
 //! Typed, bounded server-sent events. The HTTP body owns the producer.
 
+use bytes::Bytes;
+use futures_util::stream::{BoxStream, StreamExt};
+use http_body_util::{BodyExt, StreamBody, combinators::UnsyncBoxBody};
 use std::fmt;
 use std::future::Future;
 use std::marker::PhantomData;
@@ -20,7 +23,7 @@ use vorma_contract::contract::{
 	STREAM_EVENT_END, STREAM_EVENT_ERROR,
 };
 
-use crate::result::{EventStream, ResponseMeta};
+use crate::result::{EventStream, EventStreamStart, ResponseMeta};
 
 /// An event producer stopped without successfully completing the response.
 #[derive(Debug)]
@@ -87,16 +90,64 @@ fn valid_event_id(id: &str) -> bool {
 			.any(|byte| byte == 0x7f || (byte < 0x20 && byte != b'\t'))
 }
 
-pub(crate) fn read_last_event_id(headers: &HeaderMap) -> Result<Option<&str>, ()> {
+/// The Last-Event-ID header was repeated, empty or malformed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InvalidLastEventId;
+
+impl std::fmt::Display for InvalidLastEventId {
+	fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		formatter.write_str("invalid event stream cursor")
+	}
+}
+
+impl std::error::Error for InvalidLastEventId {}
+
+pub(crate) fn read_last_event_id(headers: &HeaderMap) -> Result<Option<&str>, InvalidLastEventId> {
 	let mut ids = headers.get_all(HTTP_HEADER_LAST_EVENT_ID).iter();
 	let Some(value) = ids.next() else {
 		return Ok(None);
 	};
-	let id = std::str::from_utf8(value.as_bytes()).map_err(|_| ())?;
+	let id = std::str::from_utf8(value.as_bytes()).map_err(|_| InvalidLastEventId)?;
 	if ids.next().is_some() || id.is_empty() || !valid_event_id(id) {
-		return Err(());
+		return Err(InvalidLastEventId);
 	}
 	Ok(Some(id))
+}
+
+pub(crate) fn encode_frame<Value: Serialize>(
+	event_type: &'static str,
+	value: Value,
+	id: Option<String>,
+) -> Result<Bytes, EventStreamError> {
+	let event = make_event(event_type, value, id, DEFAULT_STREAM_FRAME_SIZE)?;
+	sse::encode_event(&event, DEFAULT_STREAM_FRAME_SIZE)
+		.map(Bytes::from)
+		.map_err(|error| EventStreamError::Send(sse::SendError::Encode(error)))
+}
+
+fn make_event<Value: Serialize>(
+	event_type: &'static str,
+	value: Value,
+	id: Option<String>,
+	max_frame_size: usize,
+) -> Result<sse::Event, EventStreamError> {
+	let data = json::serialize_to_string(
+		&FiniteFloats(&value),
+		SerializeOptions {
+			limits: JsonLimits {
+				max_size: max_frame_size,
+				max_depth: MAX_JSON_DEPTH,
+			},
+			format: JsonFormat::Compact,
+		},
+	)
+	.map_err(EventStreamError::Serialization)?;
+
+	Ok(sse::Event {
+		event_type: event_type.to_owned(),
+		data,
+		id,
+	})
 }
 
 struct Delivery {
@@ -111,23 +162,9 @@ impl Delivery {
 		value: Value,
 		id: Option<String>,
 	) -> Result<(), EventStreamError> {
-		let data = json::serialize_to_string(
-			&FiniteFloats(&value),
-			SerializeOptions {
-				limits: JsonLimits {
-					max_size: self.max_frame_size,
-					max_depth: MAX_JSON_DEPTH,
-				},
-				format: JsonFormat::Compact,
-			},
-		)
-		.map_err(EventStreamError::Serialization)?;
+		let event = make_event(event_type, value, id, self.max_frame_size)?;
 		self.sender
-			.send(&sse::Event {
-				event_type: event_type.to_owned(),
-				data,
-				id,
-			})
+			.send(&event)
 			.await
 			.map_err(EventStreamError::Send)
 	}
@@ -191,9 +228,25 @@ where
 type ErasedProducer =
 	Box<dyn FnOnce(Delivery) -> BoxFuture<'static, Result<(), EventStreamError>> + Send>;
 
-pub(crate) struct PendingEventStream {
-	options: sse::ServerOptions,
-	producer: ErasedProducer,
+pub(crate) type StreamingBody = UnsyncBoxBody<Bytes, sse::BodyError<EventStreamError>>;
+
+enum Producer {
+	Push {
+		producer: ErasedProducer,
+		options: sse::ServerOptions,
+	},
+	Pull(BoxStream<'static, Result<Bytes, EventStreamError>>),
+}
+
+pub(crate) struct PendingEventStream(Producer);
+
+fn default_options() -> sse::ServerOptions {
+	sse::ServerOptions {
+		buffer_capacity: NonZeroUsize::MIN,
+		max_frame_size: NonZeroUsize::new(DEFAULT_STREAM_FRAME_SIZE).expect("positive frame size"),
+		keepalive_interval: None,
+		cancellation_token: CancellationToken::new(),
+	}
 }
 
 impl fmt::Debug for PendingEventStream {
@@ -205,52 +258,91 @@ impl fmt::Debug for PendingEventStream {
 }
 
 impl PendingEventStream {
+	pub(crate) fn pull(frames: BoxStream<'static, Result<Bytes, EventStreamError>>) -> Self {
+		Self(Producer::Pull(frames))
+	}
+
 	#[cfg(feature = "coherence")]
 	pub(crate) fn subscription(subscription: crate::coherence::Subscription) -> Self {
+		use primitives_rs::__internal::contract::SSE_KEEPALIVE_FRAME;
 		use vorma_contract::contract::{COHERENCE_INVALIDATE_EVENT, COHERENCE_RESET_EVENT};
-		Self {
-			options: sse::ServerOptions {
-				buffer_capacity: NonZeroUsize::MIN,
-				max_frame_size: NonZeroUsize::new(DEFAULT_STREAM_FRAME_SIZE)
-					.expect("positive frame size"),
-				keepalive_interval: Some(Duration::from_secs(15)),
-				cancellation_token: CancellationToken::new(),
-			},
-			producer: Box::new(move |mut delivery| {
-				async move {
-					let (event, indices) = match subscription.next().await {
-						Some(indices) => (COHERENCE_INVALIDATE_EVENT, indices),
-						None => (COHERENCE_RESET_EVENT, Vec::new()),
-					};
-					delivery.send(event, indices, None).await
-				}
-				.boxed()
-			}),
-		}
+		Self::pull(
+			futures_util::stream::unfold(
+				Some(Box::pin(subscription.next())),
+				|pending| async move {
+					let mut next = pending?;
+					let (event, indices) =
+						match tokio::time::timeout(Duration::from_secs(15), &mut next).await {
+							Ok(Some(indices)) => (COHERENCE_INVALIDATE_EVENT, indices),
+							Ok(None) => (COHERENCE_RESET_EVENT, Vec::new()),
+							Err(_) => {
+								return Some((
+									Ok(Bytes::from_static(SSE_KEEPALIVE_FRAME)),
+									Some(next),
+								));
+							}
+						};
+					Some((encode_frame(event, indices, None), None))
+				},
+			)
+			.boxed(),
+		)
 	}
 
 	pub(crate) fn validate(&self) -> Result<(), sse::ServerOptionsError> {
-		if self.options.max_frame_size.get() < MIN_STREAM_FRAME_SIZE {
+		let Producer::Push { options, .. } = &self.0 else {
+			return Ok(());
+		};
+		if options.max_frame_size.get() < MIN_STREAM_FRAME_SIZE {
 			return Err(sse::ServerOptionsError);
 		}
-		self.options.validate()
+		options.validate()
 	}
 
-	pub(crate) fn start(self) -> Result<sse::Body<EventStreamError>, sse::ServerOptionsError> {
-		let max_frame_size = self.options.max_frame_size.get();
-		sse::serve(self.options, move |sender, _| {
-			(self.producer)(Delivery {
-				sender,
-				max_frame_size,
-			})
-		})
-		.map(http::Response::into_body)
+	pub(crate) fn start(self) -> Result<StreamingBody, sse::ServerOptionsError> {
+		match self.0 {
+			Producer::Pull(frames) => Ok(StreamBody::new(frames.map(|result| {
+				result
+					.map(http_body::Frame::data)
+					.map_err(sse::BodyError::Producer)
+			}))
+			.boxed_unsync()),
+			Producer::Push { producer, options } => {
+				let max_frame_size = options.max_frame_size.get();
+				sse::serve(options, move |sender, _| {
+					producer(Delivery {
+						sender,
+						max_frame_size,
+					})
+				})
+				.map(|response| response.into_body().boxed_unsync())
+			}
+		}
 	}
 }
 
 impl<Event: Serialize + 'static, DeclaredError: Serialize + Send + 'static>
 	EventStream<Event, DeclaredError>
 {
+	fn producer_options(&mut self) -> Option<&mut sse::ServerOptions> {
+		match &mut self.start {
+			EventStreamStart::Produce(PendingEventStream(Producer::Push { options, .. })) => {
+				Some(options)
+			}
+			EventStreamStart::Redirect { .. } => {
+				self.meta.make_invalid(
+					"producer options cannot be applied to a stream redirect".to_owned(),
+				);
+				None
+			}
+			EventStreamStart::Produce(PendingEventStream(Producer::Pull(_))) => {
+				self.meta
+					.make_invalid("producer options require a push producer".to_owned());
+				None
+			}
+		}
+	}
+
 	/// Start a producer after request processing and response validation. Return
 	/// `Ok(())` to end cleanly or [`EventStreamFailure::Declared`] to send a
 	/// typed final error. Disconnect, shutdown or a private failure can truncate
@@ -285,16 +377,10 @@ impl<Event: Serialize + 'static, DeclaredError: Serialize + Send + 'static>
 		Self {
 			meta: ResponseMeta::default(),
 			types: PhantomData,
-			pending: PendingEventStream {
+			start: EventStreamStart::Produce(PendingEventStream(Producer::Push {
 				producer,
-				options: sse::ServerOptions {
-					buffer_capacity: NonZeroUsize::MIN,
-					max_frame_size: NonZeroUsize::new(DEFAULT_STREAM_FRAME_SIZE)
-						.expect("positive frame size"),
-					keepalive_interval: None,
-					cancellation_token: CancellationToken::new(),
-				},
-			},
+				options: default_options(),
+			})),
 		}
 	}
 
@@ -302,20 +388,26 @@ impl<Event: Serialize + 'static, DeclaredError: Serialize + Send + 'static>
 	/// expecting larger frames must independently authorize a larger receive limit.
 	/// The bound must accommodate the terminal success event.
 	pub fn set_max_frame_size(mut self, bytes: NonZeroUsize) -> Self {
-		self.pending.options.max_frame_size = bytes;
+		if let Some(options) = self.producer_options() {
+			options.max_frame_size = bytes;
+		}
 		self
 	}
 
 	/// Emit SSE comments while idle. A zero or unrepresentable interval is invalid.
 	pub fn set_keepalive_interval(mut self, interval: Duration) -> Self {
-		self.pending.options.keepalive_interval = Some(interval);
+		if let Some(options) = self.producer_options() {
+			options.keepalive_interval = Some(interval);
+		}
 		self
 	}
 
 	/// Stop delivery and cancel the producer when this token is cancelled. The
 	/// HTTP body never cancels this parent. Abrupt shutdown does not signal success.
 	pub fn set_cancellation_token(mut self, token: CancellationToken) -> Self {
-		self.pending.options.cancellation_token = token;
+		if let Some(options) = self.producer_options() {
+			options.cancellation_token = token;
+		}
 		self
 	}
 }

@@ -4,6 +4,7 @@ import * as Exit from "effect/Exit";
 import * as Result from "effect/Result";
 import * as Scope from "effect/Scope";
 import type { ClientCtx, MountRootTeardown, RendererOwnership } from "./ctx.ts";
+import { reportDiagnostic } from "./runtime.ts";
 
 function getRendererOwnership(ctx: ClientCtx): RendererOwnership {
 	return ctx.rendererOwnership;
@@ -23,7 +24,7 @@ function closeMount(scope: Scope.Closeable): Effect.Effect<void> {
 	return Scope.close(scope, Exit.void).pipe(
 		Effect.catchCause(() => {
 			return Effect.sync(() => {
-				console.error("The renderer could not unmount.");
+				reportDiagnostic("The renderer could not unmount.");
 			});
 		}),
 	);

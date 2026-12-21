@@ -1,6 +1,6 @@
 {
 	"name": "@sjcx/repo-tooling",
-	"version": "0.0.1-pre.2",
+	"version": "0.0.1-pre.3",
 	"private": true,
 	"release": {
 		"standalone": true,
@@ -22,8 +22,7 @@
 	"files": [
 		"dist/",
 		"src/",
-		"!**/*.tsbuildinfo",
-		"!src/**/tsconfig.json"
+		"!**/*.tsbuildinfo"
 	],
 	"exports": {
 		"./oxfmt": {

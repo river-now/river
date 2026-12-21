@@ -1,4 +1,5 @@
 import * as Result from "effect/Result";
+import { reportDiagnostic } from "../engine/runtime.ts";
 
 /** Browser content that can render without the application runtime. */
 export type StartupFallbackOptions = {
@@ -13,8 +14,8 @@ export type StartupFallbackOptions = {
 export function createStartupRenderer(
 	options: StartupFallbackOptions,
 ): (target: HTMLElement) => void {
+	const fallback = options.startupFallbackFn;
 	return (target) => {
-		const fallback = options.startupFallbackFn;
 		if (fallback !== undefined) {
 			const rendered = Result.try(() =>
 				target.replaceChildren(fallback(target.ownerDocument)),
@@ -22,7 +23,7 @@ export function createStartupRenderer(
 			if (Result.isSuccess(rendered)) {
 				return;
 			}
-			console.error("The custom startup fallback failed.");
+			reportDiagnostic("The custom startup fallback failed.");
 		}
 		target.textContent =
 			"The application could not start. Please reload the page.";

@@ -37,7 +37,7 @@ import type { ClientGeneration } from "./resources.ts";
 import type { ClientRuntime } from "./runtime.ts";
 import { addSyncFinalizer, checkScopeClosed, closeScope } from "./runtime.ts";
 import type { PatternMatchSummary, PreparedRoute } from "./types.ts";
-import type { ClientLoaderCtx, RendererNeutralViewDef } from "./views.ts";
+import type { ClientLoaderCtx, RuntimeViewDef } from "./views.ts";
 
 export const LOADER_CACHE_CAPACITY = 4_096;
 
@@ -45,7 +45,7 @@ type ClientLoaderPosition = {
 	readonly pattern: string;
 	readonly searchShape: SearchShape | undefined;
 	readonly clientOnlySearchShape: SearchObjectShape | undefined;
-	readonly view: RendererNeutralViewDef | undefined;
+	readonly view: RuntimeViewDef | undefined;
 };
 
 type ProvenMatch = ClientLoaderPosition & {
@@ -59,7 +59,7 @@ type LearnedPosition = ClientLoaderPosition & {
 
 export type EligibleMatch = {
 	readonly match: PatternMatchSummary;
-	readonly view: RendererNeutralViewDef | undefined;
+	readonly view: RuntimeViewDef | undefined;
 };
 
 export type ClientLoaderInput = {
@@ -97,7 +97,7 @@ export type ClientLoaderRegistry = {
 		readonly guaranteedPrefixLength: number;
 		readonly positions: ReadonlyArray<{
 			readonly record: RouteRecord;
-			readonly view: RendererNeutralViewDef | undefined;
+			readonly view: RuntimeViewDef | undefined;
 		}>;
 	}) => void;
 	/** Discards exact paths after session or client-data invalidation. */
@@ -285,7 +285,7 @@ export function createClientLoaderRegistry(
 	};
 }
 
-/** Learn only server-confirmed pages whose views are valid for the active deployment. */
+/** Record only pages that the server confirmed with valid views for the active deployment. */
 export function recordPreparedChain(
 	registry: ClientLoaderRegistry,
 	page: PreparedPage,
@@ -399,19 +399,19 @@ export type RunningClientLoader = {
 /** Interrupt client work with the preparation. The layer scope can outlive it. */
 export function startClientLoader(input: {
 	readonly runtime: ClientRuntime;
-	readonly view: RendererNeutralViewDef;
+	readonly view: RuntimeViewDef;
 	readonly positionIndex: number;
 	readonly href: string;
 	readonly historyState: unknown;
 	readonly matches: ReadonlyArray<PatternMatchSummary>;
 	readonly confirmation: Confirmation;
-	readonly parentScope: Scope.Closeable;
+	readonly scope: Scope.Closeable;
 	readonly generation: ClientGeneration;
 	readonly layerResources?: LayerResources | undefined;
 	readonly onCleanupErrorFn: (cause: unknown) => void;
 	readonly onFailureFn?: () => void;
 }): RunningClientLoader {
-	const scope = Scope.forkUnsafe(input.parentScope, "sequential");
+	const { scope } = input;
 	const layerResources =
 		input.layerResources ??
 		createLayerResources({

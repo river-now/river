@@ -20,14 +20,13 @@ use serde_json::value::RawValue;
 use crate::document::{DocumentParts, DocumentRules, PreparedDocument};
 use crate::href::ResolvePageTarget;
 use crate::result::{
-	ApiEndpointRedirect, ApiEndpointResult, ApiEndpointTarget, Continue, ExtensionInserters,
-	Failure, FailureKind, HeaderChange, NotModified, Redirect, RedirectStatus, RedirectTarget,
-	Render, Respond, ResponseMeta, ResponseMetaState, TerminalOutcome,
+	ApiEndpointRedirect, ApiEndpointResult, ApiEndpointTarget, Continue, EndpointRepresentation,
+	ExtensionInserters, Failure, FailureKind, HeaderChange, NotModified, Redirect, RedirectStatus,
+	RedirectTarget, Render, Respond, ResponseMeta, ResponseMetaState, TerminalOutcome,
 };
 
-/// The types that an endpoint's caller relies on. An endpoint redirect's
-/// target must have the redirecting endpoint's output and declared-error
-/// types, and its input type when the follow-up request carries the body.
+/// Ordinary HTTP redirects check forwarded bodies and replies without an
+/// explicit shared reply contract against the handlers' Rust types.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ApiEndpointTypes {
 	pub(crate) response_kind: crate::ApiEndpointResponseKind,
@@ -36,21 +35,23 @@ pub(crate) struct ApiEndpointTypes {
 	pub(crate) declared_error: std::any::TypeId,
 }
 
-/// The endpoint that returned an endpoint redirect.
-#[derive(Clone, Debug)]
-pub(crate) struct RedirectingApiEndpoint {
+/// The admitted source for checking redirects and conditional responses.
+pub(crate) struct RespondingApiEndpoint {
+	pub(crate) conditional_request: crate::ConditionalRequest,
+	pub(crate) request_policy: crate::EndpointRequestPolicy,
+	pub(crate) pattern: &'static str,
+	pub(crate) typed_version: Option<http::HeaderValue>,
 	pub(crate) method: http::Method,
-	pub(crate) types: ApiEndpointTypes,
 }
 
 /// Resolves targets to hrefs with the request's plan.
 pub(crate) trait ResolveTarget: ResolvePageTarget {
 	fn resolve_api_endpoint_target(
 		&self,
-		redirecting: &RedirectingApiEndpoint,
+		responding: &RespondingApiEndpoint,
 		target: &ApiEndpointTarget,
 		status: RedirectStatus,
-	) -> Result<String, String>;
+	) -> Result<(String, http::HeaderValue), String>;
 }
 
 /// What a request's response renders, which decides how Vorma checks the
@@ -66,14 +67,13 @@ pub(crate) enum ResponseTarget<'a> {
 }
 
 /// How a redirect reaches the caller.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum RedirectKind {
 	/// Sends the user to a page or a URL: a client redirect when the request
 	/// accepts one, and a 3xx response otherwise.
 	Nav,
-	/// Gives an endpoint call another endpoint's response: always a 3xx
-	/// response, which the caller's HTTP client follows.
-	ApiEndpoint,
+	/// The exact destination version to send to typed clients.
+	ApiEndpoint { version: http::HeaderValue },
 }
 
 /// A handler's redirect with its `location`, status, and kind.
@@ -191,7 +191,7 @@ pub(crate) enum Outcome {
 	/// The handler redirected.
 	Redirect {
 		contribution: Contribution,
-		redirection: Redirection,
+		redirection: Box<Redirection>,
 	},
 	/// The handler failed, or its result was invalid.
 	Failure {
@@ -210,10 +210,21 @@ impl Outcome {
 		)
 	}
 
+	pub(crate) fn skipped_loader() -> Self {
+		Self::Continue {
+			contribution: Contribution::default(),
+			output: None,
+		}
+	}
+
 	pub(crate) fn internal_server_error() -> Self {
+		Self::failure_without_payload(StatusCode::INTERNAL_SERVER_ERROR)
+	}
+
+	pub(crate) fn failure_without_payload(status: StatusCode) -> Self {
 		Self::Failure {
 			contribution: Contribution::default(),
-			status: StatusCode::INTERNAL_SERVER_ERROR,
+			status,
 			public_error: None,
 		}
 	}
@@ -250,22 +261,22 @@ impl HandlerLabel {
 /// Input that fails its decoder answers 400 without calling the handler,
 /// without a public payload, and without a report.
 pub(crate) fn invalid_input_outcome() -> Outcome {
-	Outcome::Failure {
-		contribution: Contribution::default(),
-		status: StatusCode::BAD_REQUEST,
-		public_error: None,
-	}
+	Outcome::failure_without_payload(StatusCode::BAD_REQUEST)
 }
 
 /// Reports an invalid server result and answers 500 without a payload.
 pub(crate) fn invalid_server_result_outcome(label: &HandlerLabel, problem: &str) -> Outcome {
+	report_invalid_server_result(label, problem);
+	Outcome::internal_server_error()
+}
+
+pub(crate) fn report_invalid_server_result(label: &HandlerLabel, problem: &str) {
 	tracing::error!(
 		handler = label.span_name(),
 		pattern = label.pattern(),
 		problem,
 		"Vorma received an invalid server result",
 	);
-	Outcome::internal_server_error()
 }
 
 /// Serializes successful output once; `None` when the handler has no output.
@@ -357,25 +368,30 @@ fn url_scheme_prefix(url: &str) -> Option<&str> {
 
 fn api_endpoint_redirect_outcome(
 	label: &HandlerLabel,
-	redirecting: &RedirectingApiEndpoint,
+	responding: &RespondingApiEndpoint,
 	redirect: ApiEndpointRedirect,
 	resolver: &dyn ResolveTarget,
 ) -> Outcome {
-	let location = resolver
-		.resolve_api_endpoint_target(redirecting, &redirect.target, redirect.status)
-		.map_err(|problem| {
-			format!(
-				"the redirect's endpoint target {:?} is invalid: {problem}",
-				redirect.target.pattern
-			)
-		});
+	let (location, version) =
+		match resolver.resolve_api_endpoint_target(responding, &redirect.target, redirect.status) {
+			Ok(resolved) => resolved,
+			Err(problem) => {
+				return invalid_server_result_outcome(
+					label,
+					&format!(
+						"the redirect's endpoint target {:?} is invalid: {problem}",
+						redirect.target.pattern
+					),
+				);
+			}
+		};
 	redirect_outcome(
 		label,
-		location,
+		Ok(location),
 		RedirectParts {
 			status: redirect.status,
 			meta: redirect.meta,
-			kind: RedirectKind::ApiEndpoint,
+			kind: RedirectKind::ApiEndpoint { version },
 		},
 	)
 }
@@ -407,11 +423,11 @@ fn redirect_outcome(
 	match to_contribution(meta, PreparedDocument::default()) {
 		Ok(contribution) => Outcome::Redirect {
 			contribution,
-			redirection: Redirection {
+			redirection: Box::new(Redirection {
 				location,
 				status: redirect.status,
 				kind: redirect.kind,
-			},
+			}),
 		},
 		Err(problem) => invalid_server_result_outcome(label, &problem),
 	}
@@ -508,7 +524,7 @@ pub(crate) trait EndpointSuccess: Sized {
 	fn into_outcome(
 		self,
 		label: &HandlerLabel,
-		redirecting: &RedirectingApiEndpoint,
+		responding: &RespondingApiEndpoint,
 		resolver: &dyn ResolveTarget,
 	) -> Outcome;
 }
@@ -520,25 +536,40 @@ impl<Output: Serialize + crate::TsGen + 'static> EndpointSuccess for ApiEndpoint
 	fn into_outcome(
 		self,
 		label: &HandlerLabel,
-		redirecting: &RedirectingApiEndpoint,
+		responding: &RespondingApiEndpoint,
 		resolver: &dyn ResolveTarget,
 	) -> Outcome {
-		match self {
-			ApiEndpointResult::Respond(Respond { output, meta }) => continue_outcome(
+		let representation = match self {
+			ApiEndpointResult::Respond(reply) => EndpointRepresentation::Respond(reply),
+			ApiEndpointResult::NotModified(reply) => EndpointRepresentation::NotModified(reply),
+			ApiEndpointResult::Redirect(redirect) => {
+				return api_endpoint_redirect_outcome(label, responding, redirect, resolver);
+			}
+			ApiEndpointResult::Conditional(reply) => {
+				let Some(verified) = reply.verify(&responding.conditional_request) else {
+					return invalid_server_result_outcome(
+						label,
+						"a generated conditional response belongs to a different request",
+					);
+				};
+				verified
+			}
+		};
+		match representation {
+			EndpointRepresentation::Respond(Respond { output, meta }) => continue_outcome(
 				label,
 				Some(&output),
 				DocumentParts::default(),
 				meta,
 				ResponseTarget::ApiEndpoint,
 			),
-			ApiEndpointResult::Redirect(redirect) => {
-				api_endpoint_redirect_outcome(label, redirecting, redirect, resolver)
-			}
-			ApiEndpointResult::NotModified(NotModified { mut meta }) => {
-				if redirecting.method != http::Method::GET {
+			EndpointRepresentation::NotModified(NotModified { mut meta }) => {
+				if responding.method != http::Method::GET
+					|| responding.request_policy.cache == crate::ResponseCachePolicy::NoStore
+				{
 					return invalid_server_result_outcome(
 						label,
-						"NotModified is valid only for a GET endpoint",
+						"NotModified is valid only for a GET endpoint that permits caching",
 					);
 				}
 				meta.status = Some(StatusCode::NOT_MODIFIED);
@@ -561,27 +592,43 @@ impl<Event: crate::TsGen + 'static, DeclaredError> EndpointSuccess
 	fn into_outcome(
 		self,
 		label: &HandlerLabel,
-		_: &RedirectingApiEndpoint,
-		_: &dyn ResolveTarget,
+		responding: &RespondingApiEndpoint,
+		resolver: &dyn ResolveTarget,
 	) -> Outcome {
-		match to_contribution(self.meta, PreparedDocument::default()) {
-			Ok(contribution) => Outcome::EventStream {
-				contribution,
-				pending: Box::new(self.pending),
-			},
-			Err(problem) => invalid_server_result_outcome(label, &problem),
+		use crate::result::EventStreamStart;
+
+		match self.start {
+			EventStreamStart::Produce(pending) => {
+				match to_contribution(self.meta, PreparedDocument::default()) {
+					Ok(contribution) => Outcome::EventStream {
+						contribution,
+						pending: Box::new(pending),
+					},
+					Err(problem) => invalid_server_result_outcome(label, &problem),
+				}
+			}
+			EventStreamStart::Redirect { target, status } => api_endpoint_redirect_outcome(
+				label,
+				responding,
+				ApiEndpointRedirect {
+					target,
+					status,
+					meta: self.meta,
+				},
+				resolver,
+			),
 		}
 	}
 }
 
 pub(crate) fn from_api_endpoint_result<Success: EndpointSuccess, DeclaredError: Serialize>(
 	label: &HandlerLabel,
-	redirecting: &RedirectingApiEndpoint,
+	responding: &RespondingApiEndpoint,
 	result: Result<Success, TerminalOutcome<DeclaredError>>,
 	resolver: &dyn ResolveTarget,
 ) -> Outcome {
 	match result {
-		Ok(success) => success.into_outcome(label, redirecting, resolver),
+		Ok(success) => success.into_outcome(label, responding, resolver),
 		Err(terminal) => terminal_outcome(
 			label,
 			DeclaredErrorKind::Declared,

@@ -335,6 +335,9 @@ pub const VIEW_CLIENT_LOADER_PROP_NAME: &str = "clientLoader";
 /// Internal runtime module specifier for `@vorma/client` core operations.
 pub(crate) const CLIENT_INTERNAL_MODULE_SPECIFIER: &str = "@vorma/client/__internal";
 
+/// The generated endpoint functions use this internal client operation.
+pub const ENDPOINT_BINDING_EXPORT_NAME: &str = "bindEndpointCall";
+
 /// Internal runtime module specifier for React UI adapter operations.
 pub(crate) const REACT_INTERNAL_MODULE_SPECIFIER: &str = "@vorma/client/__internal/react";
 
@@ -347,9 +350,20 @@ pub(crate) const UI_ADAPTER_MODULE_SPECIFIER: &str = "@vorma/client/ui-adapter";
 /// Directory names excluded from development file watching.
 pub const IGNORED_WATCH_DIR_NAMES: &[&str] = &["node_modules", "target", ".git"];
 
-// Keep runtime exports as individual ES module bindings so that unused client features can be removed.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct EndpointBinding<'a> {
+	pub(crate) api_version: &'a str,
+	pub(crate) kind: ApiEndpointKind,
+	pub(crate) method: &'a str,
+	pub(crate) pattern: &'a str,
+	pub(crate) cache_policy: ResponseCachePolicy,
+	pub(crate) response_kind: ApiEndpointResponseKind,
+}
+
+// Generate individual ES module exports so that the bundler can remove unused client features.
 pub(crate) const API_BINDINGS: &str = r#"import type * as $Api from "@vorma/client/api";
-import { createApiClient as $createApiClient } from "@vorma/client/__internal/api";
+import * as $ApiRuntime from "@vorma/client/__internal/api";
 export * from "@vorma/client/api";
 type $ApiContract = { readonly apiEndpoints: ServerTypes.$ApiEndpoints };
 export type ApiEndpointIdentity = $Api.ApiEndpointIdentity<$ApiContract>;
@@ -358,7 +372,7 @@ export type ApiEndpointCall<Identity extends ApiEndpointIdentity = ApiEndpointId
 export type ApiEndpointOutputOf<Call extends {method:string;pattern:string}> = $Api.ApiEndpointOutputOf<$ApiContract, Call>;
 export type ApiEndpointDeclaredErrorOf<Call extends {method:string;pattern:string}> = $Api.ApiEndpointDeclaredErrorOf<$ApiContract, Call>;
 export type ApiClient = $Api.ApiClient<$ApiContract>;
-export const createApiClient = (options: $Api.ApiClientOptions) => $createApiClient<$ApiContract>(apiVersion, options);
+export const createApiClient = (options: $Api.ApiClientOptions) => $ApiRuntime.createApiClient<$ApiContract>(options);
 "#;
 
 pub(crate) const CORE_BINDINGS: &str = r#"import type * as $Core from "@vorma/client";
@@ -427,13 +441,15 @@ export type NotFoundClientLoaderFn<ClientOutput = unknown, R = import("effect/Sc
 export type RendererNeutralViewProps<Pattern extends ViewPattern, Outlet> = $Core.RendererNeutralViewProps<$App, Pattern, Outlet>;
 type $CoreBindings = $CoreRuntime.ClientBindings<$App>;"#;
 
-pub(crate) const CORE_OPERATIONS: &[&str] = &[
+/// Client operations imported by every generated application module.
+pub const CORE_OPERATIONS: &[&str] = &[
 	"clientStateAtom",
 	"getLinkStateAtom",
 	"getPatternMatchAtom",
 	"pageStateAtom",
 	"callApiEndpoint",
 	"streamApiEndpoint",
+	"watchProjection",
 	"clientRuntime",
 	"navigate",
 	"prefetch",
@@ -446,7 +462,7 @@ pub(crate) const CORE_OPERATIONS: &[&str] = &[
 	"VormaClient",
 ];
 
-pub(crate) const GENERATED_CLIENT_FACTORY: &str = r#"export const createVormaClient = ((options: Omit<Parameters<typeof $UiAdapterRuntime.createVormaClient>[0], "clientContract">) => $UiAdapterRuntime.createVormaClient({ ...options, clientContract })) as unknown as $UiAdapterBindings["createVormaClient"];"#;
+pub(crate) const GENERATED_CLIENT_FACTORY: &str = r#"export const createVormaClient = ((options: Parameters<typeof $UiAdapterRuntime.createVormaClient>[1]) => $UiAdapterRuntime.createVormaClient(clientContract, options)) as unknown as $UiAdapterBindings["createVormaClient"];"#;
 
 pub(crate) const REACT_BINDINGS: &str = r#"import type * as $UiAdapter from "@vorma/client/react";
 import * as $UiAdapterRuntime from "@vorma/client/__internal/react";
@@ -518,7 +534,7 @@ pub(crate) const EFFECT_UI_OPERATIONS: &[&str] = &[
 
 pub(crate) const CUSTOM_BINDINGS: &str = r#"import * as $UiAdapter from "@vorma/client/ui-adapter";
 export type UiAdapterDefinitionOptions<Services = never, ServicesError = never, MountTarget = unknown> = $UiAdapter.UiAdapterDefinitionOptions<$App, Services, ServicesError, MountTarget>;
-export const createClientDefinitionWithUiAdapter = ((input: Omit<Parameters<typeof $UiAdapter.createClientDefinitionWithUiAdapter>[0], "clientContract">) => $UiAdapter.createClientDefinitionWithUiAdapter({ ...input, clientContract })) as unknown as <Services = never, ServicesError = never, MountTarget = unknown>(input: UiAdapterDefinitionOptions<Services, ServicesError, MountTarget>) => VormaClientDefinition<Services, ServicesError>;"#;
+export const createClientDefinitionWithUiAdapter = ((input: Omit<Parameters<typeof $UiAdapter.createClientDefinitionWithUiAdapter>[0], "clientContract">) => $UiAdapter.createClientDefinitionWithUiAdapter({ clientContract, uiAdapter: input.uiAdapter, options: input.options, scheduleTask: input.scheduleTask })) as unknown as <Services = never, ServicesError = never, MountTarget = unknown>(input: UiAdapterDefinitionOptions<Services, ServicesError, MountTarget>) => VormaClientDefinition<Services, ServicesError>;"#;
 
 pub(crate) const REFRESH_PLUGIN_NAME: &str = "vorma-refresh";
 pub(crate) const REFRESH_CHUNK_NAME: &str = "refresh";

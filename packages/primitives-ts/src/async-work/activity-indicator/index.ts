@@ -429,5 +429,5 @@ export function createActivityIndicator(
 			changes: failOnGap(broadcast.deliveries, bufferSize),
 		};
 	});
-	return installInChildScope(install);
+	return installInChildScope(() => install);
 }

@@ -5,6 +5,7 @@ import { checkCoherenceToken } from "../protocol/wire.ts";
 import { getBootMetadata } from "./boot-metadata.ts";
 import type { CommittedFrame } from "./core-state.ts";
 import type { ClientCtx } from "./ctx.ts";
+import { canReuseProof } from "./transitions.ts";
 
 const { coherence, responseHeaders } = HTTP_PROTOCOL;
 
@@ -12,17 +13,6 @@ export type ConfirmedInvalidation = {
 	readonly source: "mutation" | "live";
 	readonly unaffected: ReadonlySet<string>;
 };
-
-function canReuseProof(
-	ctx: ClientCtx,
-	frame: CommittedFrame,
-	record: RouteRecord,
-): boolean {
-	return (
-		frame.readSequence >= ctx.firstReusableSequence &&
-		!ctx.invalidatedRecords.has(record)
-	);
-}
 
 /** An immediate transition can keep displaying a layer after invalidation,
  * but a new frame must not inherit that layer's retired proof. */
@@ -33,7 +23,7 @@ export function retainMountedRecord(
 ): RouteRecord {
 	if (
 		record.coherenceToken === undefined ||
-		canReuseProof(ctx, frame, record)
+		canReuseProof(ctx.decisions, frame.readSequence, record.coherenceToken)
 	) {
 		return record;
 	}
@@ -62,7 +52,11 @@ function mountedRecords(
 			record.hasServerLoader &&
 			record.serverOutput.kind === "present" &&
 			checkCoherenceToken(record.coherenceToken) &&
-			canReuseProof(ctx, frame, record)
+			canReuseProof(
+				ctx.decisions,
+				frame.readSequence,
+				record.coherenceToken,
+			)
 			? record
 			: undefined;
 	});
@@ -92,8 +86,9 @@ export function checkMountedRecordsAffected(
 
 export function activeTokens(ctx: ClientCtx): ReadonlyArray<string> {
 	const tokens = collectTokens(mountedRecords(ctx));
-	for (const query of ctx.activeQueries) {
-		const token = query.readCoherenceToken();
+	for (const query of ctx.decisions.queries.reads.values()) {
+		const token =
+			query.proof.kind === "current" ? query.proof.token : undefined;
 		if (token !== undefined) {
 			tokens.add(token);
 		}
@@ -117,31 +112,15 @@ export function pageSubmission(ctx: ClientCtx) {
 	return header === undefined ? undefined : { header, records };
 }
 
-export function invalidateMountedRecords(
-	ctx: ClientCtx,
-	unaffectedTokens?: ReadonlySet<string>,
-): void {
-	if (unaffectedTokens === undefined) {
-		ctx.firstReusableSequence = ctx.lastSequence + 1;
-	} else {
-		for (const record of ctx.coreState.frame?.records ?? []) {
-			if (
-				record.coherenceToken !== undefined &&
-				!unaffectedTokens.has(record.coherenceToken)
-			) {
-				ctx.invalidatedRecords.add(record);
-			}
-		}
-	}
-	ctx.syncLiveInvalidation();
-}
-
-export function readQueryToken(
+/** A destination proof cannot establish that the source would still
+ * redirect to that destination. Only a direct answer can supply a proof. */
+export function readDirectQueryToken(
 	ctx: ClientCtx,
 	headers: Headers,
 ): string | undefined {
 	const token = headers.get(responseHeaders.coherenceToken);
-	return checkCoherenceToken(token) &&
+	return !headers.has(responseHeaders.clientRedirect) &&
+		checkCoherenceToken(token) &&
 		headers.get(responseHeaders.clientBuildId) ===
 			getBootMetadata(ctx).clientBuildId
 		? token

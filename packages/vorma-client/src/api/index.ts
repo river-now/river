@@ -1,4 +1,6 @@
 import type * as Stream from "effect/Stream";
+import type { WatchProjection } from "../engine/projection.ts";
+export type { ProjectionState } from "../engine/projection.ts";
 import type {
 	ApiEndpointEvent,
 	ApiEndpointStreamError,
@@ -46,26 +48,23 @@ export {
 	InvalidEndpointInputError,
 	UndeclaredEndpointError,
 } from "../engine/errors.ts";
-export { InvalidApiOriginError } from "./runtime.ts";
+export { InvalidApiOriginError, InvalidApiTransportError } from "./runtime.ts";
 
 /** A client needs an explicit HTTP(S) origin even in environments without a document. */
 export type ApiClientOptions = {
 	/** Absolute server origin without credentials, path, query, or fragment. */
 	readonly origin: URL | string;
-	/** Called once per dispatched request. Forward its headers and abort signal unchanged. Defaults to native Fetch. */
+	/** Vorma calls this function once per hop. Preserve the request headers,
+	 * cache mode, and abort signal. The default is native Fetch, which may
+	 * transmit a request more than once. Cache-only reads require a custom
+	 * transport that never uses the network for those reads. The client captures
+	 * the function at construction and calls custom methods on this options object. */
 	readonly fetchFn?: (request: Request) => Promise<Response>;
 };
 
-type StandaloneOptions = {
-	/** A standalone client has no work indicator. */
-	readonly skipWorkIndicator?: never;
-	/** A standalone client never revalidates a page. */
-	readonly skipAutoRevalidate?: never;
-	/** Interrupt the effect directly to stop waiting. */
-	readonly supersedeKey?: never;
-};
+import type { StandaloneOptions } from "./runtime.ts";
 
-/** Whole calls can be stored or forwarded while preserving each endpoint's input. */
+/** A typed endpoint call includes per-attempt options that can contain credentials. */
 export type ApiEndpointCall<
 	App extends ApiContract,
 	Identity extends ApiEndpointIdentity<App> = ApiEndpointIdentity<App>,
@@ -79,7 +78,9 @@ export type StreamApiEndpointCall<
 
 /** A navigation redirect is reported to the caller. No page or cache is changed. */
 export type ApiClient<App extends ApiContract> = {
-	/** Each consumption opens one connection. Interruption closes it without replay. */
+	/** Follow an authorized projection from a snapshot or from the stream itself. */
+	readonly watchProjection: WatchProjection<App>;
+	/** Vorma never reconnects automatically. Fetch may retransmit the opening request. */
 	readonly streamApiEndpoint: <const Call extends ApiEndpointSelector>(
 		call: CheckedStreamApiEndpointCall<App, Call> & StandaloneOptions,
 		options?: ApiEndpointStreamOptions,
@@ -87,7 +88,8 @@ export type ApiClient<App extends ApiContract> = {
 		ApiEndpointEvent<ApiEndpointOutputOf<App, Call>>,
 		ApiEndpointStreamError<ApiEndpointDeclaredErrorOf<App, Call>>
 	>;
-	/** Dispatch once per effect execution. Interruption aborts Fetch but the server may already have acted. */
+	/** Vorma never retries the mutation automatically. A single Fetch call may send
+	 * multiple requests. A refusal or interruption cannot rule out a committed write. */
 	readonly callApiEndpoint: <const Call extends ApiEndpointSelector>(
 		call: CheckedApiEndpointCall<App, Call> & StandaloneOptions,
 	) => Effect.Effect<

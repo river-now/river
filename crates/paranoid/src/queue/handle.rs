@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use crate::TaskError;
 use crate::contract::constants as c;
-use crate::db::{Database, Pool, Read, Tx, Write};
+use crate::db::{BorrowedTx, Database, Pool, Read, Tx, Write};
 use crate::error::ParanoidError;
 use crate::fleet::ClaimDuration;
 use crate::installation::context::RuntimeContext;
@@ -90,11 +90,7 @@ impl PgQueue {
 		payload: &T,
 		options: EnqueueOptions,
 	) -> Result<EnqueueResult, ParanoidError> {
-		let _work = self
-			.ctx
-			.lifecycle
-			.enter_work()
-			.ok_or_else(ParanoidError::runtime_stopped)?;
+		let _work = self.ctx.lifecycle.enter_database_work(&database)?;
 		let request = prepare_enqueue_request(def, payload, options, self.payload_size_limit)?;
 		super::storage::write::enqueue(database, &self.ctx, &request).await
 	}
@@ -119,11 +115,7 @@ impl PgQueue {
 		database: impl Database<Write>,
 		request: PgClaimDueRequest<'_>,
 	) -> Result<Vec<PgClaimedJob>, ParanoidError> {
-		let _work = self
-			.ctx
-			.lifecycle
-			.enter_work()
-			.ok_or_else(ParanoidError::runtime_stopped)?;
+		let _work = self.ctx.lifecycle.enter_database_work(&database)?;
 		if request.tasks.is_empty() {
 			return Ok(Vec::new());
 		}
@@ -172,11 +164,7 @@ impl PgQueue {
 		database: impl Database<Write>,
 		job_id: JobId,
 	) -> Result<PgJobChangeResult, ParanoidError> {
-		let _work = self
-			.ctx
-			.lifecycle
-			.enter_work()
-			.ok_or_else(ParanoidError::runtime_stopped)?;
+		let _work = self.ctx.lifecycle.enter_database_work(&database)?;
 		super::storage::maintenance::cancel_pending_job(database, &self.ctx, job_id).await
 	}
 
@@ -190,11 +178,7 @@ impl PgQueue {
 		job_id: JobId,
 		run_at_or_after: Option<JobRunAtOrAfter>,
 	) -> Result<PgJobChangeResult, ParanoidError> {
-		let _work = self
-			.ctx
-			.lifecycle
-			.enter_work()
-			.ok_or_else(ParanoidError::runtime_stopped)?;
+		let _work = self.ctx.lifecycle.enter_database_work(&database)?;
 		super::storage::maintenance::retry_failed_job(database, &self.ctx, job_id, run_at_or_after)
 			.await
 	}
@@ -209,11 +193,7 @@ impl PgQueue {
 		dead_letter_id: DeadLetterId,
 		run_at_or_after: Option<JobRunAtOrAfter>,
 	) -> Result<PgRequeueDeadLetterResult, ParanoidError> {
-		let _work = self
-			.ctx
-			.lifecycle
-			.enter_work()
-			.ok_or_else(ParanoidError::runtime_stopped)?;
+		let _work = self.ctx.lifecycle.enter_database_work(&database)?;
 		let new_job_id = JobId::generate().map_err(|error| {
 			ParanoidError::internal_with_source("queue job id generation failed", error)
 		})?;
@@ -233,11 +213,7 @@ impl PgQueue {
 		database: impl Database<Write>,
 		dead_letter_id: DeadLetterId,
 	) -> Result<PgDeleteDeadLetterResult, ParanoidError> {
-		let _work = self
-			.ctx
-			.lifecycle
-			.enter_work()
-			.ok_or_else(ParanoidError::runtime_stopped)?;
+		let _work = self.ctx.lifecycle.enter_database_work(&database)?;
 		super::storage::maintenance::delete_dead_letter(database, &self.ctx, dead_letter_id).await
 	}
 
@@ -272,11 +248,7 @@ impl PgQueue {
 		target: &PgQueuePauseTarget,
 		change: PauseChange,
 	) -> Result<(), ParanoidError> {
-		let _work = self
-			.ctx
-			.lifecycle
-			.enter_work()
-			.ok_or_else(ParanoidError::runtime_stopped)?;
+		let _work = self.ctx.lifecycle.enter_database_work(&database)?;
 		super::storage::maintenance::change_pause(database, &self.ctx, target, change).await
 	}
 
@@ -300,11 +272,7 @@ impl PgQueue {
 		database: impl Database<Write>,
 		limit: NonZeroU32,
 	) -> Result<u32, ParanoidError> {
-		let _work = self
-			.ctx
-			.lifecycle
-			.enter_work()
-			.ok_or_else(ParanoidError::runtime_stopped)?;
+		let _work = self.ctx.lifecycle.enter_database_work(&database)?;
 		let reclaim = async |tx: &mut Tx<'_, Write>| {
 			super::storage::maintenance::reclaim_stale_running_jobs(tx, &self.ctx, limit.get())
 				.await
@@ -334,11 +302,7 @@ impl PgQueue {
 		database: impl Database<Write>,
 		options: PgQueueCleanupOptions,
 	) -> Result<PgQueueCleanupResult, ParanoidError> {
-		let _work = self
-			.ctx
-			.lifecycle
-			.enter_work()
-			.ok_or_else(ParanoidError::runtime_stopped)?;
+		let _work = self.ctx.lifecycle.enter_database_work(&database)?;
 		let pass = options.validated()?;
 		super::storage::maintenance::cleanup(database, &self.ctx, pass).await
 	}
@@ -422,11 +386,7 @@ impl PgClaimedJob {
 		&self,
 		database: impl Database<Write>,
 	) -> Result<(), ParanoidError> {
-		let _work = self
-			.ctx
-			.lifecycle
-			.enter_work()
-			.ok_or_else(ParanoidError::runtime_stopped)?;
+		let _work = self.ctx.lifecycle.enter_database_work(&database)?;
 		let update =
 			super::storage::write::start_execution(database, &self.ctx, &self.claim).await?;
 		require_applied(update)
@@ -464,7 +424,7 @@ impl PgClaimedJob {
 	pub async fn complete_with<R, E>(
 		&self,
 		pool: &Pool<Write>,
-		finalize_fn: impl AsyncFnOnce(&mut Tx<'_, Write>) -> Result<R, E>,
+		finalize_fn: impl AsyncFnOnce(BorrowedTx<'_, '_>) -> Result<R, E>,
 	) -> Result<R, TaskError<E>> {
 		let _work = self
 			.ctx
@@ -627,12 +587,10 @@ impl PgQueueReader {
 
 	fn enter_runtime_work(
 		&self,
+		database: &impl Database<Read>,
 	) -> Result<Option<crate::installation::lifecycle::RuntimeWorkGuard>, ParanoidError> {
 		match &self.lifecycle {
-			Some(lifecycle) => lifecycle
-				.enter_work()
-				.map(Some)
-				.ok_or_else(ParanoidError::runtime_stopped),
+			Some(lifecycle) => lifecycle.enter_database_work(database),
 			None => Ok(None),
 		}
 	}
@@ -643,7 +601,7 @@ impl PgQueueReader {
 		database: impl Database<Read>,
 		job_id: JobId,
 	) -> Result<Option<Job>, ParanoidError> {
-		let _work = self.enter_runtime_work()?;
+		let _work = self.enter_runtime_work(&database)?;
 		self.mode
 			.read(
 				database,
@@ -663,7 +621,7 @@ impl PgQueueReader {
 		database: impl Database<Read>,
 		options: PgListJobsOptions,
 	) -> Result<PgListJobsResult, ParanoidError> {
-		let _work = self.enter_runtime_work()?;
+		let _work = self.enter_runtime_work(&database)?;
 		if options.statuses.is_empty() {
 			return Err(ParanoidError::invalid_input(
 				"statuses",
@@ -690,7 +648,7 @@ impl PgQueueReader {
 		database: impl Database<Read>,
 		dead_letter_id: DeadLetterId,
 	) -> Result<Option<DeadLetterJob>, ParanoidError> {
-		let _work = self.enter_runtime_work()?;
+		let _work = self.enter_runtime_work(&database)?;
 		self.mode
 			.read(
 				database,
@@ -716,7 +674,7 @@ impl PgQueueReader {
 		database: impl Database<Read>,
 		options: PgListDeadLettersOptions,
 	) -> Result<PgListDeadLettersResult, ParanoidError> {
-		let _work = self.enter_runtime_work()?;
+		let _work = self.enter_runtime_work(&database)?;
 		self.mode
 			.read(
 				database,
@@ -746,7 +704,7 @@ impl PgQueueReader {
 		database: impl Database<Read>,
 		target: &PgQueuePauseTarget,
 	) -> Result<Option<PgQueuePause>, ParanoidError> {
-		let _work = self.enter_runtime_work()?;
+		let _work = self.enter_runtime_work(&database)?;
 		self.mode
 			.read(
 				database,

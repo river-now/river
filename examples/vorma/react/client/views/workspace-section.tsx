@@ -11,9 +11,13 @@ export default createView({
 				<h3>Section: {props.params.section}</h3>
 				{state.kind === "pending" ? (
 					<p data-section-status="pending">Loading section data...</p>
-				) : state.kind === "error" ? (
-					<div data-section-status="error">
-						<p>Unable to load section data.</p>
+				) : state.kind === "error" || state.kind === "idle" ? (
+					<div data-section-status={state.kind}>
+						<p>
+							{state.kind === "idle"
+								? "Section data needs a refresh."
+								: "Unable to load section data."}
+						</p>
 						<button type="button" onClick={state.retryFn}>
 							Retry
 						</button>

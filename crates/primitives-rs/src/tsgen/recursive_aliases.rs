@@ -188,8 +188,8 @@ impl AliasCycle<'_> {
 	}
 }
 
-// Inlining a template may introduce a reference whose name is already
-// bound by a type parameter of the receiving declaration.
+// A type parameter in the receiving declaration may already bind a name
+// that the inlined template references.
 fn without_capture(def: &TypeDef, body: TypeRef) -> TypeDef {
 	let mut occupied = body.referenced_names();
 	let mut renames = BTreeMap::new();

@@ -3,6 +3,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Result from "effect/Result";
 import * as Scope from "effect/Scope";
+import { installInChildScope } from "primitives-ts/__internal";
 import { getErrorMsg } from "primitives-ts/error-msgs";
 import { HTTP_PROTOCOL } from "../protocol/contract.ts";
 import type {
@@ -12,42 +13,53 @@ import type {
 } from "../protocol/wire.ts";
 import { readBootstrapPayload, readFailurePosition } from "../protocol/wire.ts";
 import { recordBootMetadata, settleBoot } from "./boot-metadata.ts";
-import { commitFrame, requestFrameConfirmation } from "./commit.ts";
+import {
+	commitFrame,
+	commitMountedFrame,
+	requestFrameConfirmation,
+} from "./commit.ts";
 import type { ClientCtx } from "./ctx.ts";
 import { ClientBootError } from "./errors.ts";
 import { reportFailure } from "./events.ts";
-import { EMPTY_HOST_STYLESHEETS } from "./host.ts";
+import { sameHistoryLocation } from "./history.ts";
+import { EMPTY_HOST_STYLESHEETS, runHostEffect } from "./host.ts";
 import type {
 	HostHistoryEntry,
 	HostScrollTarget,
 	HostResidentImmediatePack,
 	HostStylesheetSet,
 } from "./host.ts";
-import { cancelActiveImmediateReconciliation } from "./immediate-reconciliation.ts";
+import { handleTraversal, handleTraversalReturnSettled } from "./nav.ts";
 import {
-	handlePageShowPersisted,
-	restartPendingNav,
-	handleTraversal,
-	handleTraversalReturnSettled,
-} from "./nav.ts";
+	requestDocumentLoad,
+	recallEntryScroll,
+	rememberDepartureScroll,
+} from "./navigation-host.ts";
 import type { PreparationOutcome, PreparedPage } from "./prepare.ts";
 import { prepareFullPage, startPreparation } from "./prepare.ts";
+import { hostCommitInProgress } from "./presentation.ts";
 import { pageForHost } from "./read-page.ts";
 import { mountRenderer } from "./renderer-ownership.ts";
 import {
 	checkRevalidationOptions,
-	cancelActiveRevalidation,
 	handleFocusRevalidation,
 	registerRevalidationDemand,
 } from "./revalidation.ts";
 import {
 	retainCommittedFrameOutputs,
-	retireAllRouteCache,
+	retireRouteReads,
+	consumeRouteCacheWrite,
 } from "./route-cache.ts";
-import { closeScope, MAX_TIMER_MILLIS } from "./runtime.ts";
-import { getCoreState, updateState } from "./state.ts";
+import {
+	addSyncFinalizer,
+	checkScopeClosed,
+	closeScope,
+	MAX_TIMER_MILLIS,
+} from "./runtime.ts";
+import { getCoreState, notifyObserver } from "./state.ts";
 import { readDestination, resolveHttpRedirectUrl } from "./targets.ts";
 import { activeThemeAtom, THEME_ENABLED } from "./theme.ts";
+import { installClientEvent } from "./transitions.ts";
 import { startWorkIndicator } from "./work-indicator.ts";
 
 /*
@@ -139,8 +151,7 @@ function selectFirstScroll(
 	key: string | undefined,
 	url: URL,
 ): HostScrollTarget | undefined {
-	const remembered =
-		key === undefined ? undefined : ctx.host.recallScroll(key);
+	const remembered = recallEntryScroll(ctx, key);
 	if (remembered !== undefined) {
 		return remembered;
 	}
@@ -237,7 +248,6 @@ export function admitBootstrap(
 			expected.protocolVersion !== HTTP_PROTOCOL.version ||
 			payload.protocolVersion !== expected.protocolVersion ||
 			payload.contractVersion !== expected.contractVersion ||
-			payload.apiVersion !== expected.apiVersion ||
 			!payload.runtimeVersion ||
 			payload.runtimeVersion === HTTP_PROTOCOL.bundledRuntime
 		) {
@@ -247,7 +257,6 @@ export function admitBootstrap(
 					expected,
 					protocolVersion: payload.protocolVersion,
 					contractVersion: payload.contractVersion,
-					apiVersion: payload.apiVersion,
 				},
 				"The initial server response is incompatible with this client.",
 			);
@@ -267,6 +276,19 @@ export function admitBootstrap(
 	});
 }
 
+function disposedDuringBoot(
+	ctx: ClientCtx,
+): Effect.Effect<never, ClientBootError> {
+	settleBoot(ctx, false);
+	return Effect.fail(
+		new ClientBootError({
+			reason: "disposed",
+			msg: "The client was disposed during boot.",
+			cause: new Error("The client was disposed during boot."),
+		}),
+	);
+}
+
 export function bootClient(
 	ctx: ClientCtx,
 	admitted?: AdmittedBootstrap,
@@ -275,19 +297,6 @@ export function bootClient(
 		const mountTarget = ctx.host.resolveMountTarget(
 			ctx.options.mountTarget,
 		);
-
-		const url = new URL(ctx.host.getCurrentHref());
-
-		function readCurrentEntry(): HostHistoryEntry | undefined {
-			const current = ctx.host.readHistoryEntry();
-			if (Result.isFailure(current)) {
-				reportFailure(ctx, "boot", current.failure);
-				return undefined;
-			}
-			return current.success;
-		}
-
-		const entry = readCurrentEntry();
 
 		if (Result.isFailure(mountTarget)) {
 			return yield* failBoot(
@@ -301,23 +310,49 @@ export function bootClient(
 		let initialCss: HostStylesheetSet | undefined;
 		let hasOutdatedBootstrapStyles = false;
 		let hostPacks = ctx.host.residentImmediatePacks ?? [];
-		if (THEME_ENABLED && ctx.host.installTheme !== undefined) {
+		function registerHostPacks(
+			declarations: ReadonlyArray<HostResidentImmediatePack>,
+			previous: ReadonlyArray<HostResidentImmediatePack>,
+		) {
+			for (const [index, pack] of declarations.entries()) {
+				if (pack !== previous[index]) {
+					ctx.immediatePacks.registerHostPack(
+						ctx,
+						pack,
+						() => hostPacks[index] === pack,
+					);
+				}
+			}
+		}
+		const installTheme = THEME_ENABLED ? ctx.host.installTheme : undefined;
+		if (installTheme !== undefined) {
 			// Mounted views can still read the theme while the renderer unmounts.
-			// The document scope closes after unmount or when boot fails.
-			const installed = yield* Scope.provide(
-				Effect.result(
-					ctx.host.installTheme({
-						onChangeFn: (theme) =>
-							ctx.registry.set(activeThemeAtom, theme),
-						onStorageErrorFn: (error) => {
-							reportFailure(
-								ctx,
-								{ source: "theme", operation: "storage" },
-								error,
+			// Roll back partial publication if installation fails.
+			const installation = installInChildScope((themeScope) => {
+				addSyncFinalizer(themeScope, () => {
+					notifyObserver(ctx, () =>
+						ctx.registry.set(activeThemeAtom, undefined),
+					);
+				});
+				return installTheme.call(ctx.host, {
+					onChangeFn: (theme) => {
+						if (!checkScopeClosed(themeScope)) {
+							notifyObserver(ctx, () =>
+								ctx.registry.set(activeThemeAtom, theme),
 							);
-						},
-					}),
-				),
+						}
+					},
+					onStorageErrorFn: (error) => {
+						reportFailure(
+							ctx,
+							{ source: "theme", operation: "storage" },
+							error,
+						);
+					},
+				});
+			});
+			const installed = yield* Scope.provide(
+				Effect.result(installation),
 				ctx.generation.documentScope,
 			);
 			if (Result.isFailure(installed)) {
@@ -339,11 +374,11 @@ export function bootClient(
 			// A change before the first commit can invalidate the bootstrap itself.
 			// The fresh document names the announced revision, so it cannot replay it.
 			if (lifecycle !== "disposed") {
-				const reloaded = ctx.host.leaveDocument({
+				const reloaded = requestDocumentLoad(ctx, {
 					load: { kind: "reload" },
 				});
 				if (Result.isFailure(reloaded)) {
-					reportFailure(ctx, "boot", reloaded.failure);
+					reportFailure(ctx, "boot", reloaded.failure.cause);
 				}
 			}
 			return false;
@@ -352,49 +387,64 @@ export function bootClient(
 			if (!checkReadyForAssetUpdate()) {
 				return;
 			}
-			cancelActiveImmediateReconciliation(ctx);
-			cancelActiveRevalidation(ctx, { abandonRunningAttempt: true });
-			ctx.immediatePacks.clear();
+			const releasePacks = ctx.immediatePacks.retire();
 			ctx.clientLoaderRegistry.clearDeployment();
-			retireAllRouteCache(ctx);
 			registerRevalidationDemand(ctx, {
 				immediate: false,
 				skipWorkIndicator: true,
+				writeBarrier: true,
 				waiter: undefined,
+				releaseRetiredReadsFn: releasePacks,
 			});
-			restartPendingNav(ctx);
 		}
 		function commitDevCssUpdate(
 			pairs: ReadonlyArray<readonly [string, string]> | undefined,
 		) {
-			const frame = getCoreState(ctx).frame;
-			const replaced = new Map(pairs);
-			const remapped = remapHostPacks(hostPacks, replaced);
-			const changed = remapped.filter(
-				(pack, index) => pack !== hostPacks[index],
-			);
-			hostPacks = remapped;
-			if (changed.length > 0) {
-				ctx.immediatePacks.registerHostPacks(ctx, changed);
+			if (hostCommitInProgress(ctx.decisions.presentation)) {
+				queueMicrotask(() => commitDevCssUpdate(pairs));
+				return;
 			}
+			const current = getCoreState(ctx);
+			if (current.lifecycle !== "ready") {
+				return;
+			}
+			const { frame } = current;
+			const replaced = new Map(pairs);
+			const previous = hostPacks;
+			const remapped = remapHostPacks(previous, replaced);
+			hostPacks = remapped;
 			// The browser's swap owns active links and retains the applied link
 			// on failure. Only future preparations adopt the new references.
-			retireAllRouteCache(ctx);
-			ctx.immediatePacks.clear();
-			if (frame !== undefined) {
-				const updated = {
-					...frame,
-					immediatePacks: remapPacks(frame.immediatePacks, replaced),
-					records: frame.records.map((record) => {
-						return remapErrorStyles(record, replaced);
-					}),
-				};
-				updateState(ctx, (state) => {
-					return state.frame === frame
-						? { ...state, frame: updated }
-						: state;
-				});
-				ctx.immediatePacks.registerServerPacks(ctx, updated);
+			consumeRouteCacheWrite(ctx, frame.cacheWrite);
+			// Retire both registries before any pack cleanup, renderer, or
+			// route finalizer can synchronously commit another deployment.
+			const releaseRoutes = retireRouteReads(
+				ctx,
+				undefined,
+				frame.cacheWrite,
+			);
+			const releasePacks = ctx.immediatePacks.retire();
+			const updated = {
+				...frame,
+				immediatePacks: remapPacks(frame.immediatePacks, replaced),
+				records: frame.records.map((record) =>
+					remapErrorStyles(record, replaced),
+				),
+			};
+			const committed = commitMountedFrame(ctx, {
+				current: frame,
+				prepared: updated,
+				update: { kind: "asset-metadata" },
+			});
+			registerHostPacks(remapped, previous);
+			ctx.immediatePacks.registerServerPacks(ctx, updated);
+			releasePacks();
+			releaseRoutes();
+			if (
+				Result.isFailure(committed) &&
+				committed.failure.stage !== "superseded"
+			) {
+				reportFailure(ctx, "render", committed.failure.cause);
 			}
 			ctx.replacePendingPageReads();
 		}
@@ -445,9 +495,7 @@ export function bootClient(
 				hostPacks = remapHostPacks(hostPacks, latest);
 			}
 		}
-		if (hostPacks.length > 0) {
-			ctx.immediatePacks.registerHostPacks(ctx, hostPacks);
-		}
+		registerHostPacks(hostPacks, []);
 		const head =
 			ctx.host.moduleDelivery === "bundled"
 				? Result.succeed([])
@@ -461,31 +509,45 @@ export function bootClient(
 				: (initialCss ?? ctx.host.readInitialStylesheets());
 		const bootstrapDestination = payload.destination;
 
-		let prepared: PreparedPage | undefined;
-		let preparedScope: Scope.Closeable | undefined;
-		let documentUpdate: "skip" | "apply" = "skip";
-		let committedUrl = url;
-		let committedEntry = entry;
+		let selected:
+			| {
+					readonly prepared: PreparedPage;
+					readonly preparedScope: Scope.Closeable;
+					readonly documentUpdate: "skip" | "apply";
+					readonly entry: HostHistoryEntry;
+			  }
+			| undefined;
 
 		for (
 			let attempt = 0;
 			attempt <= MAX_BOOT_TRAVERSAL_RETRIES;
 			attempt += 1
 		) {
-			const targetUrl = new URL(ctx.host.getCurrentHref());
-			const targetEntry = readCurrentEntry();
-			const canUseBootstrapPayload =
-				attempt === 0 &&
-				(bootstrapDestination === undefined ||
-					bootstrapDestination === readDestination(targetUrl));
+			const initial = runHostEffect(() => ctx.host.readHistoryEntry());
+			if (Result.isFailure(initial)) {
+				return yield* failBoot(
+					ctx,
+					initial.failure,
+					"The initial history entry could not be read.",
+				);
+			}
+			const targetEntry = initial.success;
+			const targetUrl = new URL(targetEntry.href);
+			const plan = installClientEvent(ctx, {
+				kind: "prepare",
+				intent: {
+					kind: "boot",
+					attempt,
+					bootstrapDestination,
+					destination: readDestination(targetUrl),
+				},
+			});
 			let candidateScope: Scope.Closeable;
-			let outcome: PreparationOutcome;
-			let candidateDocumentUpdate: "skip" | "apply";
+			let prepare: Effect.Effect<PreparationOutcome>;
 
-			if (canUseBootstrapPayload) {
+			if (plan.source === "bootstrap") {
 				candidateScope = Scope.forkUnsafe(ctx.scope, "sequential");
-				candidateDocumentUpdate = "skip";
-				outcome = yield* prepareFullPage(ctx, {
+				prepare = prepareFullPage(ctx, {
 					coherence: payload.coherence,
 					assetBuildId: payload.clientBuildId,
 					records: payload.routes,
@@ -494,65 +556,69 @@ export function bootClient(
 					serverFailure: payload.failure,
 					immediatePacks: payload.immediatePacks,
 					url: targetUrl,
-					historyState: targetEntry?.userState,
+					historyState: targetEntry.userState,
 					head: head.success,
 					documentAttrs: payload.documentAttrs,
 					stylesheets: initialStylesheets,
 					stylesheetsReady: Effect.void,
 					scope: candidateScope,
-				}).pipe(
-					Effect.onInterrupt(() => {
-						return Effect.sync(() => {
-							closeScope(candidateScope);
-						});
-					}),
-				);
+				});
 			} else {
 				const preparation = startPreparation(ctx, {
 					url: targetUrl,
-					requestKind: "nav",
-					historyState: targetEntry?.userState,
-					mayPrestartClientLoaders: false,
+					plan,
+					historyState: targetEntry.userState,
 				});
 				candidateScope = preparation.scope;
-				candidateDocumentUpdate = "apply";
-				outcome = yield* preparation.outcome.pipe(
-					Effect.onInterrupt(() => {
-						return Effect.sync(() => {
-							closeScope(candidateScope);
-						});
-					}),
+				prepare = preparation.outcome;
+			}
+			const outcome = yield* prepare.pipe(
+				Effect.onInterrupt(() =>
+					Effect.sync(() => closeScope(candidateScope)),
+				),
+			);
+
+			// Traversal listeners attach after boot. Only an answer for the
+			// current entry can publish, fail boot, or redirect the document.
+			if (outcome.kind !== "prepared") {
+				closeScope(candidateScope);
+			}
+			if (getCoreState(ctx).lifecycle === "disposed") {
+				return yield* disposedDuringBoot(ctx);
+			}
+			const latest = runHostEffect(() => ctx.host.readHistoryEntry());
+			if (Result.isFailure(latest)) {
+				closeScope(candidateScope);
+				return yield* failBoot(
+					ctx,
+					latest.failure,
+					"The initial history entry could not be verified.",
 				);
 			}
-
-			if (getCoreState(ctx).lifecycle === "disposed") {
+			if (
+				!sameHistoryLocation({
+					expected: targetEntry,
+					observed: latest.success,
+				})
+			) {
 				closeScope(candidateScope);
-				settleBoot(ctx, false);
-				return yield* Effect.fail(
-					new ClientBootError({
-						reason: "disposed",
-						msg: "The client was disposed during boot.",
-						cause: new Error(
-							"The client was disposed during boot.",
-						),
-					}),
-				);
+				if (getCoreState(ctx).lifecycle === "disposed") {
+					return yield* disposedDuringBoot(ctx);
+				}
+				continue;
 			}
 			if (outcome.kind === "redirect") {
-				closeScope(candidateScope);
 				settleBoot(ctx, false);
 				const redirected = resolveHttpRedirectUrl({
 					location: outcome.location,
 					baseUrl: outcome.baseUrl,
+					fragmentSourceHref: targetEntry.href,
 				});
-				const loaded = Result.isSuccess(redirected)
-					? ctx.host.leaveDocument({
-							load: {
-								kind: "replace",
-								href: redirected.success.href,
-							},
-						})
-					: ctx.host.leaveDocument({ load: { kind: "reload" } });
+				const loaded = requestDocumentLoad(ctx, {
+					load: Result.isSuccess(redirected)
+						? { kind: "replace", href: redirected.success.href }
+						: { kind: "reload" },
+				});
 
 				return yield* Effect.fail(
 					new ClientBootError({
@@ -561,15 +627,14 @@ export function bootClient(
 							: "failure",
 						msg: "The page redirected during boot.",
 						cause: Result.isFailure(loaded)
-							? loaded.failure
+							? loaded.failure.cause
 							: new Error("The page redirected during boot."),
 					}),
 				);
 			}
 			if (outcome.kind === "build-skew" || outcome.kind === "document") {
-				closeScope(candidateScope);
 				settleBoot(ctx, false);
-				const loaded = ctx.host.leaveDocument({
+				const loaded = requestDocumentLoad(ctx, {
 					load: { kind: "reload" },
 				});
 
@@ -580,13 +645,12 @@ export function bootClient(
 							: "failure",
 						msg: "The document reloaded during boot.",
 						cause: Result.isFailure(loaded)
-							? loaded.failure
+							? loaded.failure.cause
 							: new Error("The document reloaded during boot."),
 					}),
 				);
 			}
 			if (outcome.kind !== "prepared") {
-				closeScope(candidateScope);
 				const cause =
 					outcome.kind === "failure" ? outcome.cause : outcome;
 				return yield* failBoot(
@@ -596,46 +660,52 @@ export function bootClient(
 						"The first page could not be prepared.",
 				);
 			}
-			// A same-document history traversal during async boot preparation changes
-			// the host URL before traversal listeners attach. Re-prepare the arrived
-			// destination rather than committing stale route data under it.
-			const latestUrl = new URL(ctx.host.getCurrentHref());
-			if (readDestination(latestUrl) !== readDestination(targetUrl)) {
-				closeScope(candidateScope);
-				continue;
+			if (plan.source === "bootstrap") {
+				if (
+					payload.prohibitsReuse ||
+					ctx.options.prepareRequestFn !== undefined
+				) {
+					installClientEvent(ctx, {
+						kind: "routes",
+						event: {
+							kind: "prohibit",
+							owner: outcome.cacheWrite.owner,
+						},
+					});
+				} else if (hasOutdatedBootstrapStyles) {
+					consumeRouteCacheWrite(ctx, outcome.cacheWrite);
+				}
 			}
-			if (canUseBootstrapPayload && hasOutdatedBootstrapStyles) {
-				// A pending or failed live edit can keep the old link on
-				// screen. Never reuse that graph on a future visit.
-				outcome.cacheWrite.state = { kind: "retired" };
-			}
-			prepared = outcome;
-			preparedScope = candidateScope;
-			documentUpdate = candidateDocumentUpdate;
-			committedUrl = latestUrl;
-			committedEntry = readCurrentEntry();
+			selected = {
+				prepared: outcome,
+				preparedScope: candidateScope,
+				documentUpdate: plan.source === "bootstrap" ? "skip" : "apply",
+				entry: latest.success,
+			};
 			break;
 		}
 
-		if (prepared === undefined || preparedScope === undefined) {
+		if (selected === undefined) {
 			settleBoot(ctx, false);
-			const loaded = ctx.host.leaveDocument({ load: { kind: "reload" } });
+			const loaded = requestDocumentLoad(ctx, {
+				load: { kind: "reload" },
+			});
+			const msg = "The history entry changed repeatedly during boot.";
 
 			return yield* Effect.fail(
 				new ClientBootError({
 					reason: Result.isSuccess(loaded)
 						? "leaving-document"
 						: "failure",
-					msg: "The host URL changed repeatedly during boot.",
+					msg,
 					cause: Result.isFailure(loaded)
-						? loaded.failure
-						: new Error(
-								"The host URL changed repeatedly during boot.",
-							),
+						? loaded.failure.cause
+						: new Error(msg),
 				}),
 			);
 		}
 
+		const { prepared, preparedScope, documentUpdate, entry } = selected;
 		const revalidationOptions = checkRevalidationOptions(ctx);
 		if (Result.isFailure(revalidationOptions)) {
 			closeScope(preparedScope);
@@ -673,18 +743,18 @@ export function bootClient(
 		}
 		const committed = commitFrame(ctx, {
 			prepared,
-			href: committedUrl.href,
-			historyState: committedEntry?.userState,
+			source: { kind: "boot" },
+			href: entry.href,
+			historyState: entry.userState,
 			reason: "boot",
 			documentUpdate,
 			previousDocumentAttrs: payload.documentAttrs,
-			historyEntry: { kind: "boot" },
+			historyEntry: { kind: "boot", expected: entry },
 			scrollIntent: selectFirstScroll(
 				ctx,
-				committedEntry?.entryKey,
-				committedUrl,
+				entry.entryKey,
+				new URL(entry.href),
 			),
-			stateFields: { lifecycle: "ready" },
 		});
 		if (Result.isFailure(committed)) {
 			closeScope(preparedScope);
@@ -703,19 +773,19 @@ export function bootClient(
 				"The renderer could not mount the application.",
 			);
 		}
-		if (getCoreState(ctx).frame === committed.success) {
-			const confirmation = requestFrameConfirmation(
+
+		const confirmation = requestFrameConfirmation(ctx, committed.success);
+		if (Result.isFailure(confirmation)) {
+			closeScope(preparedScope);
+			return yield* failBoot(
 				ctx,
-				committed.success,
+				confirmation.failure.cause,
+				"The first page could not be committed.",
 			);
-			if (Result.isFailure(confirmation)) {
-				closeScope(preparedScope);
-				return yield* failBoot(
-					ctx,
-					confirmation.failure.cause,
-					"The first page could not be committed.",
-				);
-			}
+		}
+		if (ctx.decisions.lifecycle === "disposed") {
+			closeScope(preparedScope);
+			return yield* Effect.interrupt;
 		}
 		retainCommittedFrameOutputs(ctx, {
 			frame: committed.success,
@@ -724,27 +794,22 @@ export function bootClient(
 		});
 		ctx.immediatePacks.registerServerPacks(ctx, prepared);
 		closeScope(preparedScope);
+		if (getCoreState(ctx).lifecycle === "disposed") {
+			return yield* Effect.interrupt;
+		}
 		yield* Scope.provide(
 			ctx.host.attachListeners({
 				handlers: {
 					onTraversal: () => handleTraversal(ctx),
 					onTraversalReturnSettled: () =>
 						handleTraversalReturnSettled(ctx),
-					onPageShowPersisted: (input) =>
-						handlePageShowPersisted(ctx, input),
 					onPageHide: () => {
 						const frame = getCoreState(ctx).frame;
 						if (frame?.entryKey !== undefined) {
-							ctx.host.rememberScroll(
-								frame.entryKey,
-								ctx.host.readScrollPosition(),
-							);
+							rememberDepartureScroll(ctx, frame.entryKey);
 						}
 					},
 					onFocusRevalidate: () => handleFocusRevalidation(ctx),
-					onPointerModalityChange: (modality) => {
-						ctx.pointerModality = modality;
-					},
 					onError: (cause) => reportFailure(ctx, "listener", cause),
 				},
 				enableFocusRevalidation:
@@ -753,6 +818,9 @@ export function bootClient(
 			ctx.scope,
 		);
 		bootstrap.disposeFn?.();
+		if (getCoreState(ctx).lifecycle === "disposed") {
+			return yield* Effect.interrupt;
+		}
 		settleBoot(ctx, true);
 	});
 }

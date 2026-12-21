@@ -8,6 +8,7 @@ import {
 	createSseResumeRequest,
 	FETCH_CACHE_NO_STORE,
 	HTTP_HEADER_LAST_EVENT_ID,
+	readSseChunk,
 	SSE_MEDIA_TYPE,
 } from "primitives-ts/__internal";
 import { getErrorMsg } from "primitives-ts/error-msgs";
@@ -18,8 +19,10 @@ import { HTTP_PROTOCOL } from "../protocol/contract.ts";
 import { createRandomId } from "../random-id.ts";
 import {
 	decodeEndpointResponse,
+	endpointPreparationError,
 	encodeEndpointRequest,
 	inspectEndpointResponse,
+	followEndpointRedirects,
 } from "./endpoint-transport.ts";
 import type { EndpointResponseError } from "./endpoint-transport.ts";
 import {
@@ -47,13 +50,15 @@ export type ApiEndpointEvent<Value> = {
 	readonly data: Value;
 	/** Latest observed server cursor. Store it only after applying the event durably. */
 	readonly lastEventId: string;
+	/** The ID field on this frame. Undefined if the event inherited a cursor. */
+	readonly explicitId: string | undefined;
 	/** Identifier shared by the events in this subscription. */
 	readonly callId: ApiEndpointCallId;
 	/** Headers received when the server opened this stream. */
 	readonly headers: Headers;
 };
 
-/** Each consumption opens one connection. No implicit reconnect or replay. */
+/** Vorma does not reconnect automatically. Fetch can retransmit the opening request. */
 export type ApiEndpointStreamOptions = {
 	/** Resume from an application-defined checkpoint. An empty ID clears the cursor. */
 	readonly lastEventId?: string;
@@ -73,7 +78,7 @@ export class EndpointStreamRedirectedError extends Data.TaggedError(
 	readonly redirectStatus: RedirectStatus | undefined;
 }> {}
 
-/** The response opened, then ended without a valid terminal event.
+/** Fetch failed or the response ended without a valid terminal event.
  * A mutation may have already taken effect. The last observed cursor is
  * diagnostic and does not imply the consumer durably applied an event.
  */
@@ -85,7 +90,12 @@ export class EndpointStreamInterruptedError extends Data.TaggedError(
 	/** Latest observed server cursor. Store it only after applying the event durably. */
 	readonly lastEventId: string;
 	/** The transport, frame bound, or application protocol that interrupted delivery. */
-	readonly reason: "truncated" | "read" | "frame-too-large" | "invalid-event";
+	readonly reason:
+		| "connect"
+		| "truncated"
+		| "read"
+		| "frame-too-large"
+		| "invalid-event";
 	/** Underlying read or decoding error, if available. */
 	readonly cause: unknown;
 }> {}
@@ -111,13 +121,16 @@ export type StreamEndpointOperation<
 >;
 
 type Transport = {
-	readonly baseHref: string;
-	readonly apiVersion: string;
-	readonly clientBuildId?: string;
+	readonly getTargetFn: () => {
+		readonly baseHref: string;
+		readonly clientBuildId?: string;
+	};
 	readonly sendFn: (input: {
+		readonly apiVersion: string;
+		readonly followed: boolean;
 		readonly request: Request;
 		readonly callId: ApiEndpointCallId;
-		readonly onBeforeFetch: () => boolean;
+		readonly onBeforeFetchFn: () => boolean;
 	}) => Effect.Effect<PreparedRequestResult, never, Scope.Scope>;
 	readonly onCompleteFn?: () => void;
 };
@@ -130,20 +143,56 @@ type Buffered =
 			readonly offset: number;
 	  };
 
+/** A single stream operation. Queries with reconnection own one encoded GET
+ * per consumption. Never retain a prepared request or reread mutable inputs. */
+export type StreamSubscription =
+	| { readonly delivery: "single"; readonly call: RawApiEndpointCall }
+	| {
+			readonly delivery: "projection";
+			readonly onRedirectFn: () => void;
+			readonly call: RawApiEndpointCall;
+			template?: Request;
+	  };
+
+function streamTemplate(
+	transport: Transport,
+	subscription: StreamSubscription,
+) {
+	if (subscription.delivery === "projection" && subscription.template) {
+		return Result.succeed(subscription.template);
+	}
+	const built = encodeEndpointRequest(
+		transport.getTargetFn(),
+		subscription.call,
+		HTTP_PROTOCOL.responseKind.stream,
+	);
+	if (Result.isFailure(built)) {
+		return Result.fail(built.failure);
+	}
+	const source = built.success.request;
+	if (subscription.delivery === "projection") {
+		subscription.template = source;
+	}
+	return Result.succeed(source);
+}
+
 function prepareStreamRequest(
 	transport: Transport,
-	call: RawApiEndpointCall,
+	subscription: StreamSubscription,
 	options?: ApiEndpointStreamOptions,
 ): Result.Result<
-	{ readonly parser: SseParser; readonly request: Request },
+	{
+		readonly parser: SseParser;
+		readonly request: Request;
+		readonly maxFrameSize: number;
+	},
 	string
 > {
-	const maxFrameSize = options?.maxFrameSize ?? events.defaultFrameSize;
+	const { lastEventId, maxFrameSize = events.defaultFrameSize } =
+		options ?? {};
 	const parserResult = createSseParser({
 		maxFrameSize,
-		...(options?.lastEventId === undefined
-			? {}
-			: { initialEventId: options.lastEventId }),
+		...(lastEventId === undefined ? {} : { initialEventId: lastEventId }),
 	});
 	if (Result.isFailure(parserResult) || maxFrameSize < events.minFrameSize) {
 		return Result.fail(
@@ -151,22 +200,14 @@ function prepareStreamRequest(
 		);
 	}
 	const parser = parserResult.success;
-	const built = encodeEndpointRequest(transport, call);
+	const built = streamTemplate(transport, subscription);
 	if (Result.isFailure(built)) {
 		return Result.fail(built.failure);
 	}
 	const prepared = Result.try(() => {
-		const source = built.success.request;
-		if (
-			source.headers.has(HTTP_HEADER_LAST_EVENT_ID) ||
-			(built.success.options["cache"] !== undefined &&
-				source.cache !== FETCH_CACHE_NO_STORE) ||
-			(built.success.options["redirect"] !== undefined &&
-				source.redirect !== HTTP_PROTOCOL.fetch.redirect.error)
-		) {
-			return undefined;
-		}
+		const source = built.success;
 		const request = new Request(source, {
+			signal: null,
 			cache: FETCH_CACHE_NO_STORE,
 			redirect: HTTP_PROTOCOL.fetch.redirect.error,
 			referrer: source.referrer,
@@ -182,21 +223,24 @@ function prepareStreamRequest(
 	});
 	if (Result.isFailure(prepared) || prepared.success === undefined) {
 		return Result.fail(
-			"Use an exact lastEventId option. A stream owns cache and redirect handling.",
+			"The stream request cannot carry the exact lastEventId.",
 		);
 	}
 
-	return Result.succeed({ parser, request: prepared.success });
+	return Result.succeed({ parser, request: prepared.success, maxFrameSize });
 }
 
 function openEventStream(
 	transport: Transport,
+	subscription: StreamSubscription,
 	request: Request,
 	callId: ApiEndpointCallId,
 ) {
 	return Effect.gen(function* () {
-		let phase: "preparing" | "sent" = "preparing";
-		function transportFailure(cause: unknown) {
+		function transportFailure(
+			cause: unknown,
+			phase: "preparing" | "sent" = "sent",
+		) {
 			return Effect.fail(
 				new EndpointTransportError({
 					callId,
@@ -206,24 +250,64 @@ function openEventStream(
 				}),
 			);
 		}
-		const sent = yield* transport.sendFn({
-			request,
+		function send(
+			nextRequest: Request,
+			version: string,
+			followed: boolean,
+		) {
+			return Effect.gen(function* () {
+				let dispatched = false;
+				const sent = yield* transport.sendFn({
+					apiVersion: version,
+					followed,
+					request: nextRequest,
+					callId,
+					onBeforeFetchFn: () => {
+						dispatched = true;
+						return true;
+					},
+				});
+				if (sent.kind === "ok") {
+					return sent;
+				}
+				if (!dispatched) {
+					// The phase describes the entire call. The original mutation
+					// may have committed before Vorma prepared the redirected GET.
+					return yield* transportFailure(
+						sent.cause,
+						followed ? "sent" : "preparing",
+					);
+				}
+				return yield* Effect.fail(
+					new EndpointStreamInterruptedError({
+						callId,
+						lastEventId:
+							nextRequest.headers.get(
+								HTTP_HEADER_LAST_EVENT_ID,
+							) ?? "",
+						reason: "connect",
+						cause: sent.cause,
+					}),
+				);
+			});
+		}
+		const { apiVersion } = subscription.call;
+		const resolved = yield* followEndpointRedirects({
+			sent: yield* send(request, apiVersion, false),
+			apiVersion,
 			callId,
-			onBeforeFetch: () => {
-				phase = "sent";
-				return true;
+			sendFn: (target, version) => {
+				if (subscription.delivery === "projection") {
+					subscription.onRedirectFn();
+				}
+				return send(target, version, true);
 			},
 		});
-		if (sent.kind === "failed") {
-			return yield* transportFailure(sent.cause);
+		if (Exit.isFailure(resolved)) {
+			return yield* Effect.failCause(resolved.cause);
 		}
-		const { response } = sent;
-		const input = {
-			response,
-			apiVersion: transport.apiVersion,
-			sentRequestUrl: sent.request.url,
-			callId,
-		};
+		const input = resolved.value;
+		const { response } = input;
 		const admitted = inspectEndpointResponse(input);
 		if (Exit.isFailure(admitted)) {
 			return yield* Effect.failCause(admitted.cause);
@@ -278,7 +362,7 @@ function openEventStream(
 			},
 		);
 
-		return { response, reader };
+		return { response, reader, followed: input.followed };
 	});
 }
 
@@ -309,32 +393,16 @@ function decodeEventStream(input: {
 	>({ kind: "reading" }, (initial) => {
 		return Effect.gen(function* () {
 			let state = initial;
-			let terminal:
-				| { kind: "open" }
-				| { kind: "complete" }
-				| { kind: "error"; declaredError: unknown } = {
-				kind: "open",
-			};
+			let terminal: "open" | "complete" = "open";
 			while (true) {
 				if (state.kind === "reading") {
-					const read = yield* Effect.tryPromise({
-						try: () => reader.read(),
-						catch: (cause) => interrupted("read", cause),
-					});
+					const read = yield* readSseChunk(reader, (cause) =>
+						interrupted("read", cause),
+					);
 					if (read.done) {
-						if (terminal.kind === "complete") {
+						if (terminal === "complete") {
 							onCompleteFn?.();
 							return undefined;
-						}
-						if (terminal.kind === "error") {
-							return yield* Effect.fail(
-								new DeclaredEndpointError({
-									callId,
-									status: response.status,
-									headers: response.headers,
-									declaredError: terminal.declaredError,
-								}),
-							);
 						}
 						return yield* Effect.fail(interrupted("truncated"));
 					}
@@ -358,7 +426,7 @@ function decodeEventStream(input: {
 				if (frame?.event === undefined) {
 					continue;
 				}
-				if (terminal.kind !== "open") {
+				if (terminal !== "open") {
 					return yield* Effect.fail(interrupted("invalid-event"));
 				}
 				const event = frame.event;
@@ -371,15 +439,20 @@ function decodeEventStream(input: {
 					);
 				}
 				if (event.eventType === events.end && data.success === null) {
-					terminal = { kind: "complete" };
+					terminal = "complete";
 					continue;
 				}
 				if (event.eventType === events.error) {
-					terminal = {
-						kind: "error",
-						declaredError: data.success,
-					};
-					continue;
+					// A complete denial is authoritative even if the connection
+					// then hangs or breaks. Failing releases the scoped reader.
+					return yield* Effect.fail(
+						new DeclaredEndpointError({
+							callId,
+							status: response.status,
+							headers: response.headers,
+							declaredError: data.success,
+						}),
+					);
 				}
 				if (event.eventType !== events.data) {
 					return yield* Effect.fail(interrupted("invalid-event"));
@@ -388,6 +461,7 @@ function decodeEventStream(input: {
 					{
 						data: data.success,
 						lastEventId: event.id,
+						explicitId: frame.explicitId,
 						callId,
 						headers: response.headers,
 					},
@@ -402,28 +476,37 @@ function decodeEventStream(input: {
  * advances the parser by one data event, even when a chunk carries many. */
 export function streamEndpoint(
 	transport: Transport,
-	call: RawApiEndpointCall,
+	subscription: StreamSubscription,
 	options?: ApiEndpointStreamOptions,
 ): Stream.Stream<ApiEndpointEvent<unknown>, ApiEndpointStreamError<unknown>> {
 	return Stream.unwrap(
 		Effect.gen(function* () {
-			const callId = createRandomId() as ApiEndpointCallId;
-
-			const prepared = prepareStreamRequest(transport, call, options);
+			const prepared = yield* Effect.try({
+				try: () =>
+					prepareStreamRequest(transport, subscription, options),
+				catch: endpointPreparationError,
+			});
 			if (Result.isFailure(prepared)) {
 				return yield* Effect.fail(
 					new InvalidEndpointInputError({ msg: prepared.failure }),
 				);
 			}
-			const { parser, request } = prepared.success;
-			const { reader, response } = yield* openEventStream(
+			const callId = createRandomId() as ApiEndpointCallId;
+			const { parser, request, maxFrameSize } = prepared.success;
+			const { reader, response, followed } = yield* openEventStream(
 				transport,
+				subscription,
 				request,
 				callId,
 			);
+			// A redirect clears the source cursor. The same frame bound
+			// already passed validation before the source was sent.
+			const initial = followed
+				? Result.getOrThrow(createSseParser({ maxFrameSize }))
+				: parser;
 			return decodeEventStream({
 				callId,
-				parser,
+				parser: initial,
 				response,
 				reader,
 				onCompleteFn: transport.onCompleteFn,

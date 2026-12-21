@@ -13,6 +13,11 @@ use futures_util::{StreamExt, stream};
 use std::borrow::Cow;
 
 /// SQL supplied as a static string, an audited template, or explicitly trusted dynamic text.
+/// On pooled connections, use transaction-local temporary tables with
+/// `ON COMMIT DROP`. Paranoid rejects anonymous procedural blocks, execution
+/// of named prepared statements and commands that retain session state.
+/// Applications must also ensure that any routines and triggers that they
+/// invoke respect the transaction and connection lifetime.
 pub struct Sql(Cow<'static, str>);
 
 impl Sql {
@@ -36,16 +41,23 @@ impl From<AuditedSql> for Sql {
 }
 
 /// A pool, transaction or dedicated test harness connection. Applications cannot implement this trait.
+#[expect(
+	private_bounds,
+	reason = "only PortableQuery may start a statement and assign its operation kind"
+)]
 pub trait PortableExecutor: sealed::Executor {}
 impl<M: AccessMode> PortableExecutor for &Pool<M> {}
 impl PortableExecutor for &mut PgSession {}
 impl<M: AccessMode> PortableExecutor for &mut Tx<'_, M> {}
 
+impl<M: AccessMode> PortableExecutor for super::BorrowedTx<'_, '_, M> {}
+impl PortableExecutor for super::LockingReadTx<'_, '_> {}
 mod sealed {
 	use super::*;
+	use crate::db::transaction_sql::SqlScope;
 
 	use futures_core::future::BoxFuture;
-	pub trait Executor: Sized + Send {
+	pub(crate) trait Executor: Sized + Send {
 		fn start<'a>(
 			self,
 			kind: Kind,
@@ -56,6 +68,37 @@ mod sealed {
 			Self: 'a;
 	}
 
+	impl<M: AccessMode> Executor for crate::db::BorrowedTx<'_, '_, M> {
+		fn start<'a>(
+			self,
+			kind: Kind,
+			template: Cow<'static, str>,
+			statement: Statement,
+		) -> BoxFuture<'a, Result<QueryStream<'a>, DriverError>>
+		where
+			Self: 'a,
+		{
+			Box::pin(async move {
+				self.0
+					.tx_inner_mut()
+					.start_application(kind, &template, statement, SqlScope::Managed)
+					.await
+			})
+		}
+	}
+	impl Executor for crate::db::LockingReadTx<'_, '_> {
+		fn start<'a>(
+			self,
+			kind: Kind,
+			template: Cow<'static, str>,
+			statement: Statement,
+		) -> BoxFuture<'a, Result<QueryStream<'a>, DriverError>>
+		where
+			Self: 'a,
+		{
+			crate::db::BorrowedTx(self.0.as_read_tx_mut()).start(kind, template, statement)
+		}
+	}
 	impl Executor for &mut PgSession {
 		fn start<'a>(
 			self,
@@ -96,7 +139,7 @@ mod sealed {
 		{
 			Box::pin(async move {
 				self.tx_inner_mut()
-					.start_application(kind, &template, statement)
+					.start_application(kind, &template, statement, SqlScope::Pooled)
 					.await
 			})
 		}
@@ -305,8 +348,8 @@ impl PortableQuery {
 		self.push(|| Parameter::encode(ty, value).map(Argument::Binary))
 	}
 
-	/// Embeds a safely encoded literal for utility statements whose grammar
-	/// requires literals. PostgreSQL statement logs can include this value.
+	/// Use this method when a PostgreSQL utility statement requires a literal.
+	/// The method encodes the value as a SQL literal. Statement logs can include it.
 	pub fn bind_literal(self, value: impl PortableQueryArgument) -> Self {
 		self.push(|| Self::literal(&value))
 	}

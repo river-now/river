@@ -8,6 +8,11 @@ export type ClientCache<Value> = {
 	readonly get: (key: string) => Value | undefined;
 	readonly put: (key: string, value: Value) => void;
 	readonly remove: (key: string) => void;
+	/** Detach matching entries before any cleanup. The caller runs the returned
+	 * cleanup after all participating caches have detached their entries. */
+	readonly retire: (
+		predicate?: (key: string, value: Value) => boolean,
+	) => () => void;
 	readonly clear: () => void;
 	readonly entries: () => Array<[string, Value]>;
 };
@@ -24,17 +29,28 @@ export function createClientCache<Value>(input: {
 	const entries = new Map<string, Value>();
 	let closed = false;
 
-	function clear(): void {
-		if (entries.size === 0) {
-			return;
-		}
-		const values = Array.from(entries.values());
-		entries.clear();
-		if (input.onEvictFn !== undefined) {
-			for (const value of values) {
-				input.onEvictFn(value);
+	function retire(
+		predicate?: (key: string, value: Value) => boolean,
+	): () => void {
+		let removed: Array<Value> = [];
+		for (const [key, value] of entries) {
+			if (predicate === undefined || predicate(key, value)) {
+				entries.delete(key);
+				removed.push(value);
 			}
 		}
+		return () => {
+			const releasing = removed;
+			removed = [];
+			for (const value of releasing) {
+				input.onEvictFn?.(value);
+			}
+		};
+	}
+
+	function clear(): void {
+		const release = retire();
+		release();
 	}
 
 	addSyncFinalizer(input.owner, () => {
@@ -84,6 +100,7 @@ export function createClientCache<Value>(input: {
 			input.onEvictFn?.(value);
 		},
 		clear,
+		retire,
 		entries: () => {
 			return closed ? [] : Array.from(entries.entries());
 		},

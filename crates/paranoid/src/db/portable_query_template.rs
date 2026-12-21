@@ -60,7 +60,7 @@ pub enum TemplateSegment {
 pub(crate) enum PortableQueryTemplate {
 	/// A validated template with zero `$n` placeholders.
 	ZeroParams,
-	/// A compile-time-parsed static template whose segments live in static memory.
+	/// The compiler parses this template and stores its segments in static memory.
 	Static {
 		segments: &'static [TemplateSegment],
 		param_count: usize,

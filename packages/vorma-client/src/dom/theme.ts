@@ -306,7 +306,7 @@ export function installTheme(input: {
 			}
 			input.onChangeFn({ state: initial, setPreference });
 		});
-	return installInChildScope(install);
+	return installInChildScope(() => install);
 }
 
 export function installDocumentTheme(input: {

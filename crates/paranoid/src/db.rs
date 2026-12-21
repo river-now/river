@@ -11,14 +11,18 @@
 //!
 //! # Pools and transactions
 //!
-//! Each Paranoid operation is one method whose database argument decides where the operation runs:
+//! Choose where each Paranoid operation runs by passing a pool or a transaction.
 //! [`Database<Read>`] accepts `&Pool<Read>`, `&Pool<Write>`, `&mut Tx<'_, Read>`, and
 //! `&mut Tx<'_, Write>`, and [`Database<Write>`] accepts `&Pool<Write>` and `&mut Tx<'_, Write>`.
 //! Read operations take `impl Database<Read>`, and write operations take `impl Database<Write>`.
-//! With a pool, the operation runs in a transaction of its own: it commits when a write succeeds,
-//! rolls back when it fails, and always rolls back when it only reads. With a transaction, the
-//! operation joins it, and the caller ends the transaction (`rollback` on [`Tx<'_, Read>`],
-//! `commit` or `rollback` on [`Tx<'_, Write>`]). Applications cannot implement [`Database`].
+//! With a pool, Paranoid starts a transaction for the operation. It commits successful writes
+//! and rolls back failed writes and reads. When you supply a transaction, the operation
+//! joins it, and its owner ends the transaction (`rollback` on [`Tx<'_, Read>`],
+//! `commit` or `rollback` on [`Tx<'_, Write>`]). When Paranoid owns the transaction,
+//! callbacks receive a [`BorrowedTx`] for application SQL and Paranoid operations.
+//! Authorization checks receive a [`LockingReadTx`] for reads and shared locks.
+//! Both handles support `reborrow` for successive operations in the same transaction.
+//! Applications cannot implement [`Database`].
 //!
 //! Paranoid's transactions use the `READ COMMITTED` isolation level, so each statement sees the
 //! data that was committed when that statement started. Two reads in one transaction can see
@@ -47,14 +51,37 @@
 //! A caller that stops early discards the connection. Savepoint-only
 //! commands finish even when the caller leaves. The abandoned transaction
 //! cannot continue. A mixed batch that includes work stays interruptible.
+//! Inside a Paranoid-managed rollback scope such as a mutation's application
+//! callback, any application savepoint command rejects the entire SQL batch
+//! with [`DriverError::ManagedSavepoint`] before execution. Use application
+//! savepoints around the operation on your own transaction.
 //! On a bare pool, partially consumed results do not establish commit.
 //! Check [`DatabaseError::statement_outcome_is_unknown`] on transport failure.
 //! A local decoding error after execution cannot undo a successful statement.
 //!
 //! Use bind parameters for values and [`audited_sql!`](crate::audited_sql)
 //! for dynamic identifiers. [`Sql::dangerous_dynamic`] requires trusted SQL.
-//! Keep settings local to the transaction and release temporary tables at
-//! commit. Never depend on the same backend across transactions.
+//! On pools and their transactions, keep settings local with `SET LOCAL`
+//! and declare temporary tables with `ON COMMIT DROP`. Name the schema when
+//! creating persistent objects, including with `SELECT INTO`. A role or database
+//! can put the temporary schema first in `search_path`. A local change to
+//! `search_path` cannot establish the lifetime of a later object. For extensions,
+//! specify `SCHEMA` explicitly. Session state requires a
+//! dedicated connection. Application SQL must preserve transaction
+//! access, commit durability, and disconnect detection. Paranoid rejects
+//! direct session controls and changes to these settings. Before an opening
+//! parenthesis, pooled SQL reserves unqualified and `pg_catalog` names for
+//! `set_config`, `setseed`, `pg_notify`, and the session advisory lock and
+//! unlock functions. Even `SET LOCAL seed` changes the random sequence for
+//! subsequent transactions, so Paranoid also rejects this setting. Qualify
+//! application objects with their own schema and choose distinct aliases.
+//! Borrowed handles and managed savepoints reject all `SET` commands. A transaction
+//! owner can request another isolation level for application SQL, but
+//! Paranoid storage operations require `READ COMMITTED`.
+//!
+//! These statement checks cannot determine the effects of arbitrary SQL.
+//! The application must enforce the same restrictions in routines, triggers,
+//! and extensions. Use database privileges to limit access to data.
 //!
 //! # Pooler independence
 //!
@@ -142,7 +169,7 @@ mod wire;
 pub use crate::InvalidInputError;
 pub(crate) use audited_sql::AuditedSqlBuilder;
 pub use audited_sql::{AuditedSql, AuditedSqlArgument};
-pub use database::Database;
+pub use database::{BorrowedTx, BorrowedWriteTx, Database, LockingReadTx, LockingTx};
 pub(crate) use error::{BoundedTransactionFailure, TransactionFailure};
 pub use error::{DatabaseError, RetryClassification, TransactionError, TransactionPhase};
 pub use identifier::{

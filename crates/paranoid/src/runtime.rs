@@ -51,6 +51,8 @@ pub use crate::{ParanoidError, ParanoidErrorKind};
 mod maintenance;
 pub use maintenance::{CleanupBatch, CleanupCursor};
 mod observer;
+mod scope;
+pub use scope::{ScopedStorage, StorageScope};
 mod supervisor;
 
 pub use observer::DetachedObserver;
@@ -295,6 +297,11 @@ impl Paranoid {
 	}
 
 	/// Initiates graceful shutdown idempotently and returns a handle to await completion.
+	///
+	/// A callback draining in a transaction owned by this runtime can keep
+	/// using that transaction with this runtime. This does not admit new work
+	/// on pools or application-owned transactions. Claim, deadline and shutdown
+	/// grace checks still apply.
 	pub fn initiate_shutdown(&self) -> PgRuntimeShutdown {
 		self.ctx.lifecycle.initiate_shutdown()
 	}

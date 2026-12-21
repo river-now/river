@@ -1,11 +1,15 @@
 import type { ComponentType } from "react";
 import type { AppContract, RuntimeApp } from "../engine/generated-types.ts";
 import type { ErrorViewPattern, ViewPattern } from "../engine/public-client.ts";
-import { PATTERN_PROTOCOL } from "../protocol/contract.ts";
 import {
-	brandRendererNeutralView,
-	defineErrorView,
-} from "../ui-adapter/index.ts";
+	defineAdapterNotFoundView,
+	defineAdapterView,
+} from "../engine/views.ts";
+import type {
+	AdapterNotFoundViewOptions,
+	AdapterViewOptions,
+} from "../engine/views.ts";
+import { defineErrorView } from "../ui-adapter/index.ts";
 import type {
 	ChildErrorProps,
 	DefaultErrorProps,
@@ -101,7 +105,7 @@ export type ViewDef<
  *
  * Generated types shape `props.serverOutput` and `props.clientOutput`
  * automatically from the Rust route declaration: ready values on default
- * `"blocking"` routes, `LayerDataState` (`pending`, `ready` with
+ * `"blocking"` routes, `LayerDataState` (`idle` with `retryFn`, `pending`, `ready` with
  * `revalidating`, or `error` with `retryFn`) on `.immediate()` routes, and
  * `undefined` on client-only routes or views without a `clientLoader`. Every
  * mounted view also receives `props.scope` and `props.retainResource`. Use
@@ -131,8 +135,8 @@ export function createView<const Pattern extends ViewPattern<RuntimeApp>>(
 		readonly component?: ComponentType<ViewProps<RuntimeApp, Pattern>>;
 	},
 ): ViewDef<RuntimeApp, Pattern, undefined> & { readonly clientLoader?: never };
-export function createView(def: object): object {
-	return brandRendererNeutralView(def);
+export function createView(def: AdapterViewOptions): object {
+	return defineAdapterView(def);
 }
 
 /** Props passed to a React dedicated not-found view component. */
@@ -170,9 +174,6 @@ export function createNotFoundView(
 		>;
 	},
 ): NotFoundViewDef<RuntimeApp, undefined> & { readonly clientLoader?: never };
-export function createNotFoundView(def: object): object {
-	return brandRendererNeutralView({
-		...def,
-		pattern: PATTERN_PROTOCOL.notFoundPattern,
-	});
+export function createNotFoundView(def: AdapterNotFoundViewOptions): object {
+	return defineAdapterNotFoundView(def);
 }

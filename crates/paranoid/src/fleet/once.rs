@@ -12,7 +12,7 @@ use std::sync::Arc;
 use crate::contract::constants as c;
 use crate::db::audited_sql::{PgClockMicrosSql, PgStatementMicrosSql};
 use crate::db::{
-	AccessMode, Database, Read, TransactionFailure, Tx, Write,
+	AccessMode, BorrowedTx, Database, Read, TransactionFailure, Tx, Write,
 	finish_pool_owned_write_transaction_and_preserve_rollback_error, owned_portable_query,
 };
 use crate::error::{ClaimRelease, ParanoidError};
@@ -65,11 +65,7 @@ impl PgOnce {
 		&self,
 		database: impl Database<Read>,
 	) -> Result<Option<PgOnceCompletion>, ParanoidError> {
-		let _work = self
-			.ctx
-			.lifecycle
-			.enter_work()
-			.ok_or_else(ParanoidError::runtime_stopped)?;
+		let _work = self.ctx.lifecycle.enter_database_work(&database)?;
 		let lease_key = &self.lease_key;
 		let ctx = &self.ctx;
 		if let Some(pool) = ctx.native_pool(&database) {
@@ -247,7 +243,7 @@ impl PgOnce {
 		task_fn: TaskFn,
 	) -> impl Future<Output = Result<PgOnceTryRunTaskResult<T, E>, ParanoidError>>
 	where
-		TaskFn: AsyncFnOnce(ClaimContext<PgLeaseHolder>, &mut Tx<'_, Write>) -> Result<T, E>,
+		TaskFn: AsyncFnOnce(ClaimContext<PgLeaseHolder>, BorrowedTx<'_, '_>) -> Result<T, E>,
 	{
 		self.try_run_task_atomically_boxed(Box::new(task_fn))
 	}
@@ -257,7 +253,7 @@ impl PgOnce {
 		task_fn: Box<TaskFn>,
 	) -> Result<PgOnceTryRunTaskResult<T, E>, ParanoidError>
 	where
-		TaskFn: AsyncFnOnce(ClaimContext<PgLeaseHolder>, &mut Tx<'_, Write>) -> Result<T, E>,
+		TaskFn: AsyncFnOnce(ClaimContext<PgLeaseHolder>, BorrowedTx<'_, '_>) -> Result<T, E>,
 	{
 		let guard = match self.acquire_once().await? {
 			SingleAcquireOutcome::Acquired(guard) => guard,
@@ -302,7 +298,8 @@ impl PgOnce {
 				return result;
 			}
 		};
-		let task_output = Box::pin((*task_fn)(task_ctx, &mut tx)).await;
+		self.ctx.lifecycle.admit_callback(&mut tx);
+		let task_output = Box::pin((*task_fn)(task_ctx, BorrowedTx(&mut tx))).await;
 
 		if let Err(app_err) = task_output {
 			enum TaskFailedRollback {

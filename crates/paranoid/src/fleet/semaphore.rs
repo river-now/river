@@ -60,11 +60,7 @@ impl PgSemaphore {
 		&self,
 		database: impl Database<Read>,
 	) -> Result<SemaphoreStatus, ParanoidError> {
-		let _work = self
-			.ctx
-			.lifecycle
-			.enter_work()
-			.ok_or_else(ParanoidError::runtime_stopped)?;
+		let _work = self.ctx.lifecycle.enter_database_work(&database)?;
 		let label = c::SEMAPHORE_FETCH_STATUS_LABEL;
 		self.ctx
 			.read(database, label, async |tx| {
@@ -92,11 +88,7 @@ impl PgSemaphore {
 
 	/// Revokes all slots on this resource without changing its policy.
 	pub async fn reset(&self, database: impl Database<Write>) -> Result<u64, ParanoidError> {
-		let _work = self
-			.ctx
-			.lifecycle
-			.enter_work()
-			.ok_or_else(ParanoidError::runtime_stopped)?;
+		let _work = self.ctx.lifecycle.enter_database_work(&database)?;
 		let label = c::SEMAPHORE_RELEASE_LABEL;
 		self.ctx
 			.write_with_savepoint(database, label, async |tx| {

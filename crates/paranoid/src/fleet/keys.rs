@@ -68,6 +68,10 @@ impl CounterKey {
 }
 
 impl CoalescingCacheKey {
+	pub(super) fn scoped_name(&self) -> Option<&str> {
+		self.0.strip_prefix(c::KEY_SEPARATOR)
+	}
+
 	/// Validates and copies a Fleet coalescing cache key.
 	pub fn new(input: impl AsRef<str>) -> Result<Self, InvalidInputError> {
 		let input = input.as_ref();
@@ -82,6 +86,11 @@ impl CoalescingCacheKey {
 }
 
 impl TopicKey {
+	pub(crate) fn scoped(storage_name: String) -> Self {
+		debug_assert!(storage_name.starts_with(c::KEY_SEPARATOR));
+		Self(storage_name)
+	}
+
 	/// Validates and copies a Fleet topic key.
 	pub fn new(input: impl AsRef<str>) -> Result<Self, InvalidInputError> {
 		let input = input.as_ref();

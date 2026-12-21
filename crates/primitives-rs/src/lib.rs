@@ -12,6 +12,7 @@
 //! | `time` | Ceiling duration conversions, clamped float-second conversions, monotonic deadlines, and full-duration sleeps | unconditional, `tokio-time` (sleeps) |
 //! | `future` | Panic-catching polling wrapper for `Unpin` futures | unconditional |
 //! | `coherence` | Bounded dependency tracking and invalidation | `coherence` |
+//! | `state_machine` | Pure typed transitions, effect recovery and deterministic execution | `state-machine` |
 //! | `db::sqlite` | Owned synchronous SQLite transactions | `sqlite-transactions` |
 //! | `db::sqlite::backup` | Consistent database snapshots and offline recovery with atomic file publication | `sqlite-backup` |
 //! | `db::sqlite::records` | Transactional byte records and bounded ordered pages | `sqlite-records` |
@@ -69,6 +70,13 @@ pub(crate) fn has_numeric_final_label(host: &str) -> bool {
 #[doc(hidden)]
 #[allow(missing_docs)]
 pub mod __internal {
+	#[cfg(feature = "tasks")]
+	pub fn observe_task_reads(
+		reads: &crate::coherence::ReadCollector,
+	) -> impl Fn() -> Option<crate::coherence::ReadSet> + use<> {
+		reads.observe_snapshot()
+	}
+
 	#[cfg(feature = "tsgen")]
 	pub mod tsgen {
 		pub use crate::tsgen::recursive_aliases::strongly_connected_components_in_dependency_order;
@@ -146,6 +154,9 @@ pub mod async_work;
 
 #[cfg(feature = "coherence")]
 pub mod coherence;
+
+#[cfg(feature = "state-machine")]
+pub mod state_machine;
 
 #[cfg(feature = "path-matcher")]
 pub mod path_matcher;

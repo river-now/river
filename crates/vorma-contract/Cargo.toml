@@ -1,6 +1,6 @@
 [package]
 name = "vorma-contract"
-version = "0.86.0-pre.18"
+version = "0.86.0-pre.19"
 edition = "2024"
 rust-version = "1.94"
 license = "MIT OR Apache-2.0"
@@ -17,7 +17,7 @@ include = [
 
 [dependencies]
 blake3 = "1.8.5"
-primitives-rs = { version = "0.0.1-pre.18", default-features = false, features = [
+primitives-rs = { version = "0.0.1-pre.19", default-features = false, features = [
 	"cross-origin-protection",
 	"path-matcher",
 	"tsgen",

@@ -72,6 +72,7 @@ impl<'a, T: 'a> DocumentLookup<'a, T> {
 		database: impl Database<Read>,
 	) -> Result<(T, StateTimestampMicros), ParanoidError> {
 		let pending = self.entries.pending_read();
+		let _work = self.entries.ctx.lifecycle.enter_database_work(&database)?;
 		let (rows, observed_at) = self.entries.get_many(database, &self.keys).await?;
 		let values = (self.decode)(&mut rows.into_iter().enumerate())?;
 		pending.finish(Ok((values, observed_at)))

@@ -1,4 +1,5 @@
 import * as Cause from "effect/Cause";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
@@ -6,81 +7,84 @@ import * as Result from "effect/Result";
 import type * as Schedule from "effect/Schedule";
 import * as Scope from "effect/Scope";
 import { BUILD_REFUSAL_MSG } from "../protocol/contract.ts";
-import { checkNavIdle, getActiveCandidate } from "./candidate-slot.ts";
-import type { ConfirmedInvalidation } from "./coherence.ts";
 import {
-	checkMountedRecordsAffected,
-	invalidateMountedRecords,
-} from "./coherence.ts";
+	checkNavIdle,
+	getActiveCandidate,
+	prepareNavRetirement,
+} from "./candidate-slot.ts";
+import type { ConfirmedInvalidation } from "./coherence.ts";
+import { checkMountedRecordsAffected } from "./coherence.ts";
 import { commitFrame } from "./commit.ts";
 import type { CommittedFrame } from "./core-state.ts";
 import type {
-	ActiveRevalidation,
 	ClientCtx,
+	NavExit,
+	NavMachine,
+	RefreshRun,
 	RevalidationExit,
 	RevalidationWaiter,
 } from "./ctx.ts";
 import { RevalidationError } from "./errors.ts";
 import { reportFailure } from "./events.ts";
-import type { FreshnessTransition } from "./freshness.ts";
+import type { FreshnessEvent } from "./freshness.ts";
 import {
-	abandonAttempt,
-	checkStartableAttempt,
-	deriveRevalidationSlice,
-	failAttempt,
 	getFreshnessAttempt,
-	getFreshnessDemand,
-	registerDemand,
-	retireDemand,
-	satisfyDemand,
-	settleDemandQueries,
-	startAttempt,
+	getDebounceOwner,
+	getRefreshOwner,
+	getRefreshRun,
 } from "./freshness.ts";
-import type { HostUnsettledTraversal } from "./host.ts";
-import { cancelActiveImmediateReconciliation } from "./immediate-reconciliation.ts";
+import { sameHistoryLocation } from "./history.ts";
+import type { HostHistoryEntry, HostUnsettledTraversal } from "./host.ts";
+import { runHostEffect } from "./host.ts";
+import { syncInvalidatedLayers } from "./immediate-reconciliation.ts";
+import { closeRetiredNavigation, retirePendingNavRead } from "./nav.ts";
+import {
+	awaitMountedHistoryEntry,
+	requestDocumentLoad,
+} from "./navigation-host.ts";
 import { previewPage, runPageCommit } from "./page-commit.ts";
+import type { Preparation, PreparedPage } from "./prepare.ts";
 import { startPreparation } from "./prepare.ts";
-import { refreshActiveQueries } from "./queries.ts";
+import {
+	prepareQueryRetirement,
+	refreshActiveQueries,
+	retireQueriesForRefresh,
+	retireSelectedQueries,
+} from "./queries.ts";
+import type { RetiredQueries } from "./queries.ts";
+import { bindFreshness } from "./refresh-waiters.ts";
+import type { RouteTimeMillis } from "./route-cache.ts";
 import {
 	recordBuildSkewAndRetire,
+	readRouteTimeMillis,
+	earliestPreparationTimeMillis,
 	retainCommittedFrameOutputs,
-	retireAllRouteCache,
+	prepareRouteRetirement,
+	retireRouteReads,
 } from "./route-cache.ts";
 import { checkScopeClosed, closeScope } from "./runtime.ts";
-import { getCoreState, updateState } from "./state.ts";
+import {
+	getCoreState,
+	updateState,
+	publishPageState,
+	syncDeferredMutationRefresh,
+} from "./state.ts";
 import {
 	checkNavigableOrigin,
 	readDestination,
 	resolveHttpRedirectUrl,
 } from "./targets.ts";
-import type { PendingNav } from "./types.ts";
+import type { ClientEvent, Retired } from "./transitions.ts";
+import { canStartAttempt, installClientEvent } from "./transitions.ts";
 
 /*
 Revalidation: demands for fresh data and the independent Effect fiber that
-satisfies them outside `navMachine`. Manual and focus demands debounce by 8 ms
-via `ctx.revalidationDebounce` (`Effect.sleep`) so demands in one turn share
-one read; a mutation's demand starts immediately.
+satisfies them outside the navigation slot. Manual and focus demands debounce by 8 ms
+with an attempt-owned timer so demands in one turn share
+one read. A mutation's demand starts immediately.
 */
 
 export const REVALIDATION_DEBOUNCE_MILLIS = 8;
-
-/** Writes the public revalidation state from the freshness facts. */
-function syncRevalidationState(ctx: ClientCtx): void {
-	const current = getCoreState(ctx).revalidation;
-	const next = deriveRevalidationSlice({ facts: ctx.freshness, current });
-	if (next === current) {
-		return;
-	}
-	updateState(ctx, (state) => {
-		return {
-			...state,
-			revalidation: deriveRevalidationSlice({
-				facts: ctx.freshness,
-				current: state.revalidation,
-			}),
-		};
-	});
-}
 
 function recordLastResult(ctx: ClientCtx, exit: RevalidationExit): void {
 	updateState(ctx, (state) => {
@@ -94,76 +98,202 @@ function recordLastResult(ctx: ClientCtx, exit: RevalidationExit): void {
 	});
 }
 
-/** Stores the new facts, runs the completions, and starts an attempt when the transition asks for one. */
-export function applyFreshness(
+/** Detached completions belong to this event even when a listener starts another refresh. */
+function applyFreshness(
 	ctx: ClientCtx,
-	transition: FreshnessTransition,
-): void {
-	ctx.freshness = transition.facts;
-	syncRevalidationState(ctx);
-	for (const completion of transition.completions) {
-		completion();
+	event: FreshnessEvent,
+	exit: RevalidationExit = Exit.succeed({ kind: "revalidated" }),
+) {
+	const previous = ctx.decisions.freshness;
+	const transition = installClientEvent(ctx, { kind: "freshness", event });
+	if (transition.facts === previous) {
+		return;
 	}
-	if (transition.shouldStartAttempt) {
-		startAttemptNow(ctx);
+	const bound = bindFreshness(transition, exit);
+	bound.release();
+	if (transition.syncLayers) {
+		syncInvalidatedLayers(ctx);
 	}
+	publishPageState(ctx);
+	bound.deliver();
+	startAttemptNow(ctx);
+}
+
+/** Retiring loaders can itself publish idle layer state without changing
+ * which navigation requested the handoff. */
+export function captureNavigationIntent(ctx: ClientCtx): () => boolean {
+	const { navigation, navigationIntent, generation } = ctx.decisions;
+	return () => {
+		return (
+			ctx.decisions.lifecycle !== "disposed" &&
+			ctx.decisions.generation === generation &&
+			ctx.decisions.navigationIntent === navigationIntent &&
+			ctx.decisions.navigation === navigation
+		);
+	};
+}
+
+/** Layer cleanup can publish a new revision without replacing either the
+ * mounted page read or its history entry. Retiring a generation also leaves
+ * its last frame mounted until another read commits. */
+export function getMountedDeparture(
+	ctx: ClientCtx,
+	departure: CommittedFrame | undefined,
+): CommittedFrame | undefined {
+	const { frame } = getCoreState(ctx);
+	return ctx.decisions.lifecycle === "ready" &&
+		frame !== undefined &&
+		departure !== undefined &&
+		frame.generation === departure.generation &&
+		frame.readSequence === departure.readSequence &&
+		frame.href === departure.href &&
+		frame.entryKey === departure.entryKey &&
+		frame.historyStateRevision === departure.historyStateRevision &&
+		frame.entryNavigationIndex === departure.entryNavigationIndex &&
+		frame.entryPosition?.epoch === departure.entryPosition?.epoch &&
+		frame.entryPosition?.index === departure.entryPosition?.index
+		? frame
+		: undefined;
+}
+
+/** A successor intent, a different page read or a changed entry revokes a handoff. */
+export function captureHandoff(ctx: ClientCtx): () => boolean {
+	const current = captureNavigationIntent(ctx);
+	const departure = getCoreState(ctx).frame;
+	return () => current() && getMountedDeparture(ctx, departure) !== undefined;
 }
 
 /** Reloads the host's current URL as a document after client navigation cannot complete. */
 export function reloadDocument(
 	ctx: ClientCtx,
 	cause: unknown,
-	leaving?: {
-		readonly nav: PendingNav;
-		readonly unsettledTraversal: HostUnsettledTraversal;
-	},
-): void {
+	navExit?: NavExit,
+): "requested" | "refused" | "superseded" {
+	const ownsHandoff = captureHandoff(ctx);
 	applyFreshness(
 		ctx,
-		retireDemand(
-			ctx.freshness,
-			Exit.fail(new RevalidationError({ reason: "page", cause })),
-		),
+		{ kind: "retire" },
+		Exit.fail(new RevalidationError({ reason: "page", cause })),
 	);
 	reportFailure(ctx, "nav", cause);
-	const reloaded =
-		leaving === undefined
-			? ctx.host.reloadDocument()
-			: ctx.host.leaveDocument({
-					load: { kind: "reload" },
-					pendingNav: leaving.nav,
-					unsettledTraversal: leaving.unsettledTraversal,
-				});
+	// Freshness waiters and failure listeners can synchronously navigate.
+	if (!ownsHandoff()) {
+		return "superseded";
+	}
+	const reloaded = runHostEffect(() => ctx.host.reloadDocument());
 	if (Result.isFailure(reloaded)) {
 		reportFailure(ctx, "nav", reloaded.failure);
-		return;
+		return ownsHandoff() ? "refused" : "superseded";
 	}
-	cancelActiveImmediateReconciliation(ctx);
+	if (ownsHandoff()) {
+		retireDocumentReads(ctx, { navExit });
+	}
+	return "requested";
 }
 
-export function cancelScheduledRevalidation(ctx: ClientCtx): void {
-	ctx.revalidationDebounce.cancel();
-}
-
-/** Cancels any running revalidation fiber without touching `navMachine`. */
-export function cancelActiveRevalidation(
+/** Revoke publication before cache eviction or cleanup can invoke application
+ * code. Complete only the captured reads after the caller retires its other
+ * selections. A navigation to a different page keeps its own attempt. */
+export function retireMountedPageReads(
 	ctx: ClientCtx,
-	options?: { readonly abandonRunningAttempt?: boolean },
+	options: {
+		readonly skipRevalidate: boolean;
+		readonly exit?: RevalidationExit;
+	},
+	planned?: Retired,
+): () => void {
+	const frame = getCoreState(ctx).frame;
+	const retired =
+		planned ??
+		installClientEvent(ctx, {
+			kind: "invalidate",
+			generation: "keep",
+			mounted: {
+				skipRevalidate: options.skipRevalidate,
+				readSequence: frame?.readSequence,
+			},
+		});
+	const immediate = retired.reconciliation;
+	const transition =
+		retired.freshness === undefined
+			? undefined
+			: bindFreshness(
+					retired.freshness,
+					options.exit ?? Exit.succeed({ kind: "cancelled" }),
+				);
+	return () => {
+		if (immediate !== undefined) {
+			closeScope(immediate.scope);
+		}
+		transition?.release();
+		syncInvalidatedLayers(ctx);
+		if (transition !== undefined) {
+			publishPageState(ctx);
+			transition.deliver();
+		}
+	};
+}
+
+/** Retire reads when the host accepts departure or cannot restore the
+ * mounted entry. A failed restoration preserves the next queued request. */
+export function retireDocumentReads(
+	ctx: ClientCtx,
+	options: {
+		readonly exit?: RevalidationExit;
+		readonly navExit?: NavExit | undefined;
+		readonly movement?: HostUnsettledTraversal | void;
+		readonly unrestored?: Extract<NavMachine, { kind: "unrestored" }>;
+	} = {},
 ): void {
-	const active = ctx.activeRevalidation;
-	if (active === undefined) {
+	const {
+		exit = Exit.succeed({ kind: "cancelled" } as const),
+		navExit = Exit.succeed({ kind: "superseded" } as const),
+		unrestored,
+	} = options;
+	const { navigation, navigationIntent } = ctx.decisions;
+	const retired = installClientEvent(ctx, {
+		...(unrestored ??
+			({
+				kind: "depart",
+				movement: options.movement ?? undefined,
+			} as const)),
+		readSequence: getCoreState(ctx).frame?.readSequence,
+	});
+	if (retired === undefined) {
 		return;
 	}
-	ctx.activeRevalidation = undefined;
-	closeScope(active.scope);
-	if (options?.abandonRunningAttempt === true) {
-		const attempt = getFreshnessAttempt(ctx.freshness);
-		if (
-			attempt.phase === "running" &&
-			attempt.executor === "revalidation"
-		) {
-			applyFreshness(ctx, abandonAttempt(ctx.freshness));
+	const finish = retireMountedPageReads(
+		ctx,
+		{ skipRevalidate: true, exit },
+		retired,
+	);
+	publishPageState(
+		ctx,
+		Exit.isFailure(navExit) || navExit.value.kind === "cancelled"
+			? { lastNavResult: navExit }
+			: {},
+	);
+	closeRetiredNavigation(
+		{ navigation, navigationIntent },
+		{ kind: unrestored?.kind ?? "depart", exit: navExit },
+	);
+	if (retired.queries !== undefined) {
+		const retiredQueries = retireSelectedQueries(
+			ctx,
+			"pending",
+			retired.queries,
+		);
+		for (const query of retiredQueries.queries) {
+			query.finishRetirement();
 		}
+	}
+	finish();
+}
+
+/** A direct history edit can invalidate the pending page read. */
+export function abandonActiveRevalidation(ctx: ClientCtx): void {
+	if (getRefreshOwner(ctx.decisions.freshness) !== undefined) {
+		applyFreshness(ctx, { kind: "abandon" });
 	}
 }
 
@@ -204,26 +334,31 @@ export function registerRevalidationDemand(
 		readonly skipWorkIndicator: boolean;
 		readonly waiter: RevalidationWaiter | undefined;
 		readonly afterSequence?: number;
-		readonly endpoints?: ReadonlySet<string>;
+		readonly retiredQueries?: RetiredQueries;
+		readonly releaseRetiredReadsFn?: () => void;
+		readonly writeBarrier?: boolean;
 		readonly invalidation?: ConfirmedInvalidation;
 	},
 ): void {
-	// Mutation redirects retire the old data before starting their own read.
-	// Repeating that here would retire the redirect's fresh response as well.
-	if (input.afterSequence === undefined) {
-		invalidateMountedRecords(ctx, input.invalidation?.unaffected);
-		if (
-			getCoreState(ctx).lifecycle === "ready" &&
-			input.endpoints === undefined
-		) {
-			retireAllRouteCache(ctx);
-		}
-	}
 	if (getCoreState(ctx).lifecycle !== "ready") {
+		input.releaseRetiredReadsFn?.();
 		input.waiter?.(Exit.interrupt());
 		return;
 	}
+	const deferred =
+		input.retiredQueries?.scope !== "selected" &&
+		input.invalidation === undefined
+			? ctx.decisions.deferredMutationRefresh
+			: undefined;
 	function waiter(exit: RevalidationExit): void {
+		if (
+			deferred !== undefined &&
+			Exit.isSuccess(exit) &&
+			exit.value.kind === "revalidated" &&
+			installClientEvent(ctx, { kind: "full-refresh-complete", deferred })
+		) {
+			syncDeferredMutationRefresh(ctx);
+		}
 		if (
 			!Cause.hasInterruptsOnly(
 				Exit.isFailure(exit) ? exit.cause : Cause.empty,
@@ -249,77 +384,161 @@ export function registerRevalidationDemand(
 		}
 		input.waiter?.(exit);
 	}
-	const queryRead = Symbol();
-	const transition = registerDemand(ctx.freshness, {
-		sequence: input.afterSequence ?? ++ctx.lastSequence,
-		waiter,
-		skipWorkIndicator: input.skipWorkIndicator,
-		scoped:
-			input.endpoints !== undefined || input.invalidation !== undefined,
-		queryRead,
-	});
-	ctx.freshness = transition.facts;
-	const reads = refreshActiveQueries(ctx, input);
-	if (reads.length === 0) {
-		ctx.freshness = settleDemandQueries(
-			ctx.freshness,
+	const queryRead = Scope.forkUnsafe(ctx.scope, "sequential");
+	const debounce = input.immediate
+		? undefined
+		: ctx.runtime.createTimerHandle();
+	const frame = getCoreState(ctx).frame;
+	const retired = installClientEvent(ctx, {
+		kind: "refresh",
+		unaffected: input.invalidation?.unaffected,
+		afterSequence: input.afterSequence,
+		mounted: input.writeBarrier
+			? { readSequence: frame?.readSequence, skipRevalidate: false }
+			: undefined,
+		navigation: input.writeBarrier
+			? prepareNavRetirement(ctx, "restart")
+			: undefined,
+		queries:
+			input.retiredQueries === undefined
+				? prepareQueryRetirement(input.invalidation)
+				: undefined,
+		routes:
+			input.afterSequence === undefined &&
+			input.retiredQueries === undefined
+				? prepareRouteRetirement()
+				: undefined,
+		request: {
+			debounce,
+			waiter,
+			skipWorkIndicator: input.skipWorkIndicator,
+			scoped:
+				input.retiredQueries?.scope === "selected" ||
+				input.invalidation !== undefined,
 			queryRead,
-			Exit.succeed({ kind: "revalidated" }),
-		).facts;
-	} else {
+		},
+	});
+	if (retired === undefined) {
+		closeScope(queryRead);
+		input.releaseRetiredReadsFn?.();
+		input.waiter?.(Exit.interrupt());
+		return;
+	}
+	const releaseMounted = retireMountedPageReads(
+		ctx,
+		{ skipRevalidate: false },
+		retired,
+	);
+	const finishNav = retirePendingNavRead(ctx, retired.navigation);
+	const releaseRoutes =
+		retired.routes === undefined
+			? undefined
+			: retireRouteReads(ctx, undefined, undefined, retired.routes);
+	const retiredQueries = retireQueriesForRefresh(ctx, input, retired.queries);
+	if (input.afterSequence === undefined) {
+		ctx.syncLiveInvalidation();
+	}
+	releaseRoutes?.();
+	releaseMounted();
+	input.releaseRetiredReadsFn?.();
+	const reads = refreshActiveQueries(ctx, retiredQueries);
+	if (reads.length !== 0) {
 		ctx.runtime.forkInScope(
-			ctx.scope,
+			queryRead,
 			Effect.map(awaitFreshReads(reads), (exit) => {
 				applyFreshness(
 					ctx,
-					settleDemandQueries(ctx.freshness, queryRead, exit),
+					{
+						kind: "queries",
+						queryRead,
+						result:
+							Exit.isSuccess(exit) &&
+							exit.value.kind === "revalidated"
+								? "revalidated"
+								: "failed",
+					},
+					exit,
 				);
 			}),
 		);
 	}
-	cancelScheduledRevalidation(ctx);
-	if (!transition.shouldStartAttempt) {
-		syncRevalidationState(ctx);
-		return;
+	finishNav?.();
+	if (
+		debounce !== undefined &&
+		getDebounceOwner(ctx.decisions.freshness) === debounce
+	) {
+		debounce.schedule(
+			REVALIDATION_DEBOUNCE_MILLIS,
+			() => {
+				applyFreshness(ctx, {
+					kind: "debounce-elapsed",
+					owner: debounce,
+				});
+			},
+			(cause) => {
+				applyFreshness(
+					ctx,
+					{ kind: "debounce-failed", owner: debounce },
+					Exit.fail(new RevalidationError({ reason: "page", cause })),
+				);
+			},
+		);
 	}
-	if (input.immediate) {
-		syncRevalidationState(ctx);
+	if (reads.length === 0) {
+		applyFreshness(ctx, {
+			kind: "queries",
+			queryRead,
+			result: "revalidated",
+		});
+	} else {
+		publishPageState(ctx);
 		startAttemptNow(ctx);
-		return;
 	}
-	ctx.revalidationDebounce.schedule(REVALIDATION_DEBOUNCE_MILLIS, () => {
-		startAttemptNow(ctx);
-	});
-	syncRevalidationState(ctx);
 }
 
-/** An acknowledged write is a barrier even for a page that was already
- * preparing. Replace old reads while preserving navigation intent and waiters.
- * A mutation redirect has already started its own post-write read. */
+/** A write that may have committed invalidates even a pending page read.
+ * Restart the read and preserve the navigation and its waiters. A mutation
+ * redirect has already started a fresh read. */
 export function registerWriteRevalidation(
 	ctx: ClientCtx,
 	input: {
 		readonly skipWorkIndicator: boolean;
 		readonly waiter: RevalidationWaiter | undefined;
 		readonly afterSequence?: number;
+		readonly retiredQueries?: RetiredQueries;
 		readonly invalidation?: ConfirmedInvalidation;
 	},
 ): void {
-	const barrier =
-		getCoreState(ctx).frame?.coherence !== undefined &&
-		input.afterSequence === undefined;
+	const barrier = input.afterSequence === undefined;
 	const pending = barrier ? getActiveCandidate(ctx) : undefined;
 	// Live events address subscribed results. A mutation additionally needs
 	// the page middleware to run, even when every loader can be skipped.
 	if (
 		input.invalidation?.source === "live" &&
 		pending === undefined &&
-		ctx.activeImmediateReconciliation === undefined &&
-		ctx.freshness.state.kind === "idle" &&
+		ctx.decisions.reconciliation === undefined &&
+		ctx.decisions.freshness.state.kind === "idle" &&
 		!checkMountedRecordsAffected(ctx, input.invalidation)
 	) {
-		retireAllRouteCache(ctx);
-		const reads = refreshActiveQueries(ctx, input);
+		const retired = installClientEvent(ctx, {
+			kind: "invalidate",
+			generation: "keep",
+			queries: prepareQueryRetirement(input.invalidation),
+			routes: prepareRouteRetirement(),
+		});
+		const releaseRoutes = retireRouteReads(
+			ctx,
+			undefined,
+			undefined,
+			retired.routes,
+		);
+		const retiredQueries = retireQueriesForRefresh(
+			ctx,
+			input,
+			retired.queries,
+		);
+		releaseRoutes();
+		const reads = refreshActiveQueries(ctx, retiredQueries);
 		ctx.runtime.forkInScope(
 			ctx.scope,
 			Effect.map(awaitFreshReads(reads), (exit) => {
@@ -334,85 +553,93 @@ export function registerWriteRevalidation(
 		);
 		return;
 	}
-	if (barrier) {
-		cancelActiveImmediateReconciliation(ctx);
-		cancelActiveRevalidation(ctx, { abandonRunningAttempt: true });
-	}
-	registerRevalidationDemand(ctx, { ...input, immediate: true });
-	if (pending !== undefined && getActiveCandidate(ctx) === pending) {
-		ctx.restartPendingNav();
-	}
-}
-
-/** Starts the attempt for the outstanding demand when nothing else blocks it. */
-function startAttemptNow(ctx: ClientCtx): void {
-	const coreState = getCoreState(ctx);
-	if (
-		ctx.revalidationDebounce.checkPending() ||
-		coreState.lifecycle !== "ready" ||
-		coreState.frame === undefined ||
-		ctx.host.checkReturningHistory() ||
-		ctx.navMachine.kind === "disposed" ||
-		!checkStartableAttempt(ctx.freshness)
-	) {
-		return;
-	}
-	const demand = getFreshnessDemand(ctx.freshness);
-	if (demand === null) {
-		return;
-	}
-	const activeNav = getActiveCandidate(ctx);
-	ctx.freshness = startAttempt(
-		ctx.freshness,
-		activeNav === undefined ? "revalidation" : "navigation",
-	);
-	syncRevalidationState(ctx);
-	// A subscriber can start a navigation or dispose the client during publication.
-	if (
-		!checkNavIdle(ctx) ||
-		getFreshnessAttempt(ctx.freshness).phase !== "running"
-	) {
-		return;
-	}
-	startIndependentRevalidation(ctx, {
-		skipWorkIndicator: demand.skipWorkIndicator,
+	registerRevalidationDemand(ctx, {
+		...input,
+		immediate: true,
+		writeBarrier: barrier,
 	});
 }
 
-function startIndependentRevalidation(
-	ctx: ClientCtx,
-	input: { readonly skipWorkIndicator: boolean },
-): void {
-	if (ctx.navMachine.kind === "disposed") {
+/** Starts the attempt for the outstanding demand when nothing else blocks it. */
+export function startAttemptNow(ctx: ClientCtx): void {
+	if (!canStartAttempt(ctx.decisions)) {
 		return;
 	}
-	const position = ctx.host.readHistoryEntry();
-	if (Result.isFailure(position)) {
+	const pending = ctx.decisions.freshness;
+	const returning = Result.try(() => ctx.host.checkReturningHistory());
+	if (
+		pending !== ctx.decisions.freshness ||
+		!canStartAttempt(ctx.decisions)
+	) {
+		return;
+	}
+	if (Result.isFailure(returning)) {
 		applyFreshness(
 			ctx,
-			failAttempt(
-				ctx.freshness,
-				Exit.fail(
-					new RevalidationError({
-						reason: "page",
-						cause: position.failure,
-					}),
-				),
+			{ kind: "retire" },
+			Exit.fail(
+				new RevalidationError({
+					reason: "page",
+					cause: returning.failure,
+				}),
 			),
 		);
 		return;
 	}
-	cancelActiveRevalidation(ctx);
-	const scope = Scope.forkUnsafe(ctx.scope, "sequential");
-	const run: ActiveRevalidation = {
-		scope,
-		generation: ctx.generation,
-		skipWorkIndicator: input.skipWorkIndicator,
-		href: position.success.href,
-		historyState: position.success.userState,
-	};
-	ctx.activeRevalidation = run;
-	const singleAttempt = executeRevalidationAttempt(ctx, run);
+	const returningHistory = returning.success;
+	const executor: Extract<
+		ClientEvent,
+		{ kind: "start-attempt" }
+	>["executor"] =
+		ctx.decisions.navigation.kind === "running"
+			? { kind: "navigation" }
+			: {
+					kind: "revalidation",
+					owner: Symbol(),
+					scope: Scope.forkUnsafe(ctx.scope, "sequential"),
+					locationChanged: Deferred.makeUnsafe<void>(),
+				};
+	const start = installClientEvent(ctx, {
+		kind: "start-attempt",
+		executor,
+		returningHistory,
+	});
+	if (start === "idle") {
+		if (executor.kind === "revalidation") {
+			closeScope(executor.scope);
+		}
+		return;
+	}
+	publishPageState(ctx);
+	if (
+		start.kind === "revalidation" &&
+		getRefreshRun(ctx.decisions.freshness) === start
+	) {
+		startIndependentRevalidation(ctx, start);
+	}
+}
+
+/** Fragments and history state are loader inputs. Only path or search changes
+ * require a different server read. The preview must also name the live entry. */
+function decideRefreshLocation(input: {
+	readonly expected: HostHistoryEntry;
+	readonly observed: HostHistoryEntry;
+}): "read" | "assemble" | "continue" {
+	const { expected, observed } = input;
+	if (
+		readDestination(new URL(expected.href)) !==
+		readDestination(new URL(observed.href))
+	) {
+		return "read";
+	}
+	return sameHistoryLocation(input) ? "continue" : "assemble";
+}
+
+function startIndependentRevalidation(ctx: ClientCtx, run: RefreshRun): void {
+	// A retry is a new server request, even when a schedule delayed it.
+	const singleAttempt = Effect.suspend(() =>
+		executeRevalidationAttempt(ctx, run),
+	);
 	const schedule = ctx.options.revalidationRetrySchedule;
 	const withRetries: Effect.Effect<void, RevalidationError> =
 		schedule === undefined
@@ -422,353 +649,421 @@ function startIndependentRevalidation(
 						unknown,
 						RevalidationError
 					>,
-					while: (error) => error.reason !== "build-skew",
+					while: (error) => {
+						return (
+							getRefreshOwner(ctx.decisions.freshness) ===
+								run.owner && error.reason !== "build-skew"
+						);
+					},
 				});
 	const handled = withRetries.pipe(
-		Effect.catch((error) => {
+		Effect.catchCause((cause) => {
 			return Effect.sync(() => {
-				if (ctx.activeRevalidation === run) {
-					ctx.activeRevalidation = undefined;
+				if (getRefreshOwner(ctx.decisions.freshness) !== run.owner) {
+					closeScope(run.scope);
+					return;
 				}
-				closeScope(run.scope);
-				const attempt = getFreshnessAttempt(ctx.freshness);
-				if (
-					attempt.phase === "running" &&
-					attempt.executor === "revalidation"
-				) {
-					applyFreshness(
-						ctx,
-						failAttempt(ctx.freshness, Exit.fail(error)),
-					);
-				}
-			});
-		}),
-		Effect.onInterrupt(() => {
-			return Effect.sync(() => {
-				closeScope(run.scope);
-				if (ctx.activeRevalidation === run) {
-					ctx.activeRevalidation = undefined;
-				}
+				const error = Cause.findError(cause);
+				const exit = Cause.hasInterruptsOnly(cause)
+					? Exit.succeed({ kind: "cancelled" as const })
+					: Exit.fail(
+							Result.isSuccess(error)
+								? error.success
+								: new RevalidationError({
+										reason: "page",
+										cause: Cause.squash(cause),
+									}),
+						);
+				applyFreshness(
+					ctx,
+					{
+						kind: "finish-refresh",
+						owner: run.owner,
+						outcome: "failed",
+					},
+					exit,
+				);
 			});
 		}),
 	);
-	ctx.runtime.forkInScope(
-		run.scope,
-		handled as Effect.Effect<void, never, never>,
-	);
+	ctx.runtime.forkInScope(run.scope, handled);
 }
 
 function executeRevalidationAttempt(
 	ctx: ClientCtx,
-	run: ActiveRevalidation,
+	run: RefreshRun,
 ): Effect.Effect<void, RevalidationError> {
 	function checkStillActive(): boolean {
-		return !checkScopeClosed(run.scope) && ctx.activeRevalidation === run;
-	}
-
-	function finish(): void {
-		if (ctx.activeRevalidation === run) {
-			ctx.activeRevalidation = undefined;
-		}
-		closeScope(run.scope);
+		return (
+			!checkScopeClosed(run.scope) &&
+			getRefreshOwner(ctx.decisions.freshness) === run.owner
+		);
 	}
 
 	function cancelRevalidation(): void {
-		finish();
-		const attempt = getFreshnessAttempt(ctx.freshness);
-		if (
-			attempt.phase === "running" &&
-			attempt.executor === "revalidation"
-		) {
-			applyFreshness(
-				ctx,
-				failAttempt(ctx.freshness, Exit.succeed({ kind: "cancelled" })),
-			);
-		}
+		applyFreshness(
+			ctx,
+			{
+				kind: "finish-refresh",
+				owner: run.owner,
+				outcome: "failed",
+			},
+			Exit.succeed({ kind: "cancelled" }),
+		);
 	}
 
-	const url = new URL(run.href);
+	// Loader and hook callbacks are bound to a single location. A local
+	// edit wakes this loop even if one of those callbacks never settles.
+	function publishRefresh(input: {
+		readonly outcome: PreparedPage;
+		readonly target: HostHistoryEntry;
+		readonly attempt: Deferred.Deferred<void>;
+	}) {
+		const { outcome, target, attempt } = input;
+		return runPageCommit(ctx, {
+			scope: run.scope,
+			prepared: outcome,
+			reason: "revalidation",
+			next: previewPage({
+				prepared: outcome,
+				href: target.href,
+				historyEntryKey: target.entryKey,
+				historyState: target.userState,
+				reason: "revalidation",
+			}),
+			commitNowFn: () => {
+				if (
+					!checkStillActive() ||
+					!checkNavIdle(ctx) ||
+					getCoreState(ctx).lifecycle !== "ready" ||
+					outcome.generation !== ctx.generation
+				) {
+					return undefined;
+				}
+				const position = runHostEffect(() =>
+					ctx.host.readHistoryEntry(),
+				);
+				if (!checkStillActive()) {
+					return undefined;
+				}
+				if (Result.isFailure(position)) {
+					return Result.fail({
+						stage: "commit",
+						cause: position.failure,
+					});
+				}
+				if (
+					run.locationChanged !== attempt ||
+					decideRefreshLocation({
+						expected: target,
+						observed: position.success,
+					}) !== "continue"
+				) {
+					return undefined;
+				}
+				return commitFrame(ctx, {
+					prepared: outcome,
+					source: {
+						kind: "refresh",
+						owner: run.owner,
+					},
+					href: target.href,
+					historyState: target.userState,
+					reason: "revalidation",
+					documentUpdate: "apply",
+					historyEntry: { kind: "adopt", expected: target },
+					scrollIntent: undefined,
+				});
+			},
+		});
+	}
+
+	function useRead(preparation: Preparation, initial: HostHistoryEntry) {
+		return Effect.gen(function* () {
+			let active = preparation;
+			let location = initial;
+			let signal = changed;
+			while (checkStillActive()) {
+				const target = location;
+				const attempt = signal;
+				const retarget = Effect.as(Deferred.await(attempt), {
+					kind: "retarget",
+				} as const);
+				const outcome = yield* Effect.raceFirst(
+					active.outcome,
+					retarget,
+				);
+				if (!checkStillActive()) {
+					return;
+				}
+				if (
+					outcome.kind === "redirect" &&
+					ctx.decisions.navigationIntent.kind === "deferred"
+				) {
+					cancelRevalidation();
+					return;
+				}
+				let observed =
+					outcome.kind === "redirect"
+						? yield* Effect.result(awaitMountedHistoryEntry(ctx))
+						: runHostEffect(() => ctx.host.readHistoryEntry());
+				if (!checkStillActive()) {
+					return;
+				}
+				if (Result.isFailure(observed)) {
+					return yield* Effect.fail(
+						new RevalidationError({
+							reason: "page",
+							cause: observed.failure,
+						}),
+					);
+				}
+				if (
+					outcome.kind !== "retarget" &&
+					attempt === run.locationChanged &&
+					decideRefreshLocation({
+						expected: target,
+						observed: observed.success,
+					}) === "continue"
+				) {
+					switch (outcome.kind) {
+						case "invalidated-prefetch":
+						case "aborted":
+							cancelRevalidation();
+							return;
+						case "failure":
+							return yield* Effect.fail(
+								new RevalidationError({
+									reason: "page",
+									cause: outcome.cause,
+								}),
+							);
+						case "document":
+							return yield* Effect.fail(
+								new RevalidationError({
+									reason: "page",
+									cause: new Error(
+										"The page request answered with a response that is not Vorma's.",
+									),
+								}),
+							);
+						case "build-skew":
+							recordBuildSkewAndRetire(ctx, outcome.skew);
+							return yield* Effect.fail(
+								new RevalidationError({
+									reason: "build-skew",
+									cause: new Error(BUILD_REFUSAL_MSG),
+								}),
+							);
+						case "redirect": {
+							// A link can be waiting for the host to restore history
+							// without having started a navigation candidate yet.
+							if (
+								ctx.decisions.navigationIntent.kind ===
+								"deferred"
+							) {
+								cancelRevalidation();
+								return;
+							}
+							const redirect = resolveHttpRedirectUrl({
+								location: outcome.location,
+								baseUrl: outcome.baseUrl,
+								fragmentSourceHref: target.href,
+							});
+							if (Result.isFailure(redirect)) {
+								return yield* Effect.fail(
+									new RevalidationError({
+										reason: "page",
+										cause: redirect.failure,
+									}),
+								);
+							}
+							const handoff = captureHandoff(ctx);
+							if (
+								!checkNavigableOrigin(
+									redirect.success,
+									observed.success.href,
+								)
+							) {
+								const loaded = requestDocumentLoad(ctx, {
+									load: {
+										kind: "replace",
+										href: redirect.success.href,
+									},
+								});
+								if (!checkStillActive()) {
+									return;
+								}
+								if (!handoff()) {
+									// A local edit can supersede the handoff without
+									// taking over this independent refresh.
+									cancelRevalidation();
+									return;
+								}
+								if (Result.isFailure(loaded)) {
+									applyFreshness(
+										ctx,
+										{
+											kind: "finish-refresh",
+											owner: run.owner,
+											outcome: "failed",
+										},
+										Exit.fail(
+											new RevalidationError({
+												reason: "page",
+												cause: loaded.failure.cause,
+											}),
+										),
+									);
+								} else {
+									retireDocumentReads(ctx);
+								}
+								return;
+							}
+							applyFreshness(
+								ctx,
+								{
+									kind: "finish-refresh",
+									owner: run.owner,
+									outcome: "redirect",
+								},
+								Exit.succeed({ kind: "cancelled" }),
+							);
+							if (!handoff()) {
+								return;
+							}
+							void ctx.startRedirectNav({
+								href: redirect.success.href,
+								skipWorkIndicator: run.skipWorkIndicator,
+								read: "shared",
+							});
+							return;
+						}
+						case "prepared": {
+							const decision = yield* Effect.raceFirst(
+								publishRefresh({ outcome, target, attempt }),
+								retarget,
+							);
+							if (decision.kind === "committed") {
+								closeScope(run.scope);
+								const committedFrame = decision.frame;
+								retainCommittedFrameOutputs(ctx, {
+									frame: committedFrame,
+									generation: run.generation,
+								});
+								ctx.immediatePacks.registerServerPacks(
+									ctx,
+									outcome,
+								);
+								return;
+							}
+							if (!checkStillActive()) {
+								closeScope(run.scope);
+								return;
+							}
+							if (
+								decision.kind !== "retarget" &&
+								attempt === run.locationChanged
+							) {
+								if (decision.kind === "failure") {
+									return yield* Effect.fail(
+										new RevalidationError({
+											reason: "page",
+											cause: decision.cause,
+										}),
+									);
+								}
+								if (decision.kind === "cancelled") {
+									cancelRevalidation();
+									return;
+								}
+							}
+							observed = runHostEffect(() =>
+								ctx.host.readHistoryEntry(),
+							);
+							if (!checkStillActive()) {
+								return;
+							}
+							if (Result.isFailure(observed)) {
+								return yield* Effect.fail(
+									new RevalidationError({
+										reason: "page",
+										cause: observed.failure,
+									}),
+								);
+							}
+							if (
+								decision.kind === "superseded" &&
+								attempt === run.locationChanged &&
+								decideRefreshLocation({
+									expected: target,
+									observed: observed.success,
+								}) === "continue"
+							) {
+								cancelRevalidation();
+								return;
+							}
+						}
+					}
+				}
+				signal = run.locationChanged;
+				switch (
+					decideRefreshLocation({
+						expected: target,
+						observed: observed.success,
+					})
+				) {
+					case "read":
+						applyFreshness(ctx, {
+							kind: "finish-refresh",
+							owner: run.owner,
+							outcome: "destination-changed",
+						});
+						return;
+					case "assemble":
+						location = observed.success;
+						active = active.forFullPage({
+							url: new URL(location.href),
+							historyState: location.userState,
+						});
+						break;
+					case "continue":
+						break;
+				}
+			}
+		});
+	}
+	const changed = run.locationChanged;
+	const initial = runHostEffect(() => ctx.host.readHistoryEntry());
+	if (!checkStillActive()) {
+		return Effect.void;
+	}
+	if (Result.isFailure(initial)) {
+		return Effect.fail(
+			new RevalidationError({ reason: "page", cause: initial.failure }),
+		);
+	}
+	const url = new URL(initial.success.href);
 
 	return Effect.acquireUseRelease(
 		Effect.sync(() => {
 			return startPreparation(ctx, {
 				owner: run.scope,
 				url,
-				requestKind: "revalidation",
-				historyState: run.historyState,
-				mayPrestartClientLoaders: true,
+				plan: installClientEvent(ctx, {
+					kind: "prepare",
+					intent: { kind: "refresh" },
+				}),
+				historyState: initial.success.userState,
 			});
 		}),
-		(preparation) => {
-			return Effect.gen(function* () {
-				const outcome = yield* preparation.outcome;
-				if (!checkStillActive()) {
-					return;
-				}
-
-				switch (outcome.kind) {
-					case "invalidated-prefetch":
-					case "aborted":
-						finish();
-						if (
-							getFreshnessAttempt(ctx.freshness).phase ===
-								"running" &&
-							ctx.activeRevalidation === undefined &&
-							checkNavIdle(ctx)
-						) {
-							applyFreshness(ctx, abandonAttempt(ctx.freshness));
-						}
-						return;
-					case "failure":
-						return yield* Effect.fail(
-							new RevalidationError({
-								reason: "page",
-								cause: outcome.cause,
-							}),
-						);
-					case "document":
-						return yield* Effect.fail(
-							new RevalidationError({
-								reason: "page",
-								cause: new Error(
-									"The page request answered with a response that is not Vorma's.",
-								),
-							}),
-						);
-					case "build-skew":
-						recordBuildSkewAndRetire(ctx, outcome.skew);
-						return yield* Effect.fail(
-							new RevalidationError({
-								reason: "build-skew",
-								cause: new Error(BUILD_REFUSAL_MSG),
-							}),
-						);
-					case "redirect": {
-						const target = resolveHttpRedirectUrl({
-							location: outcome.location,
-							baseUrl: outcome.baseUrl,
-							fragmentSourceHref: url.href,
-						});
-						if (Result.isFailure(target)) {
-							return yield* Effect.fail(
-								new RevalidationError({
-									reason: "page",
-									cause: target.failure,
-								}),
-							);
-						}
-						finish();
-						if (
-							!checkNavigableOrigin(
-								target.success,
-								ctx.host.getCurrentHref(),
-							)
-						) {
-							const loaded = ctx.host.leaveDocument({
-								load: {
-									kind: "replace",
-									href: target.success.href,
-								},
-							});
-							if (Result.isFailure(loaded)) {
-								applyFreshness(
-									ctx,
-									failAttempt(
-										ctx.freshness,
-										Exit.fail(
-											new RevalidationError({
-												reason: "page",
-												cause: loaded.failure,
-											}),
-										),
-									),
-								);
-							} else {
-								cancelActiveImmediateReconciliation(ctx);
-								applyFreshness(
-									ctx,
-									retireDemand(
-										ctx.freshness,
-										Exit.succeed({ kind: "cancelled" }),
-									),
-								);
-							}
-							return;
-						}
-						applyFreshness(
-							ctx,
-							retireDemand(
-								ctx.freshness,
-								Exit.succeed({ kind: "cancelled" }),
-							),
-						);
-						void ctx.startRedirectNav({
-							href: target.success.href,
-							skipWorkIndicator: run.skipWorkIndicator,
-							read: "shared",
-						});
-						return;
-					}
-					case "prepared": {
-						let committedTransition:
-							| FreshnessTransition
-							| undefined;
-						const decision = yield* runPageCommit(ctx, {
-							scope: run.scope,
-							prepared: outcome,
-							reason: "revalidation",
-							next: previewPage({
-								prepared: outcome,
-								href: run.href,
-								historyEntryKey:
-									getCoreState(ctx).frame?.entryKey,
-								historyState: run.historyState,
-								reason: "revalidation",
-							}),
-							commitNowFn: () => {
-								if (
-									!checkStillActive() ||
-									!checkNavIdle(ctx) ||
-									getCoreState(ctx).lifecycle !== "ready" ||
-									outcome.generation !== ctx.generation
-								) {
-									return undefined;
-								}
-								const position = ctx.host.readHistoryEntry();
-								if (
-									Result.isSuccess(position) &&
-									readDestination(
-										new URL(position.success.href),
-									) !== readDestination(url)
-								) {
-									return undefined;
-								}
-								return commitFrame(ctx, {
-									prepared: outcome,
-									beforePublishFn: () => {
-										if (ctx.activeRevalidation === run) {
-											ctx.activeRevalidation = undefined;
-										}
-										cancelActiveImmediateReconciliation(
-											ctx,
-										);
-										if (outcome.error === undefined) {
-											committedTransition = satisfyDemand(
-												ctx.freshness,
-												{
-													sequence:
-														outcome.readSequence,
-												},
-											);
-											ctx.freshness =
-												committedTransition.facts;
-										} else if (
-											getFreshnessAttempt(ctx.freshness)
-												.phase === "running"
-										) {
-											committedTransition = failAttempt(
-												ctx.freshness,
-												Exit.fail(
-													new RevalidationError({
-														reason: "page",
-														cause: outcome.error
-															.error,
-													}),
-												),
-											);
-											ctx.freshness =
-												committedTransition.facts;
-										}
-										return {
-											revalidation:
-												deriveRevalidationSlice({
-													facts: ctx.freshness,
-													current:
-														getCoreState(ctx)
-															.revalidation,
-												}),
-										};
-									},
-									href: run.href,
-									historyState: run.historyState,
-									reason: "revalidation",
-									documentUpdate: "apply",
-									historyEntry: { kind: "adopt" },
-									scrollIntent: undefined,
-									stateFields: {},
-								});
-							},
-						});
-						if (decision.kind === "committed") {
-							finish();
-							const committedFrame = decision.frame;
-							if (committedTransition !== undefined) {
-								for (const completion of committedTransition.completions) {
-									completion();
-								}
-								if (committedTransition.shouldStartAttempt) {
-									startAttemptNow(ctx);
-								}
-							}
-							retainCommittedFrameOutputs(ctx, {
-								frame: committedFrame,
-								prepared: outcome,
-								generation: run.generation,
-							});
-							ctx.immediatePacks.registerServerPacks(
-								ctx,
-								outcome,
-							);
-							return;
-						}
-						if (checkScopeClosed(run.scope)) {
-							finish();
-							return;
-						}
-						switch (decision.kind) {
-							case "cancelled":
-								cancelRevalidation();
-								return;
-							case "superseded":
-								finish();
-								if (
-									checkNavIdle(ctx) &&
-									ctx.activeRevalidation === undefined
-								) {
-									applyFreshness(
-										ctx,
-										abandonAttempt(ctx.freshness),
-									);
-								}
-								return;
-							case "failure":
-								if (decision.stage === "document") {
-									reloadDocument(ctx, decision.cause);
-								}
-								return yield* Effect.fail(
-									new RevalidationError({
-										reason: "page",
-										cause: decision.cause,
-									}),
-								);
-						}
-					}
-				}
-			});
-		},
+		(preparation) => useRead(preparation, initial.success),
 		(preparation) => {
 			return Effect.sync(() => {
 				closeScope(preparation.scope);
 			});
 		},
 	);
-}
-
-/** Starts an attempt for an outstanding demand unless history restoration or disposal blocks it. */
-export function maybeStartAttempt(ctx: ClientCtx): void {
-	if (ctx.navMachine.kind === "idle" || ctx.navMachine.kind === "running") {
-		startAttemptNow(ctx);
-	}
 }
 
 /**
@@ -797,22 +1092,28 @@ export function checkRevalidationOptions(
  * A local transition has no new answer. Its oldest reused output can already
  * be due for revalidation. Ignore outputs hidden by a view failure.
  */
-function readFocusPreparationTime(frame: CommittedFrame): number {
-	const serverPreparedAt = frame.cacheWrite.firstPreparedAt;
-	if (serverPreparedAt !== undefined) {
-		return serverPreparedAt;
+function readFocusPreparationTimeMillis(
+	frame: CommittedFrame,
+): RouteTimeMillis {
+	const serverPreparedAtMillis = frame.cacheWrite.firstPreparedAtMillis;
+	if (serverPreparedAtMillis !== undefined) {
+		return serverPreparedAtMillis;
 	}
-	let oldest = frame.preparedAt;
-	for (const [index, preparedAt] of frame.reusedLayerPreparedAt ?? []) {
+	let oldestMillis = frame.preparedAtMillis;
+	for (const [index, preparedAtMillis] of frame.reusedLayerPreparedAtMillis ??
+		[]) {
 		const entry = frame.entries[index];
 		if (
 			entry !== undefined &&
 			(entry.hasClientLoader || frame.records[index]?.hasServerLoader)
 		) {
-			oldest = Math.min(oldest, preparedAt);
+			oldestMillis = earliestPreparationTimeMillis({
+				mounted: oldestMillis,
+				reused: preparedAtMillis,
+			});
 		}
 	}
-	return oldest;
+	return oldestMillis;
 }
 
 /** Handles a host focus or visibility revalidation signal when the current page is stale. */
@@ -829,13 +1130,29 @@ export function handleFocusRevalidation(ctx: ClientCtx): void {
 		frame === undefined ||
 		coreState.lifecycle !== "ready" ||
 		!checkNavIdle(ctx) ||
-		getFreshnessAttempt(ctx.freshness).phase === "running" ||
-		getFreshnessAttempt(ctx.freshness).phase === "awaiting-queries" ||
-		coreState.apiEndpointCalls.some((call) => call.kind === "mutation") ||
-		ctx.runtime.monotonicTimeMillis() - readFocusPreparationTime(frame) <
-			staleMillis
+		getFreshnessAttempt(ctx.decisions.freshness).phase === "running" ||
+		getFreshnessAttempt(ctx.decisions.freshness).phase ===
+			"awaiting-queries" ||
+		coreState.apiEndpointCalls.some((call) => call.kind === "mutation")
 	) {
 		return;
+	}
+	if (staleMillis > 0) {
+		const preparedAtMillis = readFocusPreparationTimeMillis(frame);
+		if (preparedAtMillis === "unavailable") {
+			return;
+		}
+		const previous = ctx.decisions;
+		const nowMillis = readRouteTimeMillis(ctx);
+		if (
+			nowMillis === "unavailable" ||
+			nowMillis - preparedAtMillis < staleMillis ||
+			// A clock callback can start a newer read or navigation.
+			ctx.decisions !== previous ||
+			getCoreState(ctx) !== coreState
+		) {
+			return;
+		}
 	}
 	registerRevalidationDemand(ctx, {
 		immediate: false,

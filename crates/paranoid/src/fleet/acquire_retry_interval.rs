@@ -13,7 +13,8 @@ pub struct PgAcquireRetryInterval {
 }
 
 impl PgAcquireRetryInterval {
-	/// Validates a positive base interval whose full ±25% jitter range fits the local clock.
+	/// Require a positive interval. Its full ±25% jitter range must fit both
+	/// the local clock and a durable retry on the PostgreSQL clock.
 	pub fn new(duration: Duration) -> Result<Self, InvalidInputError> {
 		if duration.is_zero() {
 			return Err(InvalidInputError::new(
@@ -21,11 +22,14 @@ impl PgAcquireRetryInterval {
 				"acquire retry interval must be positive",
 			));
 		}
-		if primitives_rs::time::Deadline::new_after(
-			acquire_retry_jitter(duration, None).upper_bound(),
-		)
-		.is_err()
-		{
+		let upper_bound = acquire_retry_jitter(duration, None).upper_bound();
+		if upper_bound > crate::contract::constants::MAX_DATABASE_DELAY {
+			return Err(InvalidInputError::new(
+				"acquire_retry_interval",
+				"jittered acquire retry interval exceeds the database clock domain",
+			));
+		}
+		if primitives_rs::time::Deadline::new_after(upper_bound).is_err() {
 			return Err(InvalidInputError::new(
 				"acquire_retry_interval",
 				"jittered acquire retry interval exceeds the local monotonic clock domain",

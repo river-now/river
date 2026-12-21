@@ -159,8 +159,8 @@ pub struct ApiTypescriptConfig {
 /// The result of generating a standalone API client.
 #[derive(Debug, Clone)]
 pub struct ApiTypescriptSummary {
-	/// Canonical endpoint contract version embedded in the client.
-	pub api_version: String,
+	/// Endpoint versions indexed by HTTP method, one space and the declared pattern.
+	pub endpoint_versions: std::collections::BTreeMap<String, String>,
 	/// Path to the generated standalone TypeScript client.
 	pub api_module_out_file: PathBuf,
 }
@@ -188,15 +188,14 @@ pub(crate) async fn generate_api_typescript_until_cancelled(
 		.declaration;
 	let api_module_out_file = normalize_lexical_path(&root_dir.join(&config.tsgen_out_dir))
 		.join(crate::contract::API_MODULE_FILE_NAME);
-	let api_version = contract
+	let versions = contract
 		.contract
 		.client_contract()
-		.map_err(|error| BuildError::Contract(error.to_string()))?
-		.api_version;
-	let source = crate::tsgen::render_api_typescript(&contract.contract, &api_version)?;
+		.map_err(|error| BuildError::Contract(error.to_string()))?;
+	let source = crate::tsgen::render_api_typescript(&contract.contract, &versions)?;
 	crate::tsgen::write_generated_types_atomically(&[(&api_module_out_file, &source)])?;
 	Ok(ApiTypescriptSummary {
-		api_version,
+		endpoint_versions: versions.endpoint_versions,
 		api_module_out_file,
 	})
 }

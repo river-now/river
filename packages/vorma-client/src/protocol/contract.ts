@@ -4,6 +4,7 @@ Canonical protocol, DOM, header, query-key, and browser-state names for
 `crates/vorma-contract/src/contract.rs` and `crates/vorma-contract/src/lib.rs`.
 */
 
+const HTTP_METHOD_POST = "POST";
 const PROTOCOL_VERSION_HEADER = "x-vorma-protocol-version";
 const API_VERSION_HEADER = "x-vorma-api-version";
 const CONTRACT_VERSION_HEADER = "x-vorma-contract-version";
@@ -13,7 +14,19 @@ const CONTENT_TYPE_HEADER = "content-type";
 
 /** Request and response vocabulary shared by the browser and the server. */
 export const HTTP_PROTOCOL = {
-	version: "4",
+	version: "5",
+	requiresServerRead: "requiresServerRead",
+	prohibitsReuse: "prohibitsReuse",
+	absentApiVersion: "absent",
+	unversioned: "unversioned",
+	postMethod: HTTP_METHOD_POST,
+	maxEndpointRedirects: 20,
+	responseKind: { json: "json", stream: "event-stream" },
+	cachePolicy: {
+		publicReuse: "publicReuse",
+		noStore: "noStore",
+	},
+	conditionalHeaders: ["if-none-match", "if-modified-since"],
 	coherence: {
 		fields: {
 			page: "coherence",
@@ -26,7 +39,7 @@ export const HTTP_PROTOCOL = {
 		maxHeaderBytes: 6144,
 		live: {
 			path: "/.vorma/coherence",
-			method: "POST",
+			method: HTTP_METHOD_POST,
 			header: "live",
 			maxTokens: 128,
 			maxBytes: 262144,
@@ -36,12 +49,27 @@ export const HTTP_PROTOCOL = {
 		},
 	},
 	fetch: {
+		cache: {
+			default: "default",
+			revalidate: "no-cache",
+			reload: "reload",
+		},
 		redirect: { error: "error", manual: "manual" },
 		opaqueRedirect: "opaqueredirect",
 	},
 	bundledRuntime: "bundled",
 	eventStream: {
 		data: "data",
+		projection: {
+			cursorPattern: /^([1-9][0-9]{0,38})\.(0|[1-9][0-9]{0,18})$/u,
+			kind: "kind",
+			value: "projection",
+			after: "after",
+			snapshot: "snapshot",
+			update: "update",
+			current: "current",
+			reset: "reset",
+		},
 		error: "declared-error",
 		end: "end",
 		defaultFrameSize: 1_048_576,
@@ -56,6 +84,7 @@ export const HTTP_PROTOCOL = {
 	headerFlagValue: "1",
 	mediaTypes: {
 		json: "application/json",
+		jsonSuffix: "+json",
 		html: "text/html",
 		text: "text/plain",
 	},
@@ -72,6 +101,10 @@ export const HTTP_PROTOCOL = {
 		clientAcceptsRedirect: "x-vorma-accepts-client-redirect",
 	},
 	responseHeaders: {
+		cacheControl: "cache-control",
+		etag: "etag",
+		lastModified: "last-modified",
+		vary: "vary",
 		coherenceToken: "x-vorma-coherence-token",
 		invalidated: "x-vorma-invalidated",
 		contentType: CONTENT_TYPE_HEADER,
@@ -81,6 +114,7 @@ export const HTTP_PROTOCOL = {
 		apiVersion: API_VERSION_HEADER,
 		protocolVersion: PROTOCOL_VERSION_HEADER,
 
+		apiRedirectVersion: "x-vorma-api-redirect-version",
 		apiVersionRejected: "x-vorma-api-version-rejected",
 		buildSkew: "x-vorma-build-skew",
 		clientRedirect: "x-vorma-redirect",
@@ -113,8 +147,13 @@ export const SEARCH_PROTOCOL = {
 	maxArrayLength: 0xffff_ffff,
 } as const;
 
+export const QUERY_CACHE_FAILURE_SOURCE = "query-cache";
+export const ROUTE_CACHE_FAILURE_SOURCE = "route-cache";
+
 /** Subsystem that reported an unhandled or observational client failure. */
 export type FailureSource =
+	| typeof QUERY_CACHE_FAILURE_SOURCE
+	| typeof ROUTE_CACHE_FAILURE_SOURCE
 	| "live-invalidation"
 	| "theme"
 	| "boot"
@@ -181,11 +220,16 @@ export const POINTER_TYPES = {
 	touch: "touch",
 } as const;
 
+/** WebKit documents a 350 ms double-tap window. Allow time for a later
+ * click task but bound speculation even when the browser sends no click.
+ * https://webkit.org/blog/5610/more-responsive-tapping-on-ios/ */
+export const TOUCH_PREFETCH_GRACE_MILLIS = 500;
+
 /** Browser events used to distinguish link navigation and prefetch gestures. */
 export const LINK_INTERACTION_EVENTS = {
 	click: "click",
 	pointerDown: SCROLL_RESTORATION_STOP_EVENTS.pointerdown,
-	pointerMove: "pointermove",
+	pointerUp: "pointerup",
 	keyDown: SCROLL_RESTORATION_STOP_EVENTS.keydown,
 	dragStart: "dragstart",
 	pointerEnter: "pointerenter",
@@ -193,6 +237,7 @@ export const LINK_INTERACTION_EVENTS = {
 	focus: "focus",
 	blur: "blur",
 	touchStart: SCROLL_RESTORATION_STOP_EVENTS.touchstart,
+	touchEnd: "touchend",
 	pointerCancel: "pointercancel",
 	touchCancel: "touchcancel",
 } as const;

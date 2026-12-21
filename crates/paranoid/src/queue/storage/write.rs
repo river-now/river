@@ -3,7 +3,7 @@
 use crate::contract::constants as c;
 use crate::db::audited_sql::{PgClockMicrosSql, PgStatementMicrosSql};
 use crate::db::bytea::Bytea;
-use crate::db::{AuditedSql, Database, PortableQuery, Tx, Write, owned_portable_query};
+use crate::db::{AuditedSql, BorrowedTx, Database, PortableQuery, Tx, Write, owned_portable_query};
 use crate::error::ParanoidError;
 use crate::installation::context::RuntimeContext;
 use crate::installation::format_fence::{check_row_format_version, write_format_version};
@@ -474,11 +474,16 @@ pub(in crate::queue) async fn complete_with<R, E>(
 	tx: &mut Tx<'_, Write>,
 	ctx: &RuntimeContext,
 	claim: &ClaimedJob,
-	finalize_fn: impl AsyncFnOnce(&mut Tx<'_, Write>) -> Result<R, E>,
+	finalize_fn: impl AsyncFnOnce(BorrowedTx<'_, '_>) -> Result<R, E>,
 ) -> Result<R, crate::TaskError<E>> {
 	match complete(&mut *tx, ctx, claim).await? {
 		OwnedJobUpdate::NotRunning => Err(crate::TaskError::ClaimLost),
-		OwnedJobUpdate::Applied(()) => finalize_fn(tx).await.map_err(crate::TaskError::callback),
+		OwnedJobUpdate::Applied(()) => {
+			ctx.lifecycle.admit_callback(tx);
+			finalize_fn(BorrowedTx(tx))
+				.await
+				.map_err(crate::TaskError::callback)
+		}
 	}
 }
 

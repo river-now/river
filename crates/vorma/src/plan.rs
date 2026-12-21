@@ -39,6 +39,7 @@ use crate::search::SearchShape;
 
 /// The application's declarations, shared by every plan.
 pub(crate) struct Declarations<State> {
+	pub(crate) endpoint_versions: Arc<std::collections::BTreeMap<String, String>>,
 	pub(crate) task_middlewares: Vec<TaskMiddleware<State>>,
 	pub(crate) views: Vec<View<State>>,
 	pub(crate) not_found_view: Option<NotFoundView<State>>,
@@ -155,7 +156,9 @@ impl<State> ViewKind<State> {
 	}
 }
 
-pub(crate) struct ApiEndpointNode<State> {
+pub(crate) struct ApiEndpointNode<State, Version = http::HeaderValue> {
+	pub(crate) version: Version,
+	pub(crate) additional: std::collections::HashMap<http::HeaderValue, ApiEndpointNode<State>>,
 	pub(crate) compiled_pattern: FlatPattern,
 	pub(crate) declaration: ApiEndpoint<State>,
 	pub(crate) input: ApiEndpointInputPlan,
@@ -173,7 +176,34 @@ pub(crate) enum ApiEndpointInputPlan {
 	FormData(FormInputLimits),
 }
 
+impl<State> ApiEndpointNode<State, ()> {
+	fn bind(mut self, version: &str, problems: &mut Vec<String>) -> ApiEndpointNode<State> {
+		let mut additional = std::collections::HashMap::new();
+		for (frozen, implementation) in std::mem::take(&mut self.declaration.additional) {
+			if let Some(node) = compile_endpoints(&[implementation], problems).pop() {
+				let variant = node.bind(&frozen, problems);
+				additional.insert(variant.version.clone(), variant);
+			}
+		}
+		ApiEndpointNode {
+			version: http::HeaderValue::try_from(version).expect("verified hex endpoint version"),
+			additional,
+			compiled_pattern: self.compiled_pattern,
+			declaration: self.declaration,
+			input: self.input,
+		}
+	}
+}
+
 impl<State> ApiEndpointNode<State> {
+	pub(crate) fn serving(&self, version: &http::HeaderValue) -> Option<&Self> {
+		if self.version == *version {
+			Some(self)
+		} else {
+			self.additional.get(version)
+		}
+	}
+
 	pub(crate) fn search_shape(&self) -> Option<&SearchShape> {
 		match &self.input {
 			ApiEndpointInputPlan::Search(shape) => Some(shape),
@@ -181,6 +211,45 @@ impl<State> ApiEndpointNode<State> {
 			| ApiEndpointInputPlan::Json
 			| ApiEndpointInputPlan::FormData(_) => None,
 		}
+	}
+}
+
+impl<State> ServingPlan<State> {
+	pub(crate) fn operation_access(&self) -> Vec<crate::OperationAccess> {
+		use crate::{AccessInfo, OperationAccess};
+		let views = self.view_nodes.iter().map(|node| OperationAccess::View {
+			pattern: node.pattern,
+			access: node
+				.kind
+				.server_loader()
+				.map_or(AccessInfo::Public, |loader| loader.server.rule.info.clone()),
+		});
+		let not_found = self
+			.not_found_view
+			.iter()
+			.map(|node| OperationAccess::NotFound {
+				access: node
+					.server_loader()
+					.map_or(AccessInfo::Public, |loader| loader.rule.info.clone()),
+			});
+		let endpoints = self.api_endpoint_nodes.iter().map(|node| {
+			let version = |value: &http::HeaderValue| {
+				value
+					.to_str()
+					.expect("validated endpoint version")
+					.to_owned()
+			};
+			let mut additional_versions: Vec<_> = node.additional.keys().map(version).collect();
+			additional_versions.sort_unstable();
+			OperationAccess::Endpoint {
+				method: node.declaration.method.clone(),
+				pattern: node.declaration.pattern,
+				primary_version: version(&node.version),
+				additional_versions,
+				access: node.declaration.rule.info.clone(),
+			}
+		});
+		views.chain(not_found).chain(endpoints).collect()
 	}
 }
 
@@ -195,14 +264,14 @@ pub(crate) struct MiddlewareNode<State> {
 /// One matched view position and the params and splat values of its own pattern.
 pub(crate) struct ViewPosition<'plan, State> {
 	pub(crate) node: &'plan ViewNode<State>,
-	pub(crate) decoded_match: DecodedMatch,
+	pub(crate) decoded_match: Result<DecodedMatch, PathWireError>,
 }
 
 /// The target of a request that matches a Vorma pattern.
 pub(crate) enum ClassifiedRequest<'plan, State> {
 	ApiEndpoint {
 		node: &'plan ApiEndpointNode<State>,
-		decoded_match: DecodedMatch,
+		decoded_match: Result<DecodedMatch, PathWireError>,
 	},
 	/// Outermost to innermost.
 	View {
@@ -210,22 +279,9 @@ pub(crate) enum ClassifiedRequest<'plan, State> {
 	},
 }
 
-/// A decode failure belongs to the winning pattern, including its response
-/// contract and the version checks that precede any dispatch.
-pub(crate) enum MatchDecodeError {
-	ApiEndpoint(PathWireError),
-	View(PathWireError),
-}
-
-impl std::fmt::Display for MatchDecodeError {
-	fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		match self {
-			Self::ApiEndpoint(error) | Self::View(error) => error.fmt(formatter),
-		}
-	}
-}
-
 pub(crate) struct ServingPlan<State> {
+	#[cfg(feature = "coherence")]
+	pub(crate) query_rules: HashMap<http::HeaderValue, Arc<crate::access::Rule<State>>>,
 	pub(crate) snapshot: Arc<BuildSnapshot>,
 	view_nodes: Vec<ViewNode<State>>,
 	view_matcher: NestedMatcher<usize>,
@@ -448,25 +504,19 @@ impl std::error::Error for ServingPlanError {}
 fn compile_endpoints<State>(
 	declarations: &[ApiEndpoint<State>],
 	problems: &mut Vec<String>,
-) -> Vec<ApiEndpointNode<State>> {
+) -> Vec<ApiEndpointNode<State, ()>> {
 	let mut endpoints = Vec::new();
 	for declaration in declarations {
 		let describe_declaration = || declaration.describe();
 		#[cfg(feature = "coherence")]
-		if declaration.tracked {
-			if declaration.types.response_kind == crate::ApiEndpointResponseKind::EventStream {
-				problems.push(format!(
-					"{}: track_dependencies requires a JSON endpoint",
-					describe_declaration()
-				));
-			} else if declaration.kind == crate::ApiEndpointKind::Query
-				&& declaration.types.output == std::any::TypeId::of::<()>()
-			{
-				problems.push(format!(
-					"{}: track_dependencies requires a query output other than ()",
-					describe_declaration()
-				));
-			}
+		if declaration.tracked
+			&& declaration.kind == crate::ApiEndpointKind::Query
+			&& declaration.types.output == std::any::TypeId::of::<()>()
+		{
+			problems.push(format!(
+				"{}: tracked_query requires a query output other than ()",
+				describe_declaration()
+			));
 		}
 		if let Err(error) = vorma_contract::validate_endpoint_method(
 			declaration.kind,
@@ -527,6 +577,8 @@ fn compile_endpoints<State>(
 		};
 		match compile_api_pattern(declaration.pattern) {
 			Ok(compiled_pattern) => endpoints.push(ApiEndpointNode {
+				version: (),
+				additional: Default::default(),
 				compiled_pattern,
 				declaration: declaration.clone(),
 				input,
@@ -571,7 +623,7 @@ pub(crate) fn compile_middlewares<State>(
 
 fn check_get_endpoint_view_ties<State>(
 	view_nodes: &[ViewNode<State>],
-	endpoints: &[ApiEndpointNode<State>],
+	endpoints: &[ApiEndpointNode<State, ()>],
 	problems: &mut Vec<String>,
 ) {
 	let mut get_endpoints = endpoints
@@ -608,7 +660,7 @@ struct CompiledServingPlanParts<State> {
 	view_matcher: NestedMatcher<usize>,
 	view_by_authored_pattern: HashMap<&'static str, usize>,
 	not_found_view: Option<NotFoundViewNode<State>>,
-	api_endpoint_nodes: Vec<ApiEndpointNode<State>>,
+	api_endpoint_nodes: Vec<ApiEndpointNode<State, ()>>,
 	api_endpoint_matchers: HashMap<Method, FlatMatcher<usize>>,
 	api_endpoint_by_method_and_pattern: HashMap<(Method, &'static str), usize>,
 	middleware: Vec<MiddlewareNode<State>>,
@@ -694,13 +746,35 @@ impl<State> ServingPlan<State> {
 			let shell = parts.view_by_authored_pattern[pack.shell_pattern.as_str()];
 			parts.view_nodes[shell].packs.push(pack.id);
 		}
+		let mut problems = Vec::new();
+		let api_endpoint_nodes: Vec<_> = parts
+			.api_endpoint_nodes
+			.into_iter()
+			.map(|node| {
+				let key = format!("{} {}", node.declaration.method, node.declaration.pattern);
+				node.bind(&declarations.endpoint_versions[&key], &mut problems)
+			})
+			.collect();
+		if !problems.is_empty() {
+			return Err(ServingPlanError { problems });
+		}
 		Ok(Self {
+			#[cfg(feature = "coherence")]
+			query_rules: api_endpoint_nodes
+				.iter()
+				.filter(|node| {
+					node.declaration.tracked
+						&& node.declaration.kind == crate::ApiEndpointKind::Query
+				})
+				.flat_map(|node| std::iter::once(node).chain(node.additional.values()))
+				.map(|node| (node.version.clone(), node.declaration.rule.clone()))
+				.collect(),
 			snapshot,
 			view_nodes: parts.view_nodes,
 			view_matcher: parts.view_matcher,
 			view_by_authored_pattern: parts.view_by_authored_pattern,
 			not_found_view: parts.not_found_view,
-			api_endpoint_nodes: parts.api_endpoint_nodes,
+			api_endpoint_nodes,
 			api_endpoint_matchers: parts.api_endpoint_matchers,
 			api_endpoint_by_method_and_pattern: parts.api_endpoint_by_method_and_pattern,
 			middleware: parts.middleware,
@@ -869,12 +943,14 @@ impl<State> ServingPlan<State> {
 	/// specific pattern wins, by [`compare_matching_patterns`]. Serving plan
 	/// compilation rejects a `GET` endpoint and a view pattern that can match
 	/// one path and that are equally specific, so no tie occurs.
+	/// An invalid path segment still belongs to its winning pattern. Retain
+	/// the entire chain so middleware and access checks use the same route.
 	/// `None` for a request that matches no pattern.
 	pub(crate) fn classify(
 		&self,
 		method: &Method,
 		path: &str,
-	) -> Result<Option<ClassifiedRequest<'_, State>>, MatchDecodeError> {
+	) -> Option<ClassifiedRequest<'_, State>> {
 		let endpoint = self
 			.api_endpoint_matchers
 			.get(method)
@@ -895,25 +971,21 @@ impl<State> ServingPlan<State> {
 					}) != Ordering::Greater
 				});
 			if wins {
-				return Ok(Some(ClassifiedRequest::ApiEndpoint {
+				return Some(ClassifiedRequest::ApiEndpoint {
 					node: &self.api_endpoint_nodes[*endpoint.value],
-					decoded_match: decode_match(&endpoint.params, &endpoint.splat_values)
-						.map_err(MatchDecodeError::ApiEndpoint)?,
-				}));
+					decoded_match: decode_match(&endpoint.params, &endpoint.splat_values),
+				});
 			}
 		}
-		let Some(matches) = view else {
-			return Ok(None);
-		};
+		let matches = view?;
 		let mut positions = Vec::with_capacity(matches.len());
 		for matched in matches {
 			positions.push(ViewPosition {
 				node: &self.view_nodes[*matched.value],
-				decoded_match: decode_match(&matched.params, &matched.splat_values)
-					.map_err(MatchDecodeError::View)?,
+				decoded_match: decode_match(&matched.params, &matched.splat_values),
 			});
 		}
-		Ok(Some(ClassifiedRequest::View { positions }))
+		Some(ClassifiedRequest::View { positions })
 	}
 
 	/// The task middleware for a request, in declaration order. A request must

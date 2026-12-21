@@ -9,6 +9,8 @@ export const MAX_TIMER_MILLIS = 2_147_483_647;
 /** Default capacity for bounded event streams. */
 export const DEFAULT_EVENT_BUFFER_SIZE = 64;
 
+export const DOM_EVENT_ABORT = "abort";
+
 export const DOM_EVENT_FOCUS = "focus";
 
 export const DOM_EVENT_VISIBILITY_CHANGE = "visibilitychange";
@@ -69,6 +71,7 @@ export type ReadableFetchMode =
 
 export const FETCH_MODE_NO_CORS = "no-cors";
 export const FETCH_CACHE_NO_STORE = "no-store";
+export const FETCH_CACHE_ONLY_IF_CACHED = "only-if-cached";
 
 export const HTTP_HEADER_ACCEPT = "accept";
 

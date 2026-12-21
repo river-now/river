@@ -18,6 +18,7 @@ import { getBootMetadata } from "./boot-metadata.ts";
 import { pageSubmission } from "./coherence.ts";
 import type { BootMetadata, ClientCtx } from "./ctx.ts";
 import {
+	prohibitsResponseReuse,
 	readClientRedirect,
 	readResponseText,
 	responseMediaType,
@@ -30,11 +31,13 @@ export type PageRead<Payload = NavPayload> =
 	| {
 			readonly kind: "payload";
 			readonly payload: Payload;
+			readonly prohibitsReuse: boolean;
 			readonly assetBuildId: string;
 	  }
 	/** Vorma's redirect of the read. */
 	| {
 			readonly kind: "redirect";
+			readonly prohibitsReuse: boolean;
 			readonly location: string;
 			readonly baseUrl: URL;
 			readonly status: RedirectStatus;
@@ -104,6 +107,7 @@ function sendPageRead(
 		readonly url: URL;
 		readonly queryKey: string;
 		readonly submission?: ReturnType<typeof pageSubmission>;
+		readonly bypassCache?: boolean | undefined;
 		readonly requestKind: PageRequestKind;
 	},
 ): Effect.Effect<PageRead<PageJson>> {
@@ -144,6 +148,14 @@ function sendPageRead(
 				request: built.success,
 				requestKind: input.requestKind,
 				callId: undefined,
+				// A required refresh must reach the server even after every proof
+				// was retired, or when the mounted proofs exceed one header.
+				bypassCache:
+					input.bypassCache === true ||
+					input.requestKind === "revalidation" ||
+					ctx.decisions.freshness.state.kind === "outstanding" ||
+					(input.requestKind === "nav" &&
+						ctx.coreState.frame?.coherence !== undefined),
 				redirect: HTTP_PROTOCOL.fetch.redirect.manual,
 			});
 			if (sent.kind !== "ok") {
@@ -188,6 +200,9 @@ function sendPageRead(
 			if (!serverBuildId) {
 				return { kind: "document" };
 			}
+			const prohibitsReuse =
+				ctx.options.prepareRequestFn !== undefined ||
+				prohibitsResponseReuse(response.headers);
 			const redirect = readClientRedirect(response.headers);
 			if (redirect.kind === "invalid") {
 				return { kind: "failure", cause: redirect.error };
@@ -204,6 +219,7 @@ function sendPageRead(
 				return Result.isSuccess(baseUrl)
 					? {
 							kind: "redirect",
+							prohibitsReuse,
 							location: redirect.location,
 							baseUrl: baseUrl.success,
 							status: redirect.status,
@@ -237,6 +253,7 @@ function sendPageRead(
 			return {
 				kind: "payload",
 				payload: { value: parsed.success, response },
+				prohibitsReuse,
 				// A bundled UI keeps its local asset generation across compatible
 				// server releases. Only browser modules follow the deployment.
 				assetBuildId:
@@ -301,6 +318,7 @@ export function readPage(
 	input: {
 		readonly url: URL;
 		readonly requestKind: Exclude<PageRequestKind, "asset-preload">;
+		readonly bypassCache?: boolean | undefined;
 	},
 ): Effect.Effect<PageRead> {
 	const submission =
@@ -350,6 +368,11 @@ export function readPage(
 			const page = payload.success;
 			return {
 				kind: "payload",
+				prohibitsReuse:
+					read.prohibitsReuse ||
+					page.routes.some(
+						(record) => record.requiresServerRead === true,
+					),
 				payload: pageForHost(
 					ctx,
 					exactBuild || page.coherence === undefined
@@ -395,6 +418,7 @@ export function readAssetPreload(
 				: {
 						kind: "payload",
 						payload: payload.success,
+						prohibitsReuse: read.prohibitsReuse,
 						assetBuildId: read.assetBuildId,
 					};
 		},

@@ -1,24 +1,51 @@
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Result from "effect/Result";
 import * as Scope from "effect/Scope";
 import { compareValuesForStructuralEquality } from "primitives-ts/value-comparison";
-import { TRANSITION_MODE_PROTOCOL } from "../protocol/contract.ts";
+import {
+	ROUTE_CACHE_FAILURE_SOURCE,
+	TRANSITION_MODE_PROTOCOL,
+} from "../protocol/contract.ts";
 import { checkOnlyClientOnlySearchChanged } from "../protocol/search.ts";
 import type { RouteRecord } from "../protocol/wire.ts";
 import { getActiveCandidate } from "./candidate-slot.ts";
-import type { ClientCache } from "./client-cache.ts";
-import { buildCacheKey, createClientCache } from "./client-cache.ts";
+import {
+	canAdoptPrefetch,
+	canRetainOutputs,
+	decideInflightRelease,
+} from "./route-decisions.ts";
+import type {
+	ActivePrefetch,
+	CacheEvent,
+	RetainedEntry,
+	Store,
+	PrefetchAction,
+	PageSelection,
+	RouteDecision,
+	RouteEvent,
+	RouteWrite,
+	WriteState,
+} from "./route-decisions.ts";
+import { installClientEvent } from "./transitions.ts";
+export type { PageSelection } from "./route-decisions.ts";
+import { buildCacheKey } from "./client-cache.ts";
 import { recordPreparedChain } from "./client-loaders.ts";
 import type { CommittedFrame } from "./core-state.ts";
 import type { ClientCtx } from "./ctx.ts";
 import { PrefetchError } from "./errors.ts";
-import { getFreshnessDemand } from "./freshness.ts";
+import { reportFailure } from "./events.ts";
 import type { LayerResources } from "./layer-resources.ts";
 import { retainLayerResources } from "./layer-resources.ts";
 import type { PrefetchWork, Preparation, PreparedPage } from "./prepare.ts";
 import { createPrefetchWork, startPreparation } from "./prepare.ts";
 import type { ClientTimerHandle } from "./runtime.ts";
-import { checkScopeClosed, closeScope, MAX_TIMER_MILLIS } from "./runtime.ts";
+import {
+	addSyncFinalizer,
+	checkScopeClosed,
+	closeScope,
+	MAX_TIMER_MILLIS,
+} from "./runtime.ts";
 import { getCoreState, patchState, reportBuildSkew } from "./state.ts";
 import { readDestination } from "./targets.ts";
 import type { BuildSkew, LayerDataState, PrefetchResult } from "./types.ts";
@@ -29,111 +56,13 @@ layers can outlive that window for stale-while-revalidate. Lookups check the
 clock directly. Timers release unused resources at the retention deadline.
 */
 
-const MAX_RETAINED_DESTINATIONS = 64;
-const MAX_RETAINED_LAYERS = 256;
-
-export type PrefetchExit = Exit.Exit<PrefetchResult, PrefetchError>;
-export type PrefetchObserver = {
-	readonly resolve: (exit: PrefetchExit) => void;
-};
-export type PrefetchEnd = PrefetchExit;
-
-type InflightOwners = {
-	readonly scope: Scope.Closeable;
-	readonly handles: Set<object>;
-	readonly observers: Set<PrefetchObserver>;
-};
-
-/** Explicit state machine for an in-flight destination preparation. */
-export type InflightPrefetchState =
-	| (InflightOwners & {
-			readonly kind: "inflight";
-			readonly phase: "starting";
-	  })
-	| (InflightOwners & {
-			readonly kind: "inflight";
-			readonly phase: "preparing";
-			readonly preparation: Preparation;
-	  })
-	| (InflightOwners & {
-			readonly kind: "inflight";
-			readonly phase: "ready";
-			readonly preparation: Preparation;
-			readonly retention: "held" | "kept";
-	  })
-	| { readonly kind: "ended"; readonly exit: PrefetchEnd };
-
-type InflightEvent =
-	| { readonly kind: "start"; readonly preparation: Preparation }
-	| { readonly kind: "ready" }
-	| { readonly kind: "keep" };
-
-/** Advances an in-flight prefetch through `starting -> preparing -> ready`. */
-export function transitionInflightPrefetch(
-	state: InflightPrefetchState,
-	event: InflightEvent,
-): InflightPrefetchState {
-	if (state.kind !== "inflight") {
-		return state;
-	}
-	switch (event.kind) {
-		case "start":
-			return state.phase === "starting"
-				? {
-						...state,
-						phase: "preparing",
-						preparation: event.preparation,
-					}
-				: state;
-		case "ready":
-			return state.phase === "preparing"
-				? { ...state, phase: "ready", retention: "held" }
-				: state;
-		case "keep":
-			return state.phase === "ready" && state.retention !== "kept"
-				? { ...state, retention: "kept" }
-				: state;
-	}
-}
-
-/** Terminates an in-flight prefetch into `ended`, normalizing pre-start adoption to `superseded`. */
-export function endInflightPrefetch(
-	state: InflightPrefetchState,
-	exit: PrefetchEnd,
-): Extract<InflightPrefetchState, { readonly kind: "ended" }> {
-	if (state.kind === "ended") {
-		return state;
-	}
-	const normalized =
-		state.phase === "starting" &&
-		Exit.isSuccess(exit) &&
-		exit.value.kind === "taken-by-nav"
-			? Exit.succeed<PrefetchResult>({ kind: "superseded" })
-			: exit;
-	return { kind: "ended", exit: normalized };
-}
-
-/** A ready caller can keep one unheld destination until another preparation replaces it. */
-export function decideInflightRelease(
-	state: InflightPrefetchState,
-): "unchanged" | "keep" | "retire" {
-	if (state.kind === "ended" || state.handles.size > 0) {
-		return "unchanged";
-	}
-	return state.phase === "ready" && state.retention === "kept"
-		? "keep"
-		: "retire";
-}
-
-type Retention = {
-	readonly release: () => void;
-	readonly timer: ClientTimerHandle;
-};
-
-type RetainedDestination = Retention & {
-	readonly prepared: PreparedPage;
-	readonly freshUntil: number;
-};
+type PrefetchExit = Exit.Exit<PrefetchResult, PrefetchError>;
+export type PrefetchHandle =
+	| { readonly kind: "hold" }
+	| {
+			readonly kind: "observer";
+			readonly resolve: (exit: PrefetchExit) => void;
+	  };
 
 /** Cached per-layer data snapshot retained independently of ancestor cache opt-in. */
 export type CachedLayerData = {
@@ -144,7 +73,7 @@ export type CachedLayerData = {
 	readonly rawClientOutput: unknown;
 	readonly clientLoaderLocation: PreparedPage["clientLoaderLocation"];
 	readonly layerResources: LayerResources;
-	readonly preparedAt: number;
+	readonly preparedAtMillis: number;
 	readonly readSequence: number;
 	readonly generation: ClientCtx["generation"];
 };
@@ -170,22 +99,27 @@ export function createClientLoaderInputCheck(
 					record === next ||
 					(record.pattern === next.pattern &&
 						compareValuesForStructuralEquality({
+							propertyOrder: "compare",
 							left: record.params,
 							right: next.params,
 						}) &&
 						compareValuesForStructuralEquality({
+							propertyOrder: "compare",
 							left: record.splatValues,
 							right: next.splatValues,
 						}) &&
 						compareValuesForStructuralEquality({
+							propertyOrder: "compare",
 							left: record.searchInput,
 							right: next.searchInput,
 						}) &&
 						compareValuesForStructuralEquality({
+							propertyOrder: "compare",
 							left: record.clientOnlySearchShape,
 							right: next.clientOnlySearchShape,
 						}) &&
 						compareValuesForStructuralEquality({
+							propertyOrder: "compare",
 							left: record.serverOutput,
 							right: next.serverOutput,
 						}))
@@ -196,228 +130,205 @@ export function createClientLoaderInputCheck(
 	};
 }
 
-type RetainedLayer = Retention & {
-	readonly data: CachedLayerData;
-	readonly freshUntil: number;
-	readonly retainUntil: number;
-};
-
 /** Result of looking up a cached layer entry for one destination and route position. */
-export type LayerCacheLookup =
-	| {
-			readonly kind: "fresh";
-			readonly data: CachedLayerData;
-	  }
-	| {
-			readonly kind: "stale";
-			readonly data: CachedLayerData;
-	  };
-
-export type InflightDestinationEntry = {
-	readonly work: PrefetchWork;
-	readonly destination: string;
-	readonly href: string;
-	state: InflightPrefetchState;
+export type LayerCacheLookup = {
+	readonly kind: "fresh" | "stale";
+	readonly key: string;
+	readonly data: CachedLayerData;
 };
 
-export type RouteCacheWrite = {
-	/** Local edits can change the visible destination without changing the inputs of this read. */
-	readonly destination: string;
+export type PrefetchResources = {
+	readonly work: PrefetchWork;
+	readonly href: string;
+	readonly scope: Scope.Closeable;
+};
+
+/** An unavailable clock cannot authorize timed reuse. Keep that fact on
+ * the answer so that a later clock read cannot give it a younger age. */
+export type RouteTimeMillis = number | "unavailable";
+
+export function readRouteTimeMillis(ctx: ClientCtx): RouteTimeMillis {
+	const clock = Result.try(() => ctx.runtime.monotonicTimeMillis());
+	if (Result.isSuccess(clock) && Number.isFinite(clock.success)) {
+		return clock.success;
+	}
+	reportFailure(
+		ctx,
+		ROUTE_CACHE_FAILURE_SOURCE,
+		Result.isFailure(clock)
+			? clock.failure
+			: new RangeError("The route clock returned a non-finite time."),
+	);
+	return "unavailable";
+}
+
+export function earliestPreparationTimeMillis(input: {
+	readonly mounted: RouteTimeMillis | undefined;
+	readonly reused: RouteTimeMillis;
+}): RouteTimeMillis {
+	const { mounted, reused } = input;
+	if (mounted === "unavailable" || reused === "unavailable") {
+		return "unavailable";
+	}
+	return mounted === undefined ? reused : Math.min(mounted, reused);
+}
+
+export type RouteCacheWrite = RouteWrite & {
 	/**
 	 * The first complete page preparation or server reconciliation sets this
 	 * timestamp. A new deployment can delay publication, and invalidation can
 	 * forbid publication. Neither event changes the age of the server answer.
 	 */
-	firstPreparedAt?: number;
-	state:
-		| {
-				readonly kind: "pending";
-				readonly excluded: Map<string, "discard" | "skip-cache">;
-		  }
-		| {
-				readonly kind: "received";
-				readonly records: ReadonlyArray<RouteRecord>;
-		  }
-		| {
-				/** A kept preparation already published its eligible cache entries. */
-				readonly kind: "published";
-				readonly records: ReadonlyArray<RouteRecord>;
-		  }
-		| { readonly kind: "retired" };
+	firstPreparedAtMillis?: RouteTimeMillis;
 };
 
-/** Unified route cache store owned by `ClientCtx`. */
-export type RouteCacheStore = {
-	readonly inflight: Map<string, InflightDestinationEntry>;
-	readonly writes: Set<{ readonly write: RouteCacheWrite }>;
-	readonly destinations: ClientCache<RetainedDestination>;
-	readonly layers: ClientCache<RetainedLayer>;
-};
-
-export type PageSelection = {
-	readonly destinations: ReadonlySet<string>;
-	readonly patterns: ReadonlySet<string>;
-};
-
-function releaseRetention(entry: Retention): void {
-	entry.timer.cancel();
-	entry.release();
+function releaseEntries(entries: ReadonlyArray<RetainedEntry>): void {
+	for (const entry of entries) {
+		entry.timer.cancel();
+		entry.release();
+	}
 }
 
-/** Closing the owner cancels timers and releases retained layers. */
-export function createRouteCacheStore(owner: Scope.Closeable): RouteCacheStore {
+export function changeRouteCache(ctx: ClientCtx, event: CacheEvent) {
+	const decision = installClientEvent(ctx, { kind: "routes", event });
+	if (decision.kind !== "change") {
+		throw new Error("Expected a route cache operation.");
+	}
+	releaseEntries(decision.release);
+	return decision.match;
+}
+
+export function createRouteCacheWrite(
+	destination: string,
+	readSequence: number,
+	initial: WriteState = { kind: "pending", excluded: new Map() },
+): RouteCacheWrite {
 	return {
-		inflight: new Map(),
-		writes: new Set(),
-		destinations: createClientCache<RetainedDestination>({
-			owner,
-			capacity: MAX_RETAINED_DESTINATIONS,
-			onEvictFn: releaseRetention,
-		}),
-		layers: createClientCache<RetainedLayer>({
-			owner,
-			capacity: MAX_RETAINED_LAYERS,
-			onEvictFn: releaseRetention,
-		}),
+		owner: Symbol(),
+		destination,
+		readSequence,
+		initial,
 	};
 }
 
-export function createRouteCacheWrite(destination: string): RouteCacheWrite {
-	return { destination, state: { kind: "pending", excluded: new Map() } };
-}
-
 /** Only a complete page or server reconciliation can establish the age of a shared read. */
-export function recordPagePreparationTime(
+export function recordPagePreparationTimeMillis(
 	ctx: ClientCtx,
 	write: RouteCacheWrite,
-): number {
-	write.firstPreparedAt ??= ctx.runtime.monotonicTimeMillis();
-	return write.firstPreparedAt;
+): RouteTimeMillis {
+	write.firstPreparedAtMillis ??= readRouteTimeMillis(ctx);
+	return write.firstPreparedAtMillis;
 }
 
-/** A speculative read that lost eligibility before adoption must restart.
- * A navigation can finish after eviction without repopulating the cache.
- */
-export function acceptRouteRecords(
+export function beginRouteCacheWrite(
+	ctx: ClientCtx,
 	write: RouteCacheWrite,
-	records: ReadonlyArray<RouteRecord>,
-): boolean {
-	const { state } = write;
-	if (state.kind !== "pending") {
-		return true;
-	}
-	write.state = { kind: "received", records };
-	for (const record of records) {
-		const action = state.excluded.get(record.pattern);
-		if (action !== undefined) {
-			write.state = { kind: "retired" };
-			if (action === "discard") {
-				return false;
-			}
-		}
-	}
-	return true;
+): () => void {
+	const handle = Symbol();
+	installClientEvent(ctx, {
+		kind: "routes",
+		event: { kind: "begin", write, handle },
+	});
+	return () => {
+		installClientEvent(ctx, {
+			kind: "routes",
+			event: { kind: "release", handle },
+		});
+	};
 }
 
-/** Each owner can release its hold independently during a handoff. */
+/** A later hold cannot restore permission after the last owner releases a read. */
 export function holdRouteCacheWrite(
 	ctx: ClientCtx,
 	write: RouteCacheWrite,
 ): () => void {
-	const hold = { write };
-	ctx.routeCache.writes.add(hold);
+	const handle = Symbol();
+	installClientEvent(ctx, {
+		kind: "routes",
+		event: { kind: "hold", owner: write.owner, handle },
+	});
 	return () => {
-		ctx.routeCache.writes.delete(hold);
+		installClientEvent(ctx, {
+			kind: "routes",
+			event: { kind: "release", handle },
+		});
 	};
 }
 
-function retireWrites(
+export function consumeRouteCacheWrite(
 	ctx: ClientCtx,
+	write: RouteCacheWrite,
+): void {
+	installClientEvent(ctx, {
+		kind: "routes",
+		event: { kind: "consume", owner: write.owner },
+	});
+}
+
+export function readRouteWrite(
+	ctx: ClientCtx,
+	write: RouteCacheWrite,
+): WriteState {
+	return (
+		ctx.decisions.routes.writes.get(write.owner)?.state ?? {
+			kind: "retired",
+		}
+	);
+}
+
+/** A retained destination supplies its outputs once to this navigation.
+ * Preserve their original age and read sequence while tracking invalidation
+ * independently of the prefetch and any other mounted copy. */
+export function consumeDestination(
+	ctx: ClientCtx,
+	retained: PreparedPage,
+	scope: Scope.Closeable,
+): RouteCacheWrite {
+	const write = createRouteCacheWrite(
+		retained.cacheWrite.destination,
+		retained.readSequence,
+		{
+			kind: "consumed",
+			patterns: retained.records.map((record) => record.pattern),
+		},
+	);
+	write.firstPreparedAtMillis = retained.preparedAtMillis;
+	addSyncFinalizer(scope, beginRouteCacheWrite(ctx, write));
+	return write;
+}
+
+export function prepareRouteRetirement(
 	selection?: PageSelection,
 	committing?: RouteCacheWrite,
-): void {
-	function retireWrite(write: RouteCacheWrite): void {
-		if (write === committing || write.state.kind === "retired") {
-			return;
-		}
-		const { destination, state } = write;
-		if (
-			selection === undefined ||
-			selection.destinations.has(destination) ||
-			(state.kind !== "pending" &&
-				state.records.some((record) =>
-					selection.patterns.has(record.pattern),
-				))
-		) {
-			write.state = { kind: "retired" };
-		} else if (state.kind === "pending") {
-			const speculative =
-				ctx.routeCache.inflight.get(destination)?.work.cacheWrite ===
-				write;
-			for (const pattern of selection.patterns) {
-				if (!state.excluded.has(pattern)) {
-					state.excluded.set(
-						pattern,
-						speculative ? "discard" : "skip-cache",
-					);
-				}
-			}
-		}
-	}
-	const frame = getCoreState(ctx).frame;
-	if (frame !== undefined) {
-		retireWrite(frame.cacheWrite);
-	}
-	for (const { write } of ctx.routeCache.writes) {
-		retireWrite(write);
-	}
+	beforeSequence?: number,
+): Extract<RouteEvent, { kind: "retire" }> {
+	return {
+		kind: "retire",
+		beforeSequence,
+		selection,
+		committing: committing?.owner,
+	};
 }
 
 /** Evaluates a retention deadline against the current monotonic clock and generation. */
 export function readRetentionWindow(input: {
-	readonly expiresAt: number;
-	readonly now: number;
+	readonly expiresAtMillis: number;
+	readonly nowMillis: number;
 	readonly generation: ClientCtx["generation"];
 	readonly readGeneration: ClientCtx["generation"];
 }):
 	| { readonly kind: "stale" }
 	| { readonly kind: "fresh"; readonly delayMillis: number } {
-	const remaining = input.expiresAt - input.now;
-	return input.readGeneration !== input.generation || remaining <= 0
+	const remainingMillis = input.expiresAtMillis - input.nowMillis;
+	return input.readGeneration !== input.generation || remainingMillis <= 0
 		? { kind: "stale" }
-		: { kind: "fresh", delayMillis: Math.min(remaining, MAX_TIMER_MILLIS) };
+		: {
+				kind: "fresh",
+				delayMillis: Math.min(remainingMillis, MAX_TIMER_MILLIS),
+			};
 }
 
-/** Evaluates dual fresh/retain windows for unified `fresh | stale | ended` transitions. */
-export function evaluateDualRetentionWindow(input: {
-	readonly freshUntil: number;
-	readonly retainUntil: number;
-	readonly now: number;
-	readonly generation: ClientCtx["generation"];
-	readonly readGeneration: ClientCtx["generation"];
-}):
-	| { readonly kind: "fresh"; readonly delayMillis: number }
-	| { readonly kind: "stale"; readonly delayMillis: number }
-	| { readonly kind: "ended" } {
-	if (input.readGeneration !== input.generation) {
-		return { kind: "ended" };
-	}
-	const freshRemaining = input.freshUntil - input.now;
-	if (freshRemaining > 0) {
-		return {
-			kind: "fresh",
-			delayMillis: Math.min(freshRemaining, MAX_TIMER_MILLIS),
-		};
-	}
-	const retainRemaining = input.retainUntil - input.now;
-	if (retainRemaining > 0) {
-		return {
-			kind: "stale",
-			delayMillis: Math.min(retainRemaining, MAX_TIMER_MILLIS),
-		};
-	}
-	return { kind: "ended" };
-}
+export { evaluateDualRetentionWindow } from "./route-decisions.ts";
 
 /** Extracts raw data from a `LayerDataState` when ready, or passes raw blocking data through. */
 function unwrapLayerOutput(input: {
@@ -439,66 +350,102 @@ function unwrapLayerOutput(input: {
 }
 
 /** Every layer must still be fresh for the browser to skip a server request. */
-function resolvePageFreshUntil(prepared: PreparedPage): number | undefined {
+function resolvePageFreshUntilMillis(
+	prepared: PreparedPage,
+): number | undefined {
 	if (prepared.entries.length === 0) {
 		return undefined;
 	}
-	let deadline = Infinity;
+	let deadlineMillis = Infinity;
 	for (const [index, entry] of prepared.entries.entries()) {
-		const millis = entry.view?.staleTimeMillis;
-		if (millis === undefined) {
+		const staleTimeMillis = entry.view?.staleTimeMillis;
+		if (staleTimeMillis === undefined) {
 			return undefined;
 		}
-		const preparedAt =
-			prepared.reusedLayerPreparedAt?.get(index) ?? prepared.preparedAt;
-		deadline = Math.min(deadline, preparedAt + millis);
+		const preparedAtMillis =
+			prepared.reusedLayerPreparedAtMillis?.get(index) ??
+			prepared.preparedAtMillis;
+		if (preparedAtMillis === "unavailable") {
+			return undefined;
+		}
+		deadlineMillis = Math.min(
+			deadlineMillis,
+			preparedAtMillis + staleTimeMillis,
+		);
 	}
-	return deadline;
+	return deadlineMillis;
 }
 
 function scheduleEviction(
 	ctx: ClientCtx,
 	input: {
-		readonly expiresAt: number;
+		readonly expiresAtMillis: number;
 		readonly readGeneration: ClientCtx["generation"];
-		readonly evictFn: () => void;
+		readonly key: string;
+		readonly store: Store;
 	},
 ): ClientTimerHandle | undefined {
-	function remaining() {
+	function readWindow() {
+		const nowMillis = readRouteTimeMillis(ctx);
+		if (nowMillis === "unavailable") {
+			return undefined;
+		}
 		return readRetentionWindow({
-			expiresAt: input.expiresAt,
+			expiresAtMillis: input.expiresAtMillis,
 			readGeneration: input.readGeneration,
-			now: ctx.runtime.monotonicTimeMillis(),
+			nowMillis,
 			generation: ctx.generation,
 		});
 	}
-	const initial = remaining();
-	if (initial.kind === "stale") {
-		input.evictFn();
+	const initial = readWindow();
+	if (initial?.kind !== "fresh") {
 		return undefined;
 	}
 	const timer = ctx.runtime.createTimerHandle();
-	function expire(): void {
-		const next = remaining();
-		if (next.kind === "stale") {
-			input.evictFn();
-		} else {
-			timer.schedule(next.delayMillis, expire);
+	function arm(delayMillis: number): ClientTimerHandle | undefined {
+		// A clock can complete sleep synchronously. Never insert an entry
+		// after its timer has gone, or recurse on an early synchronous wake.
+		const registration: { phase: "starting" | "waiting" | "ended" } = {
+			phase: "starting",
+		};
+		function remove(): void {
+			registration.phase = "ended";
+			changeRouteCache(ctx, {
+				kind: "remove",
+				store: input.store,
+				key: input.key,
+				timer,
+			});
 		}
+		timer.schedule(
+			delayMillis,
+			() => {
+				if (registration.phase === "starting") {
+					remove();
+					return;
+				}
+				const next = readWindow();
+				if (next?.kind !== "fresh") {
+					remove();
+				} else if (
+					ctx.decisions.routes[input.store].get(input.key)?.timer ===
+					timer
+				) {
+					arm(next.delayMillis);
+				}
+			},
+			(cause) => {
+				remove();
+				reportFailure(ctx, ROUTE_CACHE_FAILURE_SOURCE, cause);
+			},
+		);
+		if (registration.phase === "ended") {
+			return undefined;
+		}
+		registration.phase = "waiting";
+		return timer;
 	}
-	timer.schedule(initial.delayMillis, expire);
-	return timer;
-}
-
-function canRetainOutputs(ctx: ClientCtx, prepared: PreparedPage): boolean {
-	const demand = getFreshnessDemand(ctx.freshness);
-	return (
-		prepared.cacheWrite.state.kind === "received" &&
-		prepared.error === undefined &&
-		getCoreState(ctx).lifecycle === "ready" &&
-		prepared.generation === ctx.generation &&
-		(demand === null || prepared.readSequence > demand.afterSequence)
-	);
+	return arm(initial.delayMillis);
 }
 
 /** Layer eviction can run application cleanup, including navigation or invalidation of this very read. */
@@ -510,7 +457,7 @@ export function retainLayerEntries(
 	const releaseWrite = holdRouteCacheWrite(ctx, prepared.cacheWrite);
 	try {
 		for (const index of positions) {
-			if (!canRetainOutputs(ctx, prepared)) {
+			if (!canRetainOutputs(ctx.decisions, prepared, "layers")) {
 				return;
 			}
 			retainLayerEntry(ctx, prepared, index);
@@ -526,7 +473,10 @@ function retainLayerEntry(
 	input: PreparedPage,
 	index: number,
 ): void {
-	if (input.reusedLayerPreparedAt?.has(index) === true) {
+	if (
+		input.preparedAtMillis === "unavailable" ||
+		input.reusedLayerPreparedAtMillis?.has(index) === true
+	) {
 		return;
 	}
 	const entry = input.entries[index];
@@ -568,19 +518,14 @@ function retainLayerEntry(
 	if (key === undefined) {
 		return;
 	}
-	const existing = ctx.routeCache.layers.get(key);
-	if (
-		existing !== undefined &&
-		existing.data.readSequence >= input.readSequence
-	) {
-		return;
-	}
-	const freshUntil = input.preparedAt + staleTimeMillis;
-	const retainUntil = input.preparedAt + effectiveRetainMillis;
+
+	const freshUntilMillis = input.preparedAtMillis + staleTimeMillis;
+	const retainUntilMillis = input.preparedAtMillis + effectiveRetainMillis;
 	const timer = scheduleEviction(ctx, {
-		expiresAt: retainUntil,
+		expiresAtMillis: retainUntilMillis,
 		readGeneration: input.generation,
-		evictFn: () => ctx.routeCache.layers.remove(key),
+		store: "layers",
+		key,
 	});
 	if (timer === undefined) {
 		return;
@@ -598,18 +543,24 @@ function retainLayerEntry(
 		rawClientOutput: clientUnwrapped.raw,
 		clientLoaderLocation: input.clientLoaderLocation,
 		layerResources: entry.layerResources,
-		preparedAt: input.preparedAt,
+		preparedAtMillis: input.preparedAtMillis,
 		readSequence: input.readSequence,
 		generation: input.generation,
 	};
 
-	ctx.routeCache.layers.put(key, {
-		data,
-		freshUntil,
-		retainUntil,
-		release,
-		timer,
+	changeRouteCache(ctx, {
+		kind: "put",
+		key,
+		writer: input.cacheWrite.owner,
+		entry: { data, release, timer, freshUntilMillis, retainUntilMillis },
 	});
+}
+
+function lookupRouteCache(ctx: ClientCtx, store: Store, key: string) {
+	const nowMillis = readRouteTimeMillis(ctx);
+	return nowMillis === "unavailable"
+		? undefined
+		: changeRouteCache(ctx, { kind: "get", store, key, nowMillis });
 }
 
 /** Looks up a per-layer cache entry, advancing expiry state synchronously if a deadline has passed. */
@@ -627,22 +578,11 @@ export function findCachedLayer(
 	if (key === undefined) {
 		return undefined;
 	}
-	const entry = ctx.routeCache.layers.get(key);
-	if (entry === undefined) {
+	const match = lookupRouteCache(ctx, "layers", key);
+	if (match === undefined || !("data" in match.entry)) {
 		return undefined;
 	}
-	const retentionWindow = evaluateDualRetentionWindow({
-		freshUntil: entry.freshUntil,
-		retainUntil: entry.retainUntil,
-		now: ctx.runtime.monotonicTimeMillis(),
-		generation: ctx.generation,
-		readGeneration: entry.data.generation,
-	});
-	if (retentionWindow.kind === "ended") {
-		ctx.routeCache.layers.remove(key);
-		return undefined;
-	}
-	return { kind: retentionWindow.kind, data: entry.data };
+	return { kind: match.freshness, key, data: match.entry.data };
 }
 
 /** Retains a prepared destination and every eligible individual layer in the unified route cache. */
@@ -655,33 +595,33 @@ export function retainPreparedOutputs(
 	// preserving the original TTL for any position reused from a fresh cache entry.
 	retainLayerEntries(ctx, prepared, prepared.entries.keys());
 	// Only reuse client loader work after the server has verified the inputs.
-	if (prepared.coherence !== undefined || !canRetainOutputs(ctx, prepared)) {
+	if (!canRetainOutputs(ctx.decisions, prepared, "destinations")) {
 		return;
 	}
 
-	const freshUntil = resolvePageFreshUntil(prepared);
-	if (freshUntil === undefined) {
+	const freshUntilMillis = resolvePageFreshUntilMillis(prepared);
+	if (freshUntilMillis === undefined) {
 		return;
 	}
 	const key = prepared.cacheWrite.destination;
-	const existing = ctx.routeCache.destinations.get(key);
-	if (
-		existing !== undefined &&
-		existing.prepared.readSequence >= prepared.readSequence
-	) {
-		return;
-	}
+
 	const timer = scheduleEviction(ctx, {
-		expiresAt: freshUntil,
+		expiresAtMillis: freshUntilMillis,
 		readGeneration: prepared.generation,
-		evictFn: () => ctx.routeCache.destinations.remove(key),
+		store: "destinations",
+		key,
 	});
 	if (timer !== undefined) {
-		ctx.routeCache.destinations.put(key, {
-			prepared,
-			freshUntil,
-			release: retainLayerResources(prepared.entries),
-			timer,
+		changeRouteCache(ctx, {
+			kind: "put",
+			key,
+			writer: prepared.cacheWrite.owner,
+			entry: {
+				prepared,
+				release: retainLayerResources(prepared.entries),
+				timer,
+				freshUntilMillis,
+			},
 		});
 	}
 }
@@ -713,22 +653,10 @@ export function findFreshDestinationOutputs(
 	ctx: ClientCtx,
 	destination: string,
 ): PreparedPage | undefined {
-	const retained = ctx.routeCache.destinations.get(destination);
-	if (retained === undefined) {
-		return undefined;
-	}
-	if (
-		readRetentionWindow({
-			expiresAt: retained.freshUntil,
-			now: ctx.runtime.monotonicTimeMillis(),
-			generation: ctx.generation,
-			readGeneration: retained.prepared.generation,
-		}).kind === "stale"
-	) {
-		ctx.routeCache.destinations.remove(destination);
-		return undefined;
-	}
-	return retained.prepared;
+	const match = lookupRouteCache(ctx, "destinations", destination);
+	return match !== undefined && "prepared" in match.entry
+		? match.entry.prepared
+		: undefined;
 }
 
 export function checkSelectedPage(
@@ -743,17 +671,34 @@ export function checkSelectedPage(
 
 // In-flight destination prefetch coordination
 
+function activePrefetch(ctx: ClientCtx, resources: PrefetchResources) {
+	const active = ctx.decisions.routes.prefetches.get(
+		resources.work.cacheWrite.destination,
+	);
+	return active?.resources === resources ? active.state : undefined;
+}
+
+function movePrefetch(
+	ctx: ClientCtx,
+	entry: PrefetchResources,
+	action: PrefetchAction,
+) {
+	const decision = installClientEvent(ctx, {
+		kind: "routes",
+		event: {
+			kind: "prefetch",
+			resources: entry,
+			action,
+		},
+	});
+	return decision.kind === "prefetch" ? decision.next : undefined;
+}
+
 function updatePrefetchState(ctx: ClientCtx): void {
-	const preparing = [...ctx.routeCache.inflight.values()]
-		.filter((entry) => {
-			return (
-				entry.state.kind === "inflight" &&
-				(entry.state.phase === "starting" ||
-					entry.state.phase === "preparing")
-			);
-		})
+	const preparing = [...ctx.decisions.routes.prefetches.values()]
+		.filter((entry) => entry.state.phase !== "ready")
 		.map((entry) => {
-			return { href: entry.href };
+			return { href: entry.resources.href };
 		});
 	const current = getCoreState(ctx).prefetches;
 	if (
@@ -766,62 +711,106 @@ function updatePrefetchState(ctx: ClientCtx): void {
 }
 
 function settleObservers(
-	observers: Set<PrefetchObserver>,
+	handles: ReadonlySet<PrefetchHandle>,
 	exit: PrefetchExit,
 ): void {
-	const pendingObservers = [...observers];
-	for (const observer of pendingObservers) {
-		if (observers.delete(observer)) {
-			observer.resolve(exit);
+	for (const handle of handles) {
+		if (handle.kind === "observer") {
+			handle.resolve(exit);
 		}
 	}
+}
+
+function releasePrefetch(
+	ctx: ClientCtx,
+	detached: ActivePrefetch,
+	exit: PrefetchExit,
+): Preparation | undefined {
+	const { resources, state } = detached;
+	const preparation =
+		state.phase === "starting" ? undefined : state.preparation;
+	const adopted = Exit.isSuccess(exit) && exit.value.kind === "taken-by-nav";
+	if (!adopted) {
+		closeScope(preparation?.scope ?? resources.work.assemblyScope);
+	}
+	closeScope(resources.scope);
+	settleObservers(state.handles, exit);
+	updatePrefetchState(ctx);
+	return adopted ? preparation : undefined;
 }
 
 /** Transfers preparation ownership before publishing or invoking cleanup. */
 function endInflightEntry(
 	ctx: ClientCtx,
-	entry: InflightDestinationEntry,
-	exit: PrefetchEnd,
+	entry: PrefetchResources,
+	exit: PrefetchExit,
 ): Preparation | undefined {
-	const state = entry.state;
-	if (state.kind === "ended") {
+	const outcome = Exit.isFailure(exit)
+		? "failure"
+		: exit.value.kind === "taken-by-nav"
+			? "taken-by-nav"
+			: "superseded";
+	const ended = movePrefetch(ctx, entry, { kind: "end", outcome });
+	if (ended?.kind !== "ended") {
 		return undefined;
 	}
-	const ended = endInflightPrefetch(state, exit);
-	entry.state = ended;
-	if (ctx.routeCache.inflight.get(entry.destination) === entry) {
-		ctx.routeCache.inflight.delete(entry.destination);
-	}
-	const preparation =
-		state.phase === "starting" ? undefined : state.preparation;
-	const takenByNav =
-		Exit.isSuccess(ended.exit) && ended.exit.value.kind === "taken-by-nav";
-	if (!takenByNav && preparation !== undefined) {
-		closeScope(preparation.scope);
-	}
-	closeScope(state.scope);
-	settleObservers(
-		state.observers,
-		getCoreState(ctx).lifecycle === "disposed"
-			? Exit.interrupt()
-			: ended.exit,
+	return releasePrefetch(
+		ctx,
+		ended.detached,
+		ended.outcome === "superseded"
+			? Exit.succeed({ kind: "superseded" })
+			: exit,
 	);
-	updatePrefetchState(ctx);
-	return preparation;
 }
 
-/** Retire all prior writes and cached entries. A new deployment keeps only its committing read. */
+function releasePrefetches(
+	ctx: ClientCtx,
+	detached: ReadonlyArray<ActivePrefetch>,
+	exit: PrefetchExit,
+) {
+	for (const entry of detached) {
+		releasePrefetch(ctx, entry, exit);
+	}
+}
+
+/** Detach every selected read before releasing the first resource. Cleanup can
+ * synchronously start a new navigation or prefetch the same destination. */
+export function retireRouteReads(
+	ctx: ClientCtx,
+	selection?: PageSelection,
+	committing?: RouteCacheWrite,
+	planned?: RouteDecision,
+): () => void {
+	const decision =
+		planned ??
+		installClientEvent(ctx, {
+			kind: "routes",
+			event: prepareRouteRetirement(selection, committing),
+		});
+	if (decision.kind !== "retire") {
+		throw new Error("Expected a route retirement.");
+	}
+	// An abort listener may itself end the session. Its disposal cannot
+	// change the result of an earlier retirement.
+	const exit: PrefetchExit =
+		ctx.decisions.lifecycle === "disposed"
+			? Exit.interrupt()
+			: Exit.succeed({ kind: "superseded" });
+	return () => {
+		releasePrefetches(ctx, decision.prefetches, exit);
+		releaseEntries(decision.destinations);
+		releaseEntries(decision.layers);
+	};
+}
+
+/** A new deployment keeps only its committing read. */
 export function retireAllRouteCache(
 	ctx: ClientCtx,
 	committing?: RouteCacheWrite,
+	planned?: RouteDecision,
 ): void {
-	retireWrites(ctx, undefined, committing);
-	ctx.routeCache.destinations.clear();
-	ctx.routeCache.layers.clear();
-	const entries = [...ctx.routeCache.inflight.values()];
-	for (const entry of entries) {
-		endInflightEntry(ctx, entry, Exit.succeed({ kind: "superseded" }));
-	}
+	const release = retireRouteReads(ctx, undefined, committing, planned);
+	release();
 }
 
 /** Records a page build-skew response, retires all route caches, and clears server-provided immediate packs. */
@@ -836,119 +825,90 @@ export function recordBuildSkewAndRetire(
 	reportBuildSkew(ctx, skew);
 }
 
-/** Evicts matching in-flight prefetches, retained destinations, and per-layer cache entries. */
-export function evictRouteCacheSelection(
-	ctx: ClientCtx,
-	selection: PageSelection,
-): void {
-	retireWrites(ctx, selection);
-	for (const entry of Array.from(ctx.routeCache.inflight.values())) {
-		if (entry.work.cacheWrite.state.kind === "retired") {
-			endInflightEntry(ctx, entry, Exit.succeed({ kind: "superseded" }));
+function retireUnheldEntries(ctx: ClientCtx, keep: PrefetchResources): void {
+	const detached: Array<ActivePrefetch> = [];
+	for (const {
+		resources,
+		state,
+	} of ctx.decisions.routes.prefetches.values()) {
+		if (resources !== keep && state.handles.size === 0) {
+			const ended = movePrefetch(ctx, resources, {
+				kind: "end",
+				outcome: "superseded",
+			});
+			if (ended?.kind === "ended") {
+				detached.push(ended.detached);
+			}
 		}
 	}
-	for (const [
-		destination,
-		retained,
-	] of ctx.routeCache.destinations.entries()) {
-		if (
-			checkSelectedPage(selection, {
-				destination,
-				records: retained.prepared.records,
-			})
-		) {
-			ctx.routeCache.destinations.remove(destination);
-		}
-	}
-	for (const [layerKey, cached] of ctx.routeCache.layers.entries()) {
-		if (
-			selection.destinations.has(cached.data.destination) ||
-			selection.patterns.has(cached.data.pattern)
-		) {
-			ctx.routeCache.layers.remove(layerKey);
-		}
-	}
-}
-
-function retireUnheldEntries(
-	ctx: ClientCtx,
-	keep: InflightDestinationEntry,
-): void {
-	const entries = [...ctx.routeCache.inflight.values()];
-	for (const entry of entries) {
-		if (
-			entry !== keep &&
-			entry.state.kind === "inflight" &&
-			entry.state.handles.size === 0
-		) {
-			endInflightEntry(ctx, entry, Exit.succeed({ kind: "superseded" }));
-		}
-	}
+	releasePrefetches(ctx, detached, Exit.succeed({ kind: "superseded" }));
 }
 
 function openInflightEntry(
 	ctx: ClientCtx,
 	url: URL,
-	handle: object,
-): InflightDestinationEntry {
-	const starting: Extract<
-		InflightPrefetchState,
-		{ readonly kind: "inflight"; readonly phase: "starting" }
-	> = {
-		kind: "inflight",
-		phase: "starting",
-		scope: Scope.forkUnsafe(ctx.scope, "sequential"),
-		handles: new Set([handle]),
-		observers: new Set(),
-	};
+	handle: PrefetchHandle,
+): PrefetchResources {
 	const destination = readDestination(url);
-	const entry: InflightDestinationEntry = {
-		work: createPrefetchWork(destination),
-		destination,
+	const entry: PrefetchResources = {
+		work: createPrefetchWork(
+			destination,
+			installClientEvent(ctx, { kind: "sequence" }),
+		),
 		href: url.href,
-		state: starting,
+		scope: Scope.forkUnsafe(ctx.scope, "sequential"),
 	};
-	ctx.routeCache.inflight.set(entry.destination, entry);
-	const preparation = startPreparation(ctx, {
-		url,
-		requestKind: "prefetch",
-		prefetch: entry.work,
-		historyState: undefined,
-		mayPrestartClientLoaders: true,
-	});
-	if (entry.state !== starting || checkScopeClosed(starting.scope)) {
-		closeScope(preparation.scope);
-		if (entry.state === starting) {
-			endInflightEntry(ctx, entry, Exit.succeed({ kind: "superseded" }));
+	// Install the first observer before application work can synchronously
+	// supersede this read. Its exit never needs a second mutable record.
+	if (movePrefetch(ctx, entry, { kind: "open", handle }) === undefined) {
+		closeScope(entry.scope);
+		closeScope(entry.work.assemblyScope);
+		if (handle.kind === "observer") {
+			handle.resolve(Exit.interrupt());
 		}
 		return entry;
 	}
-	entry.state = transitionInflightPrefetch(starting, {
-		kind: "start",
-		preparation,
+	const preparation = startPreparation(ctx, {
+		url,
+		plan: installClientEvent(ctx, {
+			kind: "prepare",
+			intent: { kind: "prefetch" },
+		}),
+		prefetch: entry.work,
+		historyState: undefined,
 	});
+	if (
+		checkScopeClosed(entry.scope) ||
+		movePrefetch(ctx, entry, { kind: "start", preparation }) === undefined
+	) {
+		closeScope(preparation.scope);
+		endInflightEntry(ctx, entry, Exit.succeed({ kind: "superseded" }));
+		return entry;
+	}
 	retireUnheldEntries(ctx, entry);
 	updatePrefetchState(ctx);
 	ctx.runtime.forkInScope(
-		starting.scope,
+		entry.scope,
 		Effect.map(preparation.ready, (ready) => {
-			const state = entry.state;
-			if (
-				!ready ||
-				state.kind !== "inflight" ||
-				state.phase !== "preparing"
-			) {
+			const active = activePrefetch(ctx, entry);
+			if (!ready || active === undefined) {
 				return;
 			}
-			entry.state = transitionInflightPrefetch(state, { kind: "ready" });
+			const next = movePrefetch(ctx, entry, { kind: "ready" });
+			if (next?.kind !== "inflight") {
+				return;
+			}
+			if (decideInflightRelease(next) === "keep") {
+				retireUnheldEntries(ctx, entry);
+			}
 			updatePrefetchState(ctx);
-			settleObservers(state.observers, Exit.succeed({ kind: "ready" }));
+			settleObservers(active.handles, Exit.succeed({ kind: "ready" }));
 		}),
 	);
 	ctx.runtime.forkInScope(
-		starting.scope,
+		entry.scope,
 		Effect.map(preparation.outcome, (outcome) => {
-			if (entry.state.kind === "ended") {
+			if (activePrefetch(ctx, entry) === undefined) {
 				return;
 			}
 			if (outcome.kind === "prepared") {
@@ -960,13 +920,7 @@ function openInflightEntry(
 				) {
 					recordPreparedChain(ctx.clientLoaderRegistry, outcome);
 					retainPreparedOutputs(ctx, { prepared: outcome });
-					const write = outcome.cacheWrite;
-					if (write.state.kind === "received") {
-						write.state = {
-							kind: "published",
-							records: write.state.records,
-						};
-					}
+					consumeRouteCacheWrite(ctx, outcome.cacheWrite);
 				}
 				return;
 			}
@@ -995,14 +949,13 @@ function openInflightEntry(
 
 function releaseHandle(
 	ctx: ClientCtx,
-	entry: InflightDestinationEntry,
-	handle: object,
+	entry: PrefetchResources,
+	handle: PrefetchHandle,
 ): void {
-	const state = entry.state;
-	if (state.kind === "ended") {
+	const state = movePrefetch(ctx, entry, { kind: "release", handle });
+	if (state === undefined) {
 		return;
 	}
-	state.handles.delete(handle);
 	switch (decideInflightRelease(state)) {
 		case "unchanged":
 			return;
@@ -1017,14 +970,21 @@ function releaseHandle(
 function acquireInflightEntry(
 	ctx: ClientCtx,
 	url: URL,
-	handle: object,
-): InflightDestinationEntry {
-	const entry = ctx.routeCache.inflight.get(readDestination(url));
-	if (entry === undefined || entry.state.kind === "ended") {
+	handle: PrefetchHandle,
+): PrefetchResources {
+	const current = ctx.decisions.routes.prefetches.get(readDestination(url));
+	if (current === undefined) {
 		return openInflightEntry(ctx, url, handle);
 	}
-	entry.state.handles.add(handle);
-	return entry;
+	const { resources, state } = current;
+	movePrefetch(ctx, resources, { kind: "acquire", handle });
+	if (state.phase === "ready" && handle.kind === "observer") {
+		if (state.handles.size === 0) {
+			retireUnheldEntries(ctx, resources);
+		}
+		handle.resolve(Exit.succeed({ kind: "ready" }));
+	}
+	return resources;
 }
 
 function checkDestinationActiveOrCommitted(ctx: ClientCtx, url: URL): boolean {
@@ -1044,7 +1004,9 @@ function checkDestinationActiveOrCommitted(ctx: ClientCtx, url: URL): boolean {
 	const candidate = getActiveCandidate(ctx);
 	return (
 		candidate?.generation === ctx.generation &&
-		destination === readDestination(new URL(candidate.intent.href))
+		ctx.decisions.navigation.kind === "running" &&
+		destination ===
+			readDestination(new URL(ctx.decisions.navigation.plan.intent.href))
 	);
 }
 
@@ -1063,37 +1025,25 @@ export function prefetchDestinationEffect(
 			resume(Effect.succeed({ kind: "not-needed" }));
 			return;
 		}
-		const handle = {};
-		const entry = acquireInflightEntry(ctx, input.url, handle);
-		const active = entry.state;
-		if (active.kind === "ended") {
-			resume(active.exit);
-			return;
-		}
-		const observer: PrefetchObserver = {
-			resolve(exit) {
-				if (Exit.isSuccess(exit) && exit.value.kind === "ready") {
-					// The destination owns the ready preparation. No completed
-					// caller has a remaining handle or a cleanup obligation.
-					entry.state = transitionInflightPrefetch(entry.state, {
-						kind: "keep",
-					});
-					releaseHandle(ctx, entry, handle);
-				}
-				resume(exit);
-			},
-		};
-		if (active.phase === "ready") {
-			observer.resolve(Exit.succeed({ kind: "ready" }));
-			return;
-		}
-		active.observers.add(observer);
-		return Effect.sync(() => {
-			if (active.observers.delete(observer)) {
-				releaseHandle(ctx, entry, handle);
-			}
-		});
+		const observer: PrefetchHandle = { kind: "observer", resolve: resume };
+		const entry = acquireInflightEntry(ctx, input.url, observer);
+		return Effect.sync(() => releaseHandle(ctx, entry, observer));
 	});
+}
+
+/** A stale release must neither retain the page nor drop a later caller's hold. */
+function heldRelease(
+	ctx: ClientCtx,
+	destination: string,
+	handle: PrefetchHandle,
+): () => void {
+	return () => {
+		const current =
+			ctx.decisions.routes.prefetches.get(destination)?.resources;
+		if (current !== undefined) {
+			releaseHandle(ctx, current, handle);
+		}
+	};
 }
 
 /**
@@ -1109,16 +1059,9 @@ export function holdPrefetch(ctx: ClientCtx, url: URL): () => void {
 	) {
 		return () => undefined;
 	}
-	const handle = {};
+	const handle: PrefetchHandle = { kind: "hold" };
 	const entry = acquireInflightEntry(ctx, url, handle);
-	let ownership: "held" | "released" = "held";
-	return () => {
-		if (ownership === "released") {
-			return;
-		}
-		ownership = "released";
-		releaseHandle(ctx, entry, handle);
-	};
+	return heldRelease(ctx, entry.work.cacheWrite.destination, handle);
 }
 
 /**
@@ -1129,20 +1072,15 @@ export function holdExistingPrefetch(
 	ctx: ClientCtx,
 	destination: string,
 ): (() => void) | undefined {
-	const entry = ctx.routeCache.inflight.get(destination);
-	if (entry === undefined || entry.state.kind === "ended") {
+	const entry = ctx.decisions.routes.prefetches.get(destination)?.resources;
+	if (entry === undefined) {
 		return undefined;
 	}
-	const handle = {};
-	entry.state.handles.add(handle);
-	let ownership: "held" | "released" = "held";
-	return () => {
-		if (ownership === "released") {
-			return;
-		}
-		ownership = "released";
-		releaseHandle(ctx, entry, handle);
-	};
+	const handle: PrefetchHandle = { kind: "hold" };
+	if (movePrefetch(ctx, entry, { kind: "acquire", handle }) === undefined) {
+		return undefined;
+	}
+	return heldRelease(ctx, entry.work.cacheWrite.destination, handle);
 }
 
 /** Transfers preparation ownership to navigation and ends prefetch observers. */
@@ -1150,6 +1088,7 @@ export function takePrefetchForNav(
 	ctx: ClientCtx,
 	destination: string,
 	forceServerPreparation: boolean,
+	patterns?: ReadonlyArray<string>,
 ):
 	| {
 			readonly preparation: Preparation;
@@ -1157,11 +1096,18 @@ export function takePrefetchForNav(
 			readonly href: string;
 	  }
 	| undefined {
-	const entry = ctx.routeCache.inflight.get(destination);
+	const entry = ctx.decisions.routes.prefetches.get(destination)?.resources;
 	if (entry === undefined) {
 		return undefined;
 	}
-	if (forceServerPreparation) {
+	if (
+		forceServerPreparation ||
+		(patterns !== undefined &&
+			!canAdoptPrefetch(
+				readRouteWrite(ctx, entry.work.cacheWrite),
+				patterns,
+			))
+	) {
 		endInflightEntry(ctx, entry, Exit.succeed({ kind: "superseded" }));
 		return undefined;
 	}

@@ -1,5 +1,6 @@
 import * as Effect from "effect/Effect";
 import * as Result from "effect/Result";
+import type { LinkIntentSource } from "../engine/link-intent.ts";
 import { validatePrefetchDelayMillis } from "../engine/link-intent.ts";
 import type { LinkStateRules, NavOptions } from "../engine/public-client.ts";
 import {
@@ -24,7 +25,10 @@ touchstart/pointerdown speculative prefetching.
 
 /** Shared navigation, prefetch, and link-state behavior props accepted by every UI adapter's `Link`. */
 export type LinkBehaviorProps = {
-	/** Prefetch policy for this link: `"intent"` prefetches on hover/focus/touch, and `"none"` disables automatic prefetching. */
+	/** `"intent"` prefetches on hover, focus, or touch. The browser host
+	 * allows 500 ms after touch release for a click to adopt the prefetch.
+	 * A later click still navigates and can start a fresh request.
+	 * `"none"` disables automatic prefetching. */
 	readonly prefetch?: "intent" | "none" | undefined;
 	/** Delay in milliseconds before hover or focus starts a prefetch under `prefetch: "intent"`; must be finite and between 0 and 2,147,483,647 milliseconds. Defaults to 100. */
 	readonly prefetchDelayMillis?: number | undefined;
@@ -168,6 +172,13 @@ function anchorEvent(
 	};
 }
 
+/** A touch emits synthetic enter and leave around pointerdown and click. */
+export function checkHoverPointer(pointerType: string): boolean {
+	return (
+		pointerType === POINTER_TYPES.mouse || pointerType === POINTER_TYPES.pen
+	);
+}
+
 // A renderer with delegated capture handlers has already run the application's
 // handlers. The native event still carries cancellation, click count and target.
 export function attachAnchorInteraction(
@@ -220,12 +231,20 @@ export function attachAnchorInteraction(
 		);
 		node.addEventListener(
 			events.pointerEnter,
-			() => interaction.startIntent("pointer"),
+			(event) => {
+				if (checkHoverPointer(event.pointerType)) {
+					interaction.startIntent("hover");
+				}
+			},
 			options,
 		);
 		node.addEventListener(
 			events.pointerLeave,
-			() => interaction.endIntent("pointer"),
+			(event) => {
+				if (checkHoverPointer(event.pointerType)) {
+					interaction.endIntent("hover");
+				}
+			},
 			options,
 		);
 		node.addEventListener(
@@ -245,12 +264,12 @@ export function attachAnchorInteraction(
 		);
 		node.addEventListener(
 			events.pointerCancel,
-			interaction.cancelPointer,
+			(event) => interaction.cancelPointer(event.pointerType),
 			options,
 		);
 		node.addEventListener(
 			events.touchCancel,
-			interaction.cancelPointer,
+			() => interaction.cancelPointer(POINTER_TYPES.touch),
 			passive,
 		);
 	});
@@ -317,9 +336,9 @@ export type LinkInteraction = {
 		readonly callApplicationHandlerFn: () => void;
 	}) => void;
 	readonly endPointerActivation: () => void;
-	readonly startIntent: (source: "pointer" | "focus" | "touch") => void;
-	readonly endIntent: (source: "pointer" | "focus" | "touch") => void;
-	readonly cancelPointer: () => void;
+	readonly startIntent: (source: LinkIntentSource) => void;
+	readonly endIntent: (source: LinkIntentSource) => void;
+	readonly cancelPointer: (pointerType: string) => void;
 	readonly reset: () => void;
 };
 
@@ -359,10 +378,23 @@ export function createLinkInteraction(input: {
 				event.preventDefault();
 			}
 			callApplicationHandlerFn();
-			if (
-				suppress ||
-				checkBrowserHandlesLinkClick(event, host.getBaseHref())
-			) {
+			if (suppress || event.defaultPrevented) {
+				intent.end("touch");
+				return;
+			}
+			const base = host.getBaseHref();
+			if (Result.isFailure(base)) {
+				// Do not turn a failed app click into an unexpected full
+				// document load. Leave native browser gestures alone.
+				if (!checkBrowserHandlesLinkClick(event)) {
+					event.preventDefault();
+				}
+				intent.reset();
+				host.reportLinkFailure(base.failure.cause);
+				return;
+			}
+			if (checkBrowserHandlesLinkClick(event, base.success)) {
+				intent.end("touch");
 				return;
 			}
 			event.preventDefault();
@@ -375,7 +407,13 @@ export function createLinkInteraction(input: {
 			pointerActivation = "ready";
 			callApplicationHandlerFn();
 			const behavior = readBehaviorFn();
-			const baseHref = host.getBaseHref();
+			const base = host.getBaseHref();
+			if (Result.isFailure(base)) {
+				intent.reset();
+				host.reportLinkFailure(base.failure.cause);
+				return;
+			}
+			const baseHref = base.success;
 			if (
 				event.pointerType === POINTER_TYPES.touch &&
 				behavior.prefetch === "intent" &&
@@ -385,8 +423,7 @@ export function createLinkInteraction(input: {
 			}
 			if (
 				behavior.navigateOnPointerDown !== true ||
-				(event.pointerType !== POINTER_TYPES.mouse &&
-					event.pointerType !== POINTER_TYPES.pen) ||
+				!checkHoverPointer(event.pointerType) ||
 				checkBrowserHandlesLinkClick(event, baseHref)
 			) {
 				return;
@@ -401,10 +438,16 @@ export function createLinkInteraction(input: {
 		},
 		startIntent: (source) => {
 			const behavior = readBehaviorFn();
-			if (
-				behavior.prefetch === "intent" &&
-				checkNavigableHref(behavior.href, host.getBaseHref())
-			) {
+			if (behavior.prefetch !== "intent") {
+				return;
+			}
+			const base = host.getBaseHref();
+			if (Result.isFailure(base)) {
+				intent.reset();
+				host.reportLinkFailure(base.failure.cause);
+				return;
+			}
+			if (checkNavigableHref(behavior.href, base.success)) {
 				const validatedDelay = validatePrefetchDelayMillis(
 					behavior.prefetchDelayMillis,
 				);
@@ -416,9 +459,15 @@ export function createLinkInteraction(input: {
 			}
 		},
 		endIntent: (source) => intent.end(source),
-		cancelPointer: () => {
+		cancelPointer: (pointerType) => {
 			pointerActivation = "ready";
-			intent.cancelPointer();
+			if (pointerType === POINTER_TYPES.touch) {
+				intent.end("touch");
+			} else if (checkHoverPointer(pointerType)) {
+				intent.end("hover");
+			} else {
+				intent.cancelPointer();
+			}
 		},
 		reset: () => intent.reset(),
 	};

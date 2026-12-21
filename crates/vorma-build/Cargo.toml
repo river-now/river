@@ -1,6 +1,6 @@
 [package]
 name = "vorma-build"
-version = "0.86.0-pre.18"
+version = "0.86.0-pre.19"
 edition = "2024"
 rust-version = "1.97"
 license = "MIT OR Apache-2.0"
@@ -41,7 +41,7 @@ oxc_ast_visit = "0.158.0"
 oxc_parser = "0.158.0"
 oxc_resolver = ">=11.24.3, <11.25.0"
 oxc_span = "0.158.0"
-primitives-rs = { version = "0.0.1-pre.18", default-features = false, features = [
+primitives-rs = { version = "0.0.1-pre.19", default-features = false, features = [
 	"child-process",
 	"fs",
 	"html",
@@ -69,7 +69,7 @@ tokio = { version = "1.54.2", features = [
 	"time",
 ] }
 tokio-util = { version = "0.7", features = ["rt"] }
-vorma-contract = { path = "../vorma-contract", version = "0.86.0-pre.18" }
+vorma-contract = { path = "../vorma-contract", version = "0.86.0-pre.19" }
 
 [package.metadata.release]
 family = "vorma"

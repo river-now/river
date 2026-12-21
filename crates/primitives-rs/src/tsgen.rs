@@ -17,9 +17,10 @@
 //!
 //! Derived types register named declarations in each Serde phase. A generic
 //! `Page<T>` with required arguments registers a `Page<T>` declaration and
-//! references it as `Page<User>` at a concrete use site. Arguments whose fields
-//! Serde accepts as missing select a specialization by one-based position:
-//! `Page<Option<String>>` references `Page_Optional_1<string | null>`. This lets
+//! references it as `Page<User>` at a concrete use site. When Serde accepts a
+//! missing field, the generator specializes the declaration by the one-based
+//! argument position. For example, `Page<Option<String>>` references
+//! `Page_Optional_1<string | null>`. This lets
 //! a field of type `T` be optional in the input while keeping the exact output
 //! and the declaration for required arguments. Container, field, and enum-variant
 //! documentation is retained. Direct and mutual regular recursion use named

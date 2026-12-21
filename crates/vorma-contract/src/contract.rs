@@ -1,7 +1,7 @@
 //! Shared protocol constants, filename validation, and wire types for Vorma crates.
 
 /// Format version of the declaration contract exported by `vorma` and read by `vorma-build`.
-pub const CONTRACT_FORMAT_VERSION: u32 = 11;
+pub const CONTRACT_FORMAT_VERSION: u32 = 15;
 /// Maximum declaration JSON size accepted by the build and inspection tools.
 pub const MAX_DECLARATION_BYTES: usize = 64 * 1024 * 1024;
 /// Preserve room for outer declarations within JSON's nesting limit.
@@ -15,6 +15,75 @@ pub const STREAM_EVENT_DATA: &str = "data";
 pub const STREAM_EVENT_ERROR: &str = "declared-error";
 /// Successful completion. EOF without this event is a transport failure.
 pub const STREAM_EVENT_END: &str = "end";
+
+/// Separates the public scope from its sequence in a projection cursor.
+pub const PROJECTION_CURSOR_SEPARATOR: char = '.';
+
+/// Public projection and the exact stream position reflected by it.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, primitives_rs::tsgen::TsGen)]
+pub struct ProjectionSnapshot<Projection> {
+	/// Only data authorized for this principal.
+	pub projection: Projection,
+	/// Pass this opaque cursor back only with the corresponding projection.
+	pub cursor: String,
+}
+
+/// Server events for a resumable public projection. The SSE ID accompanies
+/// each frame and identifies the result of applying that frame.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, primitives_rs::tsgen::TsGen)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ProjectionFrame<Projection, Update> {
+	/// Replace the entire projection, including any previously visible fields.
+	Snapshot {
+		/// Complete authorized value.
+		projection: Projection,
+	},
+	/// Apply a single contiguous update.
+	Update {
+		/// The only cursor to which the update applies.
+		after: String,
+		/// Authorized incremental output.
+		update: Update,
+	},
+	/// The resumed projection is authorized and already current.
+	Current,
+	/// Discard the old value before reading its replacement.
+	Reset,
+}
+
+/// Vorma withholds protected results. The client receives an HTTP status
+/// or, after a projection starts, this failure classification. Report private
+/// causes through server diagnostics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, primitives_rs::tsgen::TsGen)]
+#[serde(rename_all = "camelCase")]
+pub enum AccessFailure {
+	/// The caller needs to authenticate.
+	Unauthenticated,
+	/// The caller lacks permission.
+	Denied,
+	/// Conceal whether the resource exists.
+	NotFound,
+	/// The server could not establish access.
+	Unavailable,
+}
+
+/// A terminal failure clears the active projection. A lost transport may
+/// reconnect, but the client must never retry a denial as a disconnect.
+#[derive(serde::Serialize, primitives_rs::tsgen::TsGen)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ProjectionFailure<E> {
+	/// Vorma could not establish continuing access.
+	Access {
+		/// The failed check's public classification.
+		failure: AccessFailure,
+	},
+	/// The application's reader rejected this operation.
+	Application {
+		/// The reader's public error.
+		error: E,
+	},
+}
+
 /// Default encoded frame bound, including fields and delimiters.
 pub const DEFAULT_STREAM_FRAME_SIZE: usize = 1 << 20;
 /// Encoded byte length of the terminal success event, including delimiters.
@@ -227,7 +296,17 @@ pub const UNNAMED_BUILD_QUERY_VALUE: &str = "_";
 pub const CLIENT_BUILD_ID_HEADER_NAME: &str = "x-vorma-client-build-id";
 
 /// Version of Vorma's request, response, and redirect encodings.
-pub const PROTOCOL_VERSION: &str = "4";
+pub const PROTOCOL_VERSION: &str = "5";
+
+/// Version of a GET endpoint selected by a typed endpoint redirect.
+pub const API_REDIRECT_VERSION_HEADER_NAME: &str = "x-vorma-api-redirect-version";
+/// No application endpoint owns the requested method and path.
+pub const ABSENT_API_VERSION: &str = "absent";
+pub(crate) const PAGE_DOMAIN: &str = "vorma.page.v1";
+pub(crate) const ENDPOINT_DOMAIN: &str = "vorma.endpoint.v1";
+pub(crate) const REPLY_DOMAIN: &str = "vorma.reply.v1";
+pub(crate) const SUBSCRIPTION_DOMAIN: &str = "vorma.subscription.v1";
+pub(crate) const SUBSCRIPTION_METHOD: &str = "POST";
 
 /// Prior mounted tokens, or the marker identifying a live subscription.
 pub const COHERENCE_HEADER: &str = "x-vorma-coherence";
@@ -256,7 +335,10 @@ pub const MAX_COHERENCE_LIVE_TOKENS: usize = 128;
 /// Key derivation domain for browser read proofs.
 pub const COHERENCE_PROOF_PURPOSE: &str = "vorma.read-proof.v1";
 /// Version of the private, sealed payload.
-pub const COHERENCE_PROOF_VERSION: u8 = 1;
+pub const COHERENCE_PROOF_VERSION: u8 = 3;
+
+/// Separates validators for application revisions from body-derived ETags.
+pub const ENDPOINT_ETAG_CONTEXT: &str = "vorma.endpoint-etag.v3";
 
 /// Private payload of a purpose-bound, encrypted read proof.
 #[doc(hidden)]
@@ -269,6 +351,8 @@ pub struct CoherenceProof {
 	pub instance: String,
 	/// Loader inputs or query classification covered by the proof.
 	pub target: CoherenceTarget,
+	/// Inputs for a fresh access check and the scope of the original result.
+	pub access: CoherenceAccess,
 	/// Issue time in Unix microseconds on the service clock.
 	pub issued_micros: u64,
 	/// Exclusive deadline in Unix microseconds on the service clock.
@@ -279,6 +363,22 @@ pub struct CoherenceProof {
 	pub keys: Vec<String>,
 	/// Encoded snapshot evidence for validation outside the local cache.
 	pub checkpoint: Option<String>,
+}
+
+/// Sealed evidence for checking a result against a current grant.
+#[doc(hidden)]
+#[derive(Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub enum CoherenceAccess {
+	/// The declaration permits any caller.
+	Public,
+	/// The application must authorize the same resource and visibility.
+	Protected {
+		/// Encoded application resource. An empty value denotes a request policy.
+		resource: String,
+		/// Ordered visibility scopes of the policy and its prerequisites.
+		visibility: Vec<String>,
+	},
 }
 
 /// The operation covered by a read proof.
@@ -297,13 +397,20 @@ pub enum CoherenceTarget {
 		search: Option<String>,
 	},
 	/// The client can watch a query result. The server always runs the query.
-	Query,
+	Query {
+		/// Selected endpoint contract, bound to the proof without changing the shared proof scope.
+		version: String,
+		/// Digest of the selected request URI and query body.
+		representation: String,
+	},
 }
 
 /// Header carrying the Vorma wire protocol version.
 pub const PROTOCOL_VERSION_HEADER_NAME: &str = "x-vorma-protocol-version";
 
 /// Header carrying the API endpoint contract version on typed API calls.
+/// A single Accept field selects JSON or an event stream. Only JSON also
+/// permits omission or the browser's default media range.
 pub const API_VERSION_HEADER_NAME: &str = "x-vorma-api-version";
 
 /// Header marking a request rejected before middleware or endpoint execution.
@@ -335,8 +442,7 @@ pub const ACCEPTS_CLIENT_REDIRECT_HEADER_NAME: &str = "x-vorma-accepts-client-re
 /// Flag value used by boolean Vorma protocol HTTP headers (such as build skew, no-output, and client redirect acceptance).
 pub const HEADER_FLAG_VALUE: &str = "1";
 
-/// Default `Cache-Control` header value for dynamic Vorma responses (views,
-/// navigation payloads, and API endpoints) when the handler does not set one.
+/// HTTP policy for reusable dynamic responses without an explicit freshness policy.
 pub const VIEW_CACHE_CONTROL: &str = "private, max-age=0, must-revalidate, no-cache";
 
 /// `Cache-Control` header value for content-hashed static assets in both
@@ -345,6 +451,9 @@ pub const IMMUTABLE_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
 
 /// `Cache-Control` header value disabling caching for non-cacheable framework responses.
 pub const NO_STORE_CACHE_CONTROL: &str = "no-store";
+
+/// Default Accept field synthesized by Fetch when the caller omits it.
+pub const ANY_MEDIA_RANGE: &str = "*/*";
 
 /// Bare JSON media type for script elements and client requests.
 pub const JSON_MEDIA_TYPE: &str = "application/json";
@@ -545,7 +654,7 @@ pub const HEAD_REQUEST_METHOD: &str = "HEAD";
 /// Methods that can identify independent endpoint handlers. HEAD follows GET.
 pub const API_ENDPOINT_METHODS: &[&str] = &[
 	VIEW_REQUEST_METHOD,
-	"POST",
+	SUBSCRIPTION_METHOD,
 	"PUT",
 	"PATCH",
 	"DELETE",
@@ -728,6 +837,38 @@ pub(crate) mod wire_types {
 		Mutation,
 	}
 
+	/// Which requests can reach an endpoint.
+	#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+	#[serde(rename_all = "camelCase")]
+	pub enum EndpointAdmission {
+		/// Ordinary HTTP requests use the primary declaration.
+		#[default]
+		OrdinaryAndTyped,
+		/// Reject requests without an exact typed contract before middleware runs.
+		TypedOnly,
+	}
+
+	/// Response storage and client reuse requirements for server operations.
+	#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+	#[serde(rename_all = "camelCase")]
+	pub enum ResponseCachePolicy {
+		/// All matching callers can share a result within the HTTP and client reuse windows.
+		PublicReuse,
+		/// Bypass HTTP and client query caches and prohibit response storage.
+		#[default]
+		NoStore,
+	}
+
+	/// Requirements shared by every version of an endpoint.
+	#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+	#[serde(rename_all = "camelCase", deny_unknown_fields)]
+	pub struct EndpointRequestPolicy {
+		/// Which calls the server accepts.
+		pub admission: EndpointAdmission,
+		/// Which responses the client may reuse.
+		pub cache: ResponseCachePolicy,
+	}
+
 	/// The response transport is independent of query or mutation semantics.
 	#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 	#[serde(rename_all = "kebab-case")]
@@ -858,6 +999,8 @@ pub(crate) mod wire_types {
 	#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 	#[serde(rename_all = "camelCase", deny_unknown_fields)]
 	pub struct ServerViewLoaderContract {
+		/// Every navigation that reuses this output requires a fresh server check.
+		pub requires_server_read: bool,
 		/// Whether the matched route chain rejects unowned search parameters.
 		pub reject_unknown_search_params: bool,
 		/// Source location string for diagnostics.
@@ -912,6 +1055,8 @@ pub(crate) mod wire_types {
 	#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 	#[serde(rename_all = "camelCase", deny_unknown_fields)]
 	pub struct NotFoundViewContract {
+		/// Every navigation that reuses this output requires a fresh server check.
+		pub requires_server_read: bool,
 		/// Source location string for diagnostics.
 		#[serde(default, skip_serializing_if = "Option::is_none")]
 		pub location: Option<String>,
@@ -941,10 +1086,42 @@ pub(crate) mod wire_types {
 		pub server_checks: BTreeSet<String>,
 	}
 
+	/// Shared meaning of endpoint results, including units, declared errors,
+	/// and the interpretation of stream events and cursors. Vorma derives
+	/// the response transport and wire shapes from the handlers.
+	#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+	#[serde(rename_all = "camelCase", deny_unknown_fields)]
+	pub struct ApiReplyContract {
+		/// Stable, nonempty application identifier for this result.
+		pub meaning: String,
+		/// Change this whenever the shared result changes meaning or shape.
+		pub revision: std::num::NonZeroU64,
+	}
+
+	impl ApiReplyContract {
+		/// Identifies a shared reply independently of any operation's input revision.
+		pub fn new(meaning: impl Into<String>, revision: std::num::NonZeroU64) -> Self {
+			Self {
+				meaning: meaning.into(),
+				revision,
+			}
+		}
+	}
+
 	/// One API endpoint declaration in the declaration contract.
 	#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 	#[serde(rename_all = "camelCase", deny_unknown_fields)]
 	pub struct ApiEndpointContract {
+		/// Additional application semantics independent of the wire shape.
+		pub semantic_revision: Option<std::num::NonZeroU64>,
+		/// Shared reply semantics for ordinary and typed redirects. Typed
+		/// redirects always require a contract. Ordinary redirects may omit it
+		/// at both ends when the transport and result types match exactly.
+		pub reply_contract: Option<ApiReplyContract>,
+		/// Sorted GET query patterns permitted to answer this call.
+		pub redirect_patterns: Vec<String>,
+		/// Admission and cache requirements shared by all served versions.
+		pub request_policy: EndpointRequestPolicy,
 		/// Whether this GET endpoint rejects unowned search parameters.
 		pub reject_unknown_search_params: bool,
 		/// Source location string for diagnostics.
@@ -971,6 +1148,9 @@ pub(crate) mod wire_types {
 	#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 	#[serde(rename_all = "camelCase")]
 	pub struct DeclarationContractBody {
+		/// Middleware filters in contribution order. The page identity includes
+		/// the server checks that these filters require for pack members.
+		pub middleware: Vec<MiddlewareContract>,
 		/// Exact BLAKE3 digests of assets referenced by the Rust application.
 		#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
 		pub required_public_assets: BTreeMap<String, String>,
@@ -1009,8 +1189,15 @@ pub(crate) mod wire_types {
 		pub protocol_version: &'static str,
 		/// Page routes and server loader types.
 		pub contract_version: String,
-		/// Endpoint inputs, results, and declared failures.
-		pub api_version: String,
+		/// Reserved subscription operation. Never used by application endpoints.
+		pub live_version: String,
+		/// Versions keyed by HTTP method, one space and the authored pattern.
+		/// A client imports only the endpoint bindings it uses.
+		#[serde(skip)]
+		pub endpoint_versions: BTreeMap<String, String>,
+		/// Structural reply identities for checking server-only implementations.
+		#[serde(skip)]
+		pub reply_shapes: BTreeMap<ApiReplyContract, String>,
 	}
 
 	pub(crate) fn fingerprint(value: impl Serialize) -> String {
@@ -1021,9 +1208,14 @@ pub(crate) mod wire_types {
 	}
 
 	impl DeclarationContractBody {
-		/// Build-directory integrity over the canonical declaration document.
+		/// The build hash excludes source locations. It includes middleware
+		/// filters when they require a request revision or prohibit response reuse.
 		pub fn declarations_hash(&self) -> String {
-			fingerprint(self.without_locations())
+			let mut identity = self.without_locations();
+			identity
+				.middleware
+				.retain(MiddlewareContract::affects_request_contract);
+			fingerprint(identity)
 		}
 
 		/// Named roots of every page data type, including browser-only search.
@@ -1094,6 +1286,7 @@ pub(crate) mod wire_types {
 		/// diagnostics cleared for canonical hashing.
 		pub fn without_locations(&self) -> Self {
 			Self {
+				middleware: self.middleware.clone(),
 				required_public_assets: self.required_public_assets.clone(),
 				theme_enabled: self.theme_enabled,
 				format_version: self.format_version,
@@ -1148,6 +1341,10 @@ pub(crate) mod wire_types {
 	#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 	#[serde(rename_all = "camelCase", deny_unknown_fields)]
 	pub struct MiddlewareContract {
+		/// Whether all matching callers may share responses from this middleware.
+		pub allows_response_reuse: bool,
+		/// The request contract enforced by these filters, if any.
+		pub request_revision: Option<std::num::NonZeroU64>,
 		/// None selects every method, an empty list selects none.
 		pub methods: Option<Vec<String>>,
 		/// None selects every path, an empty list selects none.
@@ -1160,10 +1357,7 @@ pub(crate) mod wire_types {
 	#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 	#[serde(rename_all = "camelCase")]
 	pub struct DeclarationContractFile {
-		/// Middleware filters in contribution order. The page identity includes
-		/// the server checks that these filters require for pack members.
-		pub middleware: Vec<MiddlewareContract>,
-		/// BLAKE3 hash of the canonical contract body without source locations.
+		/// BLAKE3 hash from [`DeclarationContractBody::declarations_hash`].
 		pub declarations_hash: String,
 		/// Flattened contract body.
 		#[serde(flatten)]
@@ -1176,10 +1370,11 @@ pub(crate) mod wire_types {
 
 pub use wire_types::{
 	ApiEndpointContract, ApiEndpointInputKind, ApiEndpointKind, ApiEndpointResponseKind,
-	BuildMetadataDocument, ClientContract, ClientModuleMetadata, ClientViewContract,
-	DeclarationContract, DeclarationContractBody, DeclarationContractFile, DevCspMetadata,
-	FieldPresence, ImmediatePackContract, ImmediatePackMetadata, MiddlewareContract,
-	MiddlewarePath, NotFoundViewContract, RuntimeMode, ServerViewLoaderContract, TransitionMode,
+	ApiReplyContract, BuildMetadataDocument, ClientContract, ClientModuleMetadata,
+	ClientViewContract, DeclarationContract, DeclarationContractBody, DeclarationContractFile,
+	DevCspMetadata, EndpointAdmission, EndpointRequestPolicy, FieldPresence, ImmediatePackContract,
+	ImmediatePackMetadata, MiddlewareContract, MiddlewarePath, NotFoundViewContract,
+	ResponseCachePolicy, RuntimeMode, ServerViewLoaderContract, TransitionMode,
 	TypeDeclarationContract, TypeExpressionContract, TypeFieldContract, TypesContract,
 };
 

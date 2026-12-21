@@ -1,7 +1,9 @@
 use crate::coherence::{
 	Access, AccessPlan, Coherence, Freshness, ReadCollector, RuntimeTask, TaskInput, WriteCollector,
 };
-use std::hash::{BuildHasher, Hash, RandomState};
+use crate::secret_bytes::SecretBytes;
+use std::hash::{BuildHasher, Hash, Hasher, RandomState};
+use std::ops::Deref;
 
 use super::observation::{
 	EventSender, ObservationOptions, ObservationOptionsError, TaskEvent, TaskEventKind,
@@ -14,6 +16,67 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use tokio::sync::broadcast;
 
 use tokio_util::sync::CancellationToken;
+
+/// Runtime resource limits. The default admits 4096 concurrent calls across
+/// the runtime and memoizes up to 256 outcomes per scope. Size these counts
+/// for the application's concurrency, dependency depth and result sizes.
+#[derive(Clone, Copy, Debug)]
+pub struct TaskLimits {
+	/// Count every active call, including nested calls and waiters. Admission
+	/// fails immediately at capacity because a parent may need a child to finish.
+	pub pending_calls: NonZeroUsize,
+	/// When a scope fills up, new results still reach their callers. The
+	/// scope skips memoizing them until an entry is released.
+	pub memoized_outcomes: NonZeroUsize,
+}
+
+impl Default for TaskLimits {
+	fn default() -> Self {
+		Self {
+			pending_calls: NonZeroUsize::new(4096).unwrap(),
+			memoized_outcomes: NonZeroUsize::new(256).unwrap(),
+		}
+	}
+}
+
+struct Admission {
+	limits: TaskLimits,
+	active: usize,
+}
+
+pub(super) struct ActiveCall<'a>(&'a Mutex<Admission>);
+
+impl Drop for ActiveCall<'_> {
+	fn drop(&mut self) {
+		lock(self.0).active -= 1;
+	}
+}
+
+pub(super) struct MemoizationBudget {
+	remaining: Mutex<usize>,
+}
+
+impl MemoizationBudget {
+	fn new(limit: NonZeroUsize) -> Arc<Self> {
+		Arc::new(Self {
+			remaining: Mutex::new(limit.get()),
+		})
+	}
+
+	pub(super) fn reserve(self: &Arc<Self>) -> Option<MemoizedSlot> {
+		let mut remaining = lock(&self.remaining);
+		*remaining = remaining.checked_sub(1)?;
+		Some(MemoizedSlot(self.clone()))
+	}
+}
+
+pub(super) struct MemoizedSlot(Arc<MemoizationBudget>);
+
+impl Drop for MemoizedSlot {
+	fn drop(&mut self) {
+		*lock(&self.0.remaining) += 1;
+	}
+}
 
 /// Owner of the sharing lifetime for a group of task contexts, and holder of
 /// the application state that task bodies read.
@@ -36,9 +99,8 @@ impl<State> Clone for TaskRuntime<State> {
 static NEXT_RUNTIME_ID: AtomicU64 = AtomicU64::new(1);
 
 impl<State> TaskRuntime<State> {
-	/// Creates a runtime that holds `state`, which every task context of the
-	/// runtime gives to task bodies through [`TaskCtx::state`]. `state` is the
-	/// state itself or an `Arc` of it that other code also holds.
+	/// Creates a runtime that owns or shares the application state.
+	/// Implement [`TrackedState`] to expose a reader to task bodies.
 	///
 	/// The runtime uses Tokio's clock to expire retained results, so a test
 	/// can pause and advance time with `tokio::time`.
@@ -106,6 +168,10 @@ impl<State> TaskRuntime<State> {
 				state: Arc::new(RuntimeState {
 					coherence,
 					id: allocate_id(&NEXT_RUNTIME_ID),
+					admission: Mutex::new(Admission {
+						limits: TaskLimits::default(),
+						active: 0,
+					}),
 					input_hasher: RandomState::new(),
 					cancel: CancellationToken::new(),
 					next_run_id: AtomicU64::new(1),
@@ -122,6 +188,12 @@ impl<State> TaskRuntime<State> {
 		}
 	}
 
+	/// Apply a new call limit to subsequent admissions and a new memoization
+	/// limit to future scopes. Existing calls and scopes keep their resources.
+	pub fn set_limits(&self, limits: TaskLimits) {
+		lock(&self.owner.state.admission).limits = limits;
+	}
+
 	/// The application state that this runtime holds.
 	pub fn state(&self) -> &Arc<State> {
 		&self.owner.app_state
@@ -129,18 +201,16 @@ impl<State> TaskRuntime<State> {
 
 	/// Creates an independent memoization context for one unit of work, such
 	/// as a request. Clones of the context share its memoized outcomes.
-	pub fn task_ctx(&self) -> TaskCtx<State> {
-		TaskCtx {
-			state: Arc::new(CtxState {
-				runtime: Arc::clone(&self.owner.state),
-				app_state: Arc::clone(&self.owner.app_state),
-				caches: TaskCaches::default(),
-				writes: WriteCollector::default(),
-				boundary: Mutex::new(None),
-			}),
+	pub fn task_ctx(&self) -> TaskScope<State> {
+		TaskScope(TaskCtx {
+			state: CtxState::independent(
+				&self.owner.state,
+				&self.owner.app_state,
+				ScopeSharing::ByInput,
+			),
 			role: CtxRole::Root,
 			reads: self.coherence().collect(),
-		}
+		})
 	}
 
 	/// Requests cancellation of shared runs and detaches the shared caches.
@@ -169,9 +239,86 @@ impl<State> Drop for RuntimeOwner<State> {
 	}
 }
 
-/// The memoized outcomes of one unit of work, attached to a runtime. Every
-/// task call takes one. Dropping a call's future ends that caller's part in
-/// its run, and a run stops when its last caller leaves.
+/// The application defines the read operations that a tracked computation
+/// can use. Bind each reader to `reads` and the runtime's source. Record all
+/// mutable dependencies, including absences, before releasing the result.
+/// Keep raw state, writes and the ability to change collectors private.
+pub trait TrackedState {
+	/// A read-only adapter for one computation.
+	type Reader<'a>
+	where
+		Self: 'a;
+
+	/// Construct a reader without observing mutable data outside the collector.
+	fn reader<'a>(&'a self, reads: &'a ReadCollector) -> Self::Reader<'a>;
+}
+
+/// One request's memoized tasks, validation boundary and transaction outcomes.
+/// A scope can start tasks. A task body receives only a [`TaskCtx`].
+pub struct TaskScope<State>(TaskCtx<State>);
+
+impl<State> Clone for TaskScope<State> {
+	fn clone(&self) -> Self {
+		Self(self.0.clone())
+	}
+}
+
+impl<State> Deref for TaskScope<State> {
+	type Target = TaskCtx<State>;
+
+	fn deref(&self) -> &Self::Target {
+		&self.0
+	}
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(super) enum ScopeSharing {
+	RequestOnly,
+	ByInput,
+	Bound(TaskBinding),
+}
+
+/// A namespace for one authorization policy. Each new domain separates
+/// its callers from those of every other policy in the same runtime.
+#[derive(Default, Clone)]
+pub struct TaskBindingDomain(Arc<()>);
+
+/// An exact identifier for callers who may share task executions.
+#[derive(Clone)]
+pub struct TaskBinding {
+	domain: TaskBindingDomain,
+	identity: Arc<SecretBytes>,
+}
+
+impl TaskBindingDomain {
+	/// Include all visibility inputs in one to 4096 bytes. Keep credentials
+	/// out of this identifier. An invalid identity cannot authorize sharing.
+	pub fn bind(&self, identity: Arc<SecretBytes>) -> Option<TaskBinding> {
+		(1..=4096).contains(&identity.len()).then(|| TaskBinding {
+			domain: self.clone(),
+			identity,
+		})
+	}
+}
+
+impl PartialEq for TaskBinding {
+	fn eq(&self, other: &Self) -> bool {
+		Arc::ptr_eq(&self.domain.0, &other.domain.0)
+			&& self.identity.constant_time_eq(&other.identity)
+	}
+}
+
+impl Eq for TaskBinding {}
+
+impl Hash for TaskBinding {
+	fn hash<H: Hasher>(&self, state: &mut H) {
+		Arc::as_ptr(&self.domain.0).hash(state);
+		self.identity.expose_secret().hash(state);
+	}
+}
+
+/// A tracked computation can read through its adapter and call nested tasks.
+/// Keeping a context or collector beyond the body prevents reuse.
 pub struct TaskCtx<State> {
 	pub(crate) state: Arc<CtxState<State>>,
 	pub(crate) role: CtxRole,
@@ -195,6 +342,81 @@ impl<State> TaskCtx<State> {
 		&self.reads
 	}
 
+	/// Access the application's read-only adapter for this computation.
+	pub fn reader(&self) -> State::Reader<'_>
+	where
+		State: TrackedState,
+	{
+		self.state.app_state.reader(&self.reads)
+	}
+
+	/// Revoke reuse before accessing an external input without coverage.
+	/// All callers that already joined must still be entitled to the outcome.
+	pub fn untracked<T>(&self, read_fn: impl FnOnce() -> T) -> T {
+		self.reads.unprovable();
+		read_fn()
+	}
+
+	pub(super) fn plan_access(&self, policy: Option<Freshness>) -> AccessPlan {
+		let inherited = match &self.role {
+			CtxRole::Root => *lock(&self.state.boundary),
+			CtxRole::Isolated => Some(Access::Bypass),
+			CtxRole::Run(run) => Some(run.access),
+		};
+		self.state.runtime.coherence.plan_access(inherited, policy)
+	}
+}
+
+impl<State> TaskScope<State> {
+	/// Give an invocation a scope that prevents a snapshot until the
+	/// invocation releases every clone of the scope or its collector.
+	pub fn scoped(&self) -> Self {
+		let mut scope = self.clone();
+		scope.0.reads = self.reads.scoped();
+		scope
+	}
+
+	/// Expose the restricted context to a tracked computation.
+	pub fn into_reader(mut self) -> TaskCtx<State> {
+		self.0.reads = self.reads.scoped();
+		self.0
+	}
+
+	/// Run a computation and every nested call independently when the application
+	/// cannot establish that equal inputs permit sharing. This also disables reuse.
+	pub fn isolated(&self) -> TaskCtx<State> {
+		let mut ctx = self.clone().into_reader();
+		ctx.reads.unprovable();
+		ctx.role = CtxRole::Isolated;
+		ctx
+	}
+
+	/// Confine sharing to this request before admitting any calls.
+	pub fn request_only(self) -> Self {
+		self.with_sharing(ScopeSharing::RequestOnly)
+	}
+
+	/// Start a fresh memoization scope for the authorized caller. A task
+	/// can share across scopes only with an identical binding and input.
+	pub fn bound(self, binding: TaskBinding) -> Self {
+		self.with_sharing(ScopeSharing::Bound(binding))
+	}
+
+	fn with_sharing(mut self, sharing: ScopeSharing) -> Self {
+		let state = &self.state;
+		let boundary = *lock(&state.boundary);
+		self.0.state = Arc::new(CtxState {
+			runtime: state.runtime.clone(),
+			app_state: state.app_state.clone(),
+			caches: TaskCaches::default(),
+			sharing,
+			memoization: state.runtime.memoization_budget(),
+			writes: state.writes.clone(),
+			boundary: Mutex::new(boundary),
+		});
+		self
+	}
+
 	/// The operation's transaction outcomes. Perform writes outside shared
 	/// task bodies because a single run can serve multiple callers.
 	pub fn writes(&self) -> &WriteCollector {
@@ -208,12 +430,9 @@ impl<State> TaskCtx<State> {
 
 	/// Isolate the reads for one top-level result. The new context shares the
 	/// request's task memoization, validation boundary, and committed writes.
-	/// Inside a task, its collector stays attached to capture all child calls.
 	pub fn fork_reads(&self) -> Self {
 		let mut ctx = self.clone();
-		if matches!(ctx.role, CtxRole::Root) {
-			ctx.reads = self.coherence().collect();
-		}
+		ctx.0.reads = self.coherence().collect();
 		ctx
 	}
 
@@ -226,17 +445,9 @@ impl<State> TaskCtx<State> {
 		matches!(access, Access::Prepared(_))
 	}
 
-	pub(super) fn plan_access(&self, policy: Option<Freshness>) -> AccessPlan {
-		let inherited = match &self.role {
-			CtxRole::Root => *lock(&self.state.boundary),
-			CtxRole::Run(run) => Some(run.access),
-		};
-		self.coherence().plan_access(inherited, policy)
-	}
-
-	/// The application state of the runtime that created this context.
-	pub fn state(&self) -> &Arc<State> {
-		&self.state.app_state
+	/// Access raw state outside a task. This revokes the scope's read proof.
+	pub fn untracked_state(&self) -> &Arc<State> {
+		self.untracked(|| &self.state.app_state)
 	}
 }
 
@@ -245,6 +456,8 @@ impl<State> TaskCtx<State> {
 pub(crate) enum CtxRole {
 	/// A context from [`TaskRuntime::task_ctx`]. Nothing cancels it.
 	Root,
+	/// The caller cannot establish equivalence before executing the body.
+	Isolated,
 	/// The context that a run's body receives.
 	Run(RunRole),
 }
@@ -253,7 +466,7 @@ impl CtxRole {
 	/// The run that waits for calls made through this context, if any.
 	pub(crate) fn run_id(&self) -> Option<RunId> {
 		match self {
-			Self::Root => None,
+			Self::Root | Self::Isolated => None,
 			Self::Run(run) => Some(run.run_id),
 		}
 	}
@@ -267,8 +480,8 @@ pub(crate) struct RunRole {
 	pub(crate) cancel: CancellationToken,
 }
 
-/// The context of one run: the memoized outcomes of the context that started
-/// the run, the run's cancellation, and the run as the caller of nested calls.
+/// A local run uses its caller's memoization context. A shared run owns
+/// an independent context for the duration of that run.
 pub(crate) struct RunCtx<State> {
 	pub(crate) reads: ReadCollector,
 	pub(crate) state: Arc<CtxState<State>>,
@@ -281,7 +494,7 @@ impl<State> RunCtx<State> {
 		TaskCtx {
 			state: self.state,
 			role: CtxRole::Run(self.run),
-			reads: self.reads,
+			reads: self.reads.scoped(),
 		}
 	}
 }
@@ -290,11 +503,32 @@ pub(crate) struct CtxState<State> {
 	pub(crate) runtime: Arc<RuntimeState>,
 	pub(crate) app_state: Arc<State>,
 	pub(crate) caches: TaskCaches,
+	pub(super) sharing: ScopeSharing,
+	pub(super) memoization: Arc<MemoizationBudget>,
 	writes: WriteCollector,
 	boundary: Mutex<Option<Access>>,
 }
 
+impl<State> CtxState<State> {
+	pub(super) fn independent(
+		runtime: &Arc<RuntimeState>,
+		app_state: &Arc<State>,
+		sharing: ScopeSharing,
+	) -> Arc<Self> {
+		Arc::new(Self {
+			runtime: Arc::clone(runtime),
+			app_state: Arc::clone(app_state),
+			caches: TaskCaches::default(),
+			sharing,
+			memoization: runtime.memoization_budget(),
+			writes: WriteCollector::default(),
+			boundary: Mutex::new(None),
+		})
+	}
+}
+
 pub(crate) struct RuntimeState {
+	admission: Mutex<Admission>,
 	pub(crate) coherence: Coherence,
 	id: u64,
 	input_hasher: RandomState,
@@ -314,6 +548,19 @@ enum SharedAdmissionState {
 }
 
 impl RuntimeState {
+	fn memoization_budget(&self) -> Arc<MemoizationBudget> {
+		MemoizationBudget::new(lock(&self.admission).limits.memoized_outcomes)
+	}
+
+	pub(super) fn admit_call(&self) -> Option<ActiveCall<'_>> {
+		let mut admission = lock(&self.admission);
+		if admission.active >= admission.limits.pending_calls.get() {
+			return None;
+		}
+		admission.active += 1;
+		Some(ActiveCall(&self.admission))
+	}
+
 	pub(super) fn task_key(&self, task: &TaskIdentity) -> RuntimeTask {
 		RuntimeTask {
 			runtime_id: self.id,

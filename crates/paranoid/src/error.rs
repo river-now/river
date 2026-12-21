@@ -22,8 +22,30 @@ pub enum ClaimRelease {
 	Released,
 	/// The claim had already expired, been lost, or been reset when release ran.
 	NotHeld,
-	/// Release failed or its commit outcome was unknown.
+	/// Release failed, its commit outcome was unknown, or cleanup is still in progress.
 	Unconfirmed,
+}
+
+/// Release of a claim after its task failed. Preserve the release error
+/// independently of the application's error, including an ambiguous commit.
+#[derive(Debug)]
+pub enum TaskClaimRelease {
+	/// PostgreSQL confirmed release.
+	Released,
+	/// PostgreSQL confirmed this run no longer held the claim.
+	NotHeld,
+	/// Cleanup failed or its result could not be confirmed.
+	Failed(ParanoidError),
+}
+
+impl TaskClaimRelease {
+	pub(crate) fn status(&self) -> ClaimRelease {
+		match self {
+			Self::Released => ClaimRelease::Released,
+			Self::NotHeld => ClaimRelease::NotHeld,
+			Self::Failed(_) => ClaimRelease::Unconfirmed,
+		}
+	}
 }
 
 /// High-level failure category of a [`ParanoidError`] or [`TaskError`].
@@ -705,10 +727,6 @@ impl TransactionFailure for ParanoidError {
 			_ => false,
 		}
 	}
-
-	fn commit_outcome_is_unknown(&self) -> bool {
-		ParanoidError::commit_outcome_is_unknown(self)
-	}
 }
 
 impl BoundedTransactionFailure for ParanoidError {
@@ -830,9 +848,9 @@ pub enum TaskError<E> {
 	Task {
 		/// The error returned by the caller's closure.
 		error: E,
-		/// Release confirmation when the failure ended a claimed task run (such as Cron), or
-		/// `None` for transactional callbacks.
-		release: Option<ClaimRelease>,
+		/// Release result when the failure ended a claimed task or machine
+		/// reservation. Absent when the run did not attempt to release a claim.
+		release: Option<TaskClaimRelease>,
 		/// Secondary rollback failure when the callback failed inside a pool-owned transaction
 		/// and rolling back that transaction also failed.
 		rollback_error: Option<DatabaseError>,
@@ -844,8 +862,26 @@ pub enum TaskError<E> {
 }
 
 impl<E> TaskError<E> {
+	/// Transform the application error while preserving every storage and
+	/// claim outcome, including any failure to roll back the callback.
+	pub fn map_task<F>(self, transform: impl FnOnce(E) -> F) -> TaskError<F> {
+		match self {
+			Self::Task {
+				error,
+				release,
+				rollback_error,
+			} => TaskError::Task {
+				error: transform(error),
+				release,
+				rollback_error,
+			},
+			Self::ClaimLost => TaskError::ClaimLost,
+			Self::Paranoid(error) => TaskError::Paranoid(error),
+		}
+	}
+
 	/// Constructs a callback failure without a claim release status or rollback error.
-	pub(crate) fn callback(error: E) -> Self {
+	pub fn callback(error: E) -> Self {
 		Self::Task {
 			error,
 			release: None,
@@ -854,7 +890,7 @@ impl<E> TaskError<E> {
 	}
 
 	/// Constructs a task failure ending a claimed run with `release`.
-	pub(crate) fn task_with_release(error: E, release: ClaimRelease) -> Self {
+	pub(crate) fn task_with_release(error: E, release: TaskClaimRelease) -> Self {
 		Self::Task {
 			error,
 			release: Some(release),
@@ -894,8 +930,19 @@ impl<E> TaskError<E> {
 	/// Returns the claim release confirmation when this error terminated a claimed task run.
 	pub fn release(&self) -> Option<ClaimRelease> {
 		match self {
-			Self::Task { release, .. } => *release,
+			Self::Task { release, .. } => release.as_ref().map(TaskClaimRelease::status),
 			Self::ClaimLost | Self::Paranoid(_) => None,
+		}
+	}
+
+	/// A failure releasing a claim after the application callback failed.
+	pub fn release_error(&self) -> Option<&ParanoidError> {
+		match self {
+			Self::Task {
+				release: Some(TaskClaimRelease::Failed(error)),
+				..
+			} => Some(error),
+			_ => None,
 		}
 	}
 
@@ -912,7 +959,9 @@ impl<E> TaskError<E> {
 	/// failed.
 	pub fn database_error(&self) -> Option<&DatabaseError> {
 		match self {
-			Self::Task { rollback_error, .. } => rollback_error.as_ref(),
+			Self::Task { rollback_error, .. } => rollback_error
+				.as_ref()
+				.or_else(|| self.release_error().and_then(ParanoidError::database_error)),
 			Self::ClaimLost => None,
 			Self::Paranoid(error) => error.database_error(),
 		}
@@ -921,9 +970,14 @@ impl<E> TaskError<E> {
 	/// Returns whether a transaction's `COMMIT` failed or timed out with an unknown outcome.
 	pub fn commit_outcome_is_unknown(&self) -> bool {
 		match self {
-			Self::Task { rollback_error, .. } => rollback_error
-				.as_ref()
-				.is_some_and(DatabaseError::commit_outcome_is_unknown),
+			Self::Task { rollback_error, .. } => {
+				rollback_error
+					.as_ref()
+					.is_some_and(DatabaseError::commit_outcome_is_unknown)
+					|| self
+						.release_error()
+						.is_some_and(ParanoidError::commit_outcome_is_unknown)
+			}
 			Self::ClaimLost => false,
 			Self::Paranoid(error) => error.commit_outcome_is_unknown(),
 		}
@@ -939,7 +993,9 @@ impl<E> TaskError<E> {
 	/// A secondary rollback failure after a callback, operation or commit failed.
 	pub fn rollback_error(&self) -> Option<&DatabaseError> {
 		match self {
-			Self::Task { rollback_error, .. } => rollback_error.as_ref(),
+			Self::Task { rollback_error, .. } => rollback_error
+				.as_ref()
+				.or_else(|| self.release_error().and_then(ParanoidError::rollback_error)),
 			Self::ClaimLost => None,
 			Self::Paranoid(error) => error.rollback_error(),
 		}
@@ -1009,14 +1065,15 @@ impl<E> TransactionFailure for TaskError<E> {
 
 	fn involves_database_failure(&self) -> bool {
 		match self {
-			Self::Task { rollback_error, .. } => rollback_error.is_some(),
+			Self::Task { rollback_error, .. } => {
+				rollback_error.is_some()
+					|| self
+						.release_error()
+						.is_some_and(ParanoidError::involves_database_failure)
+			}
 			Self::ClaimLost => false,
 			Self::Paranoid(error) => error.involves_database_failure(),
 		}
-	}
-
-	fn commit_outcome_is_unknown(&self) -> bool {
-		TaskError::commit_outcome_is_unknown(self)
 	}
 }
 

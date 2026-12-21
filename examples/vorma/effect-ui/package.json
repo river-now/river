@@ -8,7 +8,7 @@
 		"build": "pnpm run tsgen && tsc -p client/tsconfig.json && vorma build"
 	},
 	"devDependencies": {
-		"@vorma/client": "0.86.0-pre.18",
+		"@vorma/client": "0.86.0-pre.19",
 		"effect": "^4.2.1",
 		"typescript": "^7.0.2"
 	}

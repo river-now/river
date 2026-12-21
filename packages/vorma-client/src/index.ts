@@ -3,6 +3,7 @@
  * Import application operations and specialized types from `vorma.gen.app.ts`.
  * Run the application's `tsgen` command before type-checking.
  */
+export type { ProjectionState } from "./engine/projection.ts";
 export {
 	themeAtom,
 	setThemePreference,
@@ -23,6 +24,7 @@ export {
 	goBackInHistory,
 	goForwardInHistory,
 	traverseHistory,
+	endSession,
 	invalidateClientData,
 	observeClientEvents,
 	revalidate,
@@ -109,7 +111,6 @@ export type {
 	HostHistoryEntry,
 	HostHistoryPosition,
 	HostHistoryWrite,
-	HostPointerModality,
 	HostResidentImmediatePack,
 	HostScrollPosition,
 	HostScrollTarget,

@@ -1,6 +1,6 @@
 //! Raw byte key-value handle backed by `paranoid_kv`.
 
-use crate::db::{Database, Read, Tx, Write};
+use crate::db::{Database, LockingTx, Read, Write};
 use crate::error::{ParanoidError, TaskError};
 
 use crate::kv::entries::{LockedEntry, LockedWrite, MissingKeyPolicy};
@@ -81,11 +81,11 @@ impl PgRaw {
 		)
 	}
 
-	/// Reads one record while retaining a PostgreSQL `FOR SHARE` row lock until the transaction
-	/// ends, blocking concurrent updates and deletes while permitting concurrent shared reads.
+	/// Reads one record and locks its row `FOR SHARE` until the transaction ends or rolls
+	/// back past the read. This blocks updates and deletes. A missing row cannot be locked.
 	pub async fn get_bytes_observation_with_lock(
 		&self,
-		tx: &mut Tx<'_, Write>,
+		tx: impl LockingTx<'_>,
 		key: &RecordKey,
 	) -> Result<RecordObservation<ObservedRawValue>, ParanoidError> {
 		self.entries
@@ -277,9 +277,7 @@ impl PgRaw {
 		request: &RecordManyReadRequest,
 	) -> Result<RecordManyReadResult<ObservedRawValue>, ParanoidError> {
 		let pending = self.entries.pending_read();
-		if !self.entries.ctx.lifecycle.is_running() {
-			return Err(ParanoidError::runtime_stopped());
-		}
+		let _work = self.entries.ctx.lifecycle.enter_database_work(&database)?;
 		if request.is_empty() {
 			return pending.finish(Ok(RecordManyReadResult::Empty));
 		}
@@ -308,9 +306,7 @@ impl PgRaw {
 		database: impl Database<Write>,
 		request: RecordManySetRequest<Vec<u8>>,
 	) -> Result<RecordManyWriteResult, ParanoidError> {
-		if !self.entries.ctx.lifecycle.is_running() {
-			return Err(ParanoidError::runtime_stopped());
-		}
+		let _work = self.entries.ctx.lifecycle.enter_database_work(&database)?;
 		if request.is_empty() {
 			return Ok(RecordManyWriteResult::Empty);
 		}

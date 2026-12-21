@@ -4,8 +4,8 @@ import type * as Exit from "effect/Exit";
 import type * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import type * as Scope from "effect/Scope";
 import type { ActivityTracker } from "primitives-ts/async-work/activity-indicator";
-import type { ClientContract, RouteRecord } from "../protocol/wire.ts";
-import type { ClientCache } from "./client-cache.ts";
+import type { ClientContract } from "../protocol/wire.ts";
+import type { NavRead } from "./candidate-slot.ts";
 import type { ClientLoaderRegistry } from "./client-loaders.ts";
 import type { CommittedFrame, CoreState } from "./core-state.ts";
 import type {
@@ -19,16 +19,19 @@ import type {
 	HostHistoryEntry,
 	HostScrollPosition,
 	HostUnsettledTraversal,
+	HostUnverifiedWrite,
 	NavigationHost,
 } from "./host.ts";
 import type { ImmediatePackRegistry } from "./immediate-packs.ts";
+import type { NavRecovery } from "./navigation-history.ts";
 import type { Preparation } from "./prepare.ts";
 import type { ClientGeneration } from "./resources.ts";
-import type { RouteCacheStore } from "./route-cache.ts";
 import type { ClientRuntime, ClientTimerHandle } from "./runtime.ts";
+import type { ClientDecisions } from "./transitions.ts";
 import type {
 	SharedClientOptions,
 	NavResult,
+	PendingNav,
 	QueryEndpointSuccess,
 	RevalidationResult,
 	VormaClientService,
@@ -104,11 +107,20 @@ export type RevalidationWaiter = (exit: RevalidationExit) => void;
 export type FreshnessDemand = {
 	readonly afterSequence: number;
 	readonly skipWorkIndicator: boolean;
-	readonly queryReads: ReadonlySet<symbol>;
+	readonly queryReads: ReadonlySet<Scope.Closeable> | "failed";
 	readonly page:
 		| { readonly kind: "awaiting" }
 		| { readonly kind: "read"; readonly sequence: number };
 	readonly waiters: ReadonlyArray<RevalidationWaiter>;
+};
+
+export type RefreshRun = {
+	readonly generation: ClientGeneration;
+	readonly skipWorkIndicator: boolean;
+	readonly kind: "revalidation";
+	readonly owner: symbol;
+	readonly scope: Scope.Closeable;
+	locationChanged: Deferred.Deferred<void>;
 };
 
 /**
@@ -116,10 +128,11 @@ export type FreshnessDemand = {
  * runner reading the committed page, or an active navigation settling the
  * demand when its destination commits.
  */
-export type AttemptExecutor = "revalidation" | "navigation";
+export type AttemptExecutor = RefreshRun | { readonly kind: "navigation" };
 
 export type FreshnessAttempt =
 	| { readonly phase: "idle" }
+	| { readonly phase: "debouncing"; readonly owner: ClientTimerHandle }
 	| {
 			readonly phase: "running";
 			readonly executor: AttemptExecutor;
@@ -155,28 +168,29 @@ export type NavIntent = {
 };
 
 export type CandidateRole =
-	| { readonly kind: "push"; readonly source: "navigate" | "redirect" }
-	| { readonly kind: "replace"; readonly source: "navigate" | "redirect" }
+	| {
+			readonly kind: "push" | "replace";
+			readonly source: "navigate" | "redirect";
+			readonly inherited?: HostUnsettledTraversal | undefined;
+	  }
+	| (HostUnsettledTraversal & {
+			readonly kind: "written" | "redirected-write";
+			readonly source: "navigate" | "redirect" | "popstate";
+			readonly reason: "nav" | "popstate";
+	  })
 	| {
 			readonly kind: "traversal";
 			readonly departed: HostHistoryEntry;
 			readonly arrived: HostHistoryEntry;
 			readonly restoreScroll: HostScrollPosition | undefined;
 	  }
-	| {
+	| (HostUnsettledTraversal & {
 			readonly kind: "redirected-traversal";
-			readonly departed: HostHistoryEntry;
-			readonly arrived: HostHistoryEntry;
-	  };
+	  });
 
 type CandidateCompletion =
 	| {
 			readonly kind: "pending";
-			waiter: Deferred.Deferred<NavResult, NavError> | undefined;
-	  }
-	| {
-			readonly kind: "accepted";
-			readonly exit: NavExit;
 			waiter: Deferred.Deferred<NavResult, NavError> | undefined;
 	  }
 	| { readonly kind: "ended"; readonly exit: NavExit };
@@ -187,71 +201,84 @@ type PreparationOwnership =
 
 /** One navigation attempt in flight. At most one navigation candidate occupies the slot. */
 export type Candidate = {
+	readonly owner: symbol;
 	readonly scope: Scope.Closeable;
-	role: CandidateRole;
-	intent: NavIntent;
 	readonly generation: ClientGeneration;
-	/** Preserves an uncommitted host traversal when a push or replace navigation supersedes it before commit. */
-	unsettledTraversal: HostUnsettledTraversal | undefined;
 	preparation: PreparationOwnership;
 	completion: CandidateCompletion;
 };
 
-/** An active revalidation run managed independently from `navMachine`. */
-export type ActiveRevalidation = {
-	readonly scope: Scope.Closeable;
-	readonly generation: ClientGeneration;
-	readonly skipWorkIndicator: boolean;
-	readonly href: string;
-	readonly historyState: unknown;
+export type NavPlan = {
+	readonly intent: NavIntent;
+	readonly role: CandidateRole;
 };
 
-/** Platform-neutral core navigation slot state machine. */
+/** A movement remains owned while a direct write or a terminal recovery
+ * calls into the host. A synchronous replacement can then inherit it. */
 export type NavMachine =
 	| { readonly kind: "idle" }
-	| { readonly kind: "running"; readonly candidate: Candidate }
-	| { readonly kind: "disposed" };
+	| {
+			/** The host could not restore or read the arrival. A new link
+			 * must identify an unreadable arrival before it can inherit it. */
+			readonly kind: "unrestored";
+			readonly traversal:
+				| HostUnsettledTraversal
+				| HostUnverifiedWrite
+				| undefined;
+	  }
+	| {
+			/** The browser accepted departure during a traversal but may
+			 * block unloading or restore the old document. The address is
+			 * not the mounted entry. Only a navigation can settle it. */
+			readonly kind: "handoff";
+			readonly nav: PendingNav;
+			readonly traversal: HostUnsettledTraversal;
+	  }
+	| {
+			readonly kind: "running";
+			readonly candidate: Candidate;
+			readonly read: NavRead;
+			readonly plan: NavPlan;
+	  }
+	| {
+			readonly kind: "direct" | "departing";
+			readonly owner: symbol;
+			readonly plan: NavPlan;
+	  }
+	| {
+			readonly kind: "settling";
+			readonly owner: symbol;
+			readonly plan: NavPlan;
+			readonly recovery: NavRecovery;
+	  };
 
 export type CachedQueryAnswer = {
-	readonly coherenceToken: string | undefined;
-	readonly pattern: string;
 	readonly exit: Exit.Exit<
 		QueryEndpointSuccess<RuntimeApp>,
 		QueryEndpointError<RuntimeApp>
 	>;
-	readonly settledAtMillis: number;
 };
 
-/** In-flight query fetch shared across mounted `createQueryAtom` instances with the same cache key. */
-export type SharedQueryFetch = {
-	readonly pattern: string;
-	readonly listeners: Set<{
-		readonly cache: boolean;
-		readonly receive: (
-			exit: Exit.Exit<
-				QueryEndpointSuccess<RuntimeApp>,
-				QueryEndpointError<RuntimeApp>
-			>,
-			coherenceToken: string | undefined,
-		) => void;
-	}>;
-	readonly includeWork: () => void;
-	readonly cancel: () => void;
+/** One invalidation owns the decision to refresh or idle a watched query. */
+export type RetiredQuery = {
+	readonly refresh: () => Effect.Effect<RevalidationExit>;
+	readonly finishRetirement: () => void;
 };
 
-/** Mounted `createQueryAtom` handle registered on `ctx.activeQueries`. */
+/** One mounted subscriber owns its delivery and retirement callbacks. */
 export type ActiveQueryHandle = {
-	readonly identity: object;
-	readonly readCoherenceToken: () => string | undefined;
-	readonly retireProof: () => void;
-	readonly pattern: string;
-	readonly clear: () => void;
-	readonly invalidate: () => void;
-	readonly awaitRefresh: () => Effect.Effect<RevalidationExit>;
+	readonly receive: (
+		exit: CachedQueryAnswer["exit"],
+		coherenceToken: string | undefined,
+		allowReuse: boolean,
+	) => void;
+	readonly retirement: (sequence: number) => RetiredQuery;
+	readonly withdraw: (reason: "disposed" | "refresh" | "idle") => void;
 	readonly stop: () => void;
 };
 
 export type ClientCtx = {
+	decisions: ClientDecisions;
 	/**
 	 * Immediately starts a replace navigation triggered by a server redirect
 	 * and returns an Effect that awaits its outcome.
@@ -264,10 +291,6 @@ export type ClientCtx = {
 	readonly clientContract: ClientContract;
 	/** A newly served graph cancels work bound to the old graph, preserving user navigation intent. */
 	readonly replacePendingPageReads: () => void;
-	readonly restartPendingNav: () => void;
-	readonly invalidatedRecords: WeakSet<RouteRecord>;
-	/** Even records decoded after invalidation belong to the read that produced them. */
-	firstReusableSequence: number;
 	readonly syncLiveInvalidation: () => void;
 	readonly host: NavigationHost<any>;
 	readonly options: SharedClientOptions<RuntimeApp, any, any, any>;
@@ -277,38 +300,23 @@ export type ClientCtx = {
 	/** The application's lifetime `Scope`. */
 	readonly scope: Scope.Closeable;
 	/** Full invalidation replaces this identity before interrupting old work. */
-	generation: ClientGeneration;
-	releaseFrameOutputs: () => void;
-	/** Highest frame revision confirmed as rendered by the active UI adapter. */
-	acknowledgedRevision: number;
-	/** Synchronous commit confirmation callbacks indexed by target frame revision. */
-	readonly frameCommitWaiters: Map<
-		number,
-		Set<(outcome: "confirmed" | "disposed") => void>
-	>;
-	/** Departing output release closures still waiting for commit confirmation, drained on disposal after unmount. */
-	readonly unreleasedDepartingOutputs: Map<number, () => void>;
+	readonly generation: ClientGeneration;
 	/** Per-application `AtomRegistry` holding `coreStateAtom`, projections, and app atoms. */
 	readonly registry: AtomRegistry.AtomRegistry;
-	/** Authoritative mirror of `coreStateAtom` readable even after `registry.dispose()`. */
+	/** The last published client state remains readable after registry disposal. */
 	coreState: CoreState;
 	readonly clientEvents: ReturnType<typeof createClientEvents>;
 	/** Called whenever a navigation of any source starts so that URL synchronization can cancel a pending target. */
 	readonly navStartListeners: Set<(syncOwner?: symbol) => void>;
+	/** Both a successful return and an unexpected traversal wake suspended handoffs. */
+	nextHistoryArrival: Deferred.Deferred<void>;
+	/** Synchronous renderers must receive the frame before confirmation. */
+	readonly frameListeners: Set<(frame: CommittedFrame | undefined) => void>;
 	readonly clientLoaderRegistry: ClientLoaderRegistry;
-	/** Unified route cache storing in-flight prefetches, retained destinations, and per-layer freshness/SWR entries. */
-	readonly routeCache: RouteCacheStore;
 	/** Immediate packs supplied by the server and host. */
 	readonly immediatePacks: ImmediatePackRegistry;
-	readonly queryCache: ClientCache<CachedQueryAnswer>;
-	/** In-flight query fetches shared across concurrent `createQueryAtom` mounts. */
-	readonly sharedQueryFetches: Map<string, SharedQueryFetch>;
 	/** Per-client application work tracker backed by `primitives-ts/async-work/activity-indicator`. */
 	readonly applicationActivity: ActivityTracker;
-	/** Debounce timer owned by `revalidation.ts`. */
-	readonly revalidationDebounce: ClientTimerHandle;
-	/** Per-client pointer modality. */
-	pointerModality: "touch" | "other";
 	/** Per-client deduplication of recorded revalidation exits. */
 	readonly recordedRevalidationExits: WeakSet<RevalidationExit>;
 	bootMetadata:
@@ -320,25 +328,7 @@ export type ClientCtx = {
 		| { readonly kind: "unavailable" };
 	/** Completes true once boot finishes cleanly, or false on boot failure or disposal. */
 	readonly bootSettled: Deferred.Deferred<boolean>;
-	lastSequence: number;
-	frameRevision: number;
-	scrollApplication:
-		| { readonly kind: "unavailable" }
-		| { readonly kind: "pending"; readonly revision: number }
-		| { readonly kind: "applied"; readonly revision: number };
-	navMachine: NavMachine;
-	activeRevalidation: ActiveRevalidation | undefined;
-	/** Tracks background reconciliation for the committed immediate frame, if any. */
-	activeImmediateReconciliation:
-		| {
-				readonly scope: Scope.Closeable;
-				readonly releaseHiddenWork: (frame: CommittedFrame) => void;
-		  }
-		| undefined;
-	freshness: FreshnessFacts;
 	rendererOwnership: RendererOwnership;
-	/** Mounted `createQueryAtom` handles refreshed on revalidation or invalidation. */
-	readonly activeQueries: Set<ActiveQueryHandle>;
 	/** The endpoint calls that are unfinished, by supersede key. */
 	readonly runsBySupersedeKey: Map<string, EndpointRun>;
 	readonly endpointRuns: Set<EndpointRun>;

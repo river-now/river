@@ -53,11 +53,7 @@ impl PgCounter {
 	pub async fn fetch_value(&self, database: impl Database<Read>) -> Result<i64, ParanoidError> {
 		let pending = self.pending_read();
 		self.record_read(&database);
-		let _work = self
-			.ctx
-			.lifecycle
-			.enter_work()
-			.ok_or_else(ParanoidError::runtime_stopped)?;
+		let _work = self.ctx.lifecycle.enter_database_work(&database)?;
 		pending.finish(
 			fetch_counter_value_detached(
 				database,
@@ -77,11 +73,7 @@ impl PgCounter {
 		database: impl Database<Write>,
 		value: i64,
 	) -> Result<(), ParanoidError> {
-		let _work = self
-			.ctx
-			.lifecycle
-			.enter_work()
-			.ok_or_else(ParanoidError::runtime_stopped)?;
+		let _work = self.ctx.lifecycle.enter_database_work(&database)?;
 		let key = &self.key;
 		let ctx = &self.ctx;
 		ctx.write_single_then(
@@ -136,11 +128,7 @@ impl PgCounter {
 				.await;
 		}
 		// Subtracting i64::MIN adds 2^63, which fits in i64 only when the current value is negative.
-		let _work = self
-			.ctx
-			.lifecycle
-			.enter_work()
-			.ok_or_else(ParanoidError::runtime_stopped)?;
+		let _work = self.ctx.lifecycle.enter_database_work(&database)?;
 		let key = &self.key;
 		let ctx = &self.ctx;
 		ctx.write_single_then(
@@ -176,11 +164,7 @@ impl PgCounter {
 		database: impl Database<Write>,
 		increment: CappedIncrement,
 	) -> Result<Option<i64>, ParanoidError> {
-		let _work = self
-			.ctx
-			.lifecycle
-			.enter_work()
-			.ok_or_else(ParanoidError::runtime_stopped)?;
+		let _work = self.ctx.lifecycle.enter_database_work(&database)?;
 		let label = c::COUNTER_INCREMENT_CAPPED_LABEL;
 		self.increment(database, increment, label, Ok).await
 	}
@@ -191,11 +175,7 @@ impl PgCounter {
 		delta: i64,
 		label: &'static str,
 	) -> Result<i64, ParanoidError> {
-		let _work = self
-			.ctx
-			.lifecycle
-			.enter_work()
-			.ok_or_else(ParanoidError::runtime_stopped)?;
+		let _work = self.ctx.lifecycle.enter_database_work(&database)?;
 		self.increment(
 			database,
 			CappedIncrement {

@@ -37,6 +37,13 @@ pub(crate) fn cache_lease_key(
 	cache_key: &CoalescingCacheKey,
 	entry_parts: &[String],
 ) -> Result<LeaseKey, InvalidInputError> {
+	if let Some(name) = cache_key.scoped_name() {
+		return LeaseKey::from_parts(
+			[c::SCOPED_CACHE_LEASE_KEY_PREFIX, name]
+				.into_iter()
+				.chain(entry_parts.iter().map(String::as_str)),
+		);
+	}
 	let mut parts = Vec::with_capacity(2 + entry_parts.len());
 	parts.push(c::CACHE_LEASE_KEY_PREFIX);
 	parts.push(cache_key.as_str());
@@ -72,7 +79,10 @@ pub(crate) fn cache_record_key(lease: &LeaseKey) -> &[u8] {
 	if prefix == c::CACHE_DIGEST_LEASE_KEY_PREFIX {
 		return key.as_bytes();
 	}
-	debug_assert_eq!(prefix, c::CACHE_LEASE_KEY_PREFIX);
+	debug_assert!(matches!(
+		prefix,
+		c::CACHE_LEASE_KEY_PREFIX | c::SCOPED_CACHE_LEASE_KEY_PREFIX
+	));
 	let end = rest.find(c::KEY_SEPARATOR).expect("cache name terminator");
 	&rest.as_bytes()[end..]
 }

@@ -12,6 +12,7 @@ export {
 	VormaSetThemePreference,
 	VormaCommandsLayer,
 	VormaTraverseHistory,
+	VormaEndSession,
 	VormaInvalidateClientData,
 	VormaNavState,
 	VormaRevalidate,
@@ -23,6 +24,7 @@ export {
 	childErrorPropsSchema,
 	goForwardInHistoryCommand,
 	traverseHistoryCommand,
+	endSessionCommand,
 	invalidateClientDataCommand,
 	revalidateCommand,
 } from "./runtime-api.ts";

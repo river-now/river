@@ -11,6 +11,7 @@ import type { ClientCtx } from "./ctx.ts";
 import { getClientBinding } from "./ctx.ts";
 import type { NavError } from "./errors.ts";
 import type { RuntimeApp } from "./generated-types.ts";
+import { reportDiagnostic } from "./runtime.ts";
 import { getCoreState } from "./state.ts";
 import type { ClientEvent, VormaClientService } from "./types.ts";
 
@@ -39,7 +40,7 @@ export function publishEvent(ctx: ClientCtx, event: PublishedEvent): void {
 
 /**
  * Automatic diagnostics may reach shared logs. Only an explicit subscriber
- * gets the cause, which can include application data, headers and full URLs.
+ * gets the cause, which can include application data, headers, and full URLs.
  */
 export function reportFailure(
 	ctx: ClientCtx,
@@ -56,17 +57,20 @@ export function reportFailure(
 	const source = typeof report === "string" ? report : report.source;
 	const msg = reportedFailureMessage(source);
 	if (typeof report === "string") {
-		console.error(msg);
+		reportDiagnostic(msg);
 	} else {
 		switch (report.source) {
 			case "theme":
-				console.error(msg, THEME_FAILURE_MESSAGES[report.operation]);
+				reportDiagnostic(msg, THEME_FAILURE_MESSAGES[report.operation]);
 				break;
 			case "revalidation":
-				console.error(msg, BUILD_REFUSAL_MSG);
+				reportDiagnostic(msg, BUILD_REFUSAL_MSG);
 				break;
 			case "immediate-pack":
-				console.error(msg, invalidImmediateViewMessage(report.pattern));
+				reportDiagnostic(
+					msg,
+					invalidImmediateViewMessage(report.pattern),
+				);
 				break;
 		}
 	}
@@ -94,6 +98,6 @@ export function reportUnhandledNavError(
 	if (reporterFn !== undefined) {
 		reporterFn(error);
 	} else {
-		console.error(reportedFailureMessage("nav"));
+		reportDiagnostic(reportedFailureMessage("nav"));
 	}
 }

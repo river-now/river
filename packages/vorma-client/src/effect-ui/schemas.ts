@@ -174,12 +174,10 @@ export type NotFoundViewProps<
 export type { DefaultErrorProps };
 
 /**
- * Effect UI component accepted as a route view. Layouts declare
- * `slots: ["outlet"]`; leaf views omit `slots`.
+ * Layout components declare `slots: ["outlet"]`. Leaf views omit `slots`.
  *
- * Checked contravariantly on `Props` (through `init`) so components with
- * narrower prop schemas or wider optional fields compose cleanly with
- * `createView`'s generic inference while still rejecting incompatible props.
+ * TypeScript checks `Props` contravariantly through `init` so that `createView`
+ * can infer narrower schemas or wider optional fields and reject incompatible props.
  */
 export type EffectUiViewComponent<
 	Props,

@@ -7,36 +7,255 @@
 use std::any::Any;
 use std::collections::HashMap;
 
-use futures_util::future::BoxFuture;
+use futures_util::future::{self, BoxFuture, FutureExt};
 use http::StatusCode;
 use serde_json::value::RawValue;
-use tokio::task::{AbortHandle, JoinSet};
+use tokio::sync::oneshot;
+use tokio::task::{AbortHandle, JoinError, JoinSet};
 use tracing::Instrument;
 use vorma_contract::contract::{SPAN_API_ENDPOINT, SPAN_SERVER_VIEW_LOADER, SPAN_TASK_MIDDLEWARE};
 
-use crate::outcome::{Contribution, HandlerLabel, Outcome, PublicError, Redirection};
+use crate::access::CheckedReads;
+use crate::outcome::{
+	Contribution, HandlerLabel, Outcome, PublicError, Redirection, invalid_input_outcome,
+};
 
 /// One handler's work in a phase.
-pub(crate) struct PhaseInvocation {
-	pub(crate) future: BoxFuture<'static, Outcome>,
+pub(crate) struct PhaseInvocation<Output = Outcome> {
+	pub(crate) future: BoxFuture<'static, Output>,
 	pub(crate) label: HandlerLabel,
 }
 
-/// A committed position.
-pub(crate) enum Committed<PositionKey> {
-	/// The handler succeeded; `output` is absent without output.
-	Completed {
-		position_key: PositionKey,
-		output: Option<Box<RawValue>>,
+/// Decoding and authorization produce a continuation that owns the typed
+/// input and grant. Preflight never calls the loader or repeats a check.
+pub(crate) enum ViewPreparation {
+	ClientOnly,
+	Authorized {
+		validity: Option<CheckedReads>,
+		loader: BoxFuture<'static, Outcome>,
 	},
+	InvalidInput,
+	Rejected(StatusCode),
+}
+
+impl From<crate::AccessFailure> for ViewPreparation {
+	fn from(failure: crate::AccessFailure) -> Self {
+		Self::Rejected(crate::access::failure_status(failure))
+	}
+}
+
+impl ViewPreparation {
+	pub(crate) fn invalid_server_result(label: &HandlerLabel, problem: &str) -> Self {
+		crate::outcome::report_invalid_server_result(label, problem);
+		Self::Rejected(StatusCode::INTERNAL_SERVER_ERROR)
+	}
+
+	async fn run(self, gate: Option<StrictGate>) -> Outcome {
+		let (validity, loader) = match self {
+			Self::Authorized { validity, loader } => (validity, Some(loader)),
+			Self::ClientOnly => (None, None),
+			Self::InvalidInput => {
+				if let Some(gate) = gate {
+					gate.report(SuffixOutcome::Terminal);
+				}
+				return invalid_input_outcome();
+			}
+			Self::Rejected(status) => {
+				if let Some(gate) = gate {
+					gate.report(SuffixOutcome::Terminal);
+				}
+				return Outcome::failure_without_payload(status);
+			}
+		};
+		if let Some(gate) = gate {
+			match gate.permit(validity.as_ref()).await {
+				Err(failure) => return failure.into(),
+				Ok(LoadDecision::RejectUnknownKeys) => return invalid_input_outcome(),
+				Ok(LoadDecision::Skip) => return Outcome::skipped_loader(),
+				Ok(LoadDecision::Run) => {}
+			}
+		}
+		match loader {
+			Some(loader) => loader.await,
+			None => Outcome::skipped_loader(),
+		}
+	}
+}
+
+/// A request or stream can end while a callback is suspended. Dropping
+/// the owning future must cancel the callback even outside a full phase.
+pub(crate) async fn run_isolated<T: Send + 'static>(
+	label: &HandlerLabel,
+	future: impl Future<Output = T> + Send + 'static,
+) -> Result<T, JoinError> {
+	let mut tasks = JoinSet::new();
+	tasks.spawn(future.instrument(create_span(label)));
+	tasks.join_next().await.expect("one isolated task")
+}
+
+impl PhaseInvocation<ViewPreparation> {
+	/// Check access without running a loader. The caller already has an input
+	/// rejection. Only an access or server failure can supersede it. Drop any
+	/// grant inside the isolated task and cancel the check with its request.
+	pub(crate) async fn check_access(self) -> Option<StatusCode> {
+		let Self { future, label } = self;
+		let check = future.map(|prepared| match prepared {
+			ViewPreparation::ClientOnly
+			| ViewPreparation::Authorized { .. }
+			| ViewPreparation::InvalidInput => None,
+			ViewPreparation::Rejected(status) => Some(status),
+		});
+		match run_isolated(&label, check).await {
+			Ok(status) => status,
+			Err(error) => {
+				report_panic(&label, &*error.into_panic());
+				Some(StatusCode::INTERNAL_SERVER_ERROR)
+			}
+		}
+	}
+}
+
+pub(crate) struct StrictSearch {
+	pub(crate) first: usize,
+	pub(crate) label: HandlerLabel,
+	pub(crate) keys: SearchKeys,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum SearchKeys {
+	Known,
+	Unknown,
+}
+
+#[derive(Clone, Copy)]
+enum SuffixOutcome {
+	Clear,
+	Terminal,
+}
+
+enum LoadDecision {
+	Run,
+	Skip,
+	RejectUnknownKeys,
+}
+
+/// All checks start concurrently. Invalid typed input and access failures
+/// finish immediately and cancel later tasks. An authorized position waits
+/// for the descendant outcome before applying strict search, with the
+/// same timing for known and unknown keys. No request task owns both ends.
+struct StrictGate {
+	ancestor: Option<oneshot::Sender<SuffixOutcome>>,
+	descendant: Option<oneshot::Receiver<SuffixOutcome>>,
+	keys: SearchKeys,
+}
+
+impl StrictGate {
+	fn report(self, decision: SuffixOutcome) {
+		if let Some(ancestor) = self.ancestor {
+			let _ = ancestor.send(decision);
+		}
+	}
+
+	async fn permit(
+		mut self,
+		validity: Option<&CheckedReads>,
+	) -> Result<LoadDecision, crate::AccessFailure> {
+		let decision = self.wait_for_suffix(validity).await;
+		let first = self.ancestor.is_none();
+		let keys = self.keys;
+		self.report(decision.unwrap_or(SuffixOutcome::Terminal));
+		Ok(match (keys, decision?) {
+			(SearchKeys::Unknown, SuffixOutcome::Clear) if first => LoadDecision::RejectUnknownKeys,
+			(SearchKeys::Unknown, SuffixOutcome::Clear) => LoadDecision::Skip,
+			_ => LoadDecision::Run,
+		})
+	}
+
+	async fn wait_for_suffix(
+		&mut self,
+		validity: Option<&CheckedReads>,
+	) -> Result<SuffixOutcome, crate::AccessFailure> {
+		let decision = if let Some(descendant) = self.descendant.take() {
+			let deadline = validity.and_then(|reads| reads.deadline.as_ref());
+			let result = match deadline {
+				Some(deadline) => deadline
+					.run(descendant)
+					.await
+					.ok_or(crate::AccessFailure::Denied)?,
+				None => descendant.await,
+			};
+			// A panicking task drops its sender and fails at its own position.
+			result.unwrap_or(SuffixOutcome::Terminal)
+		} else {
+			SuffixOutcome::Clear
+		};
+		if let Some(reads) = validity {
+			reads.current()?;
+		}
+		Ok(decision)
+	}
+}
+
+/// Each server loader in the strict suffix, including a not-found loader,
+/// reports a terminal outcome to the preceding one. A client-only strict layout
+/// also needs a position to own its rejection.
+pub(crate) fn prepare_view_phase(
+	positions: Vec<Option<PhaseInvocation<ViewPreparation>>>,
+	strict: Option<StrictSearch>,
+) -> Vec<Option<PhaseInvocation>> {
+	let mut phase = Vec::with_capacity(positions.len());
+	let mut descendant = None;
+	for (index, mut invocation) in positions.into_iter().enumerate().rev() {
+		let mut gate = None;
+		if let Some(strict) = &strict
+			&& index >= strict.first
+		{
+			if invocation.is_none() && index == strict.first {
+				invocation = Some(PhaseInvocation {
+					label: strict.label.clone(),
+					future: future::ready(ViewPreparation::ClientOnly).boxed(),
+				});
+			}
+			if invocation.is_some() {
+				let next = descendant.take();
+				let ancestor = (index > strict.first).then(|| {
+					let (sender, receiver) = oneshot::channel();
+					descendant = Some(receiver);
+					sender
+				});
+				gate = Some(StrictGate {
+					ancestor,
+					descendant: next,
+					keys: strict.keys,
+				});
+			}
+		}
+		phase.push(invocation.map(|invocation| {
+			PhaseInvocation {
+				future: invocation
+					.future
+					.then(move |prepared| prepared.run(gate))
+					.boxed(),
+				label: invocation.label,
+			}
+		}));
+	}
+	phase.reverse();
+	phase
+}
+
+/// A committed position.
+pub(crate) enum Committed {
+	/// The handler succeeded with or without output.
+	Completed { output: Option<Box<RawValue>> },
 	/// An endpoint produced a deferred stream.
 	EventStream {
 		pending: Box<crate::event_stream::PendingEventStream>,
 	},
 	/// The endpoint answered 304 without a body.
-	NotModified { position_key: PositionKey },
+	NotModified,
 	/// The position has no handler.
-	NoHandler { position_key: PositionKey },
+	NoHandler,
 }
 
 /// The first failed position of a phase.
@@ -46,10 +265,10 @@ pub(crate) struct FailedPosition {
 	pub(crate) public_error: Option<PublicError>,
 }
 
-pub(crate) enum PhaseResult<PositionKey> {
+pub(crate) enum PhaseResult {
 	Completed {
 		contribution: Contribution,
-		positions: Vec<Committed<PositionKey>>,
+		positions: Vec<Committed>,
 	},
 	Redirect {
 		contribution: Contribution,
@@ -59,7 +278,7 @@ pub(crate) enum PhaseResult<PositionKey> {
 	/// contribution. Later positions are stopped.
 	Failed {
 		contribution: Contribution,
-		before: Vec<Committed<PositionKey>>,
+		before: Vec<Committed>,
 		failed: FailedPosition,
 	},
 }
@@ -88,22 +307,17 @@ fn describe_panic(payload: &(dyn Any + Send)) -> &str {
 }
 
 /// A panic is a defect: the position fails with status 500 and no payload.
-fn panic_outcome(label: &HandlerLabel, payload: &(dyn Any + Send)) -> Outcome {
+fn report_panic(label: &HandlerLabel, payload: &(dyn Any + Send)) {
 	tracing::error!(
 		handler = label.span_name(),
 		pattern = label.pattern(),
 		panic = describe_panic(payload),
 		"Vorma handler panicked",
 	);
-	Outcome::Failure {
-		contribution: Contribution::default(),
-		status: StatusCode::INTERNAL_SERVER_ERROR,
-		public_error: None,
-	}
 }
 
-/// The state of one position of a phase. A position's key is not part of
-/// its state: positions commit in order, and each commit takes the next key.
+/// Positions commit in order, including positions without a handler.
+/// The committed prefix therefore uses the same indices as the input.
 enum PhasePosition {
 	/// The position has no handler.
 	NoHandler,
@@ -122,36 +336,31 @@ enum PhasePosition {
 }
 
 /// Runs one phase. `initial` holds the contributions committed before it.
-pub(crate) async fn run_phase<PositionKey>(
-	positions: Vec<(PositionKey, Option<PhaseInvocation>)>,
+pub(crate) async fn run_phase(
+	positions: Vec<Option<PhaseInvocation>>,
 	initial: Contribution,
-) -> PhaseResult<PositionKey> {
+) -> PhaseResult {
 	let count = positions.len();
 	let mut tasks = JoinSet::new();
 	let mut task_indexes = HashMap::new();
-	let mut keys = Vec::with_capacity(count);
-	// Every handler runs in its own Tokio task so that no handler sees the
-	// host's task-local values, whatever the number of handlers in the phase.
+	// Run even a single handler in a separate Tokio task so that the handler
+	// cannot read the host's task-local values.
 	let mut positions: Vec<_> = positions
 		.into_iter()
 		.enumerate()
-		.map(|(index, (key, invocation))| {
-			keys.push(key);
-			match invocation {
-				None => PhasePosition::NoHandler,
-				Some(invocation) => {
-					let span = create_span(&invocation.label);
-					let abort = tasks.spawn(invocation.future.instrument(span));
-					task_indexes.insert(abort.id(), index);
-					PhasePosition::Running {
-						label: invocation.label,
-						abort,
-					}
+		.map(|(index, invocation)| match invocation {
+			None => PhasePosition::NoHandler,
+			Some(invocation) => {
+				let span = create_span(&invocation.label);
+				let abort = tasks.spawn(invocation.future.instrument(span));
+				task_indexes.insert(abort.id(), index);
+				PhasePosition::Running {
+					label: invocation.label,
+					abort,
 				}
 			}
 		})
 		.collect();
-	let mut keys = keys.into_iter();
 
 	let mut contribution = initial;
 	let mut committed = Vec::with_capacity(count);
@@ -171,18 +380,14 @@ pub(crate) async fn run_phase<PositionKey>(
 				}
 				PhasePosition::Committed => unreachable!("each position commits once"),
 			};
-			let position_key = keys.next().expect("each position has a key");
 			match outcome {
-				None => committed.push(Committed::NoHandler { position_key }),
+				None => committed.push(Committed::NoHandler),
 				Some(Outcome::Continue {
 					contribution: later,
 					output,
 				}) => {
 					contribution.merge(later);
-					committed.push(Committed::Completed {
-						position_key,
-						output,
-					});
+					committed.push(Committed::Completed { output });
 				}
 				Some(Outcome::EventStream {
 					contribution: later,
@@ -195,7 +400,7 @@ pub(crate) async fn run_phase<PositionKey>(
 					contribution: later,
 				}) => {
 					contribution.merge(later);
-					committed.push(Committed::NotModified { position_key });
+					committed.push(Committed::NotModified);
 				}
 				Some(Outcome::Redirect {
 					contribution: later,
@@ -204,7 +409,7 @@ pub(crate) async fn run_phase<PositionKey>(
 					contribution.merge(later);
 					return PhaseResult::Redirect {
 						contribution,
-						redirection,
+						redirection: *redirection,
 					};
 				}
 				Some(Outcome::Failure {
@@ -255,7 +460,10 @@ pub(crate) async fn run_phase<PositionKey>(
 			Err(error) if error.is_cancelled() => {
 				unreachable!("only positions after a terminal outcome are cancelled");
 			}
-			Err(error) => panic_outcome(label, &*error.into_panic()),
+			Err(error) => {
+				report_panic(label, &*error.into_panic());
+				Outcome::internal_server_error()
+			}
 		};
 		if outcome.is_terminal() {
 			// Drop buffered results as well as cancelling running handlers.

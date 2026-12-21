@@ -5,7 +5,7 @@ use std::fmt;
 
 use std::sync::Arc;
 
-use crate::db::{Database, Read, Tx, Write};
+use crate::db::{Database, LockingTx, Read, Write};
 use crate::error::{ParanoidError, TaskError};
 
 use crate::kv::RecordValuePageEntry;
@@ -140,11 +140,11 @@ where
 		pending.finish(self.observation(key, entry, observed_at))
 	}
 
-	/// Retains a shared row lock on an existing document until the transaction ends.
-	/// An absent key has no row to lock.
+	/// Reads one document and locks its row `FOR SHARE` until the transaction ends or rolls
+	/// back past the read. This blocks updates and deletes. A missing row cannot be locked.
 	pub async fn get_observation_with_lock(
 		&self,
-		tx: &mut Tx<'_, Write>,
+		tx: impl LockingTx<'_>,
 		key: &RecordKey,
 	) -> Result<RecordObservation<DocumentRead<T>>, ParanoidError> {
 		let (entry, observed_at) = self.entries.observe_for_share(tx, key).await?;
@@ -189,9 +189,7 @@ where
 		request: &RecordManyReadRequest,
 	) -> Result<RecordManyReadResult<DocumentRead<T>>, ParanoidError> {
 		let pending = self.entries.pending_read();
-		if !self.entries.ctx.lifecycle.is_running() {
-			return Err(ParanoidError::runtime_stopped());
-		}
+		let _work = self.entries.ctx.lifecycle.enter_database_work(&database)?;
 		if request.is_empty() {
 			return pending.finish(Ok(RecordManyReadResult::Empty));
 		}
@@ -490,9 +488,7 @@ where
 		database: impl Database<Write>,
 		request: RecordManySetRequest<T>,
 	) -> Result<RecordManyWriteResult, ParanoidError> {
-		if !self.entries.ctx.lifecycle.is_running() {
-			return Err(ParanoidError::runtime_stopped());
-		}
+		let _work = self.entries.ctx.lifecycle.enter_database_work(&database)?;
 		if request.is_empty() {
 			return Ok(RecordManyWriteResult::Empty);
 		}
@@ -556,7 +552,7 @@ where
 			let cipher = RecordEncryption::document(
 				keyset,
 				self.entries.ctx.installation_id,
-				self.namespace(),
+				self.entries.native_collection(),
 				key,
 				&stored,
 				version,

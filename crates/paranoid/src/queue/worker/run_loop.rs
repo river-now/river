@@ -4,7 +4,7 @@ use std::ops::ControlFlow;
 use std::time::Duration;
 
 use primitives_rs::random::jitter::generate_random_unit_f64;
-use primitives_rs::time::{duration_from_clamped_secs_f64, sleep_for};
+use primitives_rs::time::duration_from_clamped_secs_f64;
 
 use crate::error::ParanoidError;
 
@@ -194,13 +194,9 @@ pub(in crate::queue) async fn wait_for_queue_worker_startup_jitter_delay_or_shut
 	worker_shutdown_signal: &RuntimeCancellationSignal,
 	startup_jitter_delay: Duration,
 ) -> bool {
-	if startup_jitter_delay.is_zero() {
-		return !worker_shutdown_signal.is_cancellation_requested();
-	}
-	tokio::select! {
-		_ = worker_shutdown_signal.wait_until_cancellation_requested() => false,
-		_ = sleep_for(startup_jitter_delay) => true,
-	}
+	worker_shutdown_signal
+		.wait_for_delay(startup_jitter_delay)
+		.await
 }
 
 pub(in crate::queue) fn compute_queue_worker_startup_jitter_delay(
@@ -222,10 +218,7 @@ pub(in crate::queue) async fn wait_for_worker_claim_retry_backoff_or_shutdown(
 	worker_shutdown_signal: &RuntimeCancellationSignal,
 	backoff: Duration,
 ) {
-	tokio::select! {
-		_ = worker_shutdown_signal.wait_until_cancellation_requested() => {}
-		_ = sleep_for(backoff) => {}
-	}
+	worker_shutdown_signal.wait_for_delay(backoff).await;
 }
 
 fn record_joined_job_outcome(

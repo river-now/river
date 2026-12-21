@@ -172,21 +172,22 @@ export class EndpointTransportError extends Data.TaggedError(
 	readonly cause: unknown;
 }> {}
 
-/** The server rejected the call before running middleware or an endpoint.
- * If Fetch followed an earlier redirect, that earlier handler may have run. */
+/** The responding server refused this transmission before Vorma middleware ran.
+ * Fetch can transmit the same write more than once without a redirect.
+ * Recover the original outcome before deciding whether to repeat the write. */
 export class ApiVersionRejectedError extends Data.TaggedError(
 	"ApiVersionRejectedError",
 )<
 	EndpointResponseMeta & {
-		/** API fingerprint compiled into the caller. */
+		/** The endpoint version that the client sent on the refused request. */
 		readonly clientApiVersion: string;
-		/** API fingerprint currently admitted by this server. */
+		/** The server's primary endpoint version, absent endpoint marker or unversioned marker. */
 		readonly serverApiVersion: string;
 		/** Vorma wire version sent with the request. */
 		readonly clientProtocolVersion: string;
 		/** Vorma wire version expected by this server. */
 		readonly serverProtocolVersion: string;
-		/** Whether an earlier server could already have handled the call before redirecting. */
+		/** Whether the request followed a redirect. This flag cannot detect retransmission. */
 		readonly redirected: boolean;
 	}
 > {}

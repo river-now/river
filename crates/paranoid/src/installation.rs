@@ -19,6 +19,7 @@ use crate::db::{
 pub use crate::{InvalidInputError, ParanoidError, ParanoidErrorKind};
 
 pub(crate) mod bootstrap_lock;
+pub(crate) mod codec;
 pub(crate) mod context;
 pub(crate) mod expiry;
 pub(crate) mod format_fence;
@@ -28,8 +29,10 @@ pub(crate) mod lifecycle;
 pub(crate) mod mode;
 pub(crate) mod pending_grant;
 pub(crate) mod recovery;
+pub(crate) mod supervision;
+pub(crate) mod writer;
 
-use layout::{PgLayout, V1LegacyLayout, relation_exists};
+use layout::{PgLayout, V1LegacyLayout, check_relation_pair, relation_exists};
 use mode::{InstallationVersions, OpenedStorage, RecordedUpgrade};
 
 /// Specifies whether startup may create an installation in the primary database.
@@ -154,23 +157,13 @@ pub(crate) async fn read_recorded_upgrade(
 	.map(Some)
 }
 
-const INSTALLATION_TABLES_EXIST_TEMPLATE: crate::db::SqlTemplate =
-	crate::db::sql_template!(c::PG_INSTALLATION_TABLES_EXIST_SQL);
-
 pub(crate) async fn installation_state(
 	tx: &mut Tx<'_, impl AccessMode>,
 	layout: &PgLayout,
 	v1_layout: &V1LegacyLayout,
 ) -> Result<PgInstallationState, ParanoidError> {
-	let label = c::DB_INSTALLATION_VALIDATE_TABLE_LABEL;
-	let (has_v2_table, has_v1_control): (bool, bool) = tx
-		.fetch_one_as(
-			label,
-			owned_portable_query(INSTALLATION_TABLES_EXIST_TEMPLATE)
-				.bind_validated(layout.installation.quoted().to_string())
-				.bind_validated(v1_layout.control.quoted().to_string()),
-		)
-		.await?;
+	let (has_v2_table, has_v1_control) =
+		check_relation_pair(tx, [&layout.installation, &v1_layout.control]).await?;
 	if has_v2_table {
 		let sql = audited_sql!(
 			"SELECT EXISTS (SELECT 1 FROM {table} WHERE id OPERATOR(pg_catalog.=) 1)",

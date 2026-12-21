@@ -4,26 +4,35 @@ import {
 	readBrowserHistoryEntry,
 	writeBrowserHistoryEntry,
 } from "../dom/history.ts";
+import { decideHistoryReturn, sameHistoryEntry } from "../engine/history.ts";
 import type {
 	CancelTraversalResult,
 	HostHistoryEntry,
 	HostUnsettledTraversal,
 } from "../engine/host.ts";
-import { readDestination } from "../engine/targets.ts";
-import type { PendingNav } from "../engine/types.ts";
 import { createRandomId } from "../random-id.ts";
 
-/*
-Browser-only traversal rollback and pending document-leave state machine.
-Core `NavMachine` stays platform-neutral (`idle` | `running` | `disposed`),
-while the browser host tracks `history.go(delta)` rollback awaiting `popstate`
-and unsettled-traversal document leaves awaiting potential BFCache restoration.
-*/
-
-/** Browser-specific host transition state outside core `NavMachine`. */
+/** Only the browser knows which physical movements still await a popstate. */
 export type BrowserHostNavState =
-	/** No browser rollback or document leave is in progress. */
+	/** No browser rollback is in progress. */
 	| { readonly kind: "idle" }
+	/** The load failed without a verified final write. Only the original
+	 * arrival is safe to restore. */
+	| {
+			readonly kind: "refused-load";
+			/** The pending movement before the load attempt. */
+			readonly traversal: HostUnsettledTraversal;
+	  }
+	/** The core owns rollback of a movement that includes a failed fragment reload. */
+	| {
+			readonly kind: "interrupted-write";
+			/** The traversal that was pending when the browser wrote the fragment. */
+			readonly traversal: HostUnsettledTraversal;
+			/** The entry after the failed push or restored replacement. */
+			readonly arrived: HostHistoryEntry;
+			/** A push anywhere in the movement discards the forward branch. */
+			readonly placement: "push" | "replace";
+	  }
 	/** Browser `history.go(delta)` rollback is in progress to restore a departed entry. */
 	| {
 			readonly kind: "returning-history";
@@ -31,20 +40,28 @@ export type BrowserHostNavState =
 			readonly departed: HostHistoryEntry;
 			/** Whether `history.go` is still executing or waiting for its asynchronous `popstate`. */
 			readonly phase: "initiating" | "awaiting-popstate";
-	  }
-	/** Browser is performing a full document load after departing from an unsettled traversal. */
-	| {
-			readonly kind: "leaving-document";
-			/** Pending navigation slice kept visible until unload or BFCache restoration. */
-			readonly nav: PendingNav;
-			/** Unsettled traversal preserved across potential BFCache restoration. */
-			readonly unsettledTraversal: HostUnsettledTraversal;
 	  };
 
 /** Events transitioning `BrowserHostNavState`. */
 export type BrowserHostNavEvent =
-	/** Clears any browser-specific rollback or document-leaving state. */
+	/** Clears browser-specific rollback state. */
 	| { readonly kind: "clear" }
+	/** Require the original arrival when the host cannot verify a final write. */
+	| {
+			readonly kind: "refuse-load";
+			/** The pending movement before the load attempt. */
+			readonly traversal: HostUnsettledTraversal;
+	  }
+	/** Includes a failed fragment reload in the pending traversal rollback. */
+	| {
+			readonly kind: "interrupt-write";
+			/** The pending traversal now also owns this write. */
+			readonly traversal: HostUnsettledTraversal;
+			/** The entry after the failed push or restored replacement. */
+			readonly arrived: HostHistoryEntry;
+			/** The fragment write that preceded the refused reload. */
+			readonly placement: "push" | "replace";
+	  }
 	/** Begins rolling back browser history to `departed`. */
 	| {
 			readonly kind: "begin-return";
@@ -52,15 +69,28 @@ export type BrowserHostNavEvent =
 			readonly departed: HostHistoryEntry;
 	  }
 	/** Records that `history.go(delta)` returned and rollback is now awaiting `popstate`. */
-	| { readonly kind: "mark-return-moved" }
-	/** Records an unsettled-traversal full document leave for potential BFCache restoration. */
-	| {
-			readonly kind: "leave-document";
-			/** Pending navigation slice kept active while leaving the document. */
-			readonly nav: PendingNav;
-			/** Unsettled traversal preserved while leaving the document. */
-			readonly unsettledTraversal: HostUnsettledTraversal;
-	  };
+	| { readonly kind: "mark-return-moved" };
+
+/** Redirects can rebuild the movement record around the same two entries. */
+export function pendingHistoryReturn(
+	state: BrowserHostNavState,
+	traversal: HostUnsettledTraversal,
+): HostUnsettledTraversal | undefined {
+	if (
+		(state.kind !== "interrupted-write" && state.kind !== "refused-load") ||
+		state.traversal.departed !== traversal.departed ||
+		state.traversal.arrived !== traversal.arrived
+	) {
+		return undefined;
+	}
+	return state.kind === "refused-load"
+		? traversal
+		: {
+				departed: traversal.departed,
+				arrived: state.arrived,
+				placement: state.placement,
+			};
+}
 
 /** Pure state transition function for browser-specific host navigation states. */
 export function transitionBrowserHostNavState(
@@ -70,6 +100,22 @@ export function transitionBrowserHostNavState(
 	switch (event.kind) {
 		case "clear":
 			return state.kind === "idle" ? state : { kind: "idle" };
+		case "refuse-load":
+			return pendingHistoryReturn(state, event.traversal) === undefined
+				? { kind: "refused-load", traversal: event.traversal }
+				: state;
+		case "interrupt-write":
+			return {
+				kind: "interrupted-write",
+				traversal: event.traversal,
+				arrived: event.arrived,
+				placement:
+					event.traversal.placement === "push" ||
+					pendingHistoryReturn(state, event.traversal)?.placement ===
+						"push"
+						? "push"
+						: event.placement,
+			};
 		case "begin-return":
 			return {
 				kind: "returning-history",
@@ -81,121 +127,59 @@ export function transitionBrowserHostNavState(
 				state.phase === "initiating"
 				? { ...state, phase: "awaiting-popstate" }
 				: state;
-		case "leave-document":
-			return {
-				kind: "leaving-document",
-				nav: event.nav,
-				unsettledTraversal: event.unsettledTraversal,
-			};
 	}
-}
-
-/** Whether a restoration `popstate` landed back on the entry that a cancelled traversal left. */
-export function checkReturnedToDepartedEntry(input: {
-	readonly departed: HostHistoryEntry;
-	readonly arrived: HostHistoryEntry;
-}): boolean {
-	const { departed, arrived } = input;
-	if (
-		departed.navigationIndex !== undefined &&
-		arrived.navigationIndex !== undefined
-	) {
-		return arrived.navigationIndex === departed.navigationIndex;
-	}
-	if (arrived.position !== undefined && departed.position !== undefined) {
-		return (
-			arrived.position.epoch === departed.position.epoch &&
-			arrived.position.index === departed.position.index &&
-			(departed.entryKey === undefined ||
-				arrived.entryKey === departed.entryKey)
-		);
-	}
-	if (arrived.entryKey !== undefined) {
-		return arrived.entryKey === departed.entryKey;
-	}
-	return arrived.position === undefined;
-}
-
-function measureReturnDistance(
-	traversal: HostUnsettledTraversal,
-): number | undefined {
-	const { departed, arrived } = traversal;
-	if (
-		departed.navigationIndex !== undefined &&
-		arrived.navigationIndex !== undefined
-	) {
-		const distance = departed.navigationIndex - arrived.navigationIndex;
-		return distance === 0 ? undefined : distance;
-	}
-	if (
-		departed.position !== undefined &&
-		arrived.position !== undefined &&
-		departed.position.epoch === arrived.position.epoch &&
-		departed.position.index !== arrived.position.index
-	) {
-		return departed.position.index - arrived.position.index;
-	}
-	return undefined;
-}
-
-function checkBrowserAtArrivedEntry(arrived: HostHistoryEntry): boolean {
-	const current = readBrowserHistoryEntry();
-	if (
-		Result.isFailure(current) ||
-		current.success.entryKey !== arrived.entryKey
-	) {
-		return false;
-	}
-	if (arrived.navigationIndex !== undefined) {
-		return (
-			current.success.navigationIndex === arrived.navigationIndex &&
-			readDestination(new URL(current.success.href)) ===
-				readDestination(new URL(arrived.href))
-		);
-	}
-	return current.success.href === arrived.href;
 }
 
 /**
  * Restores browser history after a cancelled traversal by moving back with
  * `history.go(delta)` when the distance is known (preserving forward history),
- * or by replacing the arrived entry in a new epoch when the distance is unknown
- * or external code mutated history.
+ * or by replacing the arrived entry in a new epoch when the distance is unknown.
+ * A rollback of an interrupted write requires the exact entry that the host wrote.
  */
 export function cancelBrowserTraversal(input: {
 	readonly traversal: HostUnsettledTraversal;
 	readonly getStateFn: () => BrowserHostNavState;
 	readonly setStateFn: (next: BrowserHostNavState) => void;
 }): CancelTraversalResult {
-	const { traversal, getStateFn, setStateFn } = input;
-	const distance = measureReturnDistance(traversal);
-	if (
-		distance !== undefined &&
-		checkBrowserAtArrivedEntry(traversal.arrived)
-	) {
-		const returning = transitionBrowserHostNavState(getStateFn(), {
-			kind: "begin-return",
-			departed: traversal.departed,
-		});
-		setStateFn(returning);
-		const moved = traverseHistory(distance);
-		if (getStateFn() !== returning) {
-			return { kind: "settled" };
-		}
-		if (Result.isFailure(moved)) {
-			setStateFn(
-				transitionBrowserHostNavState(getStateFn(), { kind: "clear" }),
-			);
-			return { kind: "failed", cause: moved.failure };
-		}
-		setStateFn(
-			transitionBrowserHostNavState(returning, {
-				kind: "mark-return-moved",
-			}),
-		);
-		return { kind: "returning" };
+	const { getStateFn, setStateFn } = input;
+	const state = getStateFn();
+	// A failed rollback leaves the movement available to a later navigation.
+	const pending = pendingHistoryReturn(state, input.traversal);
+	const traversal = pending ?? input.traversal;
+	const current = readBrowserHistoryEntry();
+	if (Result.isFailure(current)) {
+		return { kind: "failed", cause: current.failure.cause };
 	}
-	setStateFn(transitionBrowserHostNavState(getStateFn(), { kind: "clear" }));
+	if (
+		state.kind === "refused-load" &&
+		pending !== undefined &&
+		!sameHistoryEntry({
+			expected: traversal.arrived,
+			observed: current.success,
+		})
+	) {
+		return {
+			kind: "failed",
+			cause: new Error(
+				"The history entry changed during the failed document load.",
+			),
+		};
+	}
+	const decision = decideHistoryReturn({
+		traversal,
+		current: current.success,
+	});
+	if (decision.kind === "failed") {
+		return decision;
+	}
+	if (decision.kind === "move") {
+		return returnToBrowserEntry({
+			departed: traversal.departed,
+			distance: decision.distance,
+			getStateFn,
+			setStateFn,
+		});
+	}
 	const rewritten = writeBrowserHistoryEntry({
 		href: traversal.departed.href,
 		placement: "replace-in-new-epoch",
@@ -205,5 +189,39 @@ export function cancelBrowserTraversal(input: {
 	if (Result.isFailure(rewritten)) {
 		return { kind: "failed", cause: rewritten.failure };
 	}
+	if (getStateFn() === state) {
+		setStateFn(transitionBrowserHostNavState(state, { kind: "clear" }));
+	}
 	return { kind: "replaced", entry: rewritten.success };
+}
+
+/** A failed document reload immediately after a push has a known distance
+ * even when the departure had no history metadata. */
+export function returnToBrowserEntry(input: {
+	readonly departed: HostHistoryEntry;
+	readonly distance: number;
+	readonly getStateFn: () => BrowserHostNavState;
+	readonly setStateFn: (next: BrowserHostNavState) => void;
+}): Exclude<CancelTraversalResult, { kind: "replaced" }> {
+	const { departed, distance, getStateFn, setStateFn } = input;
+	const previous = getStateFn();
+	const returning = transitionBrowserHostNavState(previous, {
+		kind: "begin-return",
+		departed,
+	});
+	setStateFn(returning);
+	const moved = traverseHistory(distance);
+	if (getStateFn() !== returning) {
+		return { kind: "settled" };
+	}
+	if (Result.isFailure(moved)) {
+		setStateFn(previous);
+		return { kind: "failed", cause: moved.failure };
+	}
+	setStateFn(
+		transitionBrowserHostNavState(returning, {
+			kind: "mark-return-moved",
+		}),
+	);
+	return { kind: "returning" };
 }

@@ -1,6 +1,6 @@
 //! The supervisor owns managed claims from acquisition through settlement.
 //! Only renewable claims need a background task. Observers check local expiry
-//! and runtime shutdown directly. If the caller drops a running future, the
+//! and the owning lease's stop signal directly. If the caller drops a running future, the
 //! runtime tracks a best-effort release until it finishes.
 
 use std::convert::Infallible;
@@ -16,7 +16,7 @@ use primitives_rs::time::sleep_for;
 use tokio::sync::{Mutex, oneshot, watch};
 use tokio::time::{Instant, sleep_until};
 
-use crate::error::{ClaimRelease, ParanoidError};
+use crate::error::{ClaimRelease, ParanoidError, TaskClaimRelease};
 use crate::fleet::{PgAcquireRetryInterval, generate_jittered_acquire_retry_delay};
 use crate::installation::lifecycle::{RuntimeLifecycle, RuntimeWorkGuard};
 
@@ -29,7 +29,8 @@ pub enum ClaimStatus {
 		/// Monotonic instant until which the claim is locally known to remain valid, if bounded.
 		usable_until: Option<Instant>,
 	},
-	/// The claim expired, renewal failed, settlement ended, or runtime shutdown began.
+	/// The claim expired, renewal failed, settlement ended, or the owner
+	/// stopped the lease. Admitted managed work can drain during shutdown.
 	Lost,
 }
 
@@ -43,6 +44,20 @@ impl ClaimStatus {
 	pub fn is_lost(self) -> bool {
 		matches!(self, Self::Lost)
 	}
+
+	// The runtime closes admission before it signals shutdown. A worker
+	// can retain its existing lease throughout the grace period.
+	fn check_start(self, admitting_work: bool) -> Result<(), ParanoidError> {
+		if !admitting_work {
+			return Err(ParanoidError::runtime_stopped());
+		}
+		if self.is_lost() {
+			return Err(ParanoidError::claim_lost(
+				"claim lost before the task started",
+			));
+		}
+		Ok(())
+	}
 }
 
 /// Context passed to a task while a managed Fleet primitive holds a claim, lease, slot, or permit.
@@ -52,6 +67,17 @@ pub struct ClaimContext<S = ()> {
 }
 
 impl<S> ClaimContext<S> {
+	pub(crate) fn monitored(
+		claim: S,
+		status: watch::Receiver<ClaimStatus>,
+		shutdown: watch::Receiver<bool>,
+	) -> Self {
+		Self {
+			claim,
+			loss: ClaimLossSignal::new(status, shutdown),
+		}
+	}
+
 	/// Returns the diagnostic claim snapshot carried by this run.
 	pub fn claim(&self) -> &S {
 		&self.claim
@@ -88,7 +114,8 @@ impl<S: fmt::Debug> fmt::Debug for ClaimContext<S> {
 pub enum ClaimHold {
 	/// No loss was detected. This does not guarantee release succeeded.
 	Held,
-	/// The claim expired, renewal failed, the runtime began shutdown, or the database rejected the claim at completion.
+	/// The claim expired, renewal failed, the owner stopped the lease, or
+	/// the database rejected the claim at completion.
 	Lost,
 }
 
@@ -220,10 +247,22 @@ impl AcquireWaitPolicy {
 		&mut self,
 		retry_after_hint: Option<Duration>,
 	) -> Result<Duration, ParanoidError> {
-		if matches!(self, Self::FixedWithHint { .. })
+		if let Self::FixedWithHint { interval } = self
 			&& let Some(hint) = retry_after_hint
 		{
-			return Ok(hint);
+			// Spread retries after the refill. Bound the random delay by
+			// the smaller of the normal retry spread and the hint's spread.
+			let room = crate::contract::constants::MAX_DATABASE_DELAY
+				.checked_sub(hint)
+				.ok_or_else(|| {
+					ParanoidError::invalid_input(
+						"retry_after",
+						"rate hint exceeds the database clock domain",
+					)
+				})?;
+			let base = interval.as_duration().min(hint).min(room);
+			let offset = generate_jittered_acquire_retry_delay(base, None)?.abs_diff(base);
+			return Ok(hint + offset.min(room));
 		}
 		let (base, max) = self.retry_base();
 		generate_jittered_acquire_retry_delay(base, max)
@@ -516,13 +555,17 @@ pub(crate) struct ActiveClaimGuard<B: ClaimBackend> {
 }
 
 impl<B: ClaimBackend> ActiveClaimGuard<B> {
-	fn start(backend: Arc<B>, claim: B::Claim, work_guard: RuntimeWorkGuard) -> Self {
+	fn start(
+		backend: Arc<B>,
+		claim: B::Claim,
+		work_guard: RuntimeWorkGuard,
+		shutdown_rx: watch::Receiver<bool>,
+	) -> Self {
 		let lifecycle_runtime = work_guard.lifecycle();
 		let policy = backend.renewal_policy(&claim);
 		let usable_until = claim.usable_until();
-		// Subscribe to shutdown before inspecting running state so a concurrent shutdown cannot
-		// slip in between the check and the watch subscription.
-		let shutdown_rx = lifecycle_runtime.subscribe_shutdown();
+		// The lease can outlive admission. Never begin a new grant after
+		// the runtime has stopped admitting work.
 		let already_lost = usable_until.is_some_and(|until| Instant::now() >= until)
 			|| !lifecycle_runtime.is_running()
 			|| *shutdown_rx.borrow();
@@ -591,14 +634,12 @@ impl<B: ClaimBackend> ActiveClaimGuard<B> {
 		let loss = self.loss_signal();
 		// COMMIT, connection acquisition and renewal can delay a task past
 		// its local deadline. Never start a callback after known loss.
-		if *self.shutdown_rx.borrow() {
-			return Err(ParanoidError::runtime_stopped());
-		}
-		if loss.is_lost() {
-			return Err(ParanoidError::claim_lost(
-				"claim lost before the task started",
-			));
-		}
+		let ActiveGuardState::Running { work_guard, .. } = &self.guard_state else {
+			unreachable!("settlement consumes the guard")
+		};
+		let status = loss.observe();
+		let lease_stopped = *self.shutdown_rx.borrow();
+		status.check_start(!lease_stopped && work_guard.lifecycle().is_running())?;
 		Ok(ClaimContext {
 			claim: snapshot,
 			loss,
@@ -629,7 +670,15 @@ impl<B: ClaimBackend> ActiveClaimGuard<B> {
 	}
 
 	/// Releases the claim without a finalize payload.
-	pub(crate) async fn release(mut self) -> ClaimSettlement {
+	pub(crate) async fn release(self) -> ClaimSettlement {
+		let (was_lost, result) = self.release_with_error().await;
+		ClaimSettlement {
+			was_lost,
+			release: result.status(),
+		}
+	}
+
+	pub(super) async fn release_with_error(mut self) -> (bool, TaskClaimRelease) {
 		let observed_lost = self.stop_background().await;
 		let (was_lost, outcome) = {
 			let mut state =
@@ -640,18 +689,15 @@ impl<B: ClaimBackend> ActiveClaimGuard<B> {
 			};
 			let was_lost = *was_lost;
 			let outcome = match self.backend.release(claim).await {
-				Ok(true) => ClaimRelease::Released,
-				Ok(false) => ClaimRelease::NotHeld,
-				Err(_) => ClaimRelease::Unconfirmed,
+				Ok(true) => TaskClaimRelease::Released,
+				Ok(false) => TaskClaimRelease::NotHeld,
+				Err(error) => TaskClaimRelease::Failed(error),
 			};
 			state.finish_settled();
 			(was_lost, outcome)
 		};
 		self.guard_state = ActiveGuardState::Settled;
-		ClaimSettlement {
-			was_lost,
-			release: outcome,
-		}
+		(was_lost, outcome)
 	}
 
 	/// Atomically finalizes with `input` and releases the claim.
@@ -937,7 +983,7 @@ impl<B: ClaimBackend> ClaimRegistration<B> {
 		self,
 		pool: &Pool<Write>,
 		label: &'static str,
-		acquire: impl AsyncFnOnce(
+		acquire_fn: impl AsyncFnOnce(
 			&mut Tx<'_, Write>,
 		) -> Result<
 			AcquireAttempt<B::Claim, B::BusyDetail, B::RejectReason>,
@@ -945,7 +991,7 @@ impl<B: ClaimBackend> ClaimRegistration<B> {
 		>,
 	) -> BackendAcquireResult<B> {
 		run_transaction_write(pool, label, async |tx| {
-			let attempt = acquire(tx).await?;
+			let attempt = acquire_fn(tx).await?;
 			Ok(self.register(tx, attempt))
 		})
 		.await
@@ -980,6 +1026,7 @@ pub(super) fn require_claim_runtime() -> Result<(), ParanoidError> {
 pub(crate) struct TaskSupervisor<B: ClaimBackend> {
 	backend: Arc<B>,
 	lifecycle: Arc<RuntimeLifecycle>,
+	lease_stop: watch::Receiver<bool>,
 }
 
 impl<B: ClaimBackend> TaskSupervisor<B> {
@@ -987,8 +1034,23 @@ impl<B: ClaimBackend> TaskSupervisor<B> {
 	pub(crate) fn new(backend: B, lifecycle: Arc<RuntimeLifecycle>) -> Self {
 		Self {
 			backend: Arc::new(backend),
+			lease_stop: lifecycle.subscribe_shutdown(),
 			lifecycle,
 		}
+	}
+
+	/// Close acquisition at runtime shutdown as usual. Already admitted
+	/// work may retain its claim through the owning worker's grace period.
+	/// An independent runtime always controls the lifetime of its own grants.
+	pub(super) fn drain_with_worker(
+		mut self,
+		owner: &Arc<RuntimeLifecycle>,
+		lease_stop: &watch::Receiver<bool>,
+	) -> Self {
+		if Arc::ptr_eq(owner, &self.lifecycle) {
+			self.lease_stop = lease_stop.clone();
+		}
+		self
 	}
 
 	/// Attempts to acquire the claim once without waiting.
@@ -1084,11 +1146,11 @@ impl<B: ClaimBackend> TaskSupervisor<B> {
 			.await?;
 		Ok(attempt.map_claim(|pending| {
 			let (grant, work) = pending.disarm();
-			ActiveClaimGuard::start(grant.backend, grant.claim, work)
+			ActiveClaimGuard::start(grant.backend, grant.claim, work, self.lease_stop.clone())
 		}))
 	}
 
-	async fn run_cancellable_attempt<StopSignal>(
+	pub(super) async fn run_cancellable_attempt<StopSignal>(
 		&self,
 		stop_signal: &mut std::pin::Pin<&mut StopSignal>,
 		shutdown_rx: &mut watch::Receiver<bool>,

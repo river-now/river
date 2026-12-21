@@ -75,6 +75,10 @@ impl MiddlewarePath {
 }
 
 impl MiddlewareContract {
+	pub(crate) fn affects_request_contract(&self) -> bool {
+		self.request_revision.is_some() || !self.allows_response_reuse
+	}
+
 	fn selects(&self, method: &str) -> bool {
 		self.methods
 			.as_ref()
@@ -169,6 +173,111 @@ impl MiddlewareContract {
 	}
 }
 
+struct RequestFilter<'a> {
+	middleware: &'a MiddlewareContract,
+	path: Option<FlatPattern>,
+}
+
+/// Compile middleware once for version selection and reuse checks.
+pub(crate) struct RequestRequirements<'a> {
+	filters: Vec<RequestFilter<'a>>,
+}
+
+impl<'a> RequestRequirements<'a> {
+	pub(crate) fn new(items: &'a [MiddlewareContract]) -> Result<Self, String> {
+		let mut filters = Vec::new();
+		for item in items {
+			if !item.affects_request_contract() {
+				continue;
+			}
+			if let Some(paths) = &item.paths {
+				for path in paths {
+					for (_, pattern) in path.patterns()? {
+						filters.push(RequestFilter {
+							middleware: item,
+							path: Some(pattern),
+						});
+					}
+				}
+			} else {
+				filters.push(RequestFilter {
+					middleware: item,
+					path: None,
+				});
+			}
+		}
+		Ok(Self { filters })
+	}
+
+	pub(crate) fn matching(
+		&self,
+		method: &str,
+		overlaps_fn: impl Fn(&Pattern) -> bool,
+	) -> MatchedRequirements<'_> {
+		let mut matched = MatchedRequirements::default();
+		for RequestFilter { middleware, path } in &self.filters {
+			let filter = path.as_ref().map(FlatPattern::as_pattern);
+			if middleware.selects(method) && filter.is_none_or(&overlaps_fn) {
+				let name = filter.map(Pattern::as_str);
+				if let Some(revision) = middleware.request_revision {
+					matched.revisions.push(RequestRevision {
+						revision,
+						pattern: name,
+					});
+				}
+				if !middleware.allows_response_reuse {
+					matched.per_request.push(name);
+				}
+			}
+		}
+		matched.revisions.sort_unstable();
+		matched.per_request.sort_unstable();
+		matched.per_request.dedup();
+		matched
+	}
+
+	pub(crate) fn is_empty(&self) -> bool {
+		self.filters.is_empty()
+	}
+}
+
+#[derive(Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct RequestRevision<'a> {
+	revision: std::num::NonZeroU64,
+	pattern: Option<&'a str>,
+}
+
+impl serde::Serialize for RequestRevision<'_> {
+	fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		// Request fingerprints encode each revision as an ordered pair.
+		(self.revision, self.pattern).serialize(serializer)
+	}
+}
+
+#[derive(Default)]
+pub(crate) struct MatchedRequirements<'a> {
+	pub(crate) revisions: Vec<RequestRevision<'a>>,
+	pub(crate) per_request: Vec<Option<&'a str>>,
+}
+
+// The host chooses the prefix when mounting the application. The generated
+// client can subscribe at any canonical path ending in the live suffix.
+pub(crate) fn overlaps_subscription(filter: &Pattern) -> bool {
+	use primitives_rs::path_matcher::Segment;
+	let mut segments = filter.segments().iter().rev();
+	if matches!(filter.segments().last(), Some(Segment::Splat)) {
+		return true;
+	}
+	!filter.has_trailing_slash()
+		&& crate::contract::COHERENCE_PATH[1..]
+			.rsplit('/')
+			.all(|part| match segments.next() {
+				Some(Segment::Dynamic { .. }) => true,
+				Some(Segment::Static { value }) => value == part,
+				_ => false,
+			})
+}
+
 impl ImmediatePackContract {
 	/// Derive every destination that can select GET middleware. Even a client-only
 	/// view needs a server request if middleware can affect its response.
@@ -195,7 +304,7 @@ impl ImmediatePackContract {
 impl DeclarationContractFile {
 	/// Validate the middleware selectors and every pack's derived policy.
 	pub fn validate_middleware(&self) -> Result<(), String> {
-		if self.middleware.is_empty() && self.contract.immediate_packs.is_empty() {
+		if self.contract.middleware.is_empty() && self.contract.immediate_packs.is_empty() {
 			return Ok(());
 		}
 		let body = &self.contract;
@@ -225,7 +334,7 @@ impl DeclarationContractFile {
 			has_not_found_view: body.not_found_view.is_some(),
 		};
 		let mut get_middleware = Vec::new();
-		for (index, item) in self.middleware.iter().enumerate() {
+		for (index, item) in self.contract.middleware.iter().enumerate() {
 			let paths = item
 				.compile(&format!("middleware {index}"), &targets)
 				.map_err(|problems| problems.join("\n"))?;

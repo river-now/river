@@ -2,19 +2,26 @@
 //! with the task runtime. Register each native collection once per runtime.
 //! PostgreSQL retains each registration across deployments and records changes
 //! from all writers, including maintenance tasks and older V2 binaries.
+//! [`PgCoherence::machines`] and [`PgCoherence::operations`] enable the same
+//! tracking for machine snapshots and standalone operation status.
 //!
 //! For application SQL, declare each dependency with [`PgCoherence::sql_dependency`].
-//! Record each read with [`SqlDependencyKey::record_read`]. Call [`PgCoherence::touch`]
+//! Read through [`PgCoherence::read_sql`]. Call [`PgCoherence::touch`]
 //! in the same transaction as each change. When a definition changes, give it
 //! a new version. Writers must invalidate every version that readers still use.
 
 mod keys;
 mod native;
+mod reader;
+mod registration;
 mod snapshot;
 mod storage;
 mod writes;
 
-pub use native::{CoherentCounters, CoherentRecords};
+pub use crate::machine::operation::CoherentOperations;
+pub use native::{CoherentCounters, CoherentMachines, CoherentRecords};
+pub use reader::{TrackedDocumentLookup, TrackedRead};
+pub(crate) use registration::{Registration, RegistrationCheck, RetryBoundary};
 pub use writes::{SqlDependency, SqlDependencyKey, SqlWriterCoverage};
 
 use crate::db::{Pool, Write};
@@ -50,6 +57,21 @@ struct Driver {
 	storage: Storage,
 	checkpoint: Mutex<Arc<Checkpoint>>,
 	source: Coherence,
+}
+
+impl Driver {
+	fn require_collector(
+		&self,
+		reads: &primitives_rs::coherence::ReadCollector,
+	) -> Result<(), ParanoidError> {
+		if !self.source.owns(reads) {
+			reads.unprovable();
+			return Err(ParanoidError::config_mismatch(
+				"the collector belongs to another source",
+			));
+		}
+		Ok(())
+	}
 }
 
 impl Paranoid {
@@ -96,6 +118,18 @@ impl Paranoid {
 }
 
 impl PgCoherence {
+	/// Reuse the sole source for this runtime, if the application installed it.
+	pub(crate) fn active(ctx: &Arc<RuntimeContext>) -> Option<Self> {
+		ctx.coherence.driver.get()?;
+		Some(Self {
+			ctx: Arc::clone(ctx),
+		})
+	}
+
+	pub(crate) fn context(&self) -> &Arc<RuntimeContext> {
+		&self.ctx
+	}
+
 	fn driver(&self) -> &Driver {
 		self.ctx.coherence.driver.get().expect("initialized source")
 	}

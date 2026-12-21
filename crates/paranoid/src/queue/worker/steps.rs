@@ -6,7 +6,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use primitives_rs::time::sleep_for;
-use tokio::sync::watch;
 
 use crate::contract::constants as c;
 use crate::db::run_bounded_write_transaction_or_stop;
@@ -21,7 +20,7 @@ use super::job::queue_worker_run_loop_result_from_join_result;
 use super::model::{
 	ActiveHeartbeats, RuntimeCancellationSignal, TaskRegistry, ValidatedWorkerCleanup,
 	ValidatedWorkerConfig, ValidatedWorkerReclaim, WorkerHandle, WorkerRunLoopSummary,
-	WorkerRuntime, WorkerTaskState,
+	WorkerRuntime,
 };
 use crate::queue::handle::PgQueueCleanupResult;
 use crate::queue::names::WorkerName;
@@ -35,8 +34,7 @@ pub(in crate::queue) fn spawn_worker(
 	task_registry: TaskRegistry,
 	config: ValidatedWorkerConfig,
 ) -> WorkerHandle {
-	let worker_shutdown_signal = RuntimeCancellationSignal::new();
-	let runtime_shutdown_rx = ctx.lifecycle.subscribe_shutdown();
+	let worker_shutdown_signal = RuntimeCancellationSignal::worker(&ctx.lifecycle);
 	let runtime = WorkerRuntime {
 		ctx: Arc::clone(&ctx),
 		task_registry,
@@ -45,20 +43,14 @@ pub(in crate::queue) fn spawn_worker(
 		worker_shutdown_signal: worker_shutdown_signal.clone(),
 		active_heartbeats: ActiveHeartbeats::new(),
 	};
-	let join_handle = work_guard.spawn(run_worker(
-		runtime_shutdown_rx,
-		runtime,
-		config.reclaim,
-		config.cleanup,
-	));
-	WorkerHandle {
+	WorkerHandle::start(
+		work_guard,
 		worker_shutdown_signal,
-		task: WorkerTaskState::Running(join_handle),
-	}
+		run_worker(runtime, config.reclaim, config.cleanup),
+	)
 }
 
 async fn run_worker(
-	mut runtime_shutdown_rx: watch::Receiver<bool>,
 	runtime: WorkerRuntime,
 	reclaim: Option<ValidatedWorkerReclaim>,
 	cleanup: Option<ValidatedWorkerCleanup>,
@@ -66,11 +58,6 @@ async fn run_worker(
 	let shutdown = runtime.worker_shutdown_signal.clone();
 	let ctx = Arc::clone(&runtime.ctx);
 	let database_operation_timeout = runtime.config.database_operation_timeout;
-
-	let mut runtime_shutdown_forwarded = *runtime_shutdown_rx.borrow();
-	if runtime_shutdown_forwarded {
-		shutdown.request_cancellation();
-	}
 
 	let mut worker_task = ctx
 		.lifecycle
@@ -116,26 +103,16 @@ async fn run_worker(
 	};
 	tokio::pin!(maintenance);
 
-	let (joined_worker, maintenance_result) = loop {
-		tokio::select! {
+	let (joined_worker, maintenance_result) = tokio::select! {
 			biased;
-			shutting_down = wait_for_runtime_shutdown(&mut runtime_shutdown_rx),
-				if !runtime_shutdown_forwarded =>
-			{
-				runtime_shutdown_forwarded = true;
-				if shutting_down {
-					shutdown.request_cancellation();
-				}
-			}
 			joined = &mut worker_task => {
 				shutdown.request_cancellation();
-				break (joined, maintenance.await);
+				(joined, maintenance.await)
 			}
 			result = &mut maintenance => {
 				shutdown.request_cancellation();
-				break (worker_task.await, result);
+				(worker_task.await, result)
 			}
-		}
 	};
 
 	let worker_result = queue_worker_run_loop_result_from_join_result(joined_worker);
@@ -147,13 +124,6 @@ async fn run_worker(
 		(result, Ok(_)) => result,
 		(Ok(_), Err(maintenance_error)) => Err(maintenance_error),
 	}
-}
-
-async fn wait_for_runtime_shutdown(runtime_shutdown_rx: &mut watch::Receiver<bool>) -> bool {
-	runtime_shutdown_rx
-		.wait_for(|shutting_down| *shutting_down)
-		.await
-		.is_ok()
 }
 
 async fn run_recovery_loop(

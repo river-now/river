@@ -1,17 +1,16 @@
 //! Response finalization: ordered contributions composed into HTTP responses.
 //!
-//! Header changes are replayed in order: a set replaces every value that
-//! the name had so far, and an add appends another field line with its value.
+//! A set replaces prior field values and an add appends a line. Vorma keeps
+//! every Vary selector and prohibits storage for conflicting cache policies.
 //! A header change that names one of Vorma's protocol headers is a
 //! finalization error. An endpoint response with a JSON body keeps an
 //! application's `content-type` when it is `application/json` or a media type
 //! that ends in `+json`, and any other `content-type` on such a body is a
 //! finalization error. Vorma sets the `content-type` of an HTML document and
 //! of a navigation payload, whatever an application set, because the browser
-//! client reads both as Vorma's own formats. A navigation redirect has two
-//! forms, chosen by the request's `x-vorma-accepts-client-redirect` header, so Vorma
-//! adds that header to the redirect's `Vary` header after the application's
-//! values. HTTP forbids a body with status 204, 205, or 304, so a
+//! client reads both as Vorma's own formats. The service applies cache
+//! variation after finalization, including on redirects.
+//! HTTP forbids a body with status 204, 205, or 304, so a
 //! response that Vorma would send with a body and one of those statuses is a
 //! finalization error as well. A `HEAD` response's omitted body is ordinary
 //! HTTP handling, not that error. An endpoint's finalization error is answered
@@ -27,7 +26,7 @@ use std::task::{Context, Poll};
 
 use bytes::Bytes;
 use http::header::{
-	CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, LOCATION, SET_COOKIE, VARY,
+	CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, LOCATION, SET_COOKIE,
 	X_CONTENT_TYPE_OPTIONS,
 };
 use http::{HeaderMap, HeaderName, HeaderValue, Response, StatusCode};
@@ -70,7 +69,9 @@ enum VormaBodyState {
 	Ended,
 }
 
-struct StreamingBody(Box<sse::Body<crate::EventStreamError>>);
+// Only an exclusive body poll can access the stream. The mutex also lets
+// hosts share a response that contains a Send-only application future.
+struct StreamingBody(std::sync::Mutex<crate::event_stream::StreamingBody>);
 impl fmt::Debug for StreamingBody {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		f.write_str("StreamingBody")
@@ -102,7 +103,8 @@ impl Body for VormaBody {
 		let body = self.get_mut();
 		match &mut body.state {
 			VormaBodyState::EventStream(stream) => {
-				let polled = Pin::new(&mut *stream.0).poll_frame(ctx);
+				let polled =
+					Pin::new(stream.0.get_mut().expect("exclusive body poll")).poll_frame(ctx);
 				if let Poll::Ready(None | Some(Err(_))) = polled {
 					body.state = VormaBodyState::Ended;
 				}
@@ -134,6 +136,8 @@ impl Body for VormaBody {
 	}
 }
 
+const API_REDIRECT_VERSION_HEADER: HeaderName =
+	HeaderName::from_static(vorma_contract::contract::API_REDIRECT_VERSION_HEADER_NAME);
 pub(crate) const API_VERSION_HEADER: HeaderName = HeaderName::from_static(API_VERSION_HEADER_NAME);
 pub(crate) const PROTOCOL_VERSION_HEADER: HeaderName =
 	HeaderName::from_static(PROTOCOL_VERSION_HEADER_NAME);
@@ -179,6 +183,7 @@ fn is_framework_owned(name: &HeaderName) -> bool {
 		&PROTOCOL_VERSION_HEADER,
 		&API_VERSION_HEADER,
 		&API_VERSION_REJECTED_HEADER,
+		&API_REDIRECT_VERSION_HEADER,
 		&CONTRACT_VERSION_HEADER,
 		&RUNTIME_VERSION_HEADER,
 		&BUILD_SKEW_HEADER,
@@ -198,10 +203,13 @@ pub(crate) enum FinalizeError {
 	BodyForbiddenByStatus(StatusCode),
 	NonJsonContentType(HeaderValue),
 	DuplicateContentType,
+	InvalidNotModified,
 	InvalidEventStream(&'static str),
 	InvalidCspPolicy(CspPolicyError),
 	Serialization(serde_json::Error),
 }
+
+impl std::error::Error for FinalizeError {}
 
 impl fmt::Display for FinalizeError {
 	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -216,6 +224,8 @@ impl fmt::Display for FinalizeError {
 				status.as_u16()
 			),
 			Self::InvalidEventStream(problem) => formatter.write_str(problem),
+			Self::InvalidNotModified => formatter
+				.write_str("304 requires a storable response with one ETag matching If-None-Match"),
 			Self::DuplicateContentType => {
 				formatter.write_str("the response has multiple Content-Type header values")
 			}
@@ -246,8 +256,9 @@ pub(crate) struct ResolvedRedirect {
 }
 
 /// How a response carries a redirect.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum RedirectForm {
+	ApiEndpointFollowedByClient(HeaderValue),
 	/// An endpoint redirect: a 3xx response, which the caller's HTTP client
 	/// follows.
 	ApiEndpoint,
@@ -311,7 +322,18 @@ pub(crate) fn reject_api_version(api_version: &HeaderValue) -> Response<VormaBod
 	response
 }
 
-fn replay_headers(
+/// Clients that send only a build ID recognize a refusal through build skew.
+/// An API service need not serve any particular browser build.
+pub(crate) fn reject_build_only_api_call(api_version: &HeaderValue) -> Response<VormaBody> {
+	let mut response = reject_api_version(api_version);
+	response.headers_mut().insert(
+		BUILD_SKEW_HEADER,
+		HeaderValue::from_static(HEADER_FLAG_VALUE),
+	);
+	response
+}
+
+pub(crate) fn replay_headers(
 	contribution: &Contribution,
 	contract: ResponseContract<'_>,
 ) -> Result<HeaderMap, FinalizeError> {
@@ -356,14 +378,40 @@ struct Finalization<'a> {
 }
 
 fn finalize_with(input: Finalization<'_>) -> Result<Response<VormaBody>, FinalizeError> {
-	let mut headers = replay_headers(input.contribution, input.contract)?;
-	let mut status = input.contribution.status.unwrap_or(StatusCode::OK);
-	let body = match input.content {
+	let headers = replay_headers(input.contribution, input.contract)?;
+	assemble_response(headers, input.contribution.status, input.content)
+}
+
+pub(crate) fn prepare_json_content_type(headers: &mut HeaderMap) -> Result<(), FinalizeError> {
+	if let Some(invalid) = headers
+		.get_all(CONTENT_TYPE)
+		.iter()
+		.find(|value| !is_json_content_type(value))
+	{
+		return Err(FinalizeError::NonJsonContentType(invalid.clone()));
+	}
+	if !headers.contains_key(CONTENT_TYPE) {
+		headers.insert(CONTENT_TYPE, HeaderValue::from_static(JSON_CONTENT_TYPE));
+	}
+	Ok(())
+}
+
+fn assemble_response(
+	mut headers: HeaderMap,
+	status: Option<StatusCode>,
+	content: RequestedContent,
+) -> Result<Response<VormaBody>, FinalizeError> {
+	let mut status = status.unwrap_or(StatusCode::OK);
+	let body = match content {
 		RequestedContent::Body(body) => body,
 		RequestedContent::Redirect(redirect) => {
 			let status_code = redirect.status.to_status_code();
 			match redirect.form {
-				RedirectForm::NavFollowedByClient => {
+				RedirectForm::NavFollowedByClient
+				| RedirectForm::ApiEndpointFollowedByClient(_) => {
+					if let RedirectForm::ApiEndpointFollowedByClient(version) = redirect.form {
+						headers.insert(API_REDIRECT_VERSION_HEADER, version);
+					}
 					status = StatusCode::OK;
 					headers.insert(CLIENT_REDIRECT_HEADER, redirect.location);
 					headers.insert(
@@ -375,9 +423,6 @@ fn finalize_with(input: Finalization<'_>) -> Result<Response<VormaBody>, Finaliz
 					status = status_code;
 					headers.insert(LOCATION, redirect.location);
 				}
-			}
-			if redirect.form != RedirectForm::ApiEndpoint {
-				headers.append(VARY, ACCEPTS_CLIENT_REDIRECT_HEADER.into());
 			}
 			ResponseBody::Empty
 		}
@@ -392,16 +437,7 @@ fn finalize_with(input: Finalization<'_>) -> Result<Response<VormaBody>, Finaliz
 	let bytes = match body {
 		ResponseBody::Empty => Bytes::new(),
 		ResponseBody::ApiEndpointJson(bytes) => {
-			if let Some(invalid) = headers
-				.get_all(CONTENT_TYPE)
-				.iter()
-				.find(|value| !is_json_content_type(value))
-			{
-				return Err(FinalizeError::NonJsonContentType(invalid.clone()));
-			}
-			if !headers.contains_key(CONTENT_TYPE) {
-				headers.insert(CONTENT_TYPE, HeaderValue::from_static(JSON_CONTENT_TYPE));
-			}
+			prepare_json_content_type(&mut headers)?;
 			bytes
 		}
 		ResponseBody::NavPayloadJson(bytes) => {
@@ -464,8 +500,8 @@ pub(crate) fn finalize_json(
 /// Inputs for assembling an HTML document response.
 pub(crate) struct HtmlFinalization<'a> {
 	pub(crate) html: String,
-	pub(crate) contribution: &'a Contribution,
-	pub(crate) contract: PageContract<'a>,
+	pub(crate) status: Option<StatusCode>,
+	pub(crate) headers: HeaderMap,
 	pub(crate) default_csp: &'a DefaultCsp,
 	pub(crate) snapshot: &'a BuildSnapshot,
 	pub(crate) head: &'a PreparedHead,
@@ -475,11 +511,11 @@ pub(crate) struct HtmlFinalization<'a> {
 pub(crate) fn finalize_html(
 	input: HtmlFinalization<'_>,
 ) -> Result<Response<VormaBody>, FinalizeError> {
-	let mut response = finalize_with(Finalization {
-		contribution: input.contribution,
-		contract: ResponseContract::Page(input.contract),
-		content: RequestedContent::Body(ResponseBody::Html(Bytes::from(input.html))),
-	})
+	let mut response = assemble_response(
+		input.headers,
+		input.status,
+		RequestedContent::Body(ResponseBody::Html(Bytes::from(input.html))),
+	)
 	.map(with_default_cache_control)?;
 	if !response.headers().contains_key(CONTENT_SECURITY_POLICY)
 		&& let Some(csp_header) =
@@ -531,7 +567,7 @@ pub(crate) fn finalize_event_stream(
 		VormaBodyState::LengthOnly(SizeHint::default())
 	} else {
 		let body = pending.start().map_err(invalid_options)?;
-		VormaBodyState::EventStream(StreamingBody(Box::new(body)))
+		VormaBodyState::EventStream(StreamingBody(std::sync::Mutex::new(body)))
 	};
 	*response.body_mut() = VormaBody { state };
 	Ok(response)
@@ -563,17 +599,31 @@ pub(crate) fn finalize_api_endpoint_success(
 	Ok(response)
 }
 
-/// An endpoint's `304 Not Modified` answer, which has no body and no content
-/// type.
+/// A `304 Not Modified` response has no body. Vorma preserves an explicit
+/// content type and supplies no default.
 pub(crate) fn finalize_not_modified(
+	request: &HeaderMap,
 	contribution: &Contribution,
 	contract: ResponseContract<'_>,
 ) -> Result<Response<VormaBody>, FinalizeError> {
-	finalize_with(Finalization {
+	let response = finalize_with(Finalization {
 		contribution,
 		contract,
 		content: RequestedContent::Body(ResponseBody::Empty),
 	})
+	.map(with_default_cache_control)?;
+	let headers = response.headers();
+	let mut tags = headers.get_all(http::header::ETAG).iter();
+	if crate::http_cache::prohibits_storage(headers)
+		|| request.contains_key(vorma_contract::contract::COHERENCE_HEADER)
+		|| !tags.next().is_some_and(|tag| {
+			primitives_rs::http::conditional_responses::if_none_match_matches(request, tag)
+		})
+		|| tags.next().is_some()
+	{
+		return Err(FinalizeError::InvalidNotModified);
+	}
+	Ok(response)
 }
 
 /// An endpoint's public failure envelope, with the failure's status.
@@ -598,8 +648,7 @@ pub(crate) fn finalize_api_endpoint_failure(
 	.map(with_default_cache_control)
 }
 
-/// The redirect depends on request data, so Vorma applies the default dynamic
-/// cache policy when the application omits a cache policy.
+/// The service prevents storage of both HTTP and client redirects.
 pub(crate) fn finalize_redirect(
 	redirect: ResolvedRedirect,
 	contribution: &Contribution,
@@ -641,10 +690,27 @@ pub(crate) fn finalize_status(
 	status: StatusCode,
 	contract: Option<ResponseContract<'_>>,
 ) -> Response<VormaBody> {
+	let mut headers = HeaderMap::new();
+	if let Some(contract) = contract {
+		contract.write(&mut headers);
+	}
+	plain_status(status, headers)
+}
+
+/// Invalid path segments have no serializable page parameters. Keep the
+/// winning route's response contract and all middleware contributions.
+pub(crate) fn finalize_path_failure(
+	status: StatusCode,
+	contribution: &Contribution,
+	contract: ResponseContract<'_>,
+) -> Result<Response<VormaBody>, FinalizeError> {
+	replay_headers(contribution, contract).map(|headers| plain_status(status, headers))
+}
+
+fn plain_status(status: StatusCode, mut headers: HeaderMap) -> Response<VormaBody> {
 	let text = status.canonical_reason().unwrap_or_default();
 	let mut response = Response::new(VormaBody::from_bytes(Bytes::from(text)));
 	*response.status_mut() = status;
-	let headers = response.headers_mut();
 	headers.insert(CONTENT_TYPE, HeaderValue::from_static(TEXT_CONTENT_TYPE));
 	headers.insert(
 		X_CONTENT_TYPE_OPTIONS,
@@ -654,9 +720,7 @@ pub(crate) fn finalize_status(
 		CACHE_CONTROL,
 		HeaderValue::from_static(NO_STORE_CACHE_CONTROL),
 	);
-	if let Some(contract) = contract {
-		contract.write(headers);
-	}
+	*response.headers_mut() = headers;
 	response
 }
 

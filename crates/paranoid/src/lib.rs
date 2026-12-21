@@ -148,12 +148,12 @@ pub mod __internal {
 
 	pub fn with_operation_fault_hook(
 		observer: crate::db::DatabaseOperationObserver,
-		hook: impl Fn(&crate::db::DatabaseOperationRecord) -> Option<DatabaseOperationFault>
+		hook_fn: impl Fn(&crate::db::DatabaseOperationRecord) -> Option<DatabaseOperationFault>
 		+ Send
 		+ Sync
 		+ 'static,
 	) -> crate::db::DatabaseOperationObserver {
-		observer.with_operation_fault_hook(hook)
+		observer.with_operation_fault_hook(hook_fn)
 	}
 
 	pub fn faulted_operation_label(error: &crate::db::DatabaseError) -> Option<&'static str> {
@@ -196,10 +196,16 @@ pub mod __internal {
 	}
 }
 
-pub use error::{ParanoidError, ParanoidErrorKind, TaskError};
+pub use attempt::{Attempt, AttemptOutcome, AttemptResult, attempt};
+pub use error::{ParanoidError, ParanoidErrorKind, TaskClaimRelease, TaskError};
 pub use invalid_input::InvalidInputError;
-pub use runtime::{BackgroundPool, DetachedObserver, InstallationPolicy, Paranoid, ParanoidConfig};
+pub use primitives_rs::{coherence::WakeHints, state_machine::AttemptDecision};
+pub use runtime::{
+	BackgroundPool, DetachedObserver, InstallationPolicy, Paranoid, ParanoidConfig, ScopedStorage,
+	StorageScope,
+};
 
+mod attempt;
 mod capability;
 pub mod coherence;
 pub(crate) mod contract;
@@ -207,8 +213,11 @@ pub mod db;
 mod error;
 pub mod fleet;
 pub mod installation;
+pub use installation::writer::{WriterKeyVersion, WriterKeys};
 mod invalid_input;
 pub mod kv;
+pub mod machine;
+pub mod mutation;
 pub mod queue;
 pub(crate) mod records;
 pub mod runtime;

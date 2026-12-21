@@ -136,11 +136,11 @@ impl<'a> DefinitionIndex<'a> {
 		Ok(())
 	}
 
-	pub(super) fn check_record_keys(
+	pub(super) fn check_json_contracts(
 		&self,
 		body: &'a DeclarationContractBody,
 	) -> Result<(), String> {
-		let mut keys = RecordKeys {
+		let mut checks = RecordKeyChecks {
 			types: self,
 			applications: BTreeMap::new(),
 			remaining: MAX_RECURSIVE_TYPE_WORK,
@@ -159,7 +159,7 @@ impl<'a> DefinitionIndex<'a> {
 			pending.push(root);
 			while let Some(expr) = pending.pop() {
 				if let Expression::Record(record) = expr
-					&& !keys.permits(&record.key)?
+					&& !checks.permits_record_key(&record.key)?
 				{
 					return Err(
 						"a record key must describe a string or numeric property name".into(),
@@ -177,19 +177,19 @@ impl<'a> DefinitionIndex<'a> {
 // an intersection needs at least one constraint guaranteeing that property.
 // Parameters have no implicit key constraint in a declaration. A concrete
 // application such as Identity<string> can supply one.
-struct RecordKeys<'index, 'a> {
+struct RecordKeyChecks<'index, 'a> {
 	types: &'index DefinitionIndex<'a>,
 	applications: BTreeMap<(usize, Vec<bool>), bool>,
 	remaining: usize,
 }
 
-struct KeyScope<'a> {
+struct RecordKeyScope<'a> {
 	application: (usize, Vec<bool>),
 	bindings: BTreeMap<&'a str, bool>,
 }
 
-impl<'a> RecordKeys<'_, 'a> {
-	fn permits(&mut self, key: &'a Expression) -> Result<bool, String> {
+impl<'a> RecordKeyChecks<'_, 'a> {
+	fn permits_record_key(&mut self, root: &'a Expression) -> Result<bool, String> {
 		enum Step<'a> {
 			Check(&'a Expression),
 			All(usize),
@@ -197,14 +197,14 @@ impl<'a> RecordKeys<'_, 'a> {
 			Apply(usize),
 			Finish,
 		}
-		let mut stack = vec![Step::Check(key)];
+		let mut stack = vec![Step::Check(root)];
 		let mut results = Vec::<bool>::new();
-		let mut scopes = Vec::<KeyScope<'a>>::new();
+		let mut scopes = Vec::<RecordKeyScope<'a>>::new();
 		while let Some(step) = stack.pop() {
 			self.remaining = self
 				.remaining
 				.checked_sub(1)
-				.ok_or("record keys exceed the declaration work limit")?;
+				.ok_or("JSON constraints exceed the declaration work limit")?;
 			match step {
 				Step::Check(expr) => match expr {
 					Expression::Named {
@@ -248,7 +248,7 @@ impl<'a> RecordKeys<'_, 'a> {
 							.map(String::as_str)
 							.zip(application.1.iter().copied())
 							.collect();
-						scopes.push(KeyScope {
+						scopes.push(RecordKeyScope {
 							application,
 							bindings,
 						});

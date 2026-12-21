@@ -3,20 +3,28 @@
  * (`createMemoryHost` and `createVormaTestClient`) that execute the real
  * `@vorma/client` engine against a zero-DOM in-memory `NavigationHost`.
  * Use inspectClient and observeClientInspections with any mounted client for
- * opt-in redacted inspection without adding a renderer, global hook or transport.
+ * opt-in redacted inspection without adding a renderer, global hook, or transport.
  * Applications importing this entry must declare `effect` 4.2.1 or later.
  */
-import type * as Clock from "effect/Clock";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
-import type * as Exit from "effect/Exit";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Atom from "effect/reactivity/Atom";
 import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import * as Result from "effect/Result";
+import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
-import { applicationContextsAtom, coreStateAtom } from "../engine/atoms.ts";
+import {
+	captureFetchTransport,
+	createJoinableScope,
+} from "primitives-ts/__internal";
+import type { JoinableScope } from "primitives-ts/__internal";
+import { reserveClientRegistry, writeCoreState } from "../engine/atoms.ts";
+import { awaitReady } from "../engine/boot-metadata.ts";
+import { admitBootstrap } from "../engine/boot.ts";
 import {
 	createClientCtx,
 	createManagedClientFromCtx,
@@ -34,31 +42,38 @@ import type {
 	ApiEndpointStreamOptions,
 	StreamEndpointOperation,
 } from "../engine/endpoint-stream.ts";
+import { createClientStreamOperations } from "../engine/endpoints.ts";
+import { NavError } from "../engine/errors.ts";
 import type { ApiEndpointError } from "../engine/errors.ts";
-import {
-	AssetPreloadError,
-	NavError,
-	PrefetchError,
-} from "../engine/errors.ts";
-import { publishEvent } from "../engine/events.ts";
+import { publishEvent, reportFailure } from "../engine/events.ts";
 import type { AppContract, RuntimeApp } from "../engine/generated-types.ts";
 import type {
 	AnyApiEndpointCall,
 	StreamApiEndpointCall,
 	AnyPatternMatch,
 	NavTarget,
-	RawTarget,
 } from "../engine/generated-types.ts";
-import { checkHistoryDelta, EMPTY_HOST_STYLESHEETS } from "../engine/host.ts";
+import { checkHistoryDelta } from "../engine/host.ts";
 import {
 	createLayerResources,
 	retainLayerResources,
 } from "../engine/layer-resources.ts";
 import { createLinkIntent } from "../engine/link-intent.ts";
 import { startNav } from "../engine/nav.ts";
-import { holdPrefetch } from "../engine/route-cache.ts";
-import { getCoreState, writeCoreState } from "../engine/state.ts";
-import { readDestination, resolveTargetHref } from "../engine/targets.ts";
+import { resolveResidentView } from "../engine/prepare.ts";
+import { createRouteCacheWrite, holdPrefetch } from "../engine/route-cache.ts";
+import {
+	addSyncFinalizer,
+	checkScopeClosed,
+	runCleanup,
+} from "../engine/runtime.ts";
+import {
+	getCoreState,
+	notifyObserver,
+	publishLifecycle,
+} from "../engine/state.ts";
+import { readDestination } from "../engine/targets.ts";
+import { installClientEvent } from "../engine/transitions.ts";
 import type {
 	ActiveApiEndpointCall,
 	ApiEndpointSuccess,
@@ -78,18 +93,22 @@ import { createUiAdapterHost } from "../engine/ui-adapter-api.ts";
 import type { VormaUiAdapterHost } from "../engine/ui-adapter-api.ts";
 import { syncUrlOnCtx } from "../engine/url-sync.ts";
 import type { RendererNeutralViewDef } from "../engine/views.ts";
-import { DEFAULT_BASE_HREF } from "../protocol/contract.ts";
-import type {
-	BootstrapPayload,
-	DocumentAttrs,
-	RouteRecord,
-} from "../protocol/wire.ts";
+import {
+	DEFAULT_BASE_HREF,
+	TRANSITION_MODE_PROTOCOL,
+} from "../protocol/contract.ts";
+import type { RouteRecord } from "../protocol/wire.ts";
 import {
 	MEMORY_CLIENT_CONTRACT,
-	MEMORY_RUNTIME_VERSION,
+	MEMORY_ROOT_PATH,
+	TEST_BUILD_ID,
+} from "./contract.ts";
+export { MEMORY_CLIENT_CONTRACT } from "./contract.ts";
+import {
+	buildMemoryPageResponse,
+	createMemoryHost,
+	createMemoryHostWithTransport,
 } from "./memory-host.ts";
-export { MEMORY_CLIENT_CONTRACT } from "./memory-host.ts";
-import { buildMemoryPageResponse, createMemoryHost } from "./memory-host.ts";
 import type {
 	MemoryEndpointHandler,
 	MemoryEndpointReply,
@@ -113,7 +132,6 @@ export {
 	type LayerInspection,
 } from "./inspection.ts";
 
-const TEST_BUILD_ID = "vorma-test";
 export {
 	buildMemoryPageResponse,
 	createMemoryHost,
@@ -131,8 +149,8 @@ export {
 /**
  * A successful blocking layer. Include an output key to declare a settled
  * loader, even if its result is undefined. Omit the key to declare no loader.
- * To drive an immediate layer through its pending and settled states use a
- * MemoryHost route or pack with the corresponding loader declarations.
+ * A seed retains resident views and their navigation guards without running
+ * their loaders. To exercise a loader, navigate to a memory host route or pack.
  */
 export type VormaTestPageMatch = {
 	/** Authored route pattern string (for example, `"/"` or `"/rooms/:room_id"`). */
@@ -171,6 +189,8 @@ export type VormaTestStateSeed = {
 	readonly lastNavResult?: Exit.Exit<NavResult, NavError>;
 	/** Current revalidation slice; defaults to idle with no last result. */
 	readonly revalidation?: RevalidationState;
+	/** Whether displayed data still needs a full refresh after a possible write. */
+	readonly hasDeferredMutationRefresh?: boolean;
 	/** In-flight prefetch destinations; defaults to `[]`. */
 	readonly prefetches?: ReadonlyArray<{ readonly href: string }>;
 	/** Active in-flight API endpoint calls; defaults to `[]`. */
@@ -181,7 +201,8 @@ export type VormaTestStateSeed = {
 	readonly buildSkew?: BuildSkew;
 };
 
-/** Optional operation overrides supplied to `createVormaTestClient`. */
+/** The test client invokes overrides during its active session. Ending the
+ * session or cancelling the operation interrupts pending override work. */
 export type VormaTestClientHandlers<App extends AppContract> = {
 	/** Overrides `client.navigate`; when omitted, the real navigation engine runs against `memoryHost`. */
 	readonly navigateFn?: VormaClientService<App>["navigate"];
@@ -203,14 +224,7 @@ export type VormaTestClientHandlers<App extends AppContract> = {
 	readonly invalidateClientDataFn?: VormaClientService<App>["invalidateClientData"];
 };
 
-/** Options accepted by `createVormaTestClient`. */
-export type VormaTestClientOptions<App extends AppContract> = {
-	/** Initial client state seeded into the real engine at boot. */
-	readonly state?: VormaTestStateSeed;
-	/** Optional operation overrides layered over the real `VormaClientService`. */
-	readonly handlers?: VormaTestClientHandlers<App>;
-	/** Optional pre-created `MemoryHost`; creates a fresh `createMemoryHost` when omitted. */
-	readonly memoryHost?: MemoryHost<unknown>;
+type HostInputs = {
 	/** Custom HTTP fetch handler forwarded to the internal `MemoryHost`. */
 	readonly fetchFn?: (request: Request) => Promise<Response>;
 	/** Declarative page payload handlers forwarded to the internal `MemoryHost`. */
@@ -221,25 +235,52 @@ export type VormaTestClientOptions<App extends AppContract> = {
 	readonly modules?: Readonly<Record<string, unknown>>;
 	/** Resident views forwarded to the internal `MemoryHost`. */
 	readonly views?: ReadonlyArray<RendererNeutralViewDef>;
-	/** Optional existing `AtomRegistry` to populate; creates a fresh isolated registry when omitted. */
-	readonly registry?: AtomRegistry.AtomRegistry;
-	/** Optional extra Effect services merged into the test client's assembled service context. */
-	readonly services?: Context.Context<never>;
-	/** Optional Effect `Clock` injected into the real client runtime. */
-	readonly clock?: Clock.Clock;
 };
 
-/** Recorded `client.navigate` invocation. */
+type TestHostOptions =
+	| (HostInputs & {
+			/** Omit the host to create a new one from these inputs. */
+			readonly memoryHost?: never;
+	  })
+	| ({
+			/** Use an existing host with its own transport and route configuration. */
+			readonly memoryHost: MemoryHost<unknown>;
+	  } & {
+			readonly [Key in keyof HostInputs]?: never;
+	  });
+
+/** Supply a memory host or configure a new one with the host input fields. */
+export type VormaTestClientOptions<App extends AppContract> =
+	TestHostOptions & {
+		/** An explicit seed sets the initial page and state, even on a supplied host.
+		 * Omit it to use the host's bootstrap and history. Both test client
+		 * constructors require synchronous startup. For asynchronous startup,
+		 * supply a memory host to the application and run its boot Effect. */
+		readonly state?: VormaTestStateSeed;
+		/** Optional operation overrides layered over the real `VormaClientService`. */
+		readonly handlers?: VormaTestClientHandlers<App>;
+		/** A client needs exclusive use of its registry until its session ends.
+		 * A borrowed registry retains application atoms and their previous values
+		 * across mounts. Omit this option to create an isolated registry. */
+		readonly registry?: AtomRegistry.AtomRegistry;
+		/** Optional extra Effect services merged into the test client's assembled service context. */
+		readonly services?: Context.Context<never>;
+		/** The client runtime, host, and layer use this clock in preference to
+		 * any clock in `services`. */
+		readonly clock?: Clock.Clock;
+	};
+
+/** A navigation that the client accepted for execution. */
 export type VormaTestNavCall<App extends AppContract> = {
-	/** Raw navigation target and options passed to `client.navigate`. */
+	/** The original `navigate` argument or the target and options from `syncUrl`. */
 	readonly target: NavTarget<App> & NavOptions;
-	/** Encoded href resolved from `target`. */
+	/** The href that the client resolved before accepting the request. */
 	readonly href: string;
 };
 
-/** Recorded `client.prefetch` invocation. */
+/** A prefetch requested through `client.prefetch` or a link. */
 export type VormaTestPrefetchCall<App extends AppContract> = {
-	/** Raw navigation target passed to `client.prefetch`. */
+	/** The original `prefetch` target or the resolved link target. */
 	readonly target: NavTarget<App>;
 	/** Encoded href resolved from `target`. */
 	readonly href: string;
@@ -265,13 +306,18 @@ export type VormaTestRenderFailure = {
 	readonly cause: unknown;
 };
 
-/** Recorded calls and failures observed by a `VormaTestClient`. */
+/** The test client records operations when the active session accepts them,
+ * before it reads the override. Later failure or cancellation keeps the entry.
+ * The client records each projection connection attempt as a subscription. */
 export type VormaTestCalls<App extends AppContract> = {
-	/** Recorded `client.navigate` invocations with their resolved hrefs. */
+	/** Vorma records a navigation from `navigate` or `syncUrl` when it
+	 * accepts the request for execution, before it reads the override. A
+	 * request that another navigation supersedes before acceptance has no
+	 * entry. A later cancellation or failure keeps the entry. */
 	readonly navigations: ReadonlyArray<VormaTestNavCall<App>>;
-	/** Recorded `client.traverseHistory`, `client.goBackInHistory`, and `client.goForwardInHistory` deltas. */
+	/** Valid nonzero history deltas from `traverseHistory`, `goBackInHistory`, and `goForwardInHistory`. */
 	readonly historyTraversals: ReadonlyArray<number>;
-	/** Recorded `client.prefetch` invocations with their resolved hrefs. */
+	/** Prefetch requests from `client.prefetch` and link intent with their resolved hrefs. */
 	readonly prefetches: ReadonlyArray<VormaTestPrefetchCall<App>>;
 	/** Recorded `client.preloadAssets` invocations with their resolved hrefs. */
 	readonly assetPreloads: ReadonlyArray<VormaTestAssetPreloadCall<App>>;
@@ -298,9 +344,9 @@ export type VormaTestCalls<App extends AppContract> = {
 
 /** Controllable in-memory Vorma test client running the real `@vorma/client` engine over `MemoryHost`. */
 export type VormaTestClient<App extends AppContract> = {
-	/** Real `VormaClientService` instance wired to `registry` and `memoryHost`, recording all calls. */
+	/** The client uses `registry` and `memoryHost` and records the operations listed in `calls`. */
 	readonly client: VormaClientService<App>;
-	/** Isolated `AtomRegistry` owned or populated by the real client engine. */
+	/** The supplied registry or a registry that the client created for this test. */
 	readonly registry: AtomRegistry.AtomRegistry;
 	/** Real `VormaUiAdapterHost` wired to `client` and `registry` for React, Effect UI, and custom UI adapters. */
 	readonly host: VormaUiAdapterHost;
@@ -322,14 +368,12 @@ export type VormaTestClient<App extends AppContract> = {
 	) => void;
 	/** Clears all recorded entries in `calls`. */
 	readonly clearCalls: () => void;
-	/** Disposes the real client engine, cancels timers and fibers, and disposes `registry` when owned. */
+	/** Starts cleanup immediately. Use `disposeEffect` to wait for asynchronous finalizers. */
 	readonly dispose: () => void;
-};
-
-const EMPTY_DOCUMENT_ATTRS: DocumentAttrs = {
-	html: {},
-	head: {},
-	body: {},
+	/** Ends the test session and waits for all cleanup, including any cleanup
+	 * that `dispose` or `endSession` already started. Run this from the owner
+	 * of the client, outside the client's own finalizers. */
+	readonly disposeEffect: () => Effect.Effect<void>;
 };
 
 const IDLE_REVALIDATION: RevalidationState = {
@@ -337,7 +381,50 @@ const IDLE_REVALIDATION: RevalidationState = {
 	lastResult: Option.none(),
 };
 
-function resolveTestOrigin(seed: VormaTestStateSeed): string {
+// Read each application property once, including inherited getters. A present
+// output with value undefined still declares a loader.
+function captureSeed(seed: VormaTestStateSeed, previous?: VormaTestStateSeed) {
+	const { matches } = seed;
+	return {
+		href: seed.href,
+		origin: seed.origin,
+		historyEntryKey: seed.historyEntryKey,
+		historyState: seed.historyState,
+		matches:
+			previous !== undefined && matches === previous.matches
+				? undefined
+				: (matches ?? []).map((match) => {
+						return {
+							pattern: match.pattern,
+							params: match.params ?? {},
+							splatValues: match.splatValues ?? [],
+							input: match.input,
+							...("serverOutput" in match
+								? { serverOutput: match.serverOutput }
+								: {}),
+							...("clientOutput" in match
+								? { clientOutput: match.clientOutput }
+								: {}),
+						};
+					}),
+		error: seed.error,
+		commitReason: seed.commitReason,
+		nav: seed.nav,
+		lastNavResult: seed.lastNavResult,
+		revalidation: seed.revalidation,
+		hasDeferredMutationRefresh: seed.hasDeferredMutationRefresh,
+		prefetches: seed.prefetches,
+		apiEndpointCalls: seed.apiEndpointCalls,
+		workIndicatorActive: seed.workIndicatorActive,
+		buildSkew: seed.buildSkew,
+	} satisfies {
+		readonly [Key in keyof VormaTestStateSeed]-?:
+			| VormaTestStateSeed[Key]
+			| undefined;
+	};
+}
+
+function resolveTestOrigin(seed: ReturnType<typeof captureSeed>): string {
 	if (seed.origin !== undefined) {
 		return new URL(seed.origin).origin;
 	}
@@ -362,7 +449,7 @@ function toBootstrapRoutes(
 					: { kind: "present", value: entry.input },
 			clientOnlySearchShape: undefined,
 			moduleUrl: null,
-			transitionMode: "blocking",
+			transitionMode: TRANSITION_MODE_PROTOCOL.blocking,
 			hasServerLoader: Object.hasOwn(entry, "serverOutput"),
 			serverOutput: Object.hasOwn(entry, "serverOutput")
 				? { kind: "present", value: entry.serverOutput }
@@ -374,8 +461,12 @@ function toBootstrapRoutes(
 function toRouteEntries(
 	ctx: ClientCtx,
 	matches: ReadonlyArray<VormaTestPageMatch>,
+	records: ReadonlyArray<RouteRecord>,
 ): ReadonlyArray<RouteEntry> {
-	return matches.map((entry) => {
+	const views = records.map((record) =>
+		Result.getOrThrow(resolveResidentView(ctx, record)),
+	);
+	return matches.map((entry, index) => {
 		return {
 			match: {
 				pattern: entry.pattern,
@@ -385,11 +476,12 @@ function toRouteEntries(
 				serverOutput: entry.serverOutput,
 				clientOutput: entry.clientOutput,
 			} as AnyPatternMatch<RuntimeApp>,
-			view: undefined,
+			view: views[index],
 			hasClientLoader: Object.hasOwn(entry, "clientOutput"),
 			layerResources: createLayerResources({
 				owner: ctx.generation,
-				onCleanupErrorFn: () => undefined,
+				onCleanupErrorFn: (cause) =>
+					reportFailure(ctx, "client-output-cleanup", cause),
 			}),
 		};
 	});
@@ -433,6 +525,7 @@ function readSeedFromCtx(
 			? {}
 			: { lastNavResult: core.lastNavResult }),
 		revalidation: core.revalidation,
+		hasDeferredMutationRefresh: core.hasDeferredMutationRefresh,
 		prefetches: core.prefetches,
 		apiEndpointCalls: core.apiEndpointCalls,
 		workIndicatorActive: core.workIndicatorActive,
@@ -443,16 +536,99 @@ function readSeedFromCtx(
 function applySeedToCtx(input: {
 	readonly ctx: ClientCtx;
 	readonly memoryHost: MemoryHost<unknown>;
-	readonly seed: VormaTestStateSeed;
+	readonly readSeedFn: () => ReturnType<typeof captureSeed>;
 	readonly advanceRevision: boolean;
-	readonly previousSeed?: VormaTestStateSeed;
 }): void {
-	const { ctx, memoryHost, seed } = input;
-	if (getCoreState(ctx).lifecycle === "disposed") {
+	const { ctx, memoryHost } = input;
+	const previous = getCoreState(ctx);
+	if (previous.lifecycle !== "ready") {
 		return;
 	}
+	// Read the callback, seed, matches, and clock before reserving a revision.
+	// Any of them can throw or synchronously install a newer frame.
+	const seed = input.readSeedFn();
 	const origin = resolveTestOrigin(seed);
-	const resolvedUrl = new URL(seed.href ?? "/", origin);
+	const resolvedUrl = new URL(seed.href ?? MEMORY_ROOT_PATH, origin);
+	const previousFrame = previous.frame;
+	const { matches } = seed;
+	const records =
+		matches === undefined
+			? previousFrame.records
+			: toBootstrapRoutes(matches);
+	const error =
+		seed.error === undefined
+			? undefined
+			: {
+					positionIndex: records.length,
+					pattern:
+						"pattern" in seed.error
+							? seed.error.pattern
+							: undefined,
+					error: seed.error,
+				};
+	const entries =
+		matches === undefined
+			? previousFrame.entries
+			: toRouteEntries(ctx, matches, records);
+	const preparedAtMillis = ctx.runtime.monotonicTimeMillis();
+	if (getCoreState(ctx) !== previous) {
+		return;
+	}
+	const owner = Symbol();
+	const departure = previousFrame.revision;
+	if (input.advanceRevision) {
+		const reservation = installClientEvent(ctx, {
+			kind: "presentation",
+			event: {
+				kind: "reserve",
+				owner,
+				source: {
+					kind: "current",
+					revision: departure,
+					update: { kind: "data" },
+				},
+			},
+		});
+		if (reservation.kind !== "reserved") {
+			throw new Error(
+				"Cannot replace the test page during a host commit.",
+			);
+		}
+	}
+	const readSequence = installClientEvent(ctx, { kind: "sequence" });
+	const cacheWrite = createRouteCacheWrite(
+		readDestination(resolvedUrl),
+		readSequence,
+		{ kind: "retired" },
+	);
+	if (input.advanceRevision) {
+		installClientEvent(ctx, {
+			kind: "presentation",
+			event: { kind: "write-history", owner },
+		});
+		installClientEvent(ctx, {
+			kind: "presentation",
+			event: { kind: "history-written", owner, departure },
+		});
+		const publication = installClientEvent(ctx, {
+			kind: "publish",
+			writer: cacheWrite.owner,
+			event: {
+				kind: "publish",
+				owner,
+				scroll: "none",
+				releaseDeparting: undefined,
+			},
+			readSequence,
+			routes: undefined,
+			failed: seed.error !== undefined,
+		});
+		if (publication === undefined) {
+			throw new Error(
+				"Cannot replace the test page during a host commit.",
+			);
+		}
+	}
 	memoryHost.setCurrentEntry({
 		href: resolvedUrl.href,
 		userState: seed.historyState,
@@ -460,23 +636,32 @@ function applySeedToCtx(input: {
 			? {}
 			: { entryKey: seed.historyEntryKey }),
 	});
-	const entry = Result.getOrUndefined(memoryHost.readHistoryEntry());
-	const previous = getCoreState(ctx);
-	const previousFrame = previous.frame;
-	const entries =
-		previousFrame !== undefined &&
-		input.previousSeed !== undefined &&
-		seed.matches === input.previousSeed.matches
-			? previousFrame.entries
-			: toRouteEntries(ctx, seed.matches ?? []);
-	const revision = input.advanceRevision
-		? ++ctx.frameRevision
-		: (previousFrame?.revision ?? ++ctx.frameRevision);
+	const entry = Result.getOrThrow(memoryHost.readHistoryEntry());
+	const revision = ctx.decisions.presentation.visible;
 	const destination = readDestination(resolvedUrl);
+	if (
+		seed.hasDeferredMutationRefresh &&
+		ctx.decisions.deferredMutationRefresh === undefined
+	) {
+		installClientEvent(ctx, {
+			kind: "invalidate",
+			generation: "keep",
+			records: { deferred: Symbol() },
+		});
+	} else if (
+		!seed.hasDeferredMutationRefresh &&
+		ctx.decisions.deferredMutationRefresh !== undefined
+	) {
+		installClientEvent(ctx, {
+			kind: "full-refresh-complete",
+			deferred: ctx.decisions.deferredMutationRefresh,
+		});
+	}
 	const nextFrame: CommittedFrame = {
-		assetBuildId: TEST_BUILD_ID,
+		releaseOutputs: retainLayerResources(entries),
+		assetBuildId: previousFrame.assetBuildId,
 		kind: "prepared",
-		cacheWrite: { destination, state: { kind: "retired" } },
+		cacheWrite,
 		revision,
 		href: resolvedUrl.href,
 		destination,
@@ -485,33 +670,21 @@ function applySeedToCtx(input: {
 			historyState: seed.historyState,
 		},
 		historyState: seed.historyState,
+		historyStateRevision: entry.stateRevision,
 		entries,
-		error:
-			seed.error === undefined
-				? undefined
-				: {
-						positionIndex: entries.length,
-						pattern:
-							"pattern" in seed.error
-								? seed.error.pattern
-								: undefined,
-						error: seed.error,
-					},
-		head: previousFrame?.head ?? [],
-		documentAttrs: previousFrame?.documentAttrs ?? EMPTY_DOCUMENT_ATTRS,
-		stylesheets: previousFrame?.stylesheets ?? EMPTY_HOST_STYLESHEETS,
-		readSequence: ++ctx.lastSequence,
+		error,
+		head: previousFrame.head,
+		documentAttrs: previousFrame.documentAttrs,
+		stylesheets: previousFrame.stylesheets,
+		readSequence,
 		generation: ctx.generation,
-		preparedAt: ctx.runtime.monotonicTimeMillis(),
-		records:
-			entries === previousFrame?.entries
-				? previousFrame.records
-				: toBootstrapRoutes(seed.matches ?? []),
+		preparedAtMillis,
+		records,
 		serverFailure: undefined,
 		immediatePacks: [],
-		entryKey: seed.historyEntryKey ?? entry?.entryKey,
-		entryPosition: entry?.position,
-		entryNavigationIndex: entry?.navigationIndex,
+		entryKey: entry.entryKey,
+		entryPosition: entry.position,
+		entryNavigationIndex: entry.navigationIndex,
 		commitReason: seed.commitReason ?? "boot",
 		clientOnlySearchShapes: [],
 		scrollIntent: undefined,
@@ -522,15 +695,29 @@ function applySeedToCtx(input: {
 		nav: seed.nav,
 		lastNavResult: seed.lastNavResult,
 		revalidation: seed.revalidation ?? IDLE_REVALIDATION,
+		hasDeferredMutationRefresh:
+			ctx.decisions.deferredMutationRefresh !== undefined,
 		prefetches: seed.prefetches ?? [],
 		apiEndpointCalls: seed.apiEndpointCalls ?? [],
 		workIndicatorActive: seed.workIndicatorActive ?? false,
 		buildSkew: seed.buildSkew,
 	};
-	const releasePrevious = ctx.releaseFrameOutputs;
-	ctx.releaseFrameOutputs = retainLayerResources(entries);
-	writeCoreState(ctx, nextState);
-	releasePrevious();
+	publishLifecycle(ctx, nextState);
+	previousFrame.releaseOutputs();
+}
+
+/** Creates a test client that belongs to the enclosing scope. The client uses
+ * the scope's clock unless the test supplies a clock in its options or services.
+ * Closing the scope waits for client cleanup before it releases earlier resources. */
+export function createScopedVormaTestClient<App extends AppContract>(
+	options?: VormaTestClientOptions<App>,
+): Effect.Effect<VormaTestClient<App>, never, Scope.Scope> {
+	return Effect.acquireRelease(
+		Effect.map(Clock.Clock, (clock) => {
+			return mountTestClient(options, clock);
+		}),
+		(client) => client.disposeEffect(),
+	);
 }
 
 /**
@@ -541,72 +728,137 @@ function applySeedToCtx(input: {
  * replies, and navigation handlers for isolated unit tests of components,
  * hooks, and Effect programs. For lower-level engine tests that control raw
  * wire payloads, history stacks, or immediate packs directly, use
- * `createMemoryHost()`.
+ * `createMemoryHost()`. Dispose the client after the test, or use
+ * `createScopedVormaTestClient` for automatic cleanup in an Effect scope.
  */
 export function createVormaTestClient<App extends AppContract>(
 	options?: VormaTestClientOptions<App>,
 ): VormaTestClient<App> {
+	return mountTestClient(options);
+}
+
+function mountTestClient<App extends AppContract>(
+	options?: VormaTestClientOptions<App>,
+	scopeClock?: Clock.Clock,
+): VormaTestClient<App> {
 	// A borrowed registry can have subscribers from a previous test. Publish
-	// its new frame and service ownership together so a listener cannot see
+	// its new frame and service ownership together so that a listener cannot see
 	// the new frame through a disposed client during setup.
-	let runtimeClient!: VormaTestClient<RuntimeApp>;
-	Atom.batch(() => {
-		runtimeClient = createRuntimeTestClient(
-			options as unknown as VormaTestClientOptions<RuntimeApp>,
-		);
+	const session = createJoinableScope();
+	let created!: Result.Result<
+		ReturnType<typeof createRuntimeTestClient>,
+		unknown
+	>;
+	const publication = Result.try(() => {
+		Atom.batch(() => {
+			created = Result.try(() => {
+				return createRuntimeTestClient(
+					session,
+					options as unknown as VormaTestClientOptions<RuntimeApp>,
+					scopeClock,
+				);
+			});
+			if (Result.isFailure(created)) {
+				runCleanup(session.close(Exit.void));
+			}
+		});
 	});
-	return runtimeClient as unknown as VormaTestClient<App>;
+	if (Result.isFailure(created)) {
+		throw created.failure;
+	}
+	// A subscriber can throw as the batch flushes after a successful mount.
+	if (Result.isFailure(publication)) {
+		reportFailure(created.success.ctx, "listener", publication.failure);
+	}
+	if (getCoreState(created.success.ctx).lifecycle === "disposed") {
+		throw new Error("The test client was disposed during setup.");
+	}
+	return created.success.testClient as unknown as VormaTestClient<App>;
 }
 
 function createRuntimeTestClient(
+	session: JoinableScope,
 	options?: VormaTestClientOptions<RuntimeApp>,
-): VormaTestClient<RuntimeApp> {
-	const ownsRegistry = options?.registry === undefined;
-	const registry = options?.registry ?? AtomRegistry.make();
-	if (Option.isSome(registry.get(applicationContextsAtom))) {
-		throw new Error("A Vorma client already owns this AtomRegistry.");
-	}
-	const handlers = options?.handlers ?? {};
-	const initialSeed: VormaTestStateSeed = { ...options?.state };
-	const initialOrigin = resolveTestOrigin(initialSeed);
-	const initialUrl = new URL(initialSeed.href ?? "/", initialOrigin);
-
-	const initialBootstrap: BootstrapPayload = {
-		routes: toBootstrapRoutes(initialSeed.matches ?? []),
-		guaranteedPrefixLength: 0,
-		failure: undefined,
-		immediatePacks: [],
-		clientBuildId: TEST_BUILD_ID,
-		...MEMORY_CLIENT_CONTRACT,
-		runtimeVersion: MEMORY_RUNTIME_VERSION,
-		destination: readDestination(initialUrl),
-		documentAttrs: EMPTY_DOCUMENT_ATTRS,
-		devMode: false,
-	};
-	const memoryHost =
-		options?.memoryHost ??
-		createMemoryHost({
-			initialHref: initialUrl.href,
-			origin: initialOrigin,
-			historyState: initialSeed.historyState,
-			...(initialSeed.historyEntryKey === undefined
-				? {}
-				: { historyEntryKey: initialSeed.historyEntryKey }),
-			bootstrap: { kind: "parsed", payload: initialBootstrap },
-			...(options?.fetchFn === undefined
-				? {}
-				: { fetchFn: options.fetchFn }),
-			...(options?.routes === undefined
-				? {}
-				: { routes: options.routes }),
-			...(options?.endpoints === undefined
-				? {}
-				: { endpoints: options.endpoints }),
-			...(options?.modules === undefined
-				? {}
-				: { modules: options.modules }),
-			...(options?.views === undefined ? {} : { views: options.views }),
+	scopeClock?: Clock.Clock,
+): { ctx: ClientCtx; testClient: VormaTestClient<RuntimeApp> } {
+	const suppliedRegistry = options?.registry;
+	const registry = suppliedRegistry ?? AtomRegistry.make();
+	const registration = reserveClientRegistry(
+		registry,
+		suppliedRegistry === undefined ? "owned" : "borrowed",
+	);
+	let mounted: ClientCtx | undefined;
+	const closeSession = session.close(Exit.void);
+	// Reserve cleanup before reading the seed or calling the host. The client
+	// finalizer registered later must finish before the registry is released.
+	addSyncFinalizer(session.scope, () => {
+		if (mounted === undefined) {
+			registration.release();
+			if (suppliedRegistry === undefined) {
+				registry.dispose();
+			}
+			return;
+		}
+		notifyObserver(mounted, () => {
+			Atom.batch(() => {
+				writeCoreState(registry, {
+					...INITIAL_CORE_STATE,
+					lifecycle: "disposed",
+				});
+				registration.release();
+			});
 		});
+		if (suppliedRegistry === undefined) {
+			notifyObserver(mounted, () => registry.dispose());
+		}
+	});
+	const handlers = options?.handlers ?? {};
+	const {
+		state,
+		memoryHost: suppliedHost,
+		routes,
+		endpoints,
+		modules,
+		views,
+	} = options ?? {};
+	const transport = captureFetchTransport(options);
+	if (
+		suppliedHost !== undefined &&
+		(transport !== undefined ||
+			routes !== undefined ||
+			endpoints !== undefined ||
+			modules !== undefined ||
+			views !== undefined)
+	) {
+		throw new TypeError(
+			"A supplied memory host already defines its transport, routes, endpoints, modules, and views.",
+		);
+	}
+	const initialSeed = captureSeed(state ?? {});
+	const initialOrigin = resolveTestOrigin(initialSeed);
+	const initialUrl = new URL(
+		initialSeed.href ?? MEMORY_ROOT_PATH,
+		initialOrigin,
+	);
+
+	const memoryHost =
+		suppliedHost ??
+		createMemoryHostWithTransport(
+			{
+				initialHref: initialUrl.href,
+				origin: initialOrigin,
+				historyState: initialSeed.historyState,
+				...(initialSeed.historyEntryKey === undefined
+					? {}
+					: { historyEntryKey: initialSeed.historyEntryKey }),
+				clientBuildId: TEST_BUILD_ID,
+				...(routes === undefined ? {} : { routes }),
+				...(endpoints === undefined ? {} : { endpoints }),
+				...(modules === undefined ? {} : { modules }),
+				...(views === undefined ? {} : { views }),
+			},
+			transport,
+		);
 
 	const navigations: Array<VormaTestNavCall<RuntimeApp>> = [];
 	const historyTraversals: Array<number> = [];
@@ -637,9 +889,22 @@ function createRuntimeTestClient(
 		renderFailures,
 	};
 
+	const suppliedServices = options?.services ?? Context.empty();
+	const services =
+		scopeClock === undefined
+			? suppliedServices
+			: Context.merge(
+					Context.make(Clock.Clock, scopeClock),
+					suppliedServices,
+				);
+	const clock = options?.clock;
+	const baseServices =
+		clock === undefined
+			? services
+			: Context.add(services, Clock.Clock, clock);
 	let assembledServices: Context.Context<
 		VormaClient | AtomRegistry.AtomRegistry
-	> = Context.empty() as Context.Context<
+	> = baseServices as Context.Context<
 		VormaClient | AtomRegistry.AtomRegistry
 	>;
 
@@ -650,33 +915,74 @@ function createRuntimeTestClient(
 		getServices: () => assembledServices as Context.Context<never>,
 		options: {},
 		renderer: { mountRoot: () => () => undefined },
-		...(options?.clock === undefined ? {} : { clock: options.clock }),
 	});
-	const managed = createManagedClientFromCtx(ctx);
-	Effect.runSync(managed.boot());
-
-	const hasSeedOverlay =
-		initialSeed.error !== undefined ||
-		initialSeed.commitReason !== undefined ||
-		initialSeed.nav !== undefined ||
-		initialSeed.lastNavResult !== undefined ||
-		initialSeed.revalidation !== undefined ||
-		initialSeed.prefetches !== undefined ||
-		initialSeed.apiEndpointCalls !== undefined ||
-		initialSeed.workIndicatorActive !== undefined ||
-		initialSeed.buildSkew !== undefined ||
-		(initialSeed.matches?.some((match) =>
-			Object.hasOwn(match, "clientOutput"),
-		) ??
-			false);
-	if (hasSeedOverlay) {
-		applySeedToCtx({
-			ctx,
-			memoryHost,
-			seed: initialSeed,
-			advanceRevision: false,
+	mounted = ctx;
+	function sessionActive() {
+		return ctx.decisions.lifecycle !== "disposed";
+	}
+	function whenReady<A, E>(operationFn: () => Effect.Effect<A, E>) {
+		return Effect.flatMap(awaitReady(ctx), operationFn);
+	}
+	function activeHandler<
+		Key extends keyof VormaTestClientHandlers<RuntimeApp>,
+	>(key: Key) {
+		if (!sessionActive()) {
+			return undefined;
+		}
+		const handler = handlers[key];
+		return sessionActive() ? handler : undefined;
+	}
+	function interceptNavigation(
+		target: NavTarget<RuntimeApp> & NavOptions,
+		href: string,
+	) {
+		navigations.push({ target, href });
+		function dispatchError(cause: unknown) {
+			return new NavError({
+				stage: "request",
+				msg: "The navigation override could not start.",
+				cause,
+			});
+		}
+		const selected = Result.try(() => activeHandler("navigateFn"));
+		if (Result.isFailure(selected)) {
+			return Effect.fail(dispatchError(selected.failure));
+		}
+		const navigateFn = selected.success;
+		if (navigateFn === undefined) {
+			return undefined;
+		}
+		return whenReady(() => {
+			const operation = Result.try(() => navigateFn(target));
+			return Result.isFailure(operation)
+				? Effect.fail(dispatchError(operation.failure))
+				: ctx.runtime.runTask(operation.success);
 		});
 	}
+	const managed = createManagedClientFromCtx(ctx, closeSession, {
+		navigate: interceptNavigation,
+		prefetch: (target, href) => {
+			if (ctx.decisions.lifecycle !== "ready") {
+				return Effect.interrupt;
+			}
+			prefetches.push({ target, href });
+			const prefetchFn = activeHandler("prefetchFn");
+			return prefetchFn === undefined
+				? undefined
+				: ctx.runtime.runTask(prefetchFn(target));
+		},
+		preloadAssets: (target, href) => {
+			if (ctx.decisions.lifecycle !== "ready") {
+				return Effect.interrupt;
+			}
+			assetPreloads.push({ target, href });
+			const preloadAssetsFn = activeHandler("preloadAssetsFn");
+			return preloadAssetsFn === undefined
+				? undefined
+				: ctx.runtime.runTask(preloadAssetsFn(target));
+		},
+	});
+	Effect.runSync(Scope.addFinalizer(session.scope, managed.disposeEffect()));
 
 	const wrappedClient: VormaClientService<RuntimeApp> = {
 		registry: managed.client.registry,
@@ -684,140 +990,87 @@ function createRuntimeTestClient(
 		trackWork: managed.client.trackWork,
 		events: managed.client.events,
 		getState: managed.client.getState,
-		navigate: (target) => {
-			return Effect.suspend(() => {
-				const resolved = resolveTargetHref(
-					target as RawTarget,
-					memoryHost.getCurrentHref(),
-				);
-				if (Result.isFailure(resolved)) {
-					return Effect.fail(
-						new NavError({
-							stage: "target",
-							msg: resolved.failure,
-							cause: new Error(resolved.failure),
-						}),
-					);
-				}
-				navigations.push({ target, href: resolved.success });
-				if (handlers.navigateFn !== undefined) {
-					for (const listener of Array.from(ctx.navStartListeners)) {
-						listener();
-					}
-					return handlers.navigateFn(target);
-				}
-				return managed.client.navigate(target);
-			});
-		},
+		navigate: managed.client.navigate,
 		traverseHistory: (delta) => {
-			return Effect.suspend(() => {
+			return whenReady(() => {
 				if (!checkHistoryDelta(delta) || delta === 0) {
 					return managed.client.traverseHistory(delta);
 				}
 				historyTraversals.push(delta);
-				if (handlers.traverseHistoryFn !== undefined) {
-					return handlers.traverseHistoryFn(delta);
+				const traverseHistoryFn = activeHandler("traverseHistoryFn");
+				if (traverseHistoryFn !== undefined) {
+					return ctx.runtime.runTask(traverseHistoryFn(delta));
 				}
 				return managed.client.traverseHistory(delta);
 			});
 		},
 		goBackInHistory: () => wrappedClient.traverseHistory(-1),
 		goForwardInHistory: () => wrappedClient.traverseHistory(1),
-		prefetch: (target) => {
-			return Effect.suspend(() => {
-				const resolved = resolveTargetHref(
-					target as RawTarget,
-					memoryHost.getCurrentHref(),
-				);
-				if (Result.isFailure(resolved)) {
-					return Effect.fail(
-						new PrefetchError({
-							reason: "invalid-target",
-							msg: resolved.failure,
-							cause: new Error(resolved.failure),
-						}),
-					);
-				}
-				prefetches.push({ target, href: resolved.success });
-				if (handlers.prefetchFn !== undefined) {
-					return handlers.prefetchFn(target);
-				}
-				return managed.client.prefetch(target);
-			});
-		},
-		preloadAssets: (target) => {
-			return Effect.suspend(() => {
-				const resolved = resolveTargetHref(
-					target as RawTarget,
-					memoryHost.getCurrentHref(),
-				);
-				if (Result.isFailure(resolved)) {
-					return Effect.fail(
-						new AssetPreloadError({
-							reason: "invalid-target",
-							msg: resolved.failure,
-							cause: new Error(resolved.failure),
-						}),
-					);
-				}
-				assetPreloads.push({ target, href: resolved.success });
-				if (handlers.preloadAssetsFn !== undefined) {
-					return handlers.preloadAssetsFn(target);
-				}
-				return managed.client.preloadAssets(target);
-			});
-		},
-		streamApiEndpoint: (call, streamOptions) => {
-			return Stream.suspend(() => {
-				apiEndpointStreams.push({ call, options: streamOptions });
-				return (
-					handlers.streamApiEndpointFn ??
-					managed.client.streamApiEndpoint
-				)(call, streamOptions);
-			});
-		},
+		prefetch: managed.client.prefetch,
+		preloadAssets: managed.client.preloadAssets,
+		// A resident loader can call endpoints before the first page commits.
+		...createClientStreamOperations(ctx, (subscription, streamOptions) => {
+			if (!sessionActive()) {
+				return Stream.fromEffect(Effect.interrupt);
+			}
+			const call = subscription.call as StreamApiEndpointCall<RuntimeApp>;
+			apiEndpointStreams.push({ call, options: streamOptions });
+			return activeHandler("streamApiEndpointFn")?.(call, streamOptions);
+		}),
 		callApiEndpoint: (call) => {
 			return Effect.suspend(() => {
+				if (!sessionActive()) {
+					return Effect.interrupt;
+				}
 				const rawCall = call as AnyApiEndpointCall<RuntimeApp>;
 				apiEndpointCalls.push(rawCall);
-				if (handlers.callApiEndpointFn !== undefined) {
-					return handlers.callApiEndpointFn(rawCall);
+				const callApiEndpointFn = activeHandler("callApiEndpointFn");
+				if (callApiEndpointFn !== undefined) {
+					return ctx.runtime.runTask(callApiEndpointFn(rawCall));
 				}
 				return managed.client.callApiEndpoint(call);
 			}) as never;
 		},
 		revalidate: (revalidateOptions) => {
-			return Effect.suspend(() => {
+			return whenReady(() => {
 				revalidations.push(revalidateOptions);
-				if (handlers.revalidateFn !== undefined) {
-					return handlers.revalidateFn(revalidateOptions);
+				const revalidateFn = activeHandler("revalidateFn");
+				if (revalidateFn !== undefined) {
+					return ctx.runtime.runTask(revalidateFn(revalidateOptions));
 				}
 				return managed.client.revalidate(revalidateOptions);
 			});
 		},
+		endSession: managed.client.endSession,
 		invalidateClientData: (invalidationOptions) => {
-			return Effect.suspend(() => {
+			return whenReady(() => {
 				invalidations.push(invalidationOptions);
-				if (handlers.invalidateClientDataFn !== undefined) {
-					return handlers.invalidateClientDataFn(invalidationOptions);
+				const invalidateClientDataFn = activeHandler(
+					"invalidateClientDataFn",
+				);
+				if (invalidateClientDataFn !== undefined) {
+					return ctx.runtime.runTask(
+						invalidateClientDataFn(invalidationOptions),
+					);
 				}
 				return managed.client.invalidateClientData(invalidationOptions);
 			});
 		},
 		syncUrl: (syncOptions) => {
 			return syncUrlOnCtx(ctx, syncOptions, (navInput, meta) => {
-				const navTarget = {
-					...meta.target,
-					replace: navInput.replace,
-					scrollToTop: navInput.scrollToTop,
-					scrollToHash: navInput.scrollToHash,
-					skipWorkIndicator: navInput.skipWorkIndicator,
-				} as NavTarget<RuntimeApp> & NavOptions;
-				navigations.push({ target: navTarget, href: meta.rawHref });
-				if (handlers.navigateFn !== undefined) {
-					return handlers.navigateFn(navTarget);
-				}
-				return startNav(ctx, navInput);
+				return startNav(ctx, {
+					...navInput,
+					interceptFn: () => {
+						const navTarget = {
+							...meta.target,
+							replace: navInput.replace,
+							scrollToTop: navInput.scrollToTop,
+							scrollToHash: navInput.scrollToHash,
+							skipWorkIndicator: navInput.skipWorkIndicator,
+						} as NavTarget<RuntimeApp> & NavOptions;
+						return interceptNavigation(navTarget, meta.href);
+					},
+				});
 			});
 		},
 	};
@@ -833,7 +1086,6 @@ function createRuntimeTestClient(
 		},
 	});
 
-	const baseServices = options?.services ?? Context.empty();
 	assembledServices = Context.add(
 		Context.add(
 			Context.add(baseServices, VormaClient, wrappedClient),
@@ -843,7 +1095,38 @@ function createRuntimeTestClient(
 		AtomRegistry.AtomRegistry,
 		registry,
 	);
-	registry.set(applicationContextsAtom, Option.some(assembledServices));
+	registration.publish(assembledServices);
+
+	// Resident loaders can request these services and read clientRuntime
+	// while booting. Expose the same client that the test receives.
+	if (state === undefined) {
+		Effect.runSync(managed.boot());
+	} else {
+		// A seed describes settled layers. Admit the host's build and install
+		// its listeners without starting loaders for a page that the seed replaces.
+		const admitted = Effect.runSync(admitBootstrap(ctx));
+		Effect.runSync(
+			managed.boot({
+				disposeFn: admitted.disposeFn,
+				payload: {
+					...admitted.payload,
+					destination: readDestination(
+						new URL(memoryHost.getCurrentHref()),
+					),
+					routes: [],
+					failure: undefined,
+					guaranteedPrefixLength: 0,
+					immediatePacks: [],
+				},
+			}),
+		);
+		applySeedToCtx({
+			ctx,
+			memoryHost,
+			readSeedFn: () => initialSeed,
+			advanceRevision: false,
+		});
+	}
 
 	const baseHost = createUiAdapterHost(
 		ctx,
@@ -874,13 +1157,11 @@ function createRuntimeTestClient(
 						target: { href: targetHref },
 						href: targetHref,
 					});
-					if (handlers.prefetchFn !== undefined) {
-						Effect.runFork(
-							Effect.ignore(
-								handlers.prefetchFn({ href: targetHref }),
-							),
+					const prefetchFn = activeHandler("prefetchFn");
+					if (prefetchFn !== undefined) {
+						return ctx.runtime.runCallback(
+							Effect.ignore(prefetchFn({ href: targetHref })),
 						);
-						return () => undefined;
 					}
 					return holdPrefetch(ctx, url);
 				},
@@ -891,7 +1172,16 @@ function createRuntimeTestClient(
 	const layer: Layer.Layer<VormaClient | AtomRegistry.AtomRegistry> =
 		Layer.succeedContext(assembledServices);
 
-	return {
+	function dispose(): void {
+		if (checkScopeClosed(session.scope)) {
+			return;
+		}
+		runCleanup(closeSession, (cause) =>
+			reportFailure(ctx, "client-output-cleanup", cause),
+		);
+	}
+
+	const testClient: VormaTestClient<RuntimeApp> = {
 		client: wrappedClient,
 		registry,
 		host,
@@ -902,7 +1192,7 @@ function createRuntimeTestClient(
 			applySeedToCtx({
 				ctx,
 				memoryHost,
-				seed: next,
+				readSeedFn: () => captureSeed(next),
 				advanceRevision: true,
 			});
 		},
@@ -914,8 +1204,7 @@ function createRuntimeTestClient(
 			applySeedToCtx({
 				ctx,
 				memoryHost,
-				seed: updateFn(current),
-				previousSeed: current,
+				readSeedFn: () => captureSeed(updateFn(current), current),
 				advanceRevision: true,
 			});
 		},
@@ -935,22 +1224,9 @@ function createRuntimeTestClient(
 			linkFailures.length = 0;
 			renderFailures.length = 0;
 		},
-		dispose: () => {
-			if (getCoreState(ctx).lifecycle === "disposed") {
-				return;
-			}
-			Effect.runCallback(managed.disposeEffect(), {
-				onExit: () => {
-					registry.set(coreStateAtom, {
-						...INITIAL_CORE_STATE,
-						lifecycle: "disposed",
-					});
-					registry.set(applicationContextsAtom, Option.none());
-					if (ownsRegistry) {
-						registry.dispose();
-					}
-				},
-			});
-		},
+		dispose,
+		disposeEffect: () =>
+			Effect.andThen(Effect.sync(dispose), session.closed),
 	};
+	return { ctx, testClient };
 }

@@ -456,6 +456,10 @@ pub enum RecordPageVisibility {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum RecordDomain {
+	ScopedRaw(RecordNamespace),
+	ScopedDocument(RecordNamespace),
+	ScopedEncryptedRaw(RecordNamespace),
+	ScopedEncryptedDocument(RecordNamespace),
 	Raw(RecordNamespace),
 	EncryptedRaw(RecordNamespace),
 	EncryptedDocument(RecordNamespace),

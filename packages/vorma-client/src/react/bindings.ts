@@ -14,7 +14,7 @@ import type {
 	ClientLoaderFn,
 	NotFoundClientLoaderFn,
 } from "../engine/public-client.ts";
-import type { BrandedErrorView } from "../engine/views.ts";
+import type { RendererNeutralErrorViewDef } from "../engine/views.ts";
 import type {
 	ErrorViewProps,
 	LinkProps,
@@ -37,10 +37,10 @@ export type UiAdapterBindings<App extends AppContract> = {
 			readonly component: ComponentType<
 				ErrorViewProps<App, NoInfer<Pattern>>
 			>;
-		}): {
-			readonly pattern: Pattern;
-			readonly component: ComponentType<ErrorViewProps<App, Pattern>>;
-		} & BrandedErrorView;
+		}): RendererNeutralErrorViewDef<
+			Pattern,
+			ComponentType<ErrorViewProps<App, Pattern>>
+		>;
 	};
 	/** Defines a route view and its optional client loader. */
 	readonly createView: {

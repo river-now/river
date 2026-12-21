@@ -13,14 +13,15 @@ import * as Html from "effect/ui/html/Html";
 import * as Renderer from "effect/ui/Renderer";
 import * as UiSchema from "effect/ui/UiSchema";
 import type * as View from "effect/ui/View";
-import { createBrowserHost } from "../browser/index.ts";
+import { resolveBrowserClientOptions } from "../browser/client.ts";
 import { createStartupRenderer } from "../browser/startup.ts";
 import type { StartupFallbackOptions } from "../browser/startup.ts";
+import { VormaInternalCtx } from "../engine/coordinator.ts";
 import type { AppContract, RuntimeApp } from "../engine/generated-types.ts";
 import type { VormaClient } from "../engine/public-client.ts";
+import { createConfiguredClient } from "../engine/ui-adapter-api.ts";
 import type { ClientContract } from "../protocol/wire.ts";
 import {
-	createClientDefinitionWithUiAdapter,
 	selectErrorComponents,
 	toBrowserPageError,
 } from "../ui-adapter/index.ts";
@@ -45,6 +46,7 @@ import type {
 } from "./schemas.ts";
 import {
 	effectUiAdapterCtxAtom,
+	mountEffectUiAdapterCtx,
 	VormaUiAdapterCtxShared,
 	VormaCommittedFrameRevision,
 	VormaPositionSlot,
@@ -187,7 +189,7 @@ class ReportRenderFailureCommand extends Command.Service<ReportRenderFailureComm
 				});
 			};
 		}),
-	);
+	).pipe(Layer.fresh);
 }
 
 const PositionOutletMessage = UiSchema.TaggedEnum({
@@ -458,22 +460,16 @@ function createEffectUiMountRoot(input: {
 			defaultErrorComponent: input.defaultErrorComponent,
 			defaultLinkProps: input.defaultLinkProps,
 		};
-		host.registry.set(effectUiAdapterCtxAtom, Option.some(uiAdapterCtx));
-
-		Effect.runSync(
-			Scope.addFinalizer(
-				mountScope,
-				Effect.sync(() => {
-					host.registry.set(effectUiAdapterCtxAtom, Option.none());
-				}),
-			),
-		);
-
 		// `host.getServices()` already includes `VormaClient` and `AtomRegistry`.
 		const baseServices = Context.add(
 			host.getServices(),
 			Scope.Scope,
 			mountScope,
+		);
+		mountEffectUiAdapterCtx(
+			Context.getUnsafe(baseServices, VormaInternalCtx),
+			mountScope,
+			uiAdapterCtx,
 		);
 		const commandServices = Effect.runSyncWith(baseServices)(
 			Layer.buildWithScope(
@@ -523,38 +519,14 @@ function createEffectUiMountRoot(input: {
  * that the browser blocks under that policy.
  */
 export function createVormaClient<Services = never, ServicesError = never>(
-	options: VormaClientOptions<RuntimeApp, Services, ServicesError> & {
-		readonly clientContract: ClientContract;
-	},
+	clientContract: ClientContract,
+	options: VormaClientOptions<RuntimeApp, Services, ServicesError>,
 ): VormaClientDefinition<RuntimeApp, Services, ServicesError> {
-	const {
-		defaultErrorComponent,
-		defaultLinkProps,
-		key,
-		rootElement,
-		host: providedHost,
-		mountTarget,
-		...coreOptions
-	} = options;
+	const { defaultErrorComponent, defaultLinkProps, key } = options;
 	checkDefaultLinkAttrs(defaultLinkProps);
-	const navigationHost =
-		providedHost ??
-		createBrowserHost({
-			...(rootElement === undefined ? {} : { rootElement }),
-			...(coreOptions.loadModuleFn === undefined
-				? {}
-				: { loadModuleFn: coreOptions.loadModuleFn }),
-		});
-	const resolvedMountTarget = mountTarget ?? rootElement;
-	return createClientDefinitionWithUiAdapter({
-		clientContract: options.clientContract,
-		options: {
-			...coreOptions,
-			host: navigationHost,
-			...(resolvedMountTarget === undefined
-				? {}
-				: { mountTarget: resolvedMountTarget }),
-		},
+	return createConfiguredClient({
+		clientContract,
+		options: resolveBrowserClientOptions(options),
 		uiAdapter: {
 			renderStartupFailure: createStartupRenderer(options),
 			mountRoot: createEffectUiMountRoot({

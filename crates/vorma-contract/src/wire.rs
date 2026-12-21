@@ -89,6 +89,9 @@ pub struct RouteProofWire {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RouteRecordWire<'a> {
+	/// The browser must check with the server before it reuses this position.
+	#[serde(skip_serializing_if = "std::ops::Not::not")]
+	pub requires_server_read: bool,
 	/// Present only for confirmed reusable data.
 	#[serde(flatten, skip_serializing_if = "Option::is_none")]
 	pub proof: Option<RouteProofWire>,
@@ -277,6 +280,9 @@ pub struct PackStyles(pub usize, pub Vec<usize>, pub Vec<usize>);
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImmediatePackRouteWire<'a> {
+	/// The browser must check with the server before it reuses this position.
+	#[serde(skip_serializing_if = "std::ops::Not::not")]
+	pub requires_server_read: bool,
 	/// Optional error component for this position.
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub error_view: Option<ErrorViewWire<'a>>,
@@ -361,6 +367,9 @@ pub struct AssetPreloadPayload<'a> {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BootstrapPayload<'a> {
+	/// The initial document may supply the active page only.
+	#[serde(skip_serializing_if = "std::ops::Not::not")]
+	pub prohibits_reuse: bool,
 	/// Matched routes and optional page failure.
 	#[serde(flatten)]
 	pub page: PageWire<'a>,
@@ -372,8 +381,8 @@ pub struct BootstrapPayload<'a> {
 	pub runtime_version: &'a str,
 	/// Page data contract shared by browser and bundled clients.
 	pub contract_version: &'a str,
-	/// API version computed from the server's endpoint contracts.
-	pub api_version: &'a str,
+	/// Reserved version for live invalidation subscriptions.
+	pub live_version: &'a str,
 	/// Canonical request destination (path and optional non-empty query without a lone trailing `?`).
 	pub destination: &'a str,
 	/// Resolved attributes for `<html>`, `<head>`, and `<body>`.

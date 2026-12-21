@@ -1,10 +1,14 @@
 import type { RuntimeApp } from "../engine/generated-types.ts";
 import type { ErrorViewPattern, ViewPattern } from "../engine/public-client.ts";
-import { PATTERN_PROTOCOL } from "../protocol/contract.ts";
 import {
-	brandRendererNeutralView,
-	defineErrorView,
-} from "../ui-adapter/index.ts";
+	defineAdapterNotFoundView,
+	defineAdapterView,
+} from "../engine/views.ts";
+import type {
+	AdapterNotFoundViewOptions,
+	AdapterViewOptions,
+} from "../engine/views.ts";
+import { defineErrorView } from "../ui-adapter/index.ts";
 import type {
 	ChildErrorProps,
 	ErrorViewProps,
@@ -15,6 +19,7 @@ import {
 	VormaCallApiEndpoint,
 	VormaCommandsLayer,
 	VormaTraverseHistory,
+	VormaEndSession,
 	VormaInvalidateClientData,
 	VormaNavigate,
 	VormaPrefetch,
@@ -24,6 +29,7 @@ import {
 	callApiEndpointCommand,
 	goForwardInHistoryCommand,
 	traverseHistoryCommand,
+	endSessionCommand,
 	invalidateClientDataCommand,
 	navigateCommand,
 	prefetchCommand,
@@ -81,6 +87,7 @@ import {
 import type { UrlSyncSubscriptionOptions } from "./subscriptions.ts";
 
 export type { UiAdapterBindings } from "./bindings.ts";
+export { VormaLinkResolved } from "./link.ts";
 export {
 	Link,
 	VormaBuildSkew,
@@ -90,6 +97,7 @@ export {
 	VormaClientState,
 	VormaCommandsLayer,
 	VormaTraverseHistory,
+	VormaEndSession,
 	VormaInvalidateClientData,
 	VormaLinkState,
 	VormaNavState,
@@ -112,6 +120,7 @@ export {
 	defaultErrorPropsSchema,
 	goForwardInHistoryCommand,
 	traverseHistoryCommand,
+	endSessionCommand,
 	invalidateClientDataCommand,
 	navigateCommand,
 	notFoundViewPropsSchema,
@@ -170,7 +179,7 @@ export function createErrorView<
  * use `viewPropsSchema(pattern, clientLoader)` so
  * that generated types shape `props.serverOutput` and `props.clientOutput`
  * automatically from the Rust route declaration: ready values on default
- * `"blocking"` routes, `LayerDataState` (`pending`, `ready` with
+ * `"blocking"` routes, `LayerDataState` (`idle` with `retryFn`, `pending`, `ready` with
  * `revalidating`, or `error` with `retryFn`) on `.immediate()` routes, and
  * `undefined` on client-only routes or views without a `clientLoader`. Every
  * mounted view also receives `props.scope` and `props.retainResource`. Use
@@ -202,18 +211,15 @@ export function createView<const Pattern extends ViewPattern<RuntimeApp>>(
 		>;
 	},
 ): ViewDef<RuntimeApp, Pattern, undefined> & { readonly clientLoader?: never };
-export function createView(def: {
-	readonly childErrorComponent?: EffectUiErrorComponent<ChildErrorProps>;
-	readonly component?: EffectUiRouteComponent<never>;
-}): object {
-	return brandRendererNeutralView({
-		...def,
-		...(def.childErrorComponent === undefined
-			? {}
-			: { childErrorComponent: errorComponent(def.childErrorComponent) }),
-		...(def.component === undefined
-			? {}
-			: { component: routeComponent(def.component) }),
+export function createView(
+	def: AdapterViewOptions<
+		EffectUiRouteComponent<never>,
+		EffectUiErrorComponent<ChildErrorProps>
+	>,
+): object {
+	return defineAdapterView(def, {
+		componentFn: routeComponent,
+		childErrorComponentFn: errorComponent,
 	});
 }
 
@@ -236,14 +242,8 @@ export function createNotFoundView(
 		>;
 	},
 ): NotFoundViewDef<RuntimeApp, undefined> & { readonly clientLoader?: never };
-export function createNotFoundView(def: {
-	readonly component?: EffectUiRouteComponent<never>;
-}): object {
-	return brandRendererNeutralView({
-		...def,
-		pattern: PATTERN_PROTOCOL.notFoundPattern,
-		...(def.component === undefined
-			? {}
-			: { component: routeComponent(def.component) }),
-	});
+export function createNotFoundView(
+	def: AdapterNotFoundViewOptions<EffectUiRouteComponent<never>>,
+): object {
+	return defineAdapterNotFoundView(def, routeComponent);
 }

@@ -136,26 +136,37 @@ pub fn declare_app() -> App<()> {
 	App::builder(vorma::DEFAULT_DIST_DIR)
 		.public_assets(contract::Assets)
 		.max_request_body_size(64 * 1024)
-		.middleware(vorma::TaskMiddleware::new(
-			|_: vorma::TaskMiddlewareCtx<()>| async {
+		.middleware(
+			vorma::TaskMiddleware::new(|_: vorma::TaskMiddlewareCtx<()>| async {
 				Ok(vorma::Continue::new().add_head_element(
 					HeadElement::new(contract::META)
 						.set_attr(contract::NAME, contract::VIEWPORT)
 						.set_attr(contract::CONTENT, contract::DEVICE_VIEWPORT),
 				))
-			},
+			})
+			.allow_response_reuse(),
+		)
+		.endpoint(ApiEndpoint::get_query(
+			vorma::PublicWithResponseReuse,
+			handle_ping,
 		))
-		.endpoint(ApiEndpoint::get_query(handle_ping))
-		.endpoint(ApiEndpoint::post_mutation(handle_note))
+		.endpoint(ApiEndpoint::post_mutation(vorma::Public, handle_note))
 		.views([
-			View::new(load_root).set_client_view(contract::ROOT_VIEW),
-			View::new(load_home).set_client_view(contract::HOME_VIEW),
-			View::client_only::<AboutParams>(contract::ABOUT_VIEW),
-			View::new(load_workspace).set_client_view(contract::WORKSPACE_VIEW),
-			View::new(load_workspace_section)
+			View::new(vorma::PublicWithResponseReuse, load_root)
+				.set_client_view(contract::ROOT_VIEW),
+			View::new(vorma::PublicWithResponseReuse, load_home)
+				.set_client_view(contract::HOME_VIEW),
+			View::client_only::<AboutParams>(vorma::Public, contract::ABOUT_VIEW),
+			View::new(vorma::PublicWithResponseReuse, load_workspace)
+				.set_client_view(contract::WORKSPACE_VIEW),
+			View::new(vorma::PublicWithResponseReuse, load_workspace_section)
 				.immediate()
 				.set_client_view(contract::WORKSPACE_SECTION_VIEW),
-			View::client_only::<WorkspaceNotesParams>(contract::WORKSPACE_NOTES_VIEW).immediate(),
+			View::client_only::<WorkspaceNotesParams>(
+				vorma::Public,
+				contract::WORKSPACE_NOTES_VIEW,
+			)
+			.immediate(),
 		])
 		.immediate_pack(
 			vorma::ImmediatePackDeclaration::new::<WorkspaceParams>(vorma::ImmediatePackId(

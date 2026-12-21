@@ -3,8 +3,10 @@
 //! owns search fields must accept its own fields, every entry of the href's
 //! query must reach a loader's input, and the href carries the fields as the
 //! input supplied them. An endpoint target names an endpoint
-//! pattern; the redirect's follow-up request must reach an endpoint with the
-//! redirecting endpoint's types.
+//! pattern. The follow-up request must reach a destination that accepts
+//! the caller and shares the source's reply contract. Ordinary redirects
+//! without a declared contract require identical transport and result types.
+//! Forwarding a body always requires identical input types.
 
 use std::fmt;
 use std::sync::Arc;
@@ -15,7 +17,8 @@ use serde_json::{Map, Value};
 use vorma_contract::contract::TRANSPORT_QUERY_KEYS;
 use vorma_contract::encode_path_segment;
 
-use crate::outcome::{RedirectingApiEndpoint, ResolveTarget};
+use crate::declarations::RedirectVersion;
+use crate::outcome::{ResolveTarget, RespondingApiEndpoint};
 use crate::plan::{ApiEndpointNode, ClassifiedRequest, CurrentServingPlan, ServingPlan, ViewNode};
 use crate::result::{ApiEndpointTarget, PageTarget, RedirectStatus};
 use crate::search::{QueryIndex, SearchShape, serialize_search_params, value_matches_field_shape};
@@ -151,35 +154,76 @@ impl<State: Send + Sync + 'static> ResolveTarget for ServingPlan<State> {
 	/// The href of an endpoint target.
 	fn resolve_api_endpoint_target(
 		&self,
-		redirecting: &RedirectingApiEndpoint,
+		redirecting: &RespondingApiEndpoint,
 		target: &ApiEndpointTarget,
 		status: RedirectStatus,
-	) -> Result<String, String> {
+	) -> Result<(String, http::HeaderValue), String> {
 		let follow_up = follow_up_method(status, &redirecting.method);
-		let node = self
+		if redirecting.typed_version.is_some() && follow_up != Method::GET {
+			return Err("typed endpoint redirects must issue a fresh GET".to_owned());
+		}
+		let primary = self
 			.find_api_endpoint_node(&follow_up, target.pattern)
 			.ok_or_else(|| {
 				format!(
 					"the follow-up request uses {follow_up}, and no {follow_up} API endpoint declares this pattern"
 				)
 			})?;
-		let types = &node.declaration.types;
-		if types.response_kind != redirecting.types.response_kind {
-			return Err("its response transport differs from the redirecting endpoint".to_owned());
-		}
-		if types.output != redirecting.types.output {
-			return Err(
-				"its output type differs from the redirecting endpoint's output type".to_owned(),
-			);
-		}
-		if types.declared_error != redirecting.types.declared_error {
-			return Err(
-				"its declared error type differs from the redirecting endpoint's declared error type"
-					.to_owned(),
-			);
-		}
+		let source = self
+			.find_api_endpoint_node(&redirecting.method, redirecting.pattern)
+			.expect("admitted source in this plan");
+		let node = if let Some(version) = &redirecting.typed_version {
+			// Use the exact admitted source in this immutable plan, including
+			// when its redirects differ from those of the primary version.
+			let source = source
+				.serving(version)
+				.expect("admitted version in this plan");
+			let (_, selection) = source
+				.declaration
+				.redirects
+				.iter()
+				.find(|(pattern, _)| *pattern == target.pattern)
+				.ok_or_else(|| "the typed redirect destination was not declared".to_owned())?;
+			match selection {
+				RedirectVersion::Primary => primary,
+				RedirectVersion::Exact(digest) => {
+					let version =
+						http::HeaderValue::try_from(digest.as_str()).expect("verified version");
+					primary
+						.serving(&version)
+						.expect("verified redirect destination")
+				}
+			}
+		} else {
+			if primary.declaration.request_policy.admission == crate::EndpointAdmission::TypedOnly {
+				return Err("the destination only accepts typed requests".to_owned());
+			}
+			// Loading verifies a single transport and wire shape per shared contract.
+			// Without one, both endpoints must use the exact same Rust reply types.
+			if source.declaration.reply_contract != primary.declaration.reply_contract {
+				return Err("its reply contract differs from the redirecting endpoint's".to_owned());
+			}
+			if source.declaration.reply_contract.is_none() {
+				let types = &primary.declaration.types;
+				if types.response_kind != source.declaration.types.response_kind {
+					return Err(
+						"its response transport differs from the redirecting endpoint".to_owned(),
+					);
+				}
+				if types.output != source.declaration.types.output {
+					return Err(
+						"its output type differs from the redirecting endpoint's output type"
+							.to_owned(),
+					);
+				}
+				if types.declared_error != source.declaration.types.declared_error {
+					return Err("the endpoints declare different error types".to_owned());
+				}
+			}
+			primary
+		};
 		let search_entries = if follow_up == redirecting.method && follow_up != Method::GET {
-			if types.input != redirecting.types.input {
+			if node.declaration.types.input != source.declaration.types.input {
 				return Err(format!(
 					"the follow-up {follow_up} request carries this request's body, and its input type differs from the redirecting endpoint's input type"
 				));
@@ -203,9 +247,9 @@ impl<State: Send + Sync + 'static> ResolveTarget for ServingPlan<State> {
 			hash: None,
 		};
 		let mut href = build_path(&parts)?;
-		self.check_path_reaches_api_endpoint(&follow_up, &href, node)?;
+		self.check_path_reaches_api_endpoint(&follow_up, &href, primary)?;
 		append_search_and_hash(&mut href, parts);
-		Ok(href)
+		Ok((href, node.version.clone()))
 	}
 }
 
@@ -223,21 +267,21 @@ impl<State> ServingPlan<State> {
 		node: &ApiEndpointNode<State>,
 	) -> Result<(), String> {
 		match self.classify(method, path) {
-			Ok(Some(ClassifiedRequest::ApiEndpoint { node: reached, .. }))
-				if std::ptr::eq(reached, node) =>
-			{
-				Ok(())
+			Some(ClassifiedRequest::ApiEndpoint {
+				node: reached,
+				decoded_match,
+			}) if std::ptr::eq(reached, node) => {
+				decoded_match.map(|_| ()).map_err(|error| error.to_string())
 			}
-			Ok(Some(ClassifiedRequest::ApiEndpoint { node: reached, .. })) => Err(format!(
+			Some(ClassifiedRequest::ApiEndpoint { node: reached, .. }) => Err(format!(
 				"the target path belongs to the {method} API endpoint {:?}",
 				reached.declaration.pattern
 			)),
-			Ok(Some(ClassifiedRequest::View { positions })) => Err(format!(
+			Some(ClassifiedRequest::View { positions }) => Err(format!(
 				"the target path belongs to the view pattern {:?}",
 				positions.last().map_or("", |leaf| leaf.node.pattern)
 			)),
-			Ok(None) => Err(format!("the target path matches no {method} API endpoint")),
-			Err(error) => Err(format!("the target path is not a valid path: {error}")),
+			None => Err(format!("the target path matches no {method} API endpoint")),
 		}
 	}
 
@@ -247,23 +291,27 @@ impl<State> ServingPlan<State> {
 	/// when `/users/new` is also a view pattern, or to a `GET` endpoint.
 	fn check_path_reaches_view(&self, path: &str, node: &ViewNode<State>) -> Result<(), String> {
 		match self.classify(&Method::GET, path) {
-			Ok(Some(ClassifiedRequest::View { positions }))
+			Some(ClassifiedRequest::View { positions })
 				if positions
 					.last()
 					.is_some_and(|leaf| std::ptr::eq(leaf.node, node)) =>
 			{
-				Ok(())
+				positions.into_iter().try_for_each(|position| {
+					position
+						.decoded_match
+						.map(|_| ())
+						.map_err(|error| error.to_string())
+				})
 			}
-			Ok(Some(ClassifiedRequest::View { positions })) => Err(format!(
+			Some(ClassifiedRequest::View { positions }) => Err(format!(
 				"the target path belongs to the view pattern {:?}",
 				positions.last().map_or("", |leaf| leaf.node.pattern)
 			)),
-			Ok(Some(ClassifiedRequest::ApiEndpoint { node, .. })) => Err(format!(
+			Some(ClassifiedRequest::ApiEndpoint { node, .. }) => Err(format!(
 				"the target path belongs to the GET API endpoint {:?}",
 				node.declaration.pattern
 			)),
-			Ok(None) => Err("the target path matches no view pattern".to_owned()),
-			Err(error) => Err(format!("the target path is not a valid path: {error}")),
+			None => Err("the target path matches no view pattern".to_owned()),
 		}
 	}
 }

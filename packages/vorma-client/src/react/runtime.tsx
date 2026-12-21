@@ -12,16 +12,16 @@ import {
 	useMemo,
 } from "react";
 import type { ComponentProps, ComponentType, ReactNode } from "react";
-import { createBrowserHost } from "../browser/index.ts";
+import { resolveBrowserClientOptions } from "../browser/client.ts";
 import type { LinkBehaviorProps } from "../browser/link.ts";
 import { createStartupRenderer } from "../browser/startup.ts";
 import type { StartupFallbackOptions } from "../browser/startup.ts";
 import type { AppContract, RuntimeApp } from "../engine/generated-types.ts";
+import { createConfiguredClient } from "../engine/ui-adapter-api.ts";
 import type { DOCUMENT_PROTOCOL } from "../protocol/contract.ts";
 import type { ClientContract } from "../protocol/wire.ts";
 import {
 	committedFrameAtom,
-	createClientDefinitionWithUiAdapter,
 	selectErrorComponents,
 	toBrowserPageError,
 } from "../ui-adapter/index.ts";
@@ -342,37 +342,13 @@ export function ViewOutlet(props: {
 
 /** Creates an inert Vorma React client definition (`{ layer, boot }`). */
 export function createVormaClient<Services = never, ServicesError = never>(
-	options: VormaClientOptions<RuntimeApp, Services, ServicesError> & {
-		readonly clientContract: ClientContract;
-	},
+	clientContract: ClientContract,
+	options: VormaClientOptions<RuntimeApp, Services, ServicesError>,
 ): VormaClientDefinition<RuntimeApp, Services, ServicesError> {
-	const {
-		renderFn,
-		defaultErrorComponent,
-		defaultLinkProps,
-		rootElement,
-		host: providedHost,
-		mountTarget,
-		...coreOptions
-	} = options;
-	const navigationHost =
-		providedHost ??
-		createBrowserHost({
-			...(rootElement === undefined ? {} : { rootElement }),
-			...(coreOptions.loadModuleFn === undefined
-				? {}
-				: { loadModuleFn: coreOptions.loadModuleFn }),
-		});
-	const resolvedMountTarget = mountTarget ?? rootElement;
-	return createClientDefinitionWithUiAdapter({
-		clientContract: options.clientContract,
-		options: {
-			...coreOptions,
-			host: navigationHost,
-			...(resolvedMountTarget === undefined
-				? {}
-				: { mountTarget: resolvedMountTarget }),
-		},
+	const { renderFn, defaultErrorComponent, defaultLinkProps } = options;
+	return createConfiguredClient({
+		clientContract,
+		options: resolveBrowserClientOptions(options),
 		scheduleTask,
 		uiAdapter: {
 			renderStartupFailure: createStartupRenderer(options),

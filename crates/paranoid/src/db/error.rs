@@ -582,9 +582,8 @@ impl<E: StdError + 'static> StdError for TransactionError<E> {
 	}
 }
 
-/// The failures of an operation that owns its transaction, as the operation's error type
-/// builds them. Implemented through `impl_transaction_failure!`.
-pub trait TransactionFailure: Sized {
+/// How an operation reports failures in its own transaction.
+pub(crate) trait TransactionFailure: Sized {
 	/// Beginning, committing, or rolling back the operation's own transaction failed.
 	fn from_database_error(error: DatabaseError) -> Self;
 
@@ -594,10 +593,6 @@ pub trait TransactionFailure: Sized {
 	/// Whether a statement of the operation failed in the database, which leaves the
 	/// operation's transaction unable to commit.
 	fn involves_database_failure(&self) -> bool;
-
-	/// Whether the operation's own `COMMIT` failed, which means that the transaction may or may
-	/// not have committed.
-	fn commit_outcome_is_unknown(&self) -> bool;
 }
 
 /// Timeout-aware extension of [`TransactionFailure`] for bounded-timeout write transactions.
@@ -624,9 +619,5 @@ impl TransactionFailure for DatabaseError {
 
 	fn involves_database_failure(&self) -> bool {
 		true
-	}
-
-	fn commit_outcome_is_unknown(&self) -> bool {
-		self.commit_outcome_is_unknown()
 	}
 }

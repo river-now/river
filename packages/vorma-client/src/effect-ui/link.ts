@@ -17,14 +17,12 @@ import {
 	withLinkDefaults,
 } from "../browser/link.ts";
 import type { LinkBehavior, LinkBehaviorProps } from "../browser/link.ts";
+import { readLinkSnapshot } from "../engine/atoms.ts";
 import type { RuntimeApp } from "../engine/generated-types.ts";
 import { toHref } from "../engine/public-client.ts";
 import type { LinkState, LinkStateRules } from "../engine/public-client.ts";
 import { DOCUMENT_PROTOCOL } from "../protocol/contract.ts";
-import {
-	linkSnapshotAtomFamily,
-	makeLinkAtomKey,
-} from "../ui-adapter/index.ts";
+import { makeLinkAtomKey } from "../ui-adapter/index.ts";
 import type { LinkAtomSnapshot } from "../ui-adapter/index.ts";
 import { EFFECT_UI_CONTRACT } from "./contract.ts";
 import { CssomDeclarations, ownCssom, paintCssom } from "./cssom.ts";
@@ -101,14 +99,13 @@ const effectUiLinkAtomFamily = Atom.family((key: EffectUiLinkAtomKey) => {
 			propRules ??
 			Option.getOrUndefined(get(effectUiAdapterCtxAtom))?.defaultLinkProps
 				?.linkStateRules;
-		const snapshot = get(
-			linkSnapshotAtomFamily(
-				makeLinkAtomKey({
-					href: key.href,
-					targetPattern: key.targetPattern,
-					rules,
-				}),
-			),
+		const snapshot = readLinkSnapshot(
+			get,
+			makeLinkAtomKey({
+				href: key.href,
+				targetPattern: key.targetPattern,
+				rules,
+			}),
 		);
 		return {
 			href: key.href,
@@ -118,7 +115,8 @@ const effectUiLinkAtomFamily = Atom.family((key: EffectUiLinkAtomKey) => {
 	}).pipe(Atom.withEquality(equalsResolvedEffectUiLink));
 });
 
-const VormaLinkResolved = UiAtom.family(effectUiLinkAtomFamily, {
+/** Internal link data read by the Effect UI renderer. */
+export const VormaLinkResolved = UiAtom.family(effectUiLinkAtomFamily, {
 	name: EFFECT_UI_CONTRACT.sharedKeyNames.linkSnapshot,
 });
 

@@ -1,5 +1,5 @@
 use super::statement_state::StatementInterruption;
-use super::{connection::TransactionConnection, reservoir::Reservoir};
+use super::{TransactionOutcome, connection::TransactionConnection, reservoir::Reservoir};
 use crate::contract::constants::{
 	DB_BEGIN_TRANSACTION_LABEL as BEGIN_TRANSACTION_LABEL, DB_TX_COMMIT_LABEL as COMMIT_LABEL,
 	DB_TX_COMMIT_PROBE_LABEL as COMMIT_PROBE_LABEL, DB_TX_COMMIT_PROBE_SQL,
@@ -30,9 +30,26 @@ use std::sync::Arc;
 /// to the pool runtime. No result is delivered after abandonment.
 pub(super) struct OwnedTransaction {
 	connection: TransactionConnection,
-	commit_observers: Vec<Box<dyn FnOnce(bool) + Send>>,
+	observers: TransactionObservers,
 	/// Retained by the background ending task, including when the commit caller cancels.
 	retained_resources: Vec<Box<dyn std::any::Any + Send + Sync>>,
+}
+
+/// Dropping an unfinished transaction closes its connection. Before COMMIT
+/// starts, even a failed rollback cannot make its writes durable. After that
+/// boundary only the driver's terminal response can resolve uncertainty.
+#[derive(Default)]
+struct TransactionObservers {
+	outcome: TransactionOutcome,
+	callbacks: Vec<Box<dyn FnOnce(TransactionOutcome) + Send>>,
+}
+
+impl Drop for TransactionObservers {
+	fn drop(&mut self) {
+		for callback in self.callbacks.drain(..) {
+			callback(self.outcome);
+		}
+	}
 }
 
 /// Owns a begun transaction until the caller receives it. A caller can stop waiting even
@@ -166,7 +183,7 @@ impl OwnedTransaction {
 		let mut transaction = Self {
 			connection,
 			retained_resources: Vec::new(),
-			commit_observers: Vec::new(),
+			observers: TransactionObservers::default(),
 		};
 		transaction.connection.confirm_begin();
 		transaction
@@ -218,8 +235,11 @@ impl OwnedTransaction {
 		self.retained_resources.push(resource);
 	}
 
-	pub(super) fn on_commit_result(&mut self, observer_fn: impl FnOnce(bool) + Send + 'static) {
-		self.commit_observers.push(Box::new(observer_fn));
+	pub(super) fn on_transaction_outcome(
+		&mut self,
+		observer_fn: impl FnOnce(TransactionOutcome) + Send + 'static,
+	) {
+		self.observers.callbacks.push(Box::new(observer_fn));
 	}
 
 	pub(super) fn note_statement_failure(&self) {
@@ -254,7 +274,7 @@ impl OwnedTransaction {
 			// The transaction exists before BEGIN is sent, so a transaction that the task cannot
 			// finish closes the connection.
 			let transaction = OwnedTransaction {
-				commit_observers: Vec::new(),
+				observers: TransactionObservers::default(),
 				connection: TransactionConnection::new_beginning(
 					guarded,
 					interrupted_statement.clone(),
@@ -402,15 +422,21 @@ impl OwnedTransaction {
 					);
 					Err(error)
 				} else {
+					self.observers.outcome = TransactionOutcome::Unknown;
 					attempted.mark_attempted();
 					let committed = self
 						.connection
 						.connection_mut()
 						.control(Request::commit().expect("commit SQL"))
 						.await;
-					for observer_fn in self.commit_observers {
-						observer_fn(committed.is_ok());
-					}
+					self.observers.outcome = match &committed {
+						Ok(()) => TransactionOutcome::Committed,
+						Err(crate::db::DriverError::RejectedCommit(_)) => {
+							TransactionOutcome::NotCommitted
+						}
+						Err(_) => TransactionOutcome::Unknown,
+					};
+					drop(self.observers);
 					self.connection
 						.finish(committed)
 						.map_err(|failure| ending_error(&request, failure.into()))

@@ -1,5 +1,5 @@
 import * as Effect from "effect/Effect";
-import type * as Result from "effect/Result";
+import * as Result from "effect/Result";
 import type * as Scope from "effect/Scope";
 import type {
 	AssetRequestPriority,
@@ -13,14 +13,26 @@ import type {
 	ImmediatePackRoute,
 } from "../protocol/wire.ts";
 import type { ActiveTheme, ThemeStorageError } from "./theme.ts";
-import type { PendingNav } from "./types.ts";
-import type { RendererNeutralViewDef } from "./views.ts";
+import type {
+	RendererNeutralErrorViewDef,
+	RendererNeutralViewDef,
+} from "./views.ts";
 
 /*
 Platform-neutral host contract for `@vorma/client`. Core navigation, caching,
 preparation, revalidation, and commit code depends exclusively on this boundary
 and never touches browser DOM globals directly.
 */
+
+/** A host can throw synchronously even when its contract requires a Result. */
+export function runHostEffect<A>(
+	effectFn: () => Result.Result<A, unknown>,
+): Result.Result<A, unknown> {
+	const result = Result.try(effectFn);
+	return Result.isSuccess(result)
+		? result.success
+		: Result.fail(result.failure);
+}
 
 /** History.go converts its delta to a signed Web IDL long, wrapping overflow. */
 export function checkHistoryDelta(delta: number): boolean {
@@ -39,13 +51,20 @@ export type HostHistoryPosition = {
 export type HostHistoryEntry = {
 	/** Absolute URL string of the history entry. */
 	readonly href: string;
-	/** Application history state associated with the entry. */
+	/** Application history state as a structured-clone snapshot. Treat it
+	 * as immutable for this revision. Custom properties on buffers and their
+	 * views are outside the snapshot, even when the host retains them. */
 	readonly userState: unknown;
+	/** Keep the revision stable while this entry and its state remain current,
+	 * even if each read returns a clone. Assign a fresh revision when replacing
+	 * user state, even if the key and URL stay the same. Traversing back to an
+	 * entry may assign a fresh revision. Use undefined only when userState is absent. */
+	readonly stateRevision: string | undefined;
 	/** Stable host history entry key, or `undefined` when not yet assigned. */
 	readonly entryKey: string | undefined;
 	/** Position within the host's history epoch, or `undefined` when untracked. */
 	readonly position: HostHistoryPosition | undefined;
-	/** Monotonic platform history index when available (for example, the browser Navigation API index). */
+	/** Zero-based platform history index when available (for example, the browser Navigation API index). */
 	readonly navigationIndex: number | undefined;
 };
 
@@ -56,16 +75,20 @@ export type HostHistoryWrite =
 			readonly kind: "write";
 			/** Whether to push a new entry or replace the current entry. */
 			readonly placement: "push" | "replace";
+			/** Redirects can replace an unsettled arrival only while it still occupies this position. */
+			readonly expected?: HostHistoryEntry;
 	  }
 	/** Adopts the current host entry and initializes Vorma fields when absent. */
-	| { readonly kind: "adopt" }
-	/** Adopts the initial boot entry, keeping its key and starting a fresh position epoch. */
-	| { readonly kind: "boot" }
-	/** Keeps an already-known entry without modifying host history. */
 	| {
-			readonly kind: "keep";
-			/** Previously read host history entry preserved verbatim. */
-			readonly entry: HostHistoryEntry;
+			readonly kind: "adopt";
+			/** The host must reject adoption if the traversed entry has changed. */
+			readonly expected: HostHistoryEntry;
+	  }
+	/** Adopts the initial boot entry, keeping its key and starting a fresh position epoch. */
+	| {
+			readonly kind: "boot";
+			/** The host must reject initialization if the initial entry has changed. */
+			readonly expected: HostHistoryEntry;
 	  };
 
 /** Viewport scroll offset in logical pixels. */
@@ -143,16 +166,61 @@ export type HostDocumentPlan = {
 	readonly applyFn: () => Result.Result<void, unknown>;
 };
 
-/** Pointer input modality tracked per client for link prefetch heuristics. */
-export type HostPointerModality = "touch" | "other";
-
 /** Departed and arrived entries of a host traversal that has not yet settled. */
 export type HostUnsettledTraversal = {
 	/** History entry that the committed page occupied before traversal. */
 	readonly departed: HostHistoryEntry;
 	/** History entry that the host moved to during traversal. */
 	readonly arrived: HostHistoryEntry;
+	/** When a commit moved history before being interrupted, a push has
+	 * discarded all forward entries and a replace has removed its predecessor
+	 * at this position. Only return to an entry that still exists. */
+	readonly placement?: "push" | "replace" | undefined;
 };
+
+/** The host issued the write but could not read its result. Preserve the
+ * intended identity so a later navigation can verify the actual arrival. */
+export type HostUnverifiedWrite = {
+	/** Absolute URL passed to the write. */
+	readonly href: string;
+	/** The unique key assigned to this write. */
+	readonly entryKey: string;
+	/** Position assigned to the new entry. */
+	readonly position: HostHistoryPosition;
+	/** Whether the write could have discarded forward entries. */
+	readonly placement: "push" | "replace";
+};
+
+/** Include any rollback failure in the cause. If the host could not
+ * restore or verify its write, only a later navigation can settle it. */
+export type HostHistoryFailure = {
+	/** The underlying failure. */
+	readonly cause: unknown;
+	/** The movement that the client must keep separate from the mounted page. */
+	readonly unrestored?: HostUnsettledTraversal | HostUnverifiedWrite;
+};
+
+/** A refusal that left no outstanding history write. */
+export function historyRefusal(cause: unknown): HostHistoryFailure {
+	return { cause };
+}
+
+/** Capture host exceptions without erasing a reported history movement. */
+export function runHistoryEffect<A>(
+	effectFn: () => Result.Result<A, HostHistoryFailure>,
+): Result.Result<A, HostHistoryFailure> {
+	const result = Result.try(effectFn);
+	return Result.isSuccess(result)
+		? result.success
+		: Result.fail({ cause: result.failure });
+}
+
+/** An accepted load can leave this document alive. Report any synchronous
+ * change to its history, including the original departure of a traversal. */
+export type HostDocumentLoadResult = Result.Result<
+	void | HostUnsettledTraversal,
+	HostHistoryFailure
+>;
 
 /** Outcome of rolling back or replacing history after a cancelled traversal. */
 export type CancelTraversalResult =
@@ -175,20 +243,15 @@ export type CancelTraversalResult =
 
 /** Callbacks delivered by a `NavigationHost` to the running core engine. */
 export type HostEventHandlers = {
-	/** Fired when the host completes a history traversal (such as browser `popstate`). */
+	/** Fired at the actual arrival of a traversal, including restoration
+	 * from a back-forward cache. Clear pending platform rollback first. */
 	readonly onTraversal: () => void;
 	/** Fired when an asynchronous cancelled-traversal rollback returns to the departed entry. */
 	readonly onTraversalReturnSettled: () => void;
-	/** Fired when a document is restored from a host back-forward cache. */
-	readonly onPageShowPersisted: (input: {
-		readonly currentHref: string;
-	}) => void;
 	/** Fired when the page hides so the engine can persist current scroll position. */
 	readonly onPageHide: () => void;
 	/** Fired when host focus or visibility signals request stale-page revalidation. */
 	readonly onFocusRevalidate: () => void;
-	/** Fired when pointer modality changes between touch and non-touch input. */
-	readonly onPointerModalityChange: (modality: HostPointerModality) => void;
 	/** Fired when an internal host listener fails. */
 	readonly onError: (cause: unknown) => void;
 };
@@ -229,10 +292,10 @@ export type NavigationHost<MountTarget = unknown> =
 			| {
 					/** All rendering code is local. Server assets and document metadata are never applied. */
 					readonly moduleDelivery: "bundled";
-					/** Resolve an independent error component locally by its disclosed route pattern. */
+					/** Resolve a locally defined error view by its disclosed route pattern. */
 					readonly resolveResidentErrorView?: (
 						pattern: string,
-					) => unknown;
+					) => RendererNeutralErrorViewDef | undefined;
 			  }
 		);
 
@@ -251,36 +314,42 @@ type NavigationServices<MountTarget> = {
 	readonly getCurrentHref: () => string;
 	/** Reads the current history entry metadata from the host. */
 	readonly readHistoryEntry: () => Result.Result<HostHistoryEntry, unknown>;
-	/** Writes, adopts, boots, or keeps a history entry for a commit. */
+	/** Use `sameHistoryEntry` from `@vorma/client/ui-adapter` to verify the
+	 * expected entry immediately before a conditional write. Refuse a mismatch
+	 * without changing history. Adoption and boot must preserve the current
+	 * user state even when the platform clones it during the write. */
 	readonly writeHistoryEntry: (input: {
 		readonly href: string;
 		readonly historyState: unknown;
 		readonly historyEntry: HostHistoryWrite;
-	}) => Result.Result<HostHistoryEntry, unknown>;
+	}) => Result.Result<HostHistoryEntry, HostHistoryFailure>;
 	/** Moves history by a nonzero integer delta. */
 	readonly traverseHistory: (delta: number) => Result.Result<void, unknown>;
-	/** Restores host history after a traversal is cancelled or a superseding navigation fails. */
+	/** Restore history after cancellation or failure. Include any additional
+	 * write from a failed document load in the same rollback. Pass the final
+	 * arrival and current entry to `decideHistoryReturn` from
+	 * `@vorma/client/ui-adapter` immediately before changing history. If the
+	 * host cannot verify an interrupted write, return `failed` without
+	 * traversing or replacing the current entry. */
 	readonly cancelTraversal: (
 		traversal: HostUnsettledTraversal,
 	) => CancelTraversalResult;
-	/** Hands navigation off to a full document load (cross-origin, build skew, or non-Vorma response). */
+	/** Request a full document load. Reloads and cross-origin departures
+	 * must leave the current history entry intact. Refuse all loads while
+	 * a traversal is returning. */
 	readonly leaveDocument: (input: {
 		readonly load: HostDocumentLoad;
-		readonly pendingNav?: PendingNav | undefined;
+		/** Unless the host reports a failed recovery, the client requests
+		 * one rollback for the entire movement on refusal. */
 		readonly unsettledTraversal?: HostUnsettledTraversal | undefined;
-	}) => Result.Result<void, unknown>;
+	}) => HostDocumentLoadResult;
 	/** Reloads the current document after an unrecoverable client commit or traversal failure. */
 	readonly reloadDocument: () => Result.Result<void, unknown>;
-	/** Clears any host-tracked rollback or document-leaving transition state. */
-	readonly clearPendingHostState: () => void;
 	/** Reports whether the host is awaiting an asynchronous traversal rollback. */
 	readonly checkReturningHistory: () => boolean;
-	/** Returns the pending document-leave navigation slice when leaving from an unsettled traversal. */
-	readonly getLeavingNav: () => PendingNav | undefined;
-	/** Returns the unsettled traversal preserved across a pending document leave, if any. */
-	readonly getLeavingTraversal: () => HostUnsettledTraversal | undefined;
 
-	/** Executes an HTTP request on behalf of Vorma page and endpoint transport. */
+	/** Preserve the request's cache mode and abort signal. A cache-only
+	 * request must fail on a cache miss without using the network. */
 	readonly fetch: (request: Request) => Promise<Response>;
 	/** Optional resident/bundled view lookup consulted before dynamic module loading. */
 	readonly resolveResidentView?: (input: {
@@ -309,12 +378,13 @@ type NavigationServices<MountTarget> = {
 		readonly onChangeFn: (theme: ActiveTheme | undefined) => void;
 		readonly onStorageErrorFn: (error: ThemeStorageError) => void;
 	}) => Effect.Effect<void, unknown, Scope.Scope>;
-	/** Attaches scoped host navigation, lifecycle, focus/visibility, and pointer modality listeners. */
+	/** Attaches scoped listeners for navigation, lifecycle events, focus, and visibility. */
 	readonly attachListeners: (input: {
 		readonly handlers: HostEventHandlers;
 		readonly enableFocusRevalidation: boolean;
 	}) => Effect.Effect<void, never, Scope.Scope>;
-	/** Optional transient touch-scroll/cancel guard for link prefetch intent; returns a detach function. */
+	/** Ends touch interest when a gesture is cancelled or finishes without
+	 * activating the link. Return a function that removes the guard. */
 	readonly attachTouchCancelGuard?: (onCancelFn: () => void) => () => void;
 };
 

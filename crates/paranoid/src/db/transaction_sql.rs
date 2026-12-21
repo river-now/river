@@ -1,10 +1,15 @@
-//! Application SQL must not start or end a PostgreSQL transaction: a transaction handle owns
+//! Application SQL must not start or end a PostgreSQL transaction. A transaction handle owns
 //! its transaction, and a pool must not keep a transaction open on a connection that it reuses.
-//! This checks statement boundaries and lifetime-control heads, not business SQL validity.
+//! Pooled statements must also leave the next operation's session state intact.
+//! Applications must supply trusted SQL and trust the functions and triggers that it invokes.
 
 use super::sql_lexer::{
-	PgLexError, PgLexeme, PgLexer, PgLiteralMode, is_identifier_byte, is_pg_ascii_whitespace,
+	PgLexError, PgLexeme, PgLexer, PgLiteralMode, is_identifier_byte, is_identifier_start_byte,
+	is_pg_ascii_whitespace,
 };
+mod policy;
+mod tokens;
+use tokens::{StatementTokens, Token};
 
 /// These errors contain no SQL text, bound values, or database credentials.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
@@ -19,6 +24,14 @@ pub(super) enum TransactionSqlError {
 	/// prepared on the connection outside the transaction can end the transaction.
 	#[error("application SQL cannot run a prepared statement with EXECUTE")]
 	PreparedExecution,
+	#[error("pooled SQL cannot change session state or transaction controls")]
+	SessionControl,
+	#[error(
+		"pooled SQL reserves session function names before '('; qualify application objects with their own schema or use a different alias"
+	)]
+	ReservedSessionFunction,
+	#[error("pooled SQL must specify a schema when creating a persistent object")]
+	ImplicitCreationSchema,
 	#[error("SQL transaction-lifetime boundaries could not be established")]
 	UnresolvedBoundary,
 }
@@ -39,14 +52,26 @@ enum InterpretationError {
 	SyntaxImpossible,
 }
 
-/// A batch containing application work remains interruptible even if
-/// some statements also control savepoints.
+/// Mixed work remains interruptible but still needs permission to control
+/// savepoints. Determine both properties before sending any statement.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Batch {
 	Savepoints,
 	Work,
+	Mixed,
 }
 type Layout = (LockEffect, Vec<std::ops::Range<usize>>, Batch);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SqlScope {
+	Dedicated,
+	Pooled,
+	Managed,
+}
+
+pub(super) fn inspect(sql: &str) -> Result<Layout, TransactionSqlError> {
+	inspect_for(sql, SqlScope::Dedicated)
+}
 
 /// Checks the exact materialized SQL before any part of its request is sent.
 /// An impossible literal interpretation cannot execute the batch, so it does not invalidate
@@ -56,8 +81,8 @@ type Layout = (LockEffect, Vec<std::ops::Range<usize>>, Batch);
 /// The second scan under `standard_conforming_strings = off` runs only when the first scan
 /// observed a backslash inside an ordinary single-quoted string literal, because all other
 /// tokens lex identically under both interpretations.
-pub(super) fn inspect(sql: &str) -> Result<Layout, TransactionSqlError> {
-	let (standard, saw_ordinary_string_backslash) = check_interpretation(sql, false);
+pub(super) fn inspect_for(sql: &str, scope: SqlScope) -> Result<Layout, TransactionSqlError> {
+	let (standard, saw_ordinary_string_backslash) = check_interpretation(sql, false, scope);
 	match standard {
 		Err(InterpretationError::Terminal(error)) => Err(error),
 		Ok(effect) if !saw_ordinary_string_backslash => Ok(effect),
@@ -65,7 +90,7 @@ pub(super) fn inspect(sql: &str) -> Result<Layout, TransactionSqlError> {
 			Err(TransactionSqlError::UnresolvedBoundary)
 		}
 		standard => {
-			let (escaped, _) = check_interpretation(sql, true);
+			let (escaped, _) = check_interpretation(sql, true, scope);
 			match (standard, escaped) {
 				(_, Err(InterpretationError::Terminal(error))) => Err(error),
 				(Ok((_, ref left, kind)), Ok((_, ref right, other)))
@@ -85,286 +110,93 @@ pub(super) fn inspect(sql: &str) -> Result<Layout, TransactionSqlError> {
 fn check_interpretation(
 	sql: &str,
 	ordinary_backslash_escapes: bool,
+	scope: SqlScope,
 ) -> (Result<Layout, InterpretationError>, bool) {
-	let mut boundary = StatementBoundary::new();
-	let mut ranges = Vec::new();
-	let mut begin = 0;
 	let mut lexer = PgLexer::new(
 		sql,
 		PgLiteralMode::Execution {
 			ordinary_backslash_escapes,
 		},
 	);
-	for lexeme in &mut lexer {
-		let result = match lexeme {
-			Ok(PgLexeme::Protected(text)) if text.starts_with("--") || text.starts_with("/*") => {
-				Ok(())
+	let result = inspect_batch(&mut lexer, sql, scope);
+	(result, lexer.saw_ordinary_string_backslash())
+}
+
+fn inspect_batch<'sql>(
+	lexer: &mut PgLexer<'sql>,
+	sql: &'sql str,
+	scope: SqlScope,
+) -> Result<Layout, InterpretationError> {
+	let mut statement = StatementTokens::default();
+	let mut ranges = Vec::new();
+	let mut start = 0;
+	let mut batch = None;
+	let mut effect = LockEffect::Preserved;
+	let mut finish = |statement: &mut StatementTokens<'_>, end| {
+		let tokens = statement.finish()?;
+		if !tokens.is_empty() {
+			let (kind, locks) =
+				policy::inspect_statement(tokens, scope).map_err(InterpretationError::Terminal)?;
+			if locks == LockEffect::MayRelease {
+				effect = locks;
 			}
-			Ok(PgLexeme::Protected(_)) => boundary
-				.accept_other_token()
-				.map_err(InterpretationError::Terminal),
+			batch = Some(match batch {
+				Some(previous) if previous != kind => Batch::Mixed,
+				_ => kind,
+			});
+			if start != 0 || end != sql.len() {
+				ranges.push(start..end);
+			}
+			statement.clear();
+		}
+		start = end + 1;
+		Ok::<_, InterpretationError>(())
+	};
+	for lexeme in lexer {
+		match lexeme {
+			Ok(PgLexeme::Protected(text)) if text.starts_with("--") || text.starts_with("/*") => {}
+			Ok(PgLexeme::Protected(text)) => statement.protected(text)?,
 			Ok(PgLexeme::Code(code)) => {
 				let mut index = 0;
 				let bytes = code.as_bytes();
-				let mut code_result = Ok(());
 				while index < bytes.len() {
-					let start = index;
+					let begin = index;
 					let byte = bytes[index];
 					index += 1;
-					if is_identifier_byte(byte) {
+					if is_identifier_start_byte(byte) {
 						while index < bytes.len() && is_identifier_byte(bytes[index]) {
 							index += 1;
 						}
-						if let Err(error) = boundary.accept_word(&code[start..index]) {
-							code_result = Err(InterpretationError::Terminal(error));
-							break;
+						statement.push(Token::Word(&code[begin..index]))?;
+					} else if byte == b'$' && bytes.get(index).is_some_and(u8::is_ascii_digit) {
+						// A dot after $n starts field access, even without whitespace.
+						while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+							index += 1;
 						}
+						statement.push(Token::Parameter)?;
+					} else if byte.is_ascii_digit() {
+						index = tokens::decimal_end(bytes, begin);
+						statement.push(Token::Literal(&code[begin..index]))?;
+					} else if byte == b';' && statement.at_boundary() {
+						let end = code.as_ptr() as usize - sql.as_ptr() as usize + begin;
+						finish(&mut statement, end)?;
 					} else if !is_pg_ascii_whitespace(byte) {
-						if byte == b';' && boundary.parentheses == 0 && boundary.atomic_bodies == 0
-						{
-							let end = code.as_ptr() as usize - sql.as_ptr() as usize + start;
-							if !matches!(boundary.head, StatementHead::Empty) {
-								ranges.push(begin..end);
-							}
-							begin = end + 1;
-						}
-						let Err(error) = boundary.accept_symbol(byte) else {
-							continue;
-						};
-						code_result = Err(match error {
-							TransactionSqlError::UnresolvedBoundary => {
-								InterpretationError::SyntaxImpossible
-							}
-							other => InterpretationError::Terminal(other),
-						});
-						break;
+						statement.push(Token::Symbol(byte))?;
 					}
 				}
-				code_result
 			}
-			Err(PgLexError::AmbiguousDollarAfterNumber) => Err(InterpretationError::Terminal(
-				TransactionSqlError::UnresolvedBoundary,
-			)),
-			Err(_) => Err(InterpretationError::SyntaxImpossible),
-		};
-		if let Err(error) = result {
-			return (Err(error), lexer.saw_ordinary_string_backslash());
+			Err(PgLexError::AmbiguousDollarAfterNumber) => {
+				return Err(InterpretationError::Terminal(
+					TransactionSqlError::UnresolvedBoundary,
+				));
+			}
+			Err(_) => return Err(InterpretationError::SyntaxImpossible),
 		}
 	}
-	if begin != 0 && !matches!(boundary.head, StatementHead::Empty) {
-		ranges.push(begin..sql.len());
-	}
-	let result = boundary
-		.finish_statement()
-		.map_err(InterpretationError::Terminal)
-		.and(
-			if boundary.atomic_bodies != 0 || boundary.parentheses != 0 {
-				Err(InterpretationError::SyntaxImpossible)
-			} else {
-				Ok(())
-			},
-		);
-	(
-		result.and(match boundary.batch {
-			Some(batch) => Ok((boundary.effect, ranges, batch)),
-			None => Err(InterpretationError::Terminal(TransactionSqlError::Empty)),
-		}),
-		lexer.saw_ordinary_string_backslash(),
-	)
-}
-
-#[derive(Clone, Copy)]
-enum StatementHead {
-	Empty,
-	Start,
-	Prepare,
-	Rollback,
-	RollbackNoise,
-	Create,
-	CreateOr,
-	CreateOrReplace,
-	RoutineDef,
-	RoutineBegin,
-	Other,
-}
-
-struct StatementBoundary {
-	batch: Option<Batch>,
-	effect: LockEffect,
-	head: StatementHead,
-	parentheses: usize,
-	atomic_bodies: usize,
-}
-
-impl StatementBoundary {
-	fn new() -> Self {
-		Self {
-			batch: None,
-			effect: LockEffect::Preserved,
-			head: StatementHead::Empty,
-			parentheses: 0,
-			atomic_bodies: 0,
-		}
-	}
-
-	fn accept_word(&mut self, word: &str) -> Result<(), TransactionSqlError> {
-		// A routine body ends only where another statement could begin. CASE-expression
-		// endings and CASE/END result labels occur within their statement, so they cannot
-		// close this body or hide a following top-level lifetime-control statement.
-		if self.atomic_bodies != 0
-			&& matches!(self.head, StatementHead::Empty)
-			&& self.parentheses == 0
-			&& word.eq_ignore_ascii_case("END")
-		{
-			self.atomic_bodies -= 1;
-			self.head = StatementHead::Other;
-			return Ok(());
-		}
-		self.head = match self.head {
-			StatementHead::Empty => {
-				if ["SAVEPOINT", "RELEASE", "ROLLBACK"]
-					.iter()
-					.any(|name| word.eq_ignore_ascii_case(name))
-				{
-					self.batch.get_or_insert(Batch::Savepoints);
-				} else {
-					self.batch = Some(Batch::Work);
-				}
-				if word.eq_ignore_ascii_case("CREATE") {
-					StatementHead::Create
-				} else if self.atomic_bodies == 0 {
-					if ["BEGIN", "COMMIT", "END", "ABORT"]
-						.iter()
-						.any(|keyword| word.eq_ignore_ascii_case(keyword))
-					{
-						return Err(TransactionSqlError::LifetimeControl);
-					}
-					if word.eq_ignore_ascii_case("EXECUTE") {
-						return Err(TransactionSqlError::PreparedExecution);
-					}
-					if word.eq_ignore_ascii_case("START") {
-						StatementHead::Start
-					} else if word.eq_ignore_ascii_case("PREPARE") {
-						StatementHead::Prepare
-					} else if word.eq_ignore_ascii_case("ROLLBACK") {
-						// The only allowed form rolls back to a savepoint. It can release
-						// locks even if subsequent statements in this batch succeed.
-						self.effect = LockEffect::MayRelease;
-						StatementHead::Rollback
-					} else {
-						StatementHead::Other
-					}
-				} else {
-					StatementHead::Other
-				}
-			}
-			StatementHead::Start | StatementHead::Prepare => {
-				if word.eq_ignore_ascii_case("TRANSACTION") {
-					return Err(TransactionSqlError::LifetimeControl);
-				}
-				StatementHead::Other
-			}
-			StatementHead::Rollback => {
-				if word.eq_ignore_ascii_case("TO") {
-					StatementHead::Other
-				} else if word.eq_ignore_ascii_case("WORK")
-					|| word.eq_ignore_ascii_case("TRANSACTION")
-				{
-					StatementHead::RollbackNoise
-				} else {
-					return Err(TransactionSqlError::LifetimeControl);
-				}
-			}
-			StatementHead::RollbackNoise => {
-				if !word.eq_ignore_ascii_case("TO") {
-					return Err(TransactionSqlError::LifetimeControl);
-				}
-				StatementHead::Other
-			}
-			StatementHead::Create => {
-				if word.eq_ignore_ascii_case("OR") {
-					StatementHead::CreateOr
-				} else {
-					routine_def_head(word)
-				}
-			}
-			StatementHead::CreateOr => {
-				if word.eq_ignore_ascii_case("REPLACE") {
-					StatementHead::CreateOrReplace
-				} else {
-					StatementHead::Other
-				}
-			}
-			StatementHead::CreateOrReplace => routine_def_head(word),
-			StatementHead::RoutineDef | StatementHead::RoutineBegin => {
-				if self.parentheses == 0
-					&& matches!(self.head, StatementHead::RoutineBegin)
-					&& word.eq_ignore_ascii_case("ATOMIC")
-				{
-					self.atomic_bodies += 1;
-					StatementHead::Empty
-				} else if self.parentheses == 0 && word.eq_ignore_ascii_case("BEGIN") {
-					StatementHead::RoutineBegin
-				} else {
-					StatementHead::RoutineDef
-				}
-			}
-			StatementHead::Other => StatementHead::Other,
-		};
-		Ok(())
-	}
-
-	fn accept_other_token(&mut self) -> Result<(), TransactionSqlError> {
-		if matches!(self.head, StatementHead::Empty) {
-			self.batch = Some(Batch::Work);
-		}
-		self.finish_statement()?;
-		self.head = match self.head {
-			StatementHead::RoutineDef | StatementHead::RoutineBegin => StatementHead::RoutineDef,
-			_ => StatementHead::Other,
-		};
-		Ok(())
-	}
-
-	fn accept_symbol(&mut self, symbol: u8) -> Result<(), TransactionSqlError> {
-		match symbol {
-			b';' if self.parentheses == 0 => {
-				self.finish_statement()?;
-				self.head = StatementHead::Empty;
-			}
-			b'(' => {
-				self.parentheses += 1;
-				self.accept_other_token()?;
-			}
-			b')' => {
-				self.parentheses = self
-					.parentheses
-					.checked_sub(1)
-					.ok_or(TransactionSqlError::UnresolvedBoundary)?;
-				self.accept_other_token()?;
-			}
-			_ => {
-				self.accept_other_token()?;
-			}
-		}
-		Ok(())
-	}
-
-	fn finish_statement(&self) -> Result<(), TransactionSqlError> {
-		if matches!(
-			self.head,
-			StatementHead::Rollback | StatementHead::RollbackNoise
-		) {
-			return Err(TransactionSqlError::LifetimeControl);
-		}
-		Ok(())
-	}
-}
-
-fn routine_def_head(word: &str) -> StatementHead {
-	if word.eq_ignore_ascii_case("FUNCTION") || word.eq_ignore_ascii_case("PROCEDURE") {
-		StatementHead::RoutineDef
-	} else {
-		StatementHead::Other
-	}
+	finish(&mut statement, sql.len())?;
+	Ok((
+		effect,
+		ranges,
+		batch.ok_or(InterpretationError::Terminal(TransactionSqlError::Empty))?,
+	))
 }

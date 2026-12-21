@@ -310,7 +310,9 @@ enum CacheDirectivePosition {
 	Escaped,
 }
 
-fn cache_control_prevents_storage(value: &HeaderValue) -> bool {
+/// Returns true when a Cache-Control field includes no-store or an unterminated
+/// quoted value. Check every field line before permitting storage.
+pub fn cache_control_prevents_storage(value: &HeaderValue) -> bool {
 	let bytes = value.as_bytes();
 	let mut start = 0;
 	let mut position = CacheDirectivePosition::Unquoted;

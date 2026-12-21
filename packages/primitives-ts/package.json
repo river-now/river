@@ -1,6 +1,6 @@
 {
 	"name": "primitives-ts",
-	"version": "0.0.1-pre.18",
+	"version": "0.0.1-pre.19",
 	"private": true,
 	"release": {
 		"family": "primitives",
@@ -34,6 +34,11 @@
 			"types": "./dist/async-work/activity-indicator/index.d.ts",
 			"import": "./dist/async-work/activity-indicator/index.js",
 			"default": "./dist/async-work/activity-indicator/index.js"
+		},
+		"./async-work/submission": {
+			"types": "./dist/async-work/submission/index.d.ts",
+			"import": "./dist/async-work/submission/index.js",
+			"default": "./dist/async-work/submission/index.js"
 		},
 		"./browser/focus": {
 			"types": "./dist/browser/focus/index.d.ts",
@@ -155,7 +160,7 @@
 	},
 	"devDependencies": {
 		"@noble/hashes": "^2.4.0",
-		"@sjcx/repo-tooling": "0.0.1-pre.2",
+		"@sjcx/repo-tooling": "0.0.1-pre.3",
 		"effect": "^4.2.1",
 		"typescript": "^7.0.2"
 	},

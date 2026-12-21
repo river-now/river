@@ -1,4 +1,5 @@
 import * as Cause from "effect/Cause";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Result from "effect/Result";
@@ -7,29 +8,41 @@ import type { SearchObjectShape } from "../protocol/search.ts";
 import { mergeSearchInput } from "../protocol/search.ts";
 import type { DocumentAttrs } from "../protocol/wire.ts";
 import { recordPreparedChain } from "./client-loaders.ts";
-import type {
-	CommittedFrame,
-	CoreSlices,
-	RouteEntry,
-	FrameError,
-} from "./core-state.ts";
+import type { CommittedFrame, RouteEntry, FrameError } from "./core-state.ts";
 import type { ClientCtx } from "./ctx.ts";
+import { RevalidationError } from "./errors.ts";
 import { reportFailure } from "./events.ts";
 import type { RuntimeApp } from "./generated-types.ts";
 import type { AnyPatternMatch } from "./generated-types.ts";
+import { mountedEntry, sameHistoryEntry } from "./history.ts";
 import type {
 	HostStylesheetSet,
 	HostDocumentPlan,
+	HostHistoryEntry,
+	HostHistoryFailure,
 	HostHistoryWrite,
 	HostScrollTarget,
 } from "./host.ts";
+import { runHistoryEffect, runHostEffect } from "./host.ts";
+import { projectInvalidatedEntries } from "./immediate-reconciliation.ts";
 import { retainLayerResources } from "./layer-resources.ts";
+import { resumePageWork } from "./nav.ts";
 import type { PreparedPage } from "./prepare.ts";
+import { managedDocumentAttrs } from "./presentation.ts";
+import type {
+	FrameSource,
+	MountedUpdate,
+	Presentation,
+} from "./presentation.ts";
+import { bindFreshness, releaseFreshness } from "./refresh-waiters.ts";
 import { refreshCommittedViews } from "./refresh.ts";
-import { holdRouteCacheWrite, retireAllRouteCache } from "./route-cache.ts";
-import { checkScopeClosed } from "./runtime.ts";
-import { getCoreState, updateState } from "./state.ts";
+import { retireDocumentReads, retireMountedPageReads } from "./revalidation.ts";
+import { prepareRouteRetirement, retireRouteReads } from "./route-cache.ts";
+import { closeScope } from "./runtime.ts";
+import { getCoreState, publishPageState } from "./state.ts";
 import { readDestination } from "./targets.ts";
+import type { FramePublication } from "./transitions.ts";
+import { installClientEvent } from "./transitions.ts";
 import type { CommitReason } from "./types.ts";
 
 /** Apply local search to the visible matches without changing the inputs that produced the loaders' outputs. */
@@ -89,34 +102,39 @@ export function selectStylesheets(
 
 export type CommitFailure =
 	| {
-			readonly stage: "commit";
-			readonly cause: unknown;
+			readonly stage: "superseded";
+			readonly cause: Error;
+			readonly interruptedEntry?: HostHistoryEntry | undefined;
 	  }
+	| ({
+			readonly stage: "commit";
+	  } & HostHistoryFailure)
 	| {
 			readonly stage: "document";
 			/** False when pre-mutation document validation failed before history or presentation changed. */
 			readonly historyWritten: boolean;
+			/** Unpublished entry when the host changed before the document failed. */
+			readonly interruptedEntry?: HostHistoryEntry;
 			readonly cause: unknown;
 	  };
 
 type CommitInput = {
 	readonly prepared: PreparedPage;
+	readonly source: FrameSource;
+	/** A direct navigation reserves its frame before it retires the previous candidate. */
+	readonly reservation?: symbol;
 	/** The destination, including its hash. */
 	readonly href: string;
 	readonly historyState: unknown;
 	readonly reason: CommitReason;
-	/** `skip` leaves the host document untouched: initial server markup already reflects it. */
-	readonly documentUpdate: "apply" | "skip";
+	/** `skip` checks only the active styles. Data-only edits retain the installed set. */
+	readonly documentUpdate: "apply" | "skip" | "retain";
 	/** Attributes already present on the document when applying a replacement frame before any prior frame committed. */
 	readonly previousDocumentAttrs?: DocumentAttrs;
-	readonly historyEntry: HostHistoryWrite;
+	readonly historyEntry:
+		| HostHistoryWrite
+		| { readonly kind: "keep"; readonly entry: HostHistoryEntry };
 	readonly scrollIntent: HostScrollTarget | undefined;
-	/** Fields that change in the same update that sets the frame. */
-	readonly stateFields: Partial<CoreSlices> & {
-		readonly lifecycle?: "ready";
-	};
-	/** Finalizes operation ownership before synchronous frame and state subscribers run, optionally supplying additional state fields for the atomic publication. */
-	readonly beforePublishFn?: () => Partial<CoreSlices> | void;
 };
 
 /** Maps Effects created by `awaitFrameCommit` back to their target revision so `confirmFrameCommit` can settle them synchronously. */
@@ -137,24 +155,28 @@ function reuseEntry(entries: {
 		return next;
 	}
 	const params = compareValuesForStructuralEquality({
+		propertyOrder: "compare",
 		left: prevMatch.params,
 		right: nextMatch.params,
 	})
 		? prevMatch.params
 		: nextMatch.params;
 	const splatValues = compareValuesForStructuralEquality({
+		propertyOrder: "compare",
 		left: prevMatch.splatValues,
 		right: nextMatch.splatValues,
 	})
 		? prevMatch.splatValues
 		: nextMatch.splatValues;
 	const input = compareValuesForStructuralEquality({
+		propertyOrder: "compare",
 		left: prevMatch.input,
 		right: nextMatch.input,
 	})
 		? prevMatch.input
 		: nextMatch.input;
 	const serverOutput = compareValuesForStructuralEquality({
+		propertyOrder: "compare",
 		left: prevMatch.serverOutput,
 		right: nextMatch.serverOutput,
 	})
@@ -175,25 +197,17 @@ function reuseEntry(entries: {
 	const layerResources = keepPreviousResources
 		? previous.layerResources
 		: next.layerResources;
-	const canReuseOutput =
-		keepPreviousResources ||
-		(!previous.layerResources.used && !next.layerResources.used);
-	const clientOutput =
-		canReuseOutput &&
-		compareValuesForStructuralEquality({
-			left: prevMatch.clientOutput,
-			right: nextMatch.clientOutput,
-		})
-			? prevMatch.clientOutput
-			: nextMatch.clientOutput;
+	// A client loader can return any application object, including a proxy
+	// or a resource with private state. Only the loader can reuse that value.
+	const clientOutput = nextMatch.clientOutput;
 	if (
 		previous.view === next.view &&
 		previous.hasClientLoader === next.hasClientLoader &&
 		params === prevMatch.params &&
 		splatValues === prevMatch.splatValues &&
-		input === prevMatch.input &&
-		serverOutput === prevMatch.serverOutput &&
-		clientOutput === prevMatch.clientOutput &&
+		Object.is(input, prevMatch.input) &&
+		Object.is(serverOutput, prevMatch.serverOutput) &&
+		Object.is(clientOutput, prevMatch.clientOutput) &&
 		layerResources === previous.layerResources
 	) {
 		return previous;
@@ -218,7 +232,7 @@ function registerFrameCommitWaiter(
 	revision: number,
 	callbackFn: (outcome: "confirmed" | "disposed") => void,
 ): () => void {
-	if (ctx.acknowledgedRevision >= revision) {
+	if (ctx.decisions.presentation.acknowledged >= revision) {
 		callbackFn("confirmed");
 		return () => undefined;
 	}
@@ -226,21 +240,15 @@ function registerFrameCommitWaiter(
 		callbackFn("disposed");
 		return () => undefined;
 	}
-	let waiters = ctx.frameCommitWaiters.get(revision);
-	if (waiters === undefined) {
-		waiters = new Set();
-		ctx.frameCommitWaiters.set(revision, waiters);
-	}
-	waiters.add(callbackFn);
+	installClientEvent(ctx, {
+		kind: "presentation",
+		event: { kind: "observe", revision, waiter: callbackFn },
+	});
 	return () => {
-		const bucket = ctx.frameCommitWaiters.get(revision);
-		if (bucket === undefined) {
-			return;
-		}
-		bucket.delete(callbackFn);
-		if (bucket.size === 0) {
-			ctx.frameCommitWaiters.delete(revision);
-		}
+		installClientEvent(ctx, {
+			kind: "presentation",
+			event: { kind: "withdraw", revision, waiter: callbackFn },
+		});
 	};
 }
 
@@ -249,23 +257,30 @@ function applyScrollAndFocusForRevision(
 	revision: number,
 ): void {
 	const { frame, lifecycle } = getCoreState(ctx);
-	const scroll = ctx.scrollApplication;
 	if (
 		lifecycle !== "ready" ||
 		frame === undefined ||
 		frame.revision !== revision ||
 		frame.scrollIntent === undefined ||
-		scroll.kind !== "pending" ||
-		scroll.revision !== revision
+		installClientEvent(ctx, {
+			kind: "presentation",
+			event: { kind: "apply-scroll", revision },
+		}).kind !== "apply-scroll"
 	) {
 		return;
 	}
-	ctx.scrollApplication = { kind: "applied", revision };
-	const applied = ctx.host.applyScrollAndFocus({
+	applyScrollAndFocus(ctx, {
 		target: frame.scrollIntent,
 		moveFocus:
 			frame.commitReason === "nav" || frame.commitReason === "popstate",
 	});
+}
+
+export function applyScrollAndFocus(
+	ctx: ClientCtx,
+	input: Parameters<ClientCtx["host"]["applyScrollAndFocus"]>[0],
+): void {
+	const applied = runHostEffect(() => ctx.host.applyScrollAndFocus(input));
 	if (Result.isFailure(applied)) {
 		reportFailure(ctx, "nav", applied.failure);
 	}
@@ -298,25 +313,23 @@ export function awaitFrameCommit(
 
 /** Waiting for presentation cannot block unmount. Departing outputs stay
  * owned by the client until the renderer has finished unmounting. */
-export function interruptFrameCommitWaiters(ctx: ClientCtx): void {
-	for (const waiters of ctx.frameCommitWaiters.values()) {
-		for (const notify of waiters) {
+export function interruptFrameCommitWaiters(presentation: Presentation): void {
+	for (const target of presentation.pending.values()) {
+		for (const notify of target.waiters) {
 			notify("disposed");
 		}
 	}
-	ctx.frameCommitWaiters.clear();
 }
 
-/**
- * Releases all departing output closures that are still awaiting commit
- * confirmation during client teardown strictly after the renderer unmounts.
- */
-export function releaseAllUnreleasedOutputs(ctx: ClientCtx): void {
-	const pending = Array.from(ctx.unreleasedDepartingOutputs.values());
-	ctx.unreleasedDepartingOutputs.clear();
-	for (const release of pending) {
-		release();
+/** Release all outputs after the renderer has unmounted. */
+export function releaseFrameOutputs(
+	presentation: Presentation,
+	frame: CommittedFrame | undefined,
+): void {
+	for (const target of presentation.pending.values()) {
+		target.releaseDeparting?.();
 	}
+	frame?.releaseOutputs();
 }
 
 /**
@@ -326,36 +339,58 @@ export function releaseAllUnreleasedOutputs(ctx: ClientCtx): void {
  * for `revision`.
  */
 export function confirmFrameCommit(ctx: ClientCtx, revision: number): void {
-	if (
-		getCoreState(ctx).lifecycle !== "ready" ||
-		!Number.isSafeInteger(revision) ||
-		revision > ctx.frameRevision ||
-		revision <= ctx.acknowledgedRevision
-	) {
+	const decision = installClientEvent(ctx, {
+		kind: "presentation",
+		event: { kind: "acknowledge", revision },
+	});
+	if (decision.kind !== "release") {
 		return;
 	}
-	ctx.acknowledgedRevision = revision;
-	for (const [rev, release] of ctx.unreleasedDepartingOutputs) {
-		if (rev > revision) {
-			break;
-		}
-		ctx.unreleasedDepartingOutputs.delete(rev);
-		release();
+	// The transition detached every covered revision before any release or
+	// observer can synchronously publish another frame or dispose the client.
+	for (const target of decision.confirmed) {
+		target.releaseDeparting?.();
 	}
-	const readyRevisions = [...ctx.frameCommitWaiters.keys()]
-		.filter((rev) => rev <= ctx.acknowledgedRevision)
-		.sort((left, right) => left - right);
-	for (const rev of readyRevisions) {
-		const waiters = ctx.frameCommitWaiters.get(rev);
-		if (waiters === undefined) {
-			continue;
-		}
-		ctx.frameCommitWaiters.delete(rev);
-		for (const notify of Array.from(waiters)) {
+	for (const target of decision.confirmed) {
+		for (const notify of target.waiters) {
 			notify("confirmed");
 		}
 	}
 	applyScrollAndFocusForRevision(ctx, revision);
+}
+
+function recoverDocument(ctx: ClientCtx, owner: symbol, cause: unknown): void {
+	// A callback may already have closed the initiating fiber. Drive the
+	// obligation synchronously while this writer still owns the host.
+	const reloaded = runHostEffect(() => ctx.host.reloadDocument());
+	const recovery = installClientEvent(ctx, {
+		kind: "presentation",
+		event: {
+			kind: "document-recovery",
+			owner,
+			outcome: Result.isSuccess(reloaded) ? "accepted" : "refused",
+		},
+	});
+	const exit = Exit.fail(new RevalidationError({ reason: "page", cause }));
+	if (recovery.kind === "retire-document") {
+		retireDocumentReads(ctx, { exit });
+	} else if (recovery.kind === "retire-mounted") {
+		retireMountedPageReads(ctx, { skipRevalidate: true, exit })();
+	}
+	reportFailure(ctx, "nav", cause);
+	if (Result.isFailure(reloaded)) {
+		reportFailure(ctx, "nav", reloaded.failure);
+	}
+}
+
+function supersededCommit(
+	interruptedEntry?: HostHistoryEntry,
+): Result.Result<CommittedFrame, CommitFailure> {
+	return Result.fail({
+		stage: "superseded",
+		cause: new Error("The frame lost permission to publish."),
+		interruptedEntry,
+	});
 }
 
 /**
@@ -370,20 +405,102 @@ export function commitFrame(
 	ctx: ClientCtx,
 	input: CommitInput,
 ): Result.Result<CommittedFrame, CommitFailure> {
+	const result = commitReservedFrame(ctx, input);
+	// A failed navigation still owns any movement until it records the
+	// interrupted entry and settles recovery. The other writers can release
+	// deferred requests as soon as the visible frame and host agree.
+	if (
+		Result.isSuccess(result) ||
+		ctx.decisions.navigation.kind === "idle" ||
+		(input.source.kind !== "navigation" &&
+			input.source.kind !== "immediate" &&
+			input.source.kind !== "local")
+	) {
+		resumePageWork(ctx);
+	}
+	return result;
+}
+
+export function clearSessionDocument(
+	ctx: ClientCtx,
+	previousDocumentAttrs: DocumentAttrs | undefined,
+): void {
+	const host = ctx.host;
+	if (
+		previousDocumentAttrs === undefined ||
+		host.moduleDelivery === "bundled"
+	) {
+		return;
+	}
+	const cleared = runHostEffect(() => {
+		const plan = host.planDocumentUpdate({
+			head: [],
+			previousDocumentAttrs,
+			nextDocumentAttrs: { html: {}, head: {}, body: {} },
+			stylesheets: [],
+		});
+		return Result.isFailure(plan)
+			? Result.fail(plan.failure)
+			: host.applyDocumentUpdate(plan.success);
+	});
+	if (Result.isFailure(cleared)) {
+		reportFailure(ctx, "client-output-cleanup", cleared.failure);
+	}
+}
+
+function commitReservedFrame(
+	ctx: ClientCtx,
+	input: CommitInput,
+): Result.Result<CommittedFrame, CommitFailure> {
 	const previous = getCoreState(ctx).frame;
 	const { prepared } = input;
+	const owner = input.reservation ?? Symbol();
+	if (
+		(input.source.kind !== "current" &&
+			prepared.generation !== ctx.generation) ||
+		(input.reservation === undefined
+			? installClientEvent(ctx, {
+					kind: "presentation",
+					event: { kind: "reserve", owner, source: input.source },
+				}).kind !== "reserved"
+			: ctx.decisions.presentation.reservation?.owner !== owner ||
+				ctx.decisions.presentation.reservation.source !== input.source)
+	) {
+		return supersededCommit();
+	}
+	function abandon(cause: unknown): boolean {
+		const outcome = installClientEvent(ctx, {
+			kind: "presentation",
+			event: { kind: "abandon", owner },
+		});
+		if (outcome.kind !== "reload-document") {
+			return outcome.kind === "abandoned" && outcome.historyWritten;
+		}
+		recoverDocument(ctx, owner, cause);
+		return outcome.historyWritten;
+	}
 	// Phase 1: validate and plan document updates with zero history or host mutation.
 	let documentPlan: HostDocumentPlan | undefined;
-	const selected = selectStylesheets(prepared, prepared.error);
+	const selected =
+		input.documentUpdate === "retain" && previous !== undefined
+			? Result.succeed(previous.stylesheets)
+			: selectStylesheets(prepared, prepared.error);
 	if (Result.isFailure(selected)) {
 		return Result.fail({
 			stage: "document",
-			historyWritten: false,
+			historyWritten: abandon(selected.failure),
 			cause: selected.failure,
 		});
 	}
 	const stylesheets = selected.success;
-	const stylesheetsOnly = input.documentUpdate === "skip";
+	const ownership = ctx.decisions.presentation.documentOwnership;
+	const previousDocumentAttrs =
+		ownership.kind === "unpublished"
+			? managedDocumentAttrs(ownership)
+			: (previous?.documentAttrs ??
+				input.previousDocumentAttrs ??
+				prepared.documentAttrs);
+	const stylesheetsOnly = input.documentUpdate !== "apply";
 	const current = previous?.stylesheets ?? prepared.stylesheets;
 	if (
 		ctx.host.moduleDelivery !== "bundled" &&
@@ -391,99 +508,291 @@ export function commitFrame(
 			current.length !== stylesheets.length ||
 			stylesheets.some((sheet, index) => sheet !== current[index]))
 	) {
-		const planned = ctx.host.planDocumentUpdate({
-			head: prepared.head,
-			previousDocumentAttrs:
-				previous?.documentAttrs ??
-				input.previousDocumentAttrs ??
-				prepared.documentAttrs,
-			nextDocumentAttrs: prepared.documentAttrs,
-			stylesheets,
-			stylesheetsOnly,
+		const host = ctx.host;
+		const planned = runHostEffect(() => {
+			return host.planDocumentUpdate({
+				head: prepared.head,
+				previousDocumentAttrs,
+				nextDocumentAttrs: prepared.documentAttrs,
+				stylesheets,
+				stylesheetsOnly,
+			});
 		});
 		if (Result.isFailure(planned)) {
 			return Result.fail({
 				stage: "document",
-				historyWritten: false,
+				historyWritten: abandon(planned.failure),
 				cause: planned.failure,
 			});
 		}
 		documentPlan = planned.success;
 	}
-	// Phase 2: write history before applying live document mutations so a rejected
-	// history write leaves presentation untouched and raw head scripts observe
-	// the destination URL.
-	const written = ctx.host.writeHistoryEntry({
-		href: input.href,
-		historyState: input.historyState,
-		historyEntry: input.historyEntry,
-	});
-	if (Result.isFailure(written)) {
-		return Result.fail({ stage: "commit", cause: written.failure });
-	}
-	const entry = written.success;
-	if (documentPlan !== undefined && ctx.host.moduleDelivery !== "bundled") {
-		const applied = ctx.host.applyDocumentUpdate(documentPlan);
-		if (Result.isFailure(applied)) {
-			return Result.fail({
-				stage: "document",
-				historyWritten: true,
-				cause: applied.failure,
-			});
-		}
-	}
-	const entries = prepared.entries.map((routeEntry, index) => {
-		const earlier =
-			previous?.generation === prepared.generation
-				? previous.entries[index]
-				: undefined;
-		return earlier === undefined
-			? routeEntry
-			: reuseEntry({ previous: earlier, next: routeEntry });
-	});
+	const entries =
+		input.documentUpdate === "retain"
+			? prepared.entries
+			: prepared.entries.map((routeEntry, index) => {
+					const earlier =
+						previous?.generation === prepared.generation
+							? previous.entries[index]
+							: undefined;
+					return earlier === undefined
+						? routeEntry
+						: reuseEntry({ previous: earlier, next: routeEntry });
+				});
 	const clientOnlySearchShapes: Array<SearchObjectShape> = [];
 	for (const record of prepared.records) {
 		if (record.clientOnlySearchShape !== undefined) {
 			clientOnlySearchShapes.push(record.clientOnlySearchShape);
 		}
 	}
+	const historyEntry = input.historyEntry;
+	if (historyEntry.kind !== "keep" && historyEntry.expected !== undefined) {
+		const observed = runHostEffect(() => ctx.host.readHistoryEntry());
+		if (
+			Result.isFailure(observed) ||
+			!sameHistoryEntry({
+				expected: historyEntry.expected,
+				observed: observed.success,
+			})
+		) {
+			const cause = Result.isFailure(observed)
+				? observed.failure
+				: new Error(
+						"The expected history entry changed before the write.",
+					);
+			abandon(cause);
+			return input.source.kind === "refresh" && Result.isSuccess(observed)
+				? supersededCommit()
+				: Result.fail({ stage: "commit", cause });
+		}
+	}
+	// Phase 2: write history before applying live document mutations so a rejected
+	// history write leaves presentation untouched and raw head scripts observe
+	// the destination URL.
+	if (
+		installClientEvent(ctx, {
+			kind: "presentation",
+			event: { kind: "write-history", owner },
+		}).kind !== "write-history"
+	) {
+		return supersededCommit();
+	}
+	const written =
+		historyEntry.kind === "keep"
+			? Result.succeed(historyEntry.entry)
+			: runHistoryEffect(() => {
+					return ctx.host.writeHistoryEntry({
+						href: input.href,
+						historyState: input.historyState,
+						historyEntry,
+					});
+				});
+	if (Result.isFailure(written)) {
+		const { cause, unrestored } = written.failure;
+		abandon(cause);
+		return Result.fail({
+			stage: "commit",
+			cause,
+			...(unrestored === undefined ? {} : { unrestored }),
+		});
+	}
+	const entry = written.success;
+	if (
+		(historyEntry.kind === "adopt" || historyEntry.kind === "boot") &&
+		(entry.href !== input.href ||
+			(historyEntry.expected.entryKey !== undefined &&
+				entry.entryKey !== historyEntry.expected.entryKey))
+	) {
+		// The host checked user state before serialization. A clone may
+		// contain new object identities, and adoption can assign a first key.
+		const cause = new Error("The host adopted a different history entry.");
+		abandon(cause);
+		return input.source.kind === "refresh"
+			? supersededCommit()
+			: Result.fail({ stage: "commit", cause });
+	}
+	const documentUpdate =
+		documentPlan === undefined
+			? undefined
+			: {
+					previous: previousDocumentAttrs,
+					next: prepared.documentAttrs,
+					stylesheetsOnly,
+				};
+	const outcome = installClientEvent(ctx, {
+		kind: "presentation",
+		event: {
+			kind: "history-written",
+			owner,
+			departure: previous?.revision ?? 0,
+			documentUpdate,
+		},
+	});
+	if (outcome.kind !== "history-written") {
+		// An invalidation can defer retirement, or a new navigation can
+		// supersede this writer. Only the still-visible departure needs help.
+		return supersededCommit(
+			outcome.kind === "recover-history" &&
+				(input.historyEntry.kind === "write" ||
+					input.historyEntry.kind === "adopt")
+				? entry
+				: undefined,
+		);
+	}
+	if (
+		documentUpdate !== undefined &&
+		documentPlan !== undefined &&
+		ctx.host.moduleDelivery !== "bundled"
+	) {
+		const host = ctx.host;
+		const applied = runHostEffect(() =>
+			host.applyDocumentUpdate(documentPlan),
+		);
+		// A script can end the session during this synchronous host call.
+		// The writer must clear the document after the host finishes mutating it.
+		if (
+			ctx.decisions.presentation.documentOwnership.kind ===
+			"session-ended"
+		) {
+			clearSessionDocument(ctx, managedDocumentAttrs(documentUpdate));
+			return supersededCommit();
+		}
+		if (Result.isFailure(applied)) {
+			if (!abandon(applied.failure)) {
+				return supersededCommit(entry);
+			}
+			return Result.fail({
+				stage: "document",
+				historyWritten: true,
+				interruptedEntry: entry,
+				cause: applied.failure,
+			});
+		}
+	}
 	const takesHostEntry =
 		input.historyEntry.kind === "adopt" ||
 		input.historyEntry.kind === "boot";
 	const href = takesHostEntry ? entry.href : input.href;
-	// A renderer can present several revisions of one navigation together.
-	// Transfer an unconsumed request to the latest in-place revision only.
-	const pendingScroll =
-		input.historyEntry.kind === "keep" &&
-		ctx.scrollApplication.kind === "pending" &&
-		previous?.revision === ctx.scrollApplication.revision
-			? previous.scrollIntent
-			: undefined;
+	const publication = installClientEvent(ctx, {
+		kind: "publish",
+		writer: prepared.cacheWrite.owner,
+		readSequence: prepared.readSequence,
+		failed: prepared.error !== undefined,
+		routes:
+			previous !== undefined &&
+			previous.assetBuildId !== prepared.assetBuildId
+				? prepareRouteRetirement(undefined, prepared.cacheWrite)
+				: undefined,
+		event: {
+			kind: "publish",
+			owner,
+			releaseDeparting: previous?.releaseOutputs,
+			scroll:
+				input.scrollIntent !== undefined
+					? "new"
+					: input.historyEntry.kind === "keep"
+						? "transfer"
+						: "none",
+		},
+	});
+	if (publication === undefined) {
+		const cause = new Error(
+			"The page was invalidated during its document update.",
+		);
+		if (
+			abandon(cause) &&
+			(documentPlan !== undefined || historyEntry.kind !== "keep")
+		) {
+			// Head scripts can already have run. Restoring history alone
+			// cannot make this document represent the old page again.
+			return Result.fail({
+				stage: "document",
+				historyWritten: true,
+				interruptedEntry: entry,
+				cause,
+			});
+		}
+		return supersededCommit(entry);
+	}
+	if (publication.render === "preserve" && previous !== undefined) {
+		const frame = {
+			...previous,
+			stylesheets,
+			error: prepared.error,
+			records: prepared.records,
+			immediatePacks: prepared.immediatePacks,
+		};
+		publishPageState(ctx, { frame });
+		return Result.succeed(frame);
+	}
+	const publishedEntries =
+		publication.source.kind === "local"
+			? projectInvalidatedEntries(ctx, {
+					entries,
+					records: prepared.records,
+					readSequence: prepared.readSequence,
+				})
+			: entries;
 	const frame: CommittedFrame = {
 		...prepared,
+		releaseOutputs: retainLayerResources(publishedEntries),
 		stylesheets,
 		destination: readDestination(new URL(href)),
-		revision: ++ctx.frameRevision,
+		revision: publication.revision,
 		href,
 		historyState: takesHostEntry ? entry.userState : input.historyState,
 		entryKey: entry.entryKey,
+		historyStateRevision: entry.stateRevision,
 		entryPosition: entry.position,
 		entryNavigationIndex: entry.navigationIndex,
-		entries,
+		entries: publishedEntries,
 		commitReason: input.reason,
 		clientOnlySearchShapes,
-		scrollIntent: input.scrollIntent ?? pendingScroll,
+		scrollIntent: publication.transferScroll
+			? previous?.scrollIntent
+			: input.scrollIntent,
 	};
 
-	if (
-		previous !== undefined &&
-		frame.assetBuildId !== previous.assetBuildId
-	) {
-		ctx.clientLoaderRegistry.clearDeployment();
-		ctx.immediatePacks.clear();
-		retireAllRouteCache(ctx, frame.cacheWrite);
+	const observers =
+		publication.freshness === undefined
+			? undefined
+			: bindFreshness(
+					publication.freshness,
+					frame.error === undefined
+						? Exit.succeed({ kind: "revalidated" })
+						: Exit.fail(
+								new RevalidationError({
+									reason: "page",
+									cause: frame.error.error,
+								}),
+							),
+				);
+	const result = publishFrame(ctx, frame, publication);
+	if (Result.isFailure(result)) {
+		if (
+			installClientEvent(ctx, {
+				kind: "presentation",
+				event: {
+					kind: "confirmation-failed",
+					owner,
+					revision: frame.revision,
+					source: publication.source,
+				},
+			}).kind === "reload-document"
+		) {
+			recoverDocument(ctx, owner, result.failure.cause);
+		}
+		observers?.deliver(
+			Exit.fail(
+				new RevalidationError({
+					reason: "page",
+					cause: result.failure.cause,
+				}),
+			),
+		);
+	} else {
+		observers?.deliver();
 	}
-	const result = publishFrame(ctx, frame, input);
 	if (
 		Result.isSuccess(result) &&
 		frame.readSequence !== previous?.readSequence
@@ -500,78 +809,104 @@ export function commitFrame(
 	return result;
 }
 
-/** A render failure retires layers just like navigation, without changing history. */
-export function commitRenderFailure(
+/** Keep history and scroll on a change to the mounted frame. The reservation
+ * includes the exact revision from which the change was derived. */
+export function commitMountedFrame(
 	ctx: ClientCtx,
-	current: CommittedFrame,
-	error: FrameError,
-	stylesheets: HostStylesheetSet,
+	input: {
+		readonly current: CommittedFrame;
+		readonly prepared: PreparedPage;
+		readonly update: MountedUpdate;
+	},
 ): Result.Result<CommittedFrame, CommitFailure> {
-	return publishFrame(
-		ctx,
-		{
-			...current,
-			revision: ++ctx.frameRevision,
-			entries: current.entries.slice(0, error.positionIndex),
-			error,
-			stylesheets,
-			scrollIntent:
-				ctx.scrollApplication.kind === "pending" &&
-				ctx.scrollApplication.revision === current.revision
-					? current.scrollIntent
-					: undefined,
+	const { current, update } = input;
+	return commitFrame(ctx, {
+		source: { kind: "current", revision: current.revision, update },
+		prepared: input.prepared,
+		documentUpdate:
+			update.kind === "server"
+				? "apply"
+				: update.kind === "data" ||
+					  update.kind === "layer" ||
+					  update.kind === "asset-metadata"
+					? "retain"
+					: "skip",
+		href: current.href,
+		historyState: current.historyState,
+		reason: current.commitReason,
+		historyEntry: {
+			kind: "keep",
+			entry: mountedEntry(current),
 		},
-		{ stateFields: {} },
-	);
+		scrollIntent: undefined,
+	});
 }
 
 /** Retain the new frame before publication, release the previous frame after acknowledgment. */
 function publishFrame(
 	ctx: ClientCtx,
 	frame: CommittedFrame,
-	input: Pick<CommitInput, "stateFields" | "beforePublishFn">,
+	publication: FramePublication,
 ): Result.Result<CommittedFrame, CommitFailure> {
-	const releaseNextOutputs = retainLayerResources(frame.entries);
-	const releasePreviousOutputs = ctx.releaseFrameOutputs;
-	ctx.releaseFrameOutputs = releaseNextOutputs;
-	ctx.scrollApplication =
-		frame.scrollIntent === undefined
-			? { kind: "unavailable" }
-			: { kind: "pending", revision: frame.revision };
-
-	// Any later presentation also confirms these views have departed.
-	// A failed renderer acknowledgment alone never proves unmount.
-	if (input.stateFields.lifecycle !== "ready") {
-		ctx.unreleasedDepartingOutputs.set(
-			frame.revision,
-			releasePreviousOutputs,
-		);
+	// The host accepted this commit. Withdraw old ownership before publishing,
+	// then run the detached finalizers with the new frame visible. They can
+	// synchronously invalidate the incoming read.
+	const replaced = publication.departingReconciliation;
+	const retarget = publication.retargetRefresh;
+	const wake = retarget?.locationChanged;
+	if (retarget !== undefined) {
+		retarget.locationChanged = Deferred.makeUnsafe<void>();
 	}
-
-	// Cleanup can synchronously invalidate the incoming read after its scope
-	// closes but before the frame becomes visible to invalidation.
-	const releaseWrite =
-		getCoreState(ctx).frame?.cacheWrite === frame.cacheWrite
-			? undefined
-			: holdRouteCacheWrite(ctx, frame.cacheWrite);
+	const deploymentChanged = publication.routes !== undefined;
+	if (deploymentChanged) {
+		ctx.clientLoaderRegistry.clearDeployment();
+	}
+	const releasePacks = deploymentChanged
+		? ctx.immediatePacks.retire()
+		: undefined;
+	const releaseRoutes = deploymentChanged
+		? retireRouteReads(ctx, undefined, frame.cacheWrite, publication.routes)
+		: undefined;
 	const published = Result.try(() => {
-		const extraFields = input.beforePublishFn?.();
-		refreshCommittedViews(frame.entries);
-		updateState(ctx, (state) => {
-			const lifecycle = input.stateFields.lifecycle ?? state.lifecycle;
-			if (lifecycle === "pre-boot" || lifecycle === "booting") {
-				throw new Error("A boot commit must mark the client ready.");
-			}
-			return {
-				...state,
-				...input.stateFields,
-				...extraFields,
-				lifecycle,
-				frame,
-			};
+		const navigated =
+			publication.source.kind === "navigation" ||
+			publication.source.kind === "immediate" ||
+			publication.source.kind === "local";
+		publishPageState(ctx, {
+			frame,
+			...(navigated
+				? {
+						lastNavResult: Exit.succeed({
+							kind: "committed",
+							href: frame.href,
+						}),
+					}
+				: {}),
+			beforeNotifyFn: () => {
+				const current = getCoreState(ctx);
+				if (
+					current.lifecycle === "ready" &&
+					current.frame.revision === frame.revision
+				) {
+					refreshCommittedViews(current.frame.entries);
+				}
+			},
 		});
 	});
-	releaseWrite?.();
+	if (wake !== undefined) {
+		Deferred.doneUnsafe(wake, Effect.void);
+	}
+	if (replaced !== undefined) {
+		closeScope(replaced.scope);
+	}
+	if (publication.freshness !== undefined) {
+		releaseFreshness(
+			publication.freshness,
+			publication.source.kind === "refresh" ? "refresh" : "other",
+		);
+	}
+	releasePacks?.();
+	releaseRoutes?.();
 	if (Result.isFailure(published)) {
 		return Result.fail({
 			stage: "document",
@@ -580,14 +915,18 @@ function publishFrame(
 		});
 	}
 
-	if (getCoreState(ctx).frame === frame) {
-		ctx.immediatePacks.releaseUnmounted(frame);
-		if (frame.error !== undefined) {
-			ctx.activeImmediateReconciliation?.releaseHiddenWork(frame);
+	const current = getCoreState(ctx);
+	if (
+		current.lifecycle === "ready" &&
+		current.frame.revision === frame.revision
+	) {
+		ctx.immediatePacks.releaseUnmounted(current.frame);
+		if (current.frame.error !== undefined) {
+			ctx.decisions.reconciliation?.releaseHiddenWork(current.frame);
 		}
 	}
 
-	if (input.stateFields.lifecycle === "ready") {
+	if (publication.source.kind === "boot") {
 		// The first frame has no departing views. The renderer can confirm
 		// its initial presentation only after its root has mounted.
 		return Result.succeed(frame);
@@ -599,10 +938,18 @@ export function requestFrameConfirmation(
 	ctx: ClientCtx,
 	frame: CommittedFrame,
 ): Result.Result<CommittedFrame, CommitFailure> {
-	if (getCoreState(ctx).lifecycle === "disposed") {
+	// A subscriber can update CSS metadata without changing the rendered
+	// revision. The renderer must still confirm that revision exactly once.
+	const current = getCoreState(ctx);
+	if (
+		current.lifecycle !== "ready" ||
+		current.frame.revision !== frame.revision
+	) {
 		return Result.succeed(frame);
 	}
-	const ackResult = Result.try(() => ctx.renderer.awaitCommit?.(frame));
+	const ackResult = Result.try(() =>
+		ctx.renderer.awaitCommit?.(current.frame),
+	);
 	if (Result.isFailure(ackResult)) {
 		return Result.fail({
 			stage: "document",
@@ -636,7 +983,7 @@ export function requestFrameConfirmation(
 		void ack.then(
 			() => confirmFrameCommit(ctx, revision),
 			(cause) => {
-				if (!checkScopeClosed(ctx.scope)) {
+				if (ctx.decisions.lifecycle !== "disposed") {
 					reportFailure(ctx, "render", cause);
 				}
 			},

@@ -20,7 +20,7 @@ import type {
 	PendingNav,
 	RevalidationState,
 } from "./types.ts";
-import type { RendererNeutralViewDef } from "./views.ts";
+import type { RuntimeViewDef } from "./views.ts";
 
 export type Lifecycle = "pre-boot" | "booting" | "ready" | "disposed";
 
@@ -29,7 +29,7 @@ export type RouteEntry = {
 	/** The public form of this entry, which keeps its identity while the entry's values are unchanged. */
 	readonly match: AnyPatternMatch<RuntimeApp>;
 	/** The view's client definition; undefined for a view without one. */
-	readonly view: RendererNeutralViewDef | undefined;
+	readonly view: RuntimeViewDef | undefined;
 	/** A pending or settled client loader owns this output slot, even when the result is undefined. */
 	readonly hasClientLoader: boolean;
 	/** Route-scoped Effect `Scope` and `retainResource` ownership for this mounted layer. */
@@ -59,7 +59,7 @@ export type CoreFrame = Pick<
 	| "head"
 	| "documentAttrs"
 	| "stylesheets"
-	| "preparedAt"
+	| "preparedAtMillis"
 	| "readSequence"
 	| "records"
 	| "serverFailure"
@@ -68,6 +68,7 @@ export type CoreFrame = Pick<
 	readonly revision: number;
 	readonly href: string;
 	readonly historyState: unknown;
+	readonly historyStateRevision: string | undefined;
 	/** The history entry's key; undefined when the entry predates the client. */
 	readonly entryKey: string | undefined;
 	/** The history entry's position; undefined when Vorma did not write the entry. */
@@ -79,7 +80,7 @@ export type CoreFrame = Pick<
 	readonly clientOnlySearchShapes: ReadonlyArray<SearchObjectShape>;
 	/**
 	 * The scroll that the renderer applies once when the destination exists;
-	 * `ClientCtx.scrollApplication` records whether it was applied.
+	 * The presentation transition records whether it was applied.
 	 * For a frame that a navigation committed, the host resets focus with it
 	 * when commit confirmation runs (`confirmFrameCommit`).
 	 */
@@ -87,13 +88,15 @@ export type CoreFrame = Pick<
 };
 
 /** The engine keeps the prepared read's identity when it commits the page. */
-export type CommittedFrame = CoreFrame & PreparedPage;
+export type CommittedFrame = CoreFrame &
+	PreparedPage & { readonly releaseOutputs: () => void };
 
 /** The internal state record stored in `coreStateAtom`. Public atoms derive from it. */
 export type CoreSlices = {
 	readonly nav: PendingNav | undefined;
 	readonly lastNavResult: Exit.Exit<NavResult, NavError> | undefined;
 	readonly revalidation: RevalidationState;
+	readonly hasDeferredMutationRefresh: boolean;
 	readonly prefetches: ReadonlyArray<{ readonly href: string }>;
 	readonly apiEndpointCalls: ReadonlyArray<ActiveApiEndpointCall>;
 	readonly workIndicatorActive: boolean;
@@ -121,6 +124,7 @@ export const INITIAL_CORE_STATE: CoreState = {
 	frame: undefined,
 	nav: undefined,
 	lastNavResult: undefined,
+	hasDeferredMutationRefresh: false,
 	revalidation: {
 		phase: "idle",
 		lastResult: Option.none(),

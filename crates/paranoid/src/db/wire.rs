@@ -412,7 +412,6 @@ impl Request {
 		// Bound both the number of in-flight executions and the total request
 		// size. The budget includes repeated bindings in multi-statement SQL.
 		const MAX_COMMANDS: usize = u16::MAX as usize;
-		const MAX_BYTES: usize = (1 << 30) - 1;
 		let mut size = self
 			.bytes
 			.len()
@@ -425,7 +424,7 @@ impl Request {
 		}
 		if self.commands.len() == MAX_COMMANDS
 			|| parameters.len() > u16::MAX as usize
-			|| size > MAX_BYTES
+			|| size > MAX_WIRE_REQUEST_BYTES
 		{
 			return Err(DriverError::Encode(
 				"PostgreSQL pipeline exceeds its wire budget".into(),

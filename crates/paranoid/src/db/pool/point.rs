@@ -90,7 +90,7 @@ impl PoolInner {
 		&self,
 		label: &'static str,
 		mut statement: Statement,
-		validate: impl AsyncFnOnce(&mut Tx<'_, Write>, Option<PgRow>) -> Result<R, E>,
+		validate_fn: impl AsyncFnOnce(&mut Tx<'_, Write>, Option<PgRow>) -> Result<R, E>,
 	) -> Result<R, E> {
 		let observer = self
 			.operation_observer
@@ -143,6 +143,7 @@ impl PoolInner {
 			pool: PhantomData,
 			operation_observer: observer,
 			admission: None,
+			savepoint_owner: super::SavepointOwner::Application,
 			interrupted_statement,
 		};
 		let mut tx = Tx {
@@ -160,7 +161,7 @@ impl PoolInner {
 				Err(report(fault.into_driver_error()))
 			}
 			(_, Err(error)) => Err(report(error)),
-			(None, Ok(row)) => validate(&mut tx, row).await,
+			(None, Ok(row)) => validate_fn(&mut tx, row).await,
 			(Some(fault), Ok(_)) => Err(report(fault.into_driver_error())),
 		};
 		crate::db::finish_pool_owned_write_transaction_and_preserve_rollback_error(

@@ -119,18 +119,18 @@ impl fmt::Debug for DatabaseOperationObserver {
 }
 
 impl DatabaseOperationObserver {
-	/// Returns this observer with `hook` as its before-operation hook, which Paranoid invokes
+	/// Returns this observer with `hook_fn` as its before-operation hook, which Paranoid invokes
 	/// synchronously as each operation is recorded. The returned observer keeps the records of
-	/// this observer, and `hook` replaces an earlier before-operation hook.
+	/// this observer, and `hook_fn` replaces an earlier before-operation hook.
 	///
 	/// This lets a test inject a side effect (such as a concurrent racing write) at an
 	/// exact point in a multi-step database operation.
 	pub fn with_before_operation_hook(
 		self,
-		hook: impl Fn(DatabaseOperationRecord) + Send + Sync + 'static,
+		hook_fn: impl Fn(DatabaseOperationRecord) + Send + Sync + 'static,
 	) -> Self {
 		Self {
-			before_operation_hook: Some(Arc::new(hook)),
+			before_operation_hook: Some(Arc::new(hook_fn)),
 			..self
 		}
 	}
@@ -139,13 +139,13 @@ impl DatabaseOperationObserver {
 	/// operation and invoking any before-operation hook.
 	pub(crate) fn with_operation_fault_hook(
 		self,
-		hook: impl Fn(&DatabaseOperationRecord) -> Option<DatabaseOperationFault>
+		hook_fn: impl Fn(&DatabaseOperationRecord) -> Option<DatabaseOperationFault>
 		+ Send
 		+ Sync
 		+ 'static,
 	) -> Self {
 		Self {
-			operation_fault_hook: Some(Arc::new(hook)),
+			operation_fault_hook: Some(Arc::new(hook_fn)),
 			..self
 		}
 	}

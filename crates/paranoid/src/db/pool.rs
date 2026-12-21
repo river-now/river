@@ -1,7 +1,7 @@
 use super::portable_query::IntoOwnedSql;
 use super::transaction_ending::PendingTransactionEnding;
 use super::{
-	DatabaseError, DatabaseOperationKind, DatabaseOperationObserver, TransactionError,
+	BorrowedTx, DatabaseError, DatabaseOperationKind, DatabaseOperationObserver, TransactionError,
 	TransactionPhase,
 };
 use super::{
@@ -33,12 +33,15 @@ mod control;
 mod owned_transaction;
 mod point;
 mod reservoir;
+mod savepoint;
 mod statement_state;
 
 pub use config::{DatabaseTls, PoolConfig};
 use config::{client_connection_check_interval_millis, validate_and_build_connect_options};
 
 use owned_transaction::{BeginOwnedTransactionInput, OwnedTransaction, record_transaction_control};
+pub(crate) use savepoint::SavepointDisposition;
+use savepoint::SavepointOwner;
 use statement_state::StatementInterruption;
 pub(crate) use statement_state::{StatementInterruptionGuard, StatementInterruptionMarker};
 
@@ -71,6 +74,15 @@ pub(crate) enum BeforeCommitPhase {
 	ObserveWrites,
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) enum TransactionOutcome {
+	/// No COMMIT was attempted, or PostgreSQL rejected it.
+	#[default]
+	NotCommitted,
+	Committed,
+	Unknown,
+}
+
 /// Crate-internal cleanup or finalization hook executed on a [`Tx<'_, Write>`] immediately before
 /// `COMMIT`.
 pub(crate) trait BeforeCommitHook: Any + Send {
@@ -93,7 +105,7 @@ pub(crate) trait BeforeCommitHook: Any + Send {
 	) -> BoxFuture<'a, Result<(), DatabaseError>>;
 }
 
-type Admission = Option<Box<dyn Any + Send + Sync>>;
+type Admission = Option<Arc<dyn Any + Send + Sync>>;
 
 mod sealed {
 	use super::{
@@ -117,6 +129,7 @@ mod sealed {
 		pub(super) operation_observer: Option<DatabaseOperationObserver>,
 		// Application SQL may roll back to a savepoint that predates the installation lock.
 		pub(super) admission: super::Admission,
+		pub(super) savepoint_owner: super::SavepointOwner,
 		pub(super) interrupted_statement: Arc<StatementInterruption>,
 	}
 
@@ -408,6 +421,7 @@ impl PoolInner {
 		let inner = begun?;
 		Ok(TxInner {
 			admission: None,
+			savepoint_owner: SavepointOwner::Application,
 			inner,
 			pool: PhantomData,
 			operation_observer,
@@ -487,13 +501,13 @@ impl<M: AccessMode> Pool<M> {
 	/// [`Tx`] documents.
 	pub async fn run_read_transaction<R, E>(
 		&self,
-		work_fn: impl AsyncFnOnce(&mut Tx<'_, Read>) -> Result<R, E>,
+		work_fn: impl AsyncFnOnce(BorrowedTx<'_, '_, Read>) -> Result<R, E>,
 	) -> Result<R, TransactionError<E>> {
 		let mut tx = self
 			.begin_read_transaction()
 			.await
 			.map_err(TransactionError::Begin)?;
-		match work_fn(&mut tx).await {
+		match work_fn(BorrowedTx(&mut tx)).await {
 			Ok(value) => {
 				tx.rollback().await.map_err(TransactionError::Rollback)?;
 				Ok(value)
@@ -563,13 +577,13 @@ impl Pool<Write> {
 	/// connection, as [`Tx`] documents.
 	pub async fn run_write_transaction<R, E>(
 		&self,
-		work_fn: impl AsyncFnOnce(&mut Tx<'_, Write>) -> Result<R, E>,
+		work_fn: impl AsyncFnOnce(BorrowedTx<'_, '_, Write>) -> Result<R, E>,
 	) -> Result<R, TransactionError<E>> {
 		let mut tx = self
 			.begin_transaction()
 			.await
 			.map_err(TransactionError::Begin)?;
-		match work_fn(&mut tx).await {
+		match work_fn(BorrowedTx(&mut tx)).await {
 			Ok(value) => {
 				tx.commit().await.map_err(TransactionError::Commit)?;
 				Ok(value)
@@ -737,7 +751,7 @@ impl<'tx, M: AccessMode> Tx<'tx, M> {
 	}
 
 	pub(crate) fn remember_admission(&mut self, admission: impl Any + Send + Sync) {
-		self.tx_inner_mut().admission = Some(Box::new(admission));
+		self.tx_inner_mut().admission = Some(Arc::new(admission));
 	}
 
 	pub(super) fn tx_inner(&self) -> &TxInner<'tx> {
@@ -748,7 +762,7 @@ impl<'tx, M: AccessMode> Tx<'tx, M> {
 		M::tx_inner_mut(&mut self.storage)
 	}
 
-	pub(super) fn as_read_tx_mut(&mut self) -> &mut Tx<'tx, Read> {
+	pub(crate) fn as_read_tx_mut(&mut self) -> &mut Tx<'tx, Read> {
 		M::as_read_tx_mut(self)
 	}
 
@@ -827,7 +841,7 @@ impl<'tx, M: AccessMode> Tx<'tx, M> {
 
 	/// Executes an internal transaction-control statement (such as a savepoint) so failures
 	/// populate [`DatabaseError::phase`] with the exact [`TransactionPhase`].
-	pub(crate) async fn exec_transaction_control(
+	async fn exec_transaction_control(
 		&mut self,
 		label: &'static str,
 		phase: TransactionPhase,
@@ -1031,20 +1045,19 @@ impl<'tx, M: AccessMode> Tx<'tx, M> {
 }
 
 impl<'tx> Tx<'tx, Write> {
-	/// If the driver attempts a commit, it reports whether PostgreSQL confirmed
-	/// the commit even if the caller stopped waiting.
-	pub(crate) fn on_commit_result(&mut self, observer_fn: impl FnOnce(bool) + Send + 'static) {
-		self.tx_inner_mut().inner.on_commit_result(observer_fn);
+	/// Resolve the transaction even on rollback or caller abandonment.
+	pub(crate) fn on_transaction_outcome(
+		&mut self,
+		observer_fn: impl FnOnce(TransactionOutcome) + Send + 'static,
+	) {
+		self.tx_inner_mut()
+			.inner
+			.on_transaction_outcome(observer_fn);
 	}
 
 	/// Borrows this write transaction as a read transaction handle.
 	pub fn as_read(&self) -> &Tx<'tx, Read> {
 		&self.storage.read
-	}
-
-	/// Mutably borrows this write transaction as a read transaction handle.
-	pub fn as_read_mut(&mut self) -> &mut Tx<'tx, Read> {
-		&mut self.storage.read
 	}
 
 	/// Returns a mutable reference to the registered [`BeforeCommitHook`] of type `T`, inserting
@@ -1073,16 +1086,17 @@ impl<'tx> Tx<'tx, Write> {
 			.expect("just pushed hook of type T")
 	}
 
-	pub(crate) fn snapshot_before_commit_hooks(&self) -> Vec<Box<dyn BeforeCommitHook>> {
-		self.storage
-			.before_commit
-			.iter()
-			.map(|hook| hook.clone_box())
-			.collect()
-	}
-
-	pub(crate) fn restore_before_commit_hooks(&mut self, hooks: Vec<Box<dyn BeforeCommitHook>>) {
-		self.storage.before_commit = hooks;
+	/// Run finalizers before an owner's last database-clock check. The owner
+	/// must roll back on failure and perform no further application work.
+	pub(crate) async fn finalize_writes(&mut self) -> Result<(), DatabaseError> {
+		self.storage.before_commit.sort_by_key(|hook| hook.phase());
+		for hook in std::mem::take(&mut self.storage.before_commit) {
+			if self.statement_was_interrupted() {
+				break;
+			}
+			hook.run(self).await?;
+		}
+		Ok(())
 	}
 
 	/// Commits this transaction.
@@ -1110,35 +1124,28 @@ impl<'tx> Tx<'tx, Write> {
 	/// It returns the probe failure in the [`TransactionPhase::Commit`] phase, preserving any
 	/// rollback failure, so this method does not report a commit of an aborted transaction.
 	pub async fn commit(mut self) -> Result<(), DatabaseError> {
-		// Finalizers can still affect the transaction's visible write set.
-		self.storage.before_commit.sort_by_key(|hook| hook.phase());
-		for hook in std::mem::take(&mut self.storage.before_commit) {
+		if let Err(primary) = self.finalize_writes().await {
+			// A lost exchange has no confirmed session on which to roll back.
 			if self.statement_was_interrupted() {
-				break;
-			}
-			if let Err(primary) = hook.run(&mut self).await {
-				// A lost exchange has no confirmed session on which to roll back.
-				if self.statement_was_interrupted() {
-					return self
-						.into_tx_inner()
-						.inner
-						.discard(primary.into_commit_phase(false));
-				}
-				let rollback = record_transaction_control(
-					self.tx_inner().operation_observer.as_ref(),
-					DatabaseOperationKind::RollbackTransaction,
-					ROLLBACK_LABEL,
-					None,
-				);
 				return self
 					.into_tx_inner()
 					.inner
-					.rollback(
-						PendingTransactionEnding::rejected_commit_database_error(primary),
-						rollback,
-					)
-					.await;
+					.discard(primary.into_commit_phase(false));
 			}
+			let rollback = record_transaction_control(
+				self.tx_inner().operation_observer.as_ref(),
+				DatabaseOperationKind::RollbackTransaction,
+				ROLLBACK_LABEL,
+				None,
+			);
+			return self
+				.into_tx_inner()
+				.inner
+				.rollback(
+					PendingTransactionEnding::rejected_commit_database_error(primary),
+					rollback,
+				)
+				.await;
 		}
 		self.into_tx_inner().commit().await
 	}

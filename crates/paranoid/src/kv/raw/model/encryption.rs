@@ -14,9 +14,9 @@ use primitives_rs::secret_bytes::SecretBytes;
 
 use crate::ParanoidError;
 use crate::contract::constants as c;
-use crate::kv::entries::KvDomain;
+use crate::installation::layout::NativeCollection;
 use crate::kv::{AtomicMutationOutcome, RawLiveOrInitValue, StateTimestampMicros, Ttl};
-use crate::records::{RecordKey, RecordMetadata, RecordNamespace};
+use crate::records::{RecordKey, RecordMetadata};
 use primitives_rs::id::time_sortable::SortableId;
 
 fn append_u32_length_prefixed(out: &mut Vec<u8>, bytes: &[u8]) {
@@ -35,23 +35,16 @@ impl<'a> RecordEncryption<'a> {
 	pub(crate) fn raw(
 		keyset: &'a Keyset,
 		installation: SortableId,
-		namespace: &RecordNamespace,
+		collection: NativeCollection<'_>,
 		key: &RecordKey,
 	) -> Result<Self, ParanoidError> {
-		Self::new(
-			keyset,
-			installation,
-			KvDomain::EncryptedRaw,
-			namespace.as_bytes(),
-			key,
-			None,
-		)
+		Self::new(keyset, installation, collection, key, None)
 	}
 
 	pub(crate) fn document(
 		keyset: &'a Keyset,
 		installation: SortableId,
-		namespace: &RecordNamespace,
+		collection: NativeCollection<'_>,
 		key: &RecordKey,
 		header: &[u8],
 		version: i32,
@@ -59,8 +52,7 @@ impl<'a> RecordEncryption<'a> {
 		Self::new(
 			keyset,
 			installation,
-			KvDomain::EncryptedDocument,
-			namespace.as_bytes(),
+			collection,
 			key,
 			Some((header, version)),
 		)
@@ -69,8 +61,7 @@ impl<'a> RecordEncryption<'a> {
 	fn new(
 		keyset: &'a Keyset,
 		installation: SortableId,
-		domain: KvDomain,
-		namespace: &[u8],
+		NativeCollection { domain, namespace }: NativeCollection<'_>,
 		key: &RecordKey,
 		schema: Option<(&[u8], i32)>,
 	) -> Result<Self, ParanoidError> {
@@ -89,7 +80,7 @@ impl<'a> RecordEncryption<'a> {
 		let mut associated_data = Vec::with_capacity(len);
 		associated_data.extend_from_slice(c::RECORD_ASSOCIATED_DATA_HEADER);
 		associated_data.extend_from_slice(installation.as_bytes());
-		associated_data.extend_from_slice(&domain.as_i16().to_be_bytes());
+		associated_data.extend_from_slice(&domain.to_be_bytes());
 		append_u32_length_prefixed(&mut associated_data, namespace);
 		append_u32_length_prefixed(&mut associated_data, key.as_bytes());
 		if let Some((header, version)) = schema {

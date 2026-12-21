@@ -5,6 +5,9 @@
 //! one canonical definition for strings shared across Paranoid modules, sibling crates, and
 //! verification suites.
 
+// This budget covers SQL and all parameter bytes in one pipeline.
+pub(crate) const MAX_WIRE_REQUEST_BYTES: usize = (1 << 30) - 1;
+
 /// This table tracks the coherence protocol version and event retention.
 pub const TABLE_COHERENCE_STATE: &str = "paranoid_coherence_state_v1";
 /// This table identifies the native collections that Paranoid tracks.
@@ -18,9 +21,21 @@ pub(crate) const FUNCTION_PRUNE_COHERENCE: &str = "paranoid_prune_coherence_v1";
 pub(crate) const FUNCTION_MAINTAIN_COHERENCE: &str = "paranoid_maintain_coherence_v1";
 pub(crate) const TRIGGER_CAPTURE: &str = "paranoid_capture_v1";
 pub(crate) const TRIGGER_MAINTAIN_COHERENCE: &str = "paranoid_maintain_coherence_v1";
-pub(crate) const COHERENCE_VERSION: i16 = 1;
+// Version 1 compares the entire record namespace against the registration.
+// A scoped registration covers a logical collection prefix, so its writes
+// would silently escape capture under the earlier trigger.
+pub(crate) const COHERENCE_VERSION: i16 = 2;
 pub(crate) const COHERENCE_COUNTER: i16 = -1;
 pub(crate) const COHERENCE_SQL: i16 = -2;
+pub(crate) const MACHINE_REGISTRATION_VERSION: u8 = 1;
+// Version, optional source deadline, key count and length-prefixed keys,
+// followed by the source checkpoint. The two byte budgets are independent.
+pub(crate) const MACHINE_REGISTRATION_MAX_BYTES: usize = 2 * size_of::<u8>()
+	+ size_of::<i64>()
+	+ (1 + primitives_rs::coherence::MAX_DEPENDENCIES) * size_of::<u16>()
+	+ 2 * primitives_rs::coherence::MAX_EVIDENCE_BYTES;
+/// Identifies rollback scopes for an attempt and its alternatives.
+pub const ATTEMPT_LABEL: &str = "db.attempt";
 /// A complete snapshot delta or transaction report can contain at most this many events.
 pub const COHERENCE_EVENT_LIMIT: usize = 2_048;
 /// A maintenance pass deletes at most this many events.
@@ -33,6 +48,8 @@ pub const COHERENCE_REGISTER_LABEL: &str = "coherence.register";
 pub const COHERENCE_ACTIVATION_LABEL: &str = "coherence.activate";
 /// This label identifies reads of a snapshot and its changes.
 pub const COHERENCE_REFRESH_LABEL: &str = "coherence.refresh";
+/// This label identifies application SQL reads with declared dependencies.
+pub const COHERENCE_READ_SQL_LABEL: &str = "coherence.read_sql";
 /// This label identifies writes of application-defined invalidations.
 pub const COHERENCE_TOUCH_LABEL: &str = "coherence.touch";
 /// This label identifies reads of the transaction's write set.
@@ -183,9 +200,34 @@ pub const SQLSTATE_CANNOT_CONNECT_NOW: &str = "57P03";
 pub const DB_BEGIN_READ_ONLY_SQL: &str = "BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY";
 /// SQL statement emitted to start a write-pool transaction.
 pub const DB_BEGIN_WRITE_POOL_SQL: &str = "BEGIN ISOLATION LEVEL READ COMMITTED";
+/// Paranoid rejects direct calls to these functions on pooled connections.
+pub const PG_SESSION_FUNCTIONS: &[&str] = &[
+	"set_config",
+	"setseed",
+	"pg_notify",
+	"pg_advisory_lock",
+	"pg_try_advisory_lock",
+	"pg_advisory_lock_shared",
+	"pg_try_advisory_lock_shared",
+	"pg_advisory_unlock",
+	"pg_advisory_unlock_shared",
+	"pg_advisory_unlock_all",
+];
+pub(crate) const PG_CATALOG_SCHEMA: &str = "pg_catalog";
+pub(crate) const PG_TEMP_SCHEMA: &str = "pg_temp";
+pub(crate) const PG_SEED: &str = "seed";
+pub(crate) const PG_TRANSACTION_READ_ONLY: &str = "transaction_read_only";
+pub(crate) const PG_SYNCHRONOUS_COMMIT: &str = "synchronous_commit";
+macro_rules! client_connection_check_interval {
+	() => {
+		"client_connection_check_interval"
+	};
+}
+pub(crate) const PG_CLIENT_CONNECTION_CHECK_INTERVAL: &str = client_connection_check_interval!();
+
 /// SQL prefix setting `client_connection_check_interval` locally inside a transaction.
 pub const DB_SET_LOCAL_CLIENT_CONNECTION_CHECK_INTERVAL_PREFIX_SQL: &str =
-	"SET LOCAL client_connection_check_interval = ";
+	concat!("SET LOCAL ", client_connection_check_interval!(), " = ");
 /// SQL probe statement run before `COMMIT` when a prior statement in the transaction failed.
 pub const DB_TX_COMMIT_PROBE_SQL: &str =
 	"/* Paranoid: pre-commit transaction state probe */ SELECT 1";
@@ -226,8 +268,8 @@ pub(crate) const DB_OPERATION_SAVEPOINT: &str = "SAVEPOINT paranoid_operation";
 pub(crate) const DB_OPERATION_ROLLBACK: &str = "ROLLBACK TO SAVEPOINT paranoid_operation";
 pub(crate) const DB_OPERATION_RELEASE: &str = "RELEASE SAVEPOINT paranoid_operation";
 
-/// Checks for the V2 installation table and V1 control table in one catalog snapshot.
-pub const PG_INSTALLATION_TABLES_EXIST_SQL: &str =
+/// Check both relations in one catalog snapshot.
+pub const PG_RELATION_PAIR_EXISTS_SQL: &str =
 	"SELECT pg_catalog.to_regclass($1) IS NOT NULL, pg_catalog.to_regclass($2) IS NOT NULL";
 /// SQL query checking whether a relation exists via `pg_catalog.to_regclass`.
 pub const PG_RELATION_EXISTS_SQL: &str = "SELECT pg_catalog.to_regclass($1) IS NOT NULL";
@@ -432,6 +474,12 @@ pub const KV_DOMAIN_DOCUMENT: i16 = 2;
 pub const KV_DOMAIN_CACHE_ENTRY: i16 = 3;
 /// Read-only application schema registrations preserved from published storage layouts.
 pub const KV_DOMAIN_LEGACY_SCHEMA: i16 = 4;
+/// Physical identities in scoped collections use independent domains.
+pub(crate) const KV_DOMAIN_SCOPED_RAW: i16 = 7;
+pub(crate) const KV_DOMAIN_SCOPED_DOCUMENT: i16 = 8;
+pub(crate) const KV_DOMAIN_SCOPED_ENCRYPTED_RAW: i16 = 9;
+pub(crate) const KV_DOMAIN_SCOPED_ENCRYPTED_DOCUMENT: i16 = 10;
+pub(crate) const STORAGE_SCOPE_VERSION: u8 = 1;
 
 /// `paranoid_counters.domain` discriminator for `PgCounter` rows.
 pub const COUNTER_DOMAIN_COUNTER: i16 = 0;
@@ -505,6 +553,7 @@ pub const ONCE_LEASE_KEY_PREFIX: &str = "paranoid.once.v1";
 pub const ONCE_DIGEST_LEASE_KEY_PREFIX: &str = "paranoid.once.v1.digest";
 /// Lease key prefix for coalescing caches.
 pub const CACHE_LEASE_KEY_PREFIX: &str = "paranoid.cache.v1";
+pub(crate) const SCOPED_CACHE_LEASE_KEY_PREFIX: &str = "paranoid.scoped-cache.v1";
 /// Digest lease key prefix for long coalescing cache keys.
 pub const CACHE_DIGEST_LEASE_KEY_PREFIX: &str = "paranoid.cache.v1.digest";
 /// Lease key part for Queue cleanup coordination.
@@ -859,6 +908,8 @@ pub const DB_INSTALLATION_CREATE_TABLE_LABEL: &str = "db.installation.create_tab
 /// Operation label emitted when validating a V2 table.
 pub const DB_INSTALLATION_VALIDATE_TABLE_LABEL: &str = "db.installation.validate_table";
 
+/// Maximum stale registrations per heartbeat or writer admission check.
+pub const REGISTRATION_CLEANUP_BATCH: i32 = 32;
 /// Operation label emitted when registering a runtime instance in `paranoid_instances`.
 pub const DB_INSTANCES_REGISTER_LABEL: &str = "db.instances.register";
 /// Operation label emitted when refreshing a runtime instance heartbeat in `paranoid_instances`.
@@ -1121,3 +1172,135 @@ pub const PGBOUNCER_SHOW_CONFIG_COLUMN_KEY: &str = "key";
 pub const PGBOUNCER_SHOW_CONFIG_COLUMN_VALUE: &str = "value";
 /// Column name in `SHOW VERSION` holding the version banner.
 pub const PGBOUNCER_SHOW_VERSION_COLUMN_VERSION: &str = "version";
+
+// Durable state machines. Every relation belongs to one additive native extension.
+pub(crate) const COHERENCE_MACHINE: i16 = -3;
+pub(crate) const FUNCTION_CAPTURE_MACHINE: &str = "paranoid_capture_machine_v1";
+pub(crate) const MACHINE_PROTOCOL: i16 = 5;
+pub(crate) const MACHINE_KEY_PURPOSE: &str = "paranoid.machine.keys.v1";
+pub(crate) const MACHINE_PAYLOAD_PURPOSE: &str = "paranoid.machine.payload.v1";
+pub(crate) const INDEX_MACHINE_STATE_KEY: &str = "paranoid_machine_state_key";
+pub(crate) const INDEX_MACHINE_SIGNAL_KEY: &str = "paranoid_machine_signal_key";
+pub(crate) const INDEX_MACHINE_EFFECT_KEY: &str = "paranoid_machine_effect_key";
+/// Current checkpoints, scheduling metadata and child links.
+pub const TABLE_PARANOID_MACHINES: &str = "paranoid_machines";
+/// Storage protocol admission for machine operations.
+pub const TABLE_MACHINE_PROTOCOL: &str = "paranoid_machine_protocol";
+/// Active writer contracts, one per machine kind.
+pub const TABLE_MACHINE_KINDS: &str = "paranoid_machine_kinds";
+/// Behavior and codec registrations tied to process lifetimes.
+pub const TABLE_MACHINE_READERS: &str = "paranoid_machine_readers";
+/// One outstanding external effect per instance.
+pub const TABLE_MACHINE_ATTEMPTS: &str = "paranoid_machine_attempts";
+/// Reverse index of current wait registrations, rebuilt on every block.
+pub const TABLE_MACHINE_WAKEUPS: &str = "paranoid_machine_wakeups";
+pub(crate) const INDEX_MACHINE_WAKEUPS: &str = "paranoid_machine_wakeups_by_key";
+/// Maximum number of scheduled machine rows considered by one wakeup pass.
+pub const MACHINE_WAKE_PAGE_SIZE: i32 = 32;
+/// Maintenance and paging of the wait registration index.
+pub const MACHINE_WAKE_LABEL: &str = "machine.wake";
+/// Ordered signals, child completions and bounded retry receipts.
+pub const TABLE_MACHINE_INBOX: &str = "paranoid_machine_inbox";
+pub(crate) const INDEX_MACHINE_DUE: &str = "paranoid_machine_due";
+pub(crate) const INDEX_MACHINE_READY: &str = "paranoid_machine_ready";
+pub(crate) const INDEX_MACHINE_TERMINAL: &str = "paranoid_machine_terminal";
+pub(crate) const INDEX_MACHINE_INBOX: &str = "paranoid_machine_pending";
+pub(crate) const INDEX_MACHINE_RECEIPTS: &str = "paranoid_machine_receipts";
+pub(crate) const INDEX_MACHINE_READERS: &str = "paranoid_machine_reader_instances";
+pub(crate) const MACHINE_PLAIN: u8 = 0;
+pub(crate) const MACHINE_ENCRYPTED: u8 = 1;
+pub(crate) const MACHINE_AAD: &[u8] = b"paranoid.machine.v1";
+pub(crate) const MACHINE_CHILD_ID: &str = "paranoid.machine.child.v1";
+pub(crate) const MACHINE_OPERATION_ID: &str = "paranoid.machine.operation.v1";
+pub(crate) const MACHINE_CAPABILITY: &str = "paranoid.machine.claim.v1";
+pub(crate) const MACHINE_STATE: u8 = 1;
+pub(crate) const MACHINE_SIGNAL: u8 = 2;
+pub(crate) const MACHINE_REQUEST: u8 = 3;
+pub(crate) const MACHINE_COMPLETED: i16 = 1;
+pub(crate) const MACHINE_FAILED: i16 = 2;
+pub(crate) const MACHINE_CANCELLED: i16 = 3;
+/// Installation and compatibility negotiation.
+pub const MACHINE_OPEN_LABEL: &str = "machine.open";
+/// Registration and writer admission.
+pub const MACHINE_ADMIT_LABEL: &str = "machine.admit";
+/// New state machine checkpoint.
+pub const MACHINE_START_LABEL: &str = "machine.start";
+/// Machine projection read.
+pub const MACHINE_SNAPSHOT_LABEL: &str = "machine.snapshot";
+/// Read-only machine version inspection.
+pub const MACHINE_INSPECT_VERSIONS_LABEL: &str = "machine.inspect_versions";
+/// Bounded migration of retained machine payloads.
+pub const MACHINE_MAINTAIN_LABEL: &str = "machine.maintain_payloads";
+/// Signal admission.
+pub const MACHINE_SIGNAL_LABEL: &str = "machine.signal";
+/// Durable step execution.
+pub const MACHINE_RUN_LABEL: &str = "machine.run";
+/// Effect intent and claim.
+pub const MACHINE_DISPATCH_LABEL: &str = "machine.dispatch";
+/// Effect authority renewal.
+pub const MACHINE_RENEW_LABEL: &str = "machine.renew";
+/// Effect authority validation and settlement.
+pub const MACHINE_SETTLE_LABEL: &str = "machine.settle";
+/// Child reservation, delivery and acknowledgement.
+pub const MACHINE_CHILD_LABEL: &str = "machine.child";
+/// Expired terminal states and signal receipts.
+pub const MACHINE_CLEANUP_LABEL: &str = "machine.cleanup";
+pub(crate) const MACHINE_BEHAVIOR_COLUMN: &str = "behavior";
+pub(crate) const MACHINE_STATE_COLUMN: &str = "state_version";
+pub(crate) const MACHINE_SIGNAL_COLUMN: &str = "signal_version";
+pub(crate) const MACHINE_EFFECT_COLUMN: &str = "effect_version";
+pub(crate) const INDEX_MACHINE_BEHAVIOR: &str = "paranoid_machine_behavior";
+pub(crate) const INDEX_MACHINE_STATE: &str = "paranoid_machine_state_version";
+pub(crate) const INDEX_MACHINE_SIGNAL: &str = "paranoid_machine_signal_version";
+pub(crate) const INDEX_MACHINE_EFFECT: &str = "paranoid_machine_effect_version";
+
+pub(crate) const MUTATION_PROTOCOL: i16 = 4;
+pub(crate) const MUTATION_OPEN: i16 = 1;
+pub(crate) const MUTATION_DRAINING: i16 = 2;
+pub(crate) const MUTATION_RECOVERING: i16 = 3;
+pub(crate) const MUTATION_EXPIRED: i16 = 4;
+pub(crate) const MUTATION_CLOSED: i16 = 1;
+pub(crate) const MUTATION_APPLIED: i16 = 2;
+pub(crate) const MUTATION_REFUSED: i16 = 3;
+pub(crate) const MUTATION_KEY_PURPOSE: &str = "paranoid.mutation.keys.v1";
+pub(crate) const MUTATION_TOKEN_PURPOSE: &str = "paranoid.mutation.window.v1";
+pub(crate) const MUTATION_PAYLOAD_PURPOSE: &str = "paranoid.mutation.receipt.v1";
+pub(crate) const MUTATION_ID_PURPOSE: &str = "paranoid.mutation.id.v1";
+pub(crate) const MUTATION_ACTION_KEY_PURPOSE: &str = "paranoid.mutation.action_key.v1";
+pub(crate) const MUTATION_COMMAND: &[u8] = b"command";
+pub(crate) const MUTATION_OUTCOME: &[u8] = b"outcome";
+pub(crate) const MUTATION_ID_SEPARATOR: char = '.';
+/// Random bytes generated once for an independent intent.
+pub const MUTATION_NONCE_BYTES: usize = 32;
+/// The storage admission fence.
+pub const TABLE_MUTATION_PROTOCOL: &str = "paranoid_mutation_protocol";
+/// Active mutation contracts.
+pub const TABLE_MUTATION_KINDS: &str = "paranoid_mutation_kinds";
+/// Registered writer targets.
+pub const TABLE_MUTATION_READERS: &str = "paranoid_mutation_readers";
+/// Admission and recovery periods.
+pub const TABLE_MUTATION_WINDOWS: &str = "paranoid_mutation_windows";
+/// Closed and completed mutation IDs.
+pub const TABLE_MUTATION_RECEIPTS: &str = "paranoid_mutation_receipts";
+pub(crate) const INDEX_MUTATION_DEADLINES: &str = "paranoid_mutation_deadlines";
+pub(crate) const INDEX_MUTATION_WINDOWS: &str = "paranoid_mutation_window_kinds";
+pub(crate) const INDEX_MUTATION_COMMANDS: &str = "paranoid_mutation_commands";
+pub(crate) const INDEX_MUTATION_OUTCOMES: &str = "paranoid_mutation_outcomes";
+pub(crate) const INDEX_MUTATION_KEYS: &str = "paranoid_mutation_keys";
+/// Register a mutation contract.
+pub const MUTATION_OPEN_LABEL: &str = "mutation.open";
+/// Issue a submission window.
+pub const MUTATION_ISSUE_LABEL: &str = "mutation.issue_window";
+/// Admit or replay an action.
+pub const MUTATION_EXECUTE_LABEL: &str = "mutation.execute";
+/// Inspect an existing receipt.
+pub const MUTATION_LOOKUP_LABEL: &str = "mutation.lookup";
+/// Resolve a previously unused ID.
+pub const MUTATION_CLOSE_LABEL: &str = "mutation.close_if_unused";
+/// Inspect versions retained for recovery.
+pub const MUTATION_INSPECT_LABEL: &str = "mutation.inspect_versions";
+/// Rotate or migrate stored payloads.
+pub const MUTATION_MAINTAIN_LABEL: &str = "mutation.maintain_payloads";
+/// Retire submission windows and receipts.
+pub const MUTATION_CLEANUP_LABEL: &str = "mutation.cleanup";
+pub(crate) const INDEX_MUTATION_MAINTENANCE: &str = "paranoid_mutation_maintenance";

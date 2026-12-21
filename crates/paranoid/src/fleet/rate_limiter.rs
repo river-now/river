@@ -138,10 +138,7 @@ impl PgRateLimiter {
 		limit: NonZeroU32,
 	) -> Result<u64, ParanoidError> {
 		let ctx = &self.ctx;
-		let _work = ctx
-			.lifecycle
-			.enter_work()
-			.ok_or_else(ParanoidError::runtime_stopped)?;
+		let _work = ctx.lifecycle.enter_database_work(&database)?;
 		let label = c::RATE_LIMITER_CLEANUP_EXPIRED_LABEL;
 		Ok(u64::from(
 			expire_scoped(

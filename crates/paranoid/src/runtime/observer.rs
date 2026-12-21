@@ -17,12 +17,15 @@ use crate::installation::context::RuntimeContext;
 use crate::installation::layout::{PgLayout, V1LegacyLayout};
 use crate::installation::mode::SharedRuntimeMode;
 use crate::installation::{PgInstallationState, RecordedInstallationIdentity};
+use crate::kv::RecordNamespace;
+use crate::machine::MachineVersionUsage;
+use crate::mutation::MutationVersionUsage;
 use crate::queue::PgQueueReader;
 use crate::upgrade::admission::try_load_existing_installation;
 use crate::upgrade::{PgUpgradeStatus, inspect_upgrade_detached};
 
-/// Detached read-only observer for installation state, online upgrade status, Queue jobs and dead
-/// letters, and Fleet snapshots without a running [`Paranoid`](super::Paranoid) runtime.
+/// Detached read-only observer for installation state, online upgrades, machine versions,
+/// Queue jobs and dead letters, and Fleet snapshots without a running [`Paranoid`](super::Paranoid) runtime.
 ///
 /// Every read operation accepts any [`Database<Read>`] (`&Pool<Read>`, `&Pool<Write>`,
 /// `&mut Tx<Read>`, or `&mut Tx<Write>`), executes `SELECT`-only statements, and survives runtime
@@ -117,6 +120,43 @@ impl DetachedObserver {
 		database: impl Database<Read>,
 	) -> Result<PgUpgradeStatus, ParanoidError> {
 		inspect_upgrade_detached(database, &self.layout, &self.v1_layout, &self.mode, None).await
+	}
+
+	/// Inspect one machine kind without registering a worker or reading application payloads.
+	/// Returns `None` if machine storage or this kind has never been installed.
+	/// An unsupported machine protocol fails with
+	/// [`UnsupportedFormatVersion`](crate::ParanoidErrorKind::UnsupportedFormatVersion).
+	pub async fn inspect_machine_versions(
+		&self,
+		database: impl Database<Read>,
+		kind: &RecordNamespace,
+	) -> Result<Option<MachineVersionUsage>, ParanoidError> {
+		self.mode
+			.read(
+				database,
+				crate::contract::constants::MACHINE_INSPECT_VERSIONS_LABEL,
+				&self.layout,
+				&self.v1_layout,
+				async |tx| crate::machine::inspect_machine_versions(tx, &self.layout, kind).await,
+			)
+			.await
+	}
+
+	/// Inspect active mutation writers, required readers and key retention.
+	pub async fn inspect_mutation_versions(
+		&self,
+		database: impl Database<Read>,
+		kind: &RecordNamespace,
+	) -> Result<Option<MutationVersionUsage>, ParanoidError> {
+		self.mode
+			.read(
+				database,
+				crate::contract::constants::MUTATION_INSPECT_LABEL,
+				&self.layout,
+				&self.v1_layout,
+				async |tx| crate::mutation::inspect_mutation_versions(tx, &self.layout, kind).await,
+			)
+			.await
 	}
 
 	/// Returns a detached read-only Queue handle for job, dead-letter, and pause inspection.

@@ -8,14 +8,14 @@ The open source home (osh) for Vorma, Paranoid, and more.
 
 | Package                                             | Version       | Documentation                                              |
 | --------------------------------------------------- | ------------- | ---------------------------------------------------------- |
-| [vorma](https://crates.io/crates/vorma)             | 0.86.0-pre.18 | [docs.rs](https://docs.rs/crate/vorma/0.86.0-pre.18)       |
-| [vorma-build](https://crates.io/crates/vorma-build) | 0.86.0-pre.18 | [docs.rs](https://docs.rs/crate/vorma-build/0.86.0-pre.18) |
+| [vorma](https://crates.io/crates/vorma)             | 0.86.0-pre.19 | [docs.rs](https://docs.rs/crate/vorma/0.86.0-pre.19)       |
+| [vorma-build](https://crates.io/crates/vorma-build) | 0.86.0-pre.19 | [docs.rs](https://docs.rs/crate/vorma-build/0.86.0-pre.19) |
 
 ### npm
 
 | Package                                                 | Version       | Documentation                                                           |
 | ------------------------------------------------------- | ------------- | ----------------------------------------------------------------------- |
-| [@vorma/client](https://npmx.dev/package/@vorma/client) | 0.86.0-pre.18 | [npmx.dev](https://npmx.dev/package-docs/@vorma/client/v/0.86.0-pre.18) |
+| [@vorma/client](https://npmx.dev/package/@vorma/client) | 0.86.0-pre.19 | [npmx.dev](https://npmx.dev/package-docs/@vorma/client/v/0.86.0-pre.19) |
 
 ## Paranoid
 
@@ -23,8 +23,8 @@ The open source home (osh) for Vorma, Paranoid, and more.
 
 | Package                                                       | Version      | Documentation                                                  |
 | ------------------------------------------------------------- | ------------ | -------------------------------------------------------------- |
-| [paranoid](https://crates.io/crates/paranoid)                 | 0.0.1-pre.17 | [docs.rs](https://docs.rs/crate/paranoid/0.0.1-pre.17)         |
-| [paranoid-testing](https://crates.io/crates/paranoid-testing) | 0.0.1-pre.17 | [docs.rs](https://docs.rs/crate/paranoid-testing/0.0.1-pre.17) |
+| [paranoid](https://crates.io/crates/paranoid)                 | 0.0.1-pre.18 | [docs.rs](https://docs.rs/crate/paranoid/0.0.1-pre.18)         |
+| [paranoid-testing](https://crates.io/crates/paranoid-testing) | 0.0.1-pre.18 | [docs.rs](https://docs.rs/crate/paranoid-testing/0.0.1-pre.18) |
 
 ## Primitives
 
@@ -32,13 +32,13 @@ The open source home (osh) for Vorma, Paranoid, and more.
 
 | Package                                                 | Version      | Documentation                                               |
 | ------------------------------------------------------- | ------------ | ----------------------------------------------------------- |
-| [primitives-rs](https://crates.io/crates/primitives-rs) | 0.0.1-pre.18 | [docs.rs](https://docs.rs/crate/primitives-rs/0.0.1-pre.18) |
+| [primitives-rs](https://crates.io/crates/primitives-rs) | 0.0.1-pre.19 | [docs.rs](https://docs.rs/crate/primitives-rs/0.0.1-pre.19) |
 
 ### npm
 
 | Package                                                 | Version      | Documentation                                                          |
 | ------------------------------------------------------- | ------------ | ---------------------------------------------------------------------- |
-| [primitives-ts](https://npmx.dev/package/primitives-ts) | 0.0.1-pre.18 | [npmx.dev](https://npmx.dev/package-docs/primitives-ts/v/0.0.1-pre.18) |
+| [primitives-ts](https://npmx.dev/package/primitives-ts) | 0.0.1-pre.19 | [npmx.dev](https://npmx.dev/package-docs/primitives-ts/v/0.0.1-pre.19) |
 
 ## Labs
 
@@ -60,4 +60,4 @@ The open source home (osh) for Vorma, Paranoid, and more.
 
 | Package                                                           | Version     | Documentation                                                              |
 | ----------------------------------------------------------------- | ----------- | -------------------------------------------------------------------------- |
-| [@sjcx/repo-tooling](https://npmx.dev/package/@sjcx/repo-tooling) | 0.0.1-pre.2 | [npmx.dev](https://npmx.dev/package-docs/@sjcx/repo-tooling/v/0.0.1-pre.2) |
+| [@sjcx/repo-tooling](https://npmx.dev/package/@sjcx/repo-tooling) | 0.0.1-pre.3 | [npmx.dev](https://npmx.dev/package-docs/@sjcx/repo-tooling/v/0.0.1-pre.3) |

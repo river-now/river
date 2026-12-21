@@ -6,7 +6,8 @@ use std::sync::Arc;
 use tokio::time::Instant;
 
 use super::runtime::RunId;
-use super::task::{RetentionLimit, RunningEntry};
+use super::task::RunningEntry;
+use std::num::NonZeroUsize;
 
 /// Running work and retained successful results for one task in one runtime.
 ///
@@ -103,7 +104,7 @@ impl<Input: Eq + Hash, Output, Failure> SharedCache<Input, Output, Failure> {
 		let Some(SharedEntry::Retained(entry)) = self.values.get_mut(input) else {
 			return lookup;
 		};
-		if !entry.reads.current_for_sharing(source) {
+		if !source.is_current(&entry.reads) {
 			removed.push(self.remove(input).expect("retained result was present"));
 			return lookup;
 		}
@@ -167,17 +168,16 @@ impl<Input: Eq + Hash, Output, Failure> SharedCache<Input, Output, Failure> {
 		}
 		self.by_use.insert(used_at, key);
 		let mut evicted_count = 0;
-		if let RetentionLimit::Bounded(limit) = limit {
-			while self.by_use.len() > limit.get() {
-				let oldest = Arc::clone(
-					self.by_use
-						.first_key_value()
-						.expect("nonempty recency index")
-						.1,
-				);
-				removed.push(self.remove(&oldest).expect("recency entry has a result"));
-				evicted_count += 1;
-			}
+
+		while self.by_use.len() > limit.get() {
+			let oldest = Arc::clone(
+				self.by_use
+					.first_key_value()
+					.expect("nonempty recency index")
+					.1,
+			);
+			removed.push(self.remove(&oldest).expect("recency entry has a result"));
+			evicted_count += 1;
 		}
 		Some(RetentionCounts {
 			expired_count,
@@ -193,7 +193,7 @@ impl<Input: Eq + Hash, Output, Failure> SharedCache<Input, Output, Failure> {
 	pub(super) fn remove_where(
 		&mut self,
 		mut predicate_fn: impl FnMut(&Input) -> bool,
-		invalidation: TaskInvalidation,
+		invalidation: Option<TaskInvalidation>,
 		removed: &mut Vec<Removed<Input, Output>>,
 	) {
 		// Complete each removal before invoking the predicate again, even
@@ -202,6 +202,9 @@ impl<Input: Eq + Hash, Output, Failure> SharedCache<Input, Output, Failure> {
 			if predicate_fn(input) {
 				return true;
 			}
+			let Some(invalidation) = invalidation else {
+				return false;
+			};
 			match entry {
 				SharedEntry::Running(running) => running.reads.preserve_origin(invalidation),
 				SharedEntry::Retained(retained) => retained.reads.preserve_origin(invalidation),
@@ -261,5 +264,5 @@ pub(crate) struct RetainedResultInsertion<'a, Input, Output> {
 	pub(crate) value: Arc<Output>,
 	pub(crate) now: Instant,
 	pub(crate) reads: ReadSet,
-	pub(crate) limit: RetentionLimit,
+	pub(crate) limit: NonZeroUsize,
 }

@@ -30,8 +30,8 @@ use crate::fleet::supervisor::{
 };
 use crate::fleet::{ClaimRelease, PgAcquireRetryInterval, ThrottlerKey};
 use crate::installation::context::RuntimeContext;
-
 use crate::installation::layout::PgLayout;
+use crate::installation::lifecycle::RuntimeLifecycle;
 use crate::invalid_input::InvalidInputError;
 use crate::upgrade::from_v1::throttler::{
 	V1ThrottlerAcquireOutcome, V1ThrottlerMutationOutcome, V1ThrottlerStatusOutcome,
@@ -116,11 +116,7 @@ impl PgThrottler {
 		&self,
 		database: impl Database<Read>,
 	) -> Result<ThrottlerStatus, ParanoidError> {
-		let _work = self
-			.ctx
-			.lifecycle
-			.enter_work()
-			.ok_or_else(ParanoidError::runtime_stopped)?;
+		let _work = self.ctx.lifecycle.enter_database_work(&database)?;
 		let ctx = &self.ctx;
 		let key = &self.key;
 		let settings = self.policy.settings;
@@ -151,11 +147,7 @@ impl PgThrottler {
 	/// Resets the Throttler to unused: full rate tokens, no held concurrency slots, and a closed
 	/// circuit with zero consecutive failures. Stored settings remain unchanged.
 	pub async fn reset(&self, database: impl Database<Write>) -> Result<(), ParanoidError> {
-		let _work = self
-			.ctx
-			.lifecycle
-			.enter_work()
-			.ok_or_else(ParanoidError::runtime_stopped)?;
+		let _work = self.ctx.lifecycle.enter_database_work(&database)?;
 		let ctx = &self.ctx;
 		let key = &self.key;
 		let settings = self.policy.settings;
@@ -192,11 +184,7 @@ impl PgThrottler {
 				"throttler has no circuit breaker configured",
 			));
 		};
-		let _work = self
-			.ctx
-			.lifecycle
-			.enter_work()
-			.ok_or_else(ParanoidError::runtime_stopped)?;
+		let _work = self.ctx.lifecycle.enter_database_work(&database)?;
 		let ctx = &self.ctx;
 		let key = &self.key;
 		let settings = self.policy.settings;
@@ -238,11 +226,7 @@ impl PgThrottler {
 				"throttler has no circuit breaker configured",
 			));
 		};
-		let _work = self
-			.ctx
-			.lifecycle
-			.enter_work()
-			.ok_or_else(ParanoidError::runtime_stopped)?;
+		let _work = self.ctx.lifecycle.enter_database_work(&database)?;
 		let ctx = &self.ctx;
 		let key = &self.key;
 		let settings = self.policy.settings;
@@ -394,6 +378,14 @@ where
 {
 	let ctx = guard.context(|_| ()).await?;
 	let task = Box::pin((*task_fn)(ctx)).await;
+	Ok(settle_throttled(guard, task, has_circuit).await)
+}
+
+async fn settle_throttled<T, E>(
+	guard: ActiveClaimGuard<ThrottlerClaimBackend>,
+	task: Result<T, E>,
+	has_circuit: bool,
+) -> ThrottlerTaskResult<T, E> {
 	let outcome = match &task {
 		Ok(_) => ThrottlerTaskOutcome::Succeeded,
 		Err(_) => ThrottlerTaskOutcome::Failed,
@@ -423,12 +415,12 @@ where
 			(was_lost, release, settlement)
 		}
 	};
-	Ok(ThrottlerTaskResult {
+	ThrottlerTaskResult {
 		task,
 		hold: ClaimHold::from_settlement(was_lost, release),
 		release,
 		settlement,
-	})
+	}
 }
 
 /// Circuit authority and slot authority can expire independently. An older
@@ -1281,4 +1273,70 @@ async fn finalize_throttler_v2(
 	} else {
 		ThrottlerFinalization::CircuitLost
 	})
+}
+
+/// The caller must either release without running or settle the provider
+/// outcome. The guard handles abandonment during either path.
+pub(crate) struct ProviderPermit {
+	guard: ActiveClaimGuard<ThrottlerClaimBackend>,
+	has_circuit: bool,
+}
+
+impl ProviderPermit {
+	pub(crate) async fn context(&self) -> Result<ClaimContext, ParanoidError> {
+		self.guard.context(|_| ()).await
+	}
+
+	pub(crate) async fn release(self) -> ClaimRelease {
+		self.guard.release().await.release
+	}
+
+	pub(crate) async fn finish(self, result: Result<(), ()>) -> ThrottlerTaskResult<(), ()> {
+		settle_throttled(self.guard, result, self.has_circuit).await
+	}
+}
+
+pub(crate) enum ProviderAdmission {
+	Acquired(ProviderPermit),
+	Busy {
+		denial: ThrottlerDenial,
+		retry_after: Duration,
+	},
+	Stopped,
+}
+
+impl PgThrottler {
+	/// One interruptible attempt. The durable caller owns scheduling after
+	/// a denial, using the same hint or jitter as a waiting Fleet caller.
+	pub(crate) async fn acquire_provider_permit(
+		&self,
+		interval: PgAcquireRetryInterval,
+		stop: impl Future<Output = ()>,
+		owner: &Arc<RuntimeLifecycle>,
+		lease_stop: &tokio::sync::watch::Receiver<bool>,
+	) -> Result<ProviderAdmission, ParanoidError> {
+		let mut shutdown = self.ctx.lifecycle.subscribe_shutdown();
+		tokio::pin!(stop);
+		let attempt = self
+			.supervisor()
+			.drain_with_worker(owner, lease_stop)
+			.run_cancellable_attempt(&mut stop, &mut shutdown)
+			.await?;
+		Ok(match attempt {
+			Some(AcquireAttempt::Acquired(guard)) => ProviderAdmission::Acquired(ProviderPermit {
+				guard,
+				has_circuit: self.policy.settings.circuit().is_some(),
+			}),
+			Some(AcquireAttempt::Busy {
+				detail,
+				retry_after_hint,
+			}) => ProviderAdmission::Busy {
+				denial: detail,
+				retry_after: AcquireWaitPolicy::FixedWithHint { interval }
+					.retry_delay(retry_after_hint)?,
+			},
+			Some(AcquireAttempt::Rejected(never)) => match never {},
+			None => ProviderAdmission::Stopped,
+		})
+	}
 }

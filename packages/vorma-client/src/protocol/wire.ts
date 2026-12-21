@@ -126,6 +126,8 @@ export type RouteRecord = {
 	readonly transitionMode: TransitionMode;
 	/** Whether this route position executes a Rust server loader. */
 	readonly hasServerLoader: boolean;
+	/** Each navigation requires a server check for this position. */
+	readonly requiresServerRead?: boolean;
 	/** The loader output; absent for a position without one, and present as `null` for a JSON null output. */
 	readonly serverOutput: RouteRecordField;
 } & (
@@ -169,6 +171,8 @@ export type ImmediatePackRoute = {
 	readonly pattern: string;
 	readonly compiledPattern: CompiledNestedPattern;
 	readonly hasServerLoader: boolean;
+	/** Each navigation requires a server check for this position. */
+	readonly requiresServerRead?: boolean;
 	readonly searchShape: SearchShape | undefined;
 	readonly clientOnlySearchShape: SearchObjectShape | undefined;
 };
@@ -212,12 +216,14 @@ export type ClientContract = {
 	readonly protocolVersion: string;
 	/** Page and loader declarations the UI was checked against. */
 	readonly contractVersion: string;
-	/** Endpoint declarations used when constructing typed requests. */
-	readonly apiVersion: string;
+	/** Version of the reserved live subscription operation. */
+	readonly liveVersion: string;
 };
 
 export type BootstrapPayload = PagePayload &
 	ClientContract & {
+		/** The document may supply the first page only. */
+		readonly prohibitsReuse?: true;
 		readonly clientBuildId: string;
 		readonly runtimeVersion: string;
 		readonly destination: string | undefined;
@@ -499,6 +505,16 @@ function readRouteRecord(
 		transitionMode = rawMode;
 	}
 	const rawHasServerLoader = fields["hasServerLoader"];
+	const requiresServerRead = fields[HTTP_PROTOCOL.requiresServerRead];
+	if (
+		requiresServerRead !== undefined &&
+		(requiresServerRead !== true || rawHasServerLoader !== true)
+	) {
+		return failRead({
+			path: `${path}.${HTTP_PROTOCOL.requiresServerRead}`,
+			expected: "a required check for a server loader",
+		});
+	}
 	if (
 		rawHasServerLoader !== undefined &&
 		typeof rawHasServerLoader !== "boolean"
@@ -577,6 +593,7 @@ function readRouteRecord(
 		clientOnlySearchShape,
 		moduleUrl,
 		transitionMode,
+		...(requiresServerRead === true ? { requiresServerRead } : {}),
 		hasServerLoader,
 		serverOutput,
 	});
@@ -771,6 +788,16 @@ function readImmediatePackRoute(
 		return Result.fail(compiledPattern.failure);
 	}
 	const hasServerLoader = fields["hasServerLoader"];
+	const requiresServerRead = fields[HTTP_PROTOCOL.requiresServerRead];
+	if (
+		requiresServerRead !== undefined &&
+		(requiresServerRead !== true || hasServerLoader !== true)
+	) {
+		return failRead({
+			path: `${path}.${HTTP_PROTOCOL.requiresServerRead}`,
+			expected: "a required check for a server loader",
+		});
+	}
 	if (hasServerLoader !== undefined && typeof hasServerLoader !== "boolean") {
 		return failRead({
 			path: `${path}.hasServerLoader`,
@@ -844,6 +871,7 @@ function readImmediatePackRoute(
 		...(pathGuards === undefined ? {} : { pathGuards }),
 		...(serverCheck === undefined ? {} : { serverCheck }),
 		compiledPattern: compiledPattern.success,
+		...(requiresServerRead === true ? { requiresServerRead } : {}),
 		hasServerLoader: hasServerLoader === true,
 		resolution,
 		searchShape,
@@ -1282,6 +1310,13 @@ export function readBootstrapPayload(
 	if (Result.isFailure(routePayload)) {
 		return Result.fail(routePayload.failure);
 	}
+	const prohibitsReuse = record.success[HTTP_PROTOCOL.prohibitsReuse];
+	if (prohibitsReuse !== undefined && prohibitsReuse !== true) {
+		return failRead({
+			path: `$.${HTTP_PROTOCOL.prohibitsReuse}`,
+			expected: "a storage prohibition",
+		});
+	}
 	const clientBuildId = record.success["clientBuildId"];
 	if (
 		!checkVisibleAscii(clientBuildId) ||
@@ -1292,9 +1327,12 @@ export function readBootstrapPayload(
 			expected: `a visible ASCII build identifier other than ${HTTP_PROTOCOL.unnamedBuildQueryValue}`,
 		});
 	}
-	const apiVersion = record.success["apiVersion"];
-	if (!checkVisibleAscii(apiVersion)) {
-		return failRead({ path: "$.apiVersion", expected: "an API version" });
+	const liveVersion = record.success["liveVersion"];
+	if (!checkVisibleAscii(liveVersion)) {
+		return failRead({
+			path: "$.liveVersion",
+			expected: "a live subscription version",
+		});
 	}
 	const protocolVersion = record.success["protocolVersion"];
 	if (!checkVisibleAscii(protocolVersion)) {
@@ -1340,11 +1378,12 @@ export function readBootstrapPayload(
 	}
 	return Result.succeed({
 		...routePayload.success,
+		...(prohibitsReuse === true ? { prohibitsReuse } : {}),
 		clientBuildId,
 		protocolVersion,
 		runtimeVersion,
 		contractVersion,
-		apiVersion,
+		liveVersion,
 		destination,
 		documentAttrs: documentAttrs.success,
 		devMode: isDev === true,

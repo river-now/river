@@ -247,7 +247,7 @@ impl<State> AppBuilder<State> {
 	/// view modules, dependencies, and stylesheets without running server or
 	/// client loaders.
 	///
-	/// Preloads follow task middleware and search policy. They can include
+	/// Preloads run task middleware and check search and access policies. They can include
 	/// views that a server loader would reject during navigation. Treat browser
 	/// assets as public and protect sensitive data and operations on the server.
 	///
@@ -551,7 +551,7 @@ impl<State: Send + Sync + 'static> ApiApp<State> {
 	}
 
 	/// Validates the declarations and returns a [`LoadedApiApp`] ready to build
-	/// an [`AppService`]. The API version depends only on the endpoint contract.
+	/// an [`AppService`]. Each endpoint has an independent version.
 	pub fn load(self) -> Result<LoadedApiApp<State>, StartupError> {
 		let app = App {
 			dist_dir: PathBuf::new(),
@@ -596,10 +596,21 @@ pub struct LoadedApiApp<State> {
 }
 
 impl<State: Send + Sync + 'static> LoadedApiApp<State> {
-	/// Returns the wire-contract version (the BLAKE3 hash of this API
-	/// application's client-visible declarations).
-	pub fn api_version(&self) -> &str {
-		self.loaded.api_version()
+	/// Inspect the active server plan without running handlers. The result
+	/// includes every endpoint version. An unavailable development build
+	/// returns its error.
+	pub fn operation_access(&self) -> Result<Vec<crate::OperationAccess>, UnavailableBuildError> {
+		self.loaded.operation_access()
+	}
+
+	/// Returns the primary version for a declared method and pattern.
+	pub fn endpoint_version(&self, method: &http::Method, pattern: &str) -> Option<&str> {
+		self.loaded.endpoint_version(method, pattern)
+	}
+
+	/// The live subscription contract, independent of the application's endpoints.
+	pub fn live_version(&self) -> &str {
+		self.loaded.live_version()
 	}
 
 	/// Makes the Tower [`AppService`] that the host application mounts.
@@ -715,6 +726,7 @@ impl<State: Send + Sync + 'static> App<State> {
 
 	fn take_declarations(&mut self) -> Declarations<State> {
 		Declarations {
+			endpoint_versions: Arc::default(),
 			task_middlewares: std::mem::take(&mut self.task_middlewares),
 			views: std::mem::take(&mut self.views),
 			not_found_view: self.not_found_view.take(),
@@ -1061,11 +1073,12 @@ impl<State: Send + Sync + 'static> App<State> {
 	/// Compiles the request plan for a build that matches the declarations.
 	fn finish_load(
 		self,
-		declarations: Declarations<State>,
+		mut declarations: Declarations<State>,
 		build: BuildOutput,
 		snapshot: Arc<BuildSnapshot>,
 		client_contract: vorma_contract::contract::ClientContract,
 	) -> Result<LoadedApp<State>, StartupError> {
+		declarations.endpoint_versions = Arc::new(client_contract.endpoint_versions);
 		let has_not_found_view = declarations.not_found_view.is_some();
 		snapshot
 			.validate_default_csp(&self.default_csp)
@@ -1083,8 +1096,9 @@ impl<State: Send + Sync + 'static> App<State> {
 			CrossOriginProtection::new(self.cross_origin_scheme_policy, self.trusted_origins)
 				.map_err(|error| StartupError::from_error(StartupErrorKind::Config, error))?;
 		Ok(LoadedApp {
-			api_version: http::HeaderValue::try_from(client_contract.api_version)
-				.expect("hex API version is a valid header"),
+			endpoint_versions: Arc::clone(&declarations.endpoint_versions),
+			live_version: http::HeaderValue::try_from(client_contract.live_version)
+				.expect("hex subscription version is a valid header"),
 			contract_version: http::HeaderValue::try_from(client_contract.contract_version)
 				.expect("hex page version is a valid header"),
 			has_not_found_view,
@@ -1147,7 +1161,8 @@ fn report_description_error<State: Send + Sync + 'static>(
 /// An [`App`] that has loaded its build. Call [`Self::service`] to assemble
 /// the host application and Vorma's routes into one [`MountedApp`].
 pub struct LoadedApp<State> {
-	api_version: http::HeaderValue,
+	endpoint_versions: Arc<std::collections::BTreeMap<String, String>>,
+	live_version: http::HeaderValue,
 	contract_version: http::HeaderValue,
 	has_not_found_view: bool,
 	asset_preloading: bool,
@@ -1160,21 +1175,43 @@ pub struct LoadedApp<State> {
 }
 
 impl<State: Send + Sync + 'static> LoadedApp<State> {
+	/// Inspect the active server plan without running handlers. The result
+	/// includes every endpoint version. An unavailable development build
+	/// returns its error. Inspect live access on the separate coherence configuration.
+	pub fn operation_access(&self) -> Result<Vec<crate::OperationAccess>, UnavailableBuildError> {
+		Ok(self.plan.read_serving_plan()?.operation_access())
+	}
+
 	/// Page data contract, independent of browser assets and endpoint declarations.
 	pub fn contract_version(&self) -> &str {
 		self.contract_version.to_str().expect("hex page version")
 	}
 
-	/// Returns the contract version shared with standalone API clients.
-	pub fn api_version(&self) -> &str {
-		self.api_version.to_str().expect("hex API version")
+	/// Returns the primary version for a declared method and pattern.
+	/// HEAD shares the GET declaration.
+	pub fn endpoint_version(&self, method: &http::Method, pattern: &str) -> Option<&str> {
+		let method = if method == http::Method::HEAD {
+			&http::Method::GET
+		} else {
+			method
+		};
+		self.endpoint_versions
+			.get(&format!("{method} {pattern}"))
+			.map(String::as_str)
+	}
+
+	/// The live subscription contract, independent of the application's endpoints.
+	pub fn live_version(&self) -> &str {
+		self.live_version
+			.to_str()
+			.expect("hex subscription version")
 	}
 
 	fn service_inner(&self, task_runtime: TaskRuntime<State>) -> AppServiceInner<State> {
 		AppServiceInner {
 			#[cfg(feature = "coherence")]
 			coherence: None,
-			api_version: self.api_version.clone(),
+			live_version: self.live_version.clone(),
 			contract_version: self.contract_version.clone(),
 			has_not_found_view: self.has_not_found_view,
 			asset_preloading: self.asset_preloading,
@@ -1198,10 +1235,9 @@ impl<State: Send + Sync + 'static> LoadedApp<State> {
 	/// checks credentials. Middleware that must see every response, including
 	/// readiness, can wrap the returned service.
 	///
-	/// Vorma creates each request's task context from `task_runtime`.
-	///
-	/// Pass a clone so that host routes and background jobs can run and invalidate
-	/// the same shared tasks. Dropping the service does not close the runtime.
+	/// Vorma confines task sharing to each request. Host routes and background
+	/// jobs can use a clone of `task_runtime` to run and invalidate the same
+	/// tasks. Dropping the service does not close the runtime.
 	/// The runtime closes when every clone is dropped or when the application
 	/// calls [`TaskRuntime::close`].
 	pub fn service<Host: Clone>(
@@ -1214,12 +1250,15 @@ impl<State: Send + Sync + 'static> LoadedApp<State> {
 
 	/// Builds the same service as [`Self::service`] with proof-based reuse,
 	/// selective mutation invalidation, and optional live notifications.
-	/// The task runtime owns the source.
+	/// The task runtime owns the source. Middleware tasks always stay within
+	/// the request. After successful binding, handlers may share tasks across
+	/// requests with identical bindings under this configuration. Each task
+	/// input must include all remaining caller-specific variation.
 	#[cfg(feature = "coherence")]
 	pub fn service_with_coherence<Host: Clone>(
 		&self,
 		task_runtime: TaskRuntime<State>,
-		config: crate::coherence::CoherenceConfig,
+		config: crate::coherence::CoherenceConfig<State>,
 		mount_fn: impl FnOnce(AppService<State>) -> Host,
 	) -> MountedApp<State, Host> {
 		let mut inner = self.service_inner(task_runtime);

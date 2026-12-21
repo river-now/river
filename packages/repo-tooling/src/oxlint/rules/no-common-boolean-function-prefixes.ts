@@ -1,9 +1,12 @@
-import { defineRule, type ESTree } from "@oxlint/plugins";
+import type { ESTree } from "@oxlint/plugins";
+import { defineRule } from "@oxlint/plugins";
 import { MESSAGE_IDS, RULE_NAMES } from "../../contract.ts";
+import type { NamedIdentifier } from "./shared.ts";
 import {
 	getPropertyName,
-	type NamedIdentifier,
 	testInsideExternalDeclaration,
+	unwrapExpression,
+	withoutLeadingUnderscores,
 } from "./shared.ts";
 
 export const RULE_NAME = RULE_NAMES.noCommonBooleanFunctionPrefixes;
@@ -18,10 +21,11 @@ type ObjectExpressionProperty = Extract<
 >;
 
 function testForFunctionValue(node: ESTree.Expression | null): boolean {
+	const expression = node === null ? null : unwrapExpression(node);
 	return (
-		node?.type === "ArrowFunctionExpression" ||
-		node?.type === "FunctionExpression" ||
-		node?.type === "TSEmptyBodyFunctionExpression"
+		expression?.type === "ArrowFunctionExpression" ||
+		expression?.type === "FunctionExpression" ||
+		expression?.type === "TSEmptyBodyFunctionExpression"
 	);
 }
 
@@ -41,7 +45,9 @@ export const rule = defineRule({
 	create(ctx) {
 		function checkName(node: NamedIdentifier) {
 			if (
-				BOOLEAN_VALUE_PREFIX.test(node.name) &&
+				BOOLEAN_VALUE_PREFIX.test(
+					withoutLeadingUnderscores(node.name),
+				) &&
 				!testInsideExternalDeclaration(node)
 			) {
 				ctx.report({
@@ -63,6 +69,7 @@ export const rule = defineRule({
 			if (node.id) {
 				checkName(node.id);
 			}
+			checkParameters(node.params);
 		}
 
 		function checkMethod(node: ESTree.MethodDefinition) {
@@ -104,12 +111,58 @@ export const rule = defineRule({
 			}
 		}
 
-		function checkIdentifierType(node: NamedIdentifier) {
-			if (
-				"typeAnnotation" in node &&
-				testForFunctionType(node.typeAnnotation?.typeAnnotation)
-			) {
-				checkName(node);
+		function checkBinding(node: ESTree.Node) {
+			switch (node.type) {
+				case "Identifier":
+					if (
+						testForFunctionType(node.typeAnnotation?.typeAnnotation)
+					) {
+						checkName(node);
+					}
+					break;
+				case "AssignmentPattern":
+					if (
+						node.left.type === "Identifier" &&
+						(testForFunctionValue(node.right) ||
+							testForFunctionType(
+								node.left.typeAnnotation?.typeAnnotation,
+							))
+					) {
+						checkName(node.left);
+					} else {
+						checkBinding(node.left);
+					}
+					break;
+				case "ArrayPattern":
+					for (const element of node.elements) {
+						if (element) {
+							checkBinding(element);
+						}
+					}
+					break;
+				case "ObjectPattern":
+					for (const property of node.properties) {
+						checkBinding(
+							property.type === "RestElement"
+								? property.argument
+								: property.value,
+						);
+					}
+					break;
+				case "RestElement":
+					checkBinding(node.argument);
+					break;
+				case "TSParameterProperty":
+					checkBinding(node.parameter);
+					break;
+				default:
+					break;
+			}
+		}
+
+		function checkParameters(nodes: Array<ESTree.ParamPattern>) {
+			for (const node of nodes) {
+				checkBinding(node);
 			}
 		}
 
@@ -127,14 +180,40 @@ export const rule = defineRule({
 			FunctionExpression: checkFunction,
 			TSDeclareFunction: checkFunction,
 			TSEmptyBodyFunctionExpression: checkFunction,
-			Identifier: checkIdentifierType,
+			ArrowFunctionExpression(node) {
+				checkParameters(node.params);
+			},
+			TSFunctionType(node) {
+				checkParameters(node.params);
+			},
+			TSConstructorType(node) {
+				checkParameters(node.params);
+			},
+			TSCallSignatureDeclaration(node) {
+				checkParameters(node.params);
+			},
+			TSConstructSignatureDeclaration(node) {
+				checkParameters(node.params);
+			},
+			TSIndexSignature(node) {
+				checkParameters(node.parameters);
+			},
+			CatchClause(node) {
+				if (node.param) {
+					checkBinding(node.param);
+				}
+			},
 			VariableDeclarator(node) {
 				if (
 					node.id.type === "Identifier" &&
-					testForFunctionValue(node.init) &&
-					!testForFunctionType(node.id.typeAnnotation?.typeAnnotation)
+					(testForFunctionValue(node.init) ||
+						testForFunctionType(
+							node.id.typeAnnotation?.typeAnnotation,
+						))
 				) {
 					checkName(node.id);
+				} else {
+					checkBinding(node.id);
 				}
 			},
 			ObjectExpression(node) {
@@ -154,6 +233,7 @@ export const rule = defineRule({
 				if (node.kind === "method") {
 					checkPropertyName(node.key, node.computed);
 				}
+				checkParameters(node.params);
 			},
 			TSPropertySignature(node) {
 				if (testForFunctionType(node.typeAnnotation?.typeAnnotation)) {

@@ -26,6 +26,10 @@ pub(crate) mod revision;
 /// Storage domain discriminator stored in `paranoid_kv.domain`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum KvDomain {
+	ScopedRaw,
+	ScopedDocument,
+	ScopedEncryptedRaw,
+	ScopedEncryptedDocument,
 	/// Raw bytes.
 	Raw,
 	/// Authenticated encrypted bytes.
@@ -41,9 +45,13 @@ pub(crate) enum KvDomain {
 impl KvDomain {
 	pub(crate) const fn as_i16(self) -> i16 {
 		match self {
+			Self::ScopedRaw => c::KV_DOMAIN_SCOPED_RAW,
 			Self::Raw => c::KV_DOMAIN_RAW,
+			Self::ScopedEncryptedRaw => c::KV_DOMAIN_SCOPED_ENCRYPTED_RAW,
 			Self::EncryptedRaw => c::KV_DOMAIN_ENCRYPTED_RAW,
+			Self::ScopedEncryptedDocument => c::KV_DOMAIN_SCOPED_ENCRYPTED_DOCUMENT,
 			Self::EncryptedDocument => c::KV_DOMAIN_ENCRYPTED_DOCUMENT,
+			Self::ScopedDocument => c::KV_DOMAIN_SCOPED_DOCUMENT,
 			Self::Document => c::KV_DOMAIN_DOCUMENT,
 			Self::CacheEntry => c::KV_DOMAIN_CACHE_ENTRY,
 		}
@@ -128,10 +136,14 @@ pub(crate) struct Entries {
 impl Entries {
 	pub(crate) fn new(ctx: Arc<RuntimeContext>, domain: RecordDomain) -> Self {
 		let labels = match domain {
-			RecordDomain::Raw(_) | RecordDomain::EncryptedRaw(_) => &RAW_ENTRY_LABELS,
-			RecordDomain::Document(_) | RecordDomain::EncryptedDocument(_) => {
-				&DOCUMENT_ENTRY_LABELS
-			}
+			RecordDomain::ScopedRaw(_)
+			| RecordDomain::ScopedEncryptedRaw(_)
+			| RecordDomain::Raw(_)
+			| RecordDomain::EncryptedRaw(_) => &RAW_ENTRY_LABELS,
+			RecordDomain::ScopedDocument(_)
+			| RecordDomain::ScopedEncryptedDocument(_)
+			| RecordDomain::Document(_)
+			| RecordDomain::EncryptedDocument(_) => &DOCUMENT_ENTRY_LABELS,
 		};
 		Self {
 			ctx,
@@ -143,20 +155,62 @@ impl Entries {
 
 	pub(crate) fn domain(&self) -> KvDomain {
 		match self.domain {
+			RecordDomain::ScopedRaw(_) => KvDomain::ScopedRaw,
 			RecordDomain::Raw(_) => KvDomain::Raw,
+			RecordDomain::ScopedEncryptedRaw(_) => KvDomain::ScopedEncryptedRaw,
 			RecordDomain::EncryptedRaw(_) => KvDomain::EncryptedRaw,
+			RecordDomain::ScopedDocument(_) => KvDomain::ScopedDocument,
 			RecordDomain::Document(_) => KvDomain::Document,
+			RecordDomain::ScopedEncryptedDocument(_) => KvDomain::ScopedEncryptedDocument,
 			RecordDomain::EncryptedDocument(_) => KvDomain::EncryptedDocument,
 		}
 	}
 
 	pub(crate) fn namespace(&self) -> &RecordNamespace {
 		match &self.domain {
-			RecordDomain::Raw(namespace)
+			RecordDomain::ScopedRaw(namespace)
+			| RecordDomain::Raw(namespace)
+			| RecordDomain::ScopedEncryptedRaw(namespace)
 			| RecordDomain::EncryptedRaw(namespace)
+			| RecordDomain::ScopedDocument(namespace)
 			| RecordDomain::Document(namespace)
+			| RecordDomain::ScopedEncryptedDocument(namespace)
 			| RecordDomain::EncryptedDocument(namespace) => namespace,
 		}
+	}
+
+	// Bound the complete physical key before any operation can write a
+	// placeholder or reserve part of a batch. Existing unscoped collections
+	// can contain larger compressible keys and must remain readable.
+	fn validate_key(&self, key: &RecordKey) -> Result<(), crate::ParanoidError> {
+		self.validate_key_bytes(key.as_bytes())
+	}
+
+	fn validate_selection(
+		&self,
+		selection: &crate::kv::RecordKeySelection,
+	) -> Result<(), crate::ParanoidError> {
+		if let Some(prefix) = selection.prefix() {
+			self.validate_key_bytes(prefix.as_bytes())?;
+		}
+		Ok(())
+	}
+
+	fn validate_key_bytes(&self, key: &[u8]) -> Result<(), crate::ParanoidError> {
+		if matches!(
+			self.domain(),
+			KvDomain::ScopedRaw
+				| KvDomain::ScopedDocument
+				| KvDomain::ScopedEncryptedRaw
+				| KvDomain::ScopedEncryptedDocument
+		) && key.len().saturating_add(self.namespace_bytes().len()) > crate::kv::MAX_KEY_LEN
+		{
+			return Err(crate::ParanoidError::invalid_input(
+				"key",
+				"combined scoped namespace and record key exceed the key length limit",
+			));
+		}
+		Ok(())
 	}
 
 	pub(crate) fn namespace_bytes(&self) -> &[u8] {

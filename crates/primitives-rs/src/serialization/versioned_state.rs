@@ -254,6 +254,12 @@ pub enum StateSchemaError<E> {
 		/// Preceding version.
 		to: u32,
 	},
+	/// Decoding the selected representation changed the submitted value.
+	#[error("state representation version {version} lost information")]
+	LossyEncoding {
+		/// Selected representation.
+		version: u32,
+	},
 }
 
 /// A checked encoder distinguishes a transport limit from a schema failure.
@@ -335,7 +341,7 @@ impl<T, E> StateVersion<T, E> {
 	}
 }
 
-type Verified<T, E> = Result<(Zeroizing<Vec<u8>>, T), StateWriteError<E, ()>>;
+type Verified<T, E, R = ()> = Result<(Zeroizing<Vec<u8>>, T), StateWriteError<E, R>>;
 
 // Erase only the predecessor's type. Each edge still receives and returns its
 // exact Rust types. No intermediate serialization, downcast, or copied registry.
@@ -454,9 +460,37 @@ impl<T, E> StateSchema<T, E> {
 
 	/// Writes exactly the selected version. Verifies that its decoder accepts
 	/// the encoded bytes and checks semantic equality at each reverse step.
+	/// Use [`Self::encode_lossless`] to check the final value for equality too.
 	pub fn encode(&self, version: u32, value: &T) -> Result<Vec<u8>, StateSchemaError<E>> {
-		match self.encode_checked(version, value, |_| Ok::<_, std::convert::Infallible>(())) {
-			Ok(bytes) => Ok(bytes),
+		let (mut bytes, _) = self.round_trip(version, value)?;
+		Ok(std::mem::take(&mut *bytes))
+	}
+
+	/// Return the encoded bytes and the value decoded from those exact bytes.
+	/// Refuse a change even in the latest version. [`PartialEq`] must distinguish
+	/// every difference that matters to the consumer of the stored value.
+	pub fn encode_lossless(
+		&self,
+		version: u32,
+		value: &T,
+	) -> Result<(Vec<u8>, T), StateSchemaError<E>>
+	where
+		T: PartialEq,
+	{
+		let (mut bytes, decoded) = self.round_trip(version, value)?;
+		if decoded != *value {
+			return Err(StateSchemaError::LossyEncoding { version });
+		}
+		Ok((std::mem::take(&mut *bytes), decoded))
+	}
+
+	fn round_trip(
+		&self,
+		version: u32,
+		value: &T,
+	) -> Result<(Zeroizing<Vec<u8>>, T), StateSchemaError<E>> {
+		match self.checked_projection(version, value, |_| Ok::<_, std::convert::Infallible>(())) {
+			Ok(projection) => Ok(projection),
 			Err(StateWriteError::Schema(error)) => Err(error),
 			Err(StateWriteError::Rejected(never)) => match never {},
 		}
@@ -468,8 +502,18 @@ impl<T, E> StateSchema<T, E> {
 		&self,
 		version: u32,
 		value: &T,
-		mut check_fn: impl FnMut(&[u8]) -> Result<(), R>,
+		check_fn: impl FnMut(&[u8]) -> Result<(), R>,
 	) -> Result<Vec<u8>, StateWriteError<E, R>> {
+		let (mut bytes, _) = self.checked_projection(version, value, check_fn)?;
+		Ok(std::mem::take(&mut *bytes))
+	}
+
+	fn checked_projection<R>(
+		&self,
+		version: u32,
+		value: &T,
+		mut check_fn: impl FnMut(&[u8]) -> Result<(), R>,
+	) -> Verified<T, E, R> {
 		self.writer(version)?;
 		// Keep the caller's concrete error outside the type-erased history.
 		let mut rejection = None;
@@ -477,7 +521,7 @@ impl<T, E> StateSchema<T, E> {
 			check_fn(bytes).map_err(|error| rejection = Some(error))
 		});
 		match result {
-			Ok((mut bytes, _)) => Ok(std::mem::take(&mut *bytes)),
+			Ok(projection) => Ok(projection),
 			Err(StateWriteError::Schema(error)) => Err(StateWriteError::Schema(error)),
 			Err(StateWriteError::Rejected(())) => Err(StateWriteError::Rejected(
 				rejection.expect("a failed check recorded its error"),

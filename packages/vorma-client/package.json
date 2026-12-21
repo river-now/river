@@ -1,6 +1,6 @@
 {
 	"name": "@vorma/client",
-	"version": "0.86.0-pre.18",
+	"version": "0.86.0-pre.19",
 	"private": true,
 	"release": {
 		"family": "vorma",
@@ -105,7 +105,7 @@
 		}
 	},
 	"dependencies": {
-		"primitives-ts": "0.0.1-pre.18"
+		"primitives-ts": "0.0.1-pre.19"
 	},
 	"peerDependencies": {
 		"@effect/atom-react": ">=4.2.0",
@@ -129,7 +129,7 @@
 	},
 	"devDependencies": {
 		"@effect/atom-react": "^4.2.1",
-		"@sjcx/repo-tooling": "0.0.1-pre.2",
+		"@sjcx/repo-tooling": "0.0.1-pre.3",
 		"@types/react": "^19.3.3",
 		"@types/react-dom": "^19.3.0",
 		"effect": "^4.2.1",

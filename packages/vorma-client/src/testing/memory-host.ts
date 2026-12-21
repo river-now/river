@@ -1,6 +1,18 @@
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Result from "effect/Result";
+import type { FetchTransport } from "primitives-ts/__internal";
+import {
+	captureFetchTransport,
+	FETCH_CACHE_NO_STORE,
+	FETCH_CACHE_ONLY_IF_CACHED,
+} from "primitives-ts/__internal";
+import {
+	sameHistoryEntry,
+	decideHistoryReturn,
+	selectWrittenPosition,
+	checkReturnedToDepartedEntry,
+} from "../engine/history.ts";
 import type {
 	CancelTraversalResult,
 	HostBootstrapData,
@@ -8,18 +20,16 @@ import type {
 	HostDocumentPlan,
 	HostEventHandlers,
 	HostHistoryEntry,
-	HostPointerModality,
 	HostResidentImmediatePack,
 	HostScrollPosition,
 	HostScrollTarget,
 	HostStylesheetSet,
-	HostUnsettledTraversal,
 	BrowserNavigationHost,
 } from "../engine/host.ts";
 import { checkHistoryDelta } from "../engine/host.ts";
 import { stripTransportKeys } from "../engine/read-page.ts";
 import { readDestination } from "../engine/targets.ts";
-import type { PendingNav, TransitionMode } from "../engine/types.ts";
+import type { TransitionMode } from "../engine/types.ts";
 import type { RendererNeutralViewDef } from "../engine/views.ts";
 import {
 	DEFAULT_BASE_HREF,
@@ -37,6 +47,15 @@ import type {
 	RouteRecord,
 } from "../protocol/wire.ts";
 import { createRandomId } from "../random-id.ts";
+import {
+	DEFAULT_MEMORY_BUILD_ID,
+	MEMORY_API_VERSION,
+	MEMORY_CLIENT_CONTRACT,
+	MEMORY_HANDLER_WILDCARD,
+	MEMORY_MOUNT_TARGET_KIND,
+	MEMORY_ROOT_PATH,
+	MEMORY_RUNTIME_VERSION,
+} from "./contract.ts";
 
 /*
 Pure in-memory `NavigationHost` implementation with zero browser globals.
@@ -45,16 +64,6 @@ entries on cancelled traversal), virtual head/documentAttrs/stylesheets,
 scroll memory, focus events, seeded bootstrap data, configurable fetch and
 module loading, and deterministic focus/dev/bfcache triggers.
 */
-
-const DEFAULT_MEMORY_BUILD_ID = "memory-host";
-export const MEMORY_API_VERSION = "memory-api";
-/** Simulated protocol and data identities of a default in-memory server. */
-export const MEMORY_CLIENT_CONTRACT = {
-	apiVersion: MEMORY_API_VERSION,
-	protocolVersion: HTTP_PROTOCOL.version,
-	contractVersion: "memory-pages",
-} as const;
-export const MEMORY_RUNTIME_VERSION = "memory-runtime";
 
 /** Wire route entry accepted by `MemoryRoutePayload`. */
 export type MemoryWireRoute = {
@@ -86,6 +95,8 @@ export type MemoryWireRoute = {
 	readonly transitionMode?: TransitionMode;
 	/** Whether this route declares a server loader on the server. */
 	readonly hasServerLoader?: boolean;
+	/** This server loader requires a new access check on each navigation. */
+	readonly requiresServerRead?: boolean;
 };
 
 /** Declarative navigation payload returned by a `MemoryRouteHandler`. */
@@ -151,7 +162,9 @@ export type MemoryRouteHandler =
 			| Response
 			| Promise<MemoryRoutePayload | Response>);
 
-/** Declarative endpoint response returned by a `MemoryEndpointHandler`. */
+/** Responses with a coherence token or invalidation list use the host build
+ * ID unless the handler supplies one. They prohibit storage and omit validators.
+ * Return a raw Response to control all headers directly. */
 export type MemoryEndpointReply =
 	| Response
 	| {
@@ -179,7 +192,8 @@ export type MemoryStylesheetMode =
 	| "immediate-failure"
 	| "manual";
 
-/** Options accepted by `createMemoryHost`. */
+/** The host reads settings once at construction. Later changes to entries in
+ * the supplied route, endpoint, module, and stylesheet maps remain visible. */
 export type MemoryHostOptions<MountTarget = unknown> = {
 	/** Initial URL (absolute or relative to `origin`); defaults to `"http://localhost/"`. */
 	readonly initialHref?: string;
@@ -208,7 +222,8 @@ export type MemoryHostOptions<MountTarget = unknown> = {
 		readonly msg: string;
 		readonly cause: unknown;
 	};
-	/** Custom HTTP fetch handler; overrides `routes` and `endpoints` when provided. */
+	/** Overrides `routes` and `endpoints`. The default memory host has no
+	 * HTTP cache. Provide a custom handler to simulate cache hits. */
 	readonly fetchFn?: (request: Request) => Promise<Response>;
 	/** Declarative page payload handlers keyed by pathname+search, pathname, or `"*"`. */
 	readonly routes?: Readonly<Record<string, MemoryRouteHandler>>;
@@ -250,11 +265,11 @@ export type MemoryHost<MountTarget = unknown> =
 		readonly getHead: () => ReadonlyArray<HeadItem>;
 		/** Current virtual document attributes (`html`, `head`, `body`). */
 		readonly getDocumentAttrs: () => DocumentAttrs;
-		/** Currently active managed stylesheet bundle identifiers. */
+		/** Active managed stylesheet bundle identifiers. */
 		readonly getActiveStylesheets: () => ReadonlyArray<string>;
 		/** Stylesheet bundles that settled with simulated load failure (without failing navigation). */
 		readonly getFailedStylesheets: () => ReadonlyArray<string>;
-		/** Stylesheet bundles currently waiting for manual settlement via `settleStylesheet`. */
+		/** Stylesheet bundles awaiting manual settlement via `settleStylesheet`. */
 		readonly getPendingStylesheets: () => ReadonlyArray<string>;
 		/** Resolves a manual-mode stylesheet preparation with `"success"` or `"failure"`. */
 		readonly settleStylesheet: (
@@ -273,9 +288,9 @@ export type MemoryHost<MountTarget = unknown> =
 		readonly getSavedScrolls: () => ReadonlyMap<string, HostScrollPosition>;
 		/** Updates the virtual viewport scroll offset read by `readScrollPosition`. */
 		readonly setScrollPosition: (position: HostScrollPosition) => void;
-		/** Reports whether host runtime hooks are currently registered. */
+		/** Reports whether host runtime hooks are registered. */
 		readonly checkRuntimeHooksRegistered: () => boolean;
-		/** Reports whether host event listeners are currently attached. */
+		/** Reports whether host event listeners are attached. */
 		readonly checkListenersAttached: () => boolean;
 		/** Replaces the current history entry metadata in place without firing traversal. */
 		readonly setCurrentEntry: (input: {
@@ -302,9 +317,7 @@ export type MemoryHost<MountTarget = unknown> =
 		/** Fires a host `pagehide` signal so the client persists current scroll position. */
 		readonly triggerPageHide: () => void;
 		/** Fires a persisted back-forward cache restoration signal. */
-		readonly triggerPageShowPersisted: (href?: string) => void;
-		/** Updates host pointer modality and notifies the attached client. */
-		readonly setPointerModality: (modality: HostPointerModality) => void;
+		readonly triggerPageShowPersisted: () => void;
 		/** Triggers any active touch-cancel guard registered by link intent. */
 		readonly triggerTouchCancel: () => void;
 	};
@@ -330,18 +343,18 @@ function checkHostBootstrapData(
 	);
 }
 
-function resolveOrigin(options?: {
-	readonly initialHref?: string;
-	readonly origin?: string;
+function resolveOrigin({
+	initialHref,
+	origin,
+}: {
+	readonly initialHref: string | undefined;
+	readonly origin: string | undefined;
 }): string {
-	if (options?.origin !== undefined) {
-		return new URL(options.origin).origin;
+	if (origin !== undefined) {
+		return new URL(origin).origin;
 	}
-	if (
-		options?.initialHref !== undefined &&
-		URL.canParse(options.initialHref)
-	) {
-		return new URL(options.initialHref).origin;
+	if (initialHref !== undefined && URL.canParse(initialHref)) {
+		return new URL(initialHref).origin;
 	}
 	return new URL(DEFAULT_BASE_HREF).origin;
 }
@@ -361,7 +374,18 @@ function pageHeaders(
 	};
 }
 
-/** Builds a valid Vorma JSON page response matching the server navigation wire protocol. */
+// The server binds coherence evidence to a build and prevents storage of
+// the entire response, even when application code supplied validators.
+function preventProofStorage(headers: Headers) {
+	const fields = HTTP_PROTOCOL.responseHeaders;
+	headers.set(fields.cacheControl, FETCH_CACHE_NO_STORE);
+	headers.delete(fields.etag);
+	headers.delete(fields.lastModified);
+}
+
+/** Builds a Vorma JSON page response. Pages with coherence metadata
+ * prohibit storage and omit validators. Supply a raw Response to simulate
+ * a server that violates this contract. */
 export function buildMemoryPageResponse(
 	payload: MemoryRoutePayload,
 	clientBuildId: string = DEFAULT_MEMORY_BUILD_ID,
@@ -384,6 +408,9 @@ export function buildMemoryPageResponse(
 	}
 	if (!headers.has(HTTP_PROTOCOL.responseHeaders.clientBuildId)) {
 		headers.set(HTTP_PROTOCOL.responseHeaders.clientBuildId, clientBuildId);
+	}
+	if (payload.coherence !== undefined) {
+		preventProofStorage(headers);
 	}
 	const body: Record<string, unknown> = {
 		coherence: payload.coherence,
@@ -414,20 +441,30 @@ export function buildMemoryPageResponse(
 
 function buildMemoryEndpointResponse(
 	reply: MemoryEndpointReply,
-	apiVersion: string,
+	contract: { readonly apiVersion: string; readonly clientBuildId: string },
 ): Response {
 	if (reply instanceof Response) {
 		return reply;
 	}
 	const headers = new Headers(reply.headers);
 	if (!headers.has(HTTP_PROTOCOL.responseHeaders.apiVersion)) {
-		headers.set(HTTP_PROTOCOL.responseHeaders.apiVersion, apiVersion);
+		headers.set(
+			HTTP_PROTOCOL.responseHeaders.apiVersion,
+			contract.apiVersion,
+		);
 	}
 	if (!headers.has(HTTP_PROTOCOL.responseHeaders.protocolVersion)) {
 		headers.set(
 			HTTP_PROTOCOL.responseHeaders.protocolVersion,
 			HTTP_PROTOCOL.version,
 		);
+	}
+	const fields = HTTP_PROTOCOL.responseHeaders;
+	if (headers.has(fields.coherenceToken) || headers.has(fields.invalidated)) {
+		if (!headers.has(fields.clientBuildId)) {
+			headers.set(fields.clientBuildId, contract.clientBuildId);
+		}
+		preventProofStorage(headers);
 	}
 	if (reply.noOutput === true) {
 		headers.set(
@@ -483,9 +520,33 @@ function buildDefaultBootstrap(input: {
 export function createMemoryHost<MountTarget = unknown>(
 	options?: MemoryHostOptions<MountTarget>,
 ): MemoryHost<MountTarget> {
-	const origin = resolveOrigin(options);
-	const initialUrl = new URL(options?.initialHref ?? "/", origin);
-	const bootstrap = options?.bootstrap;
+	return createMemoryHostWithTransport(
+		options,
+		captureFetchTransport(options),
+	);
+}
+
+/** Preserve the transport selected by the caller, including its cache policy. */
+export function createMemoryHostWithTransport<MountTarget = unknown>(
+	options: Omit<MemoryHostOptions<MountTarget>, "fetchFn"> | undefined,
+	transport: FetchTransport | undefined,
+): MemoryHost<MountTarget> {
+	const {
+		initialHref,
+		origin: configuredOrigin,
+		bootstrap,
+		mountTarget,
+		failMountTarget,
+		routes,
+		endpoints,
+		modules,
+		loadModuleFn,
+		residentImmediatePacks,
+		stylesheetMode,
+		stylesheetOutcomes,
+	} = options ?? {};
+	const origin = resolveOrigin({ initialHref, origin: configuredOrigin });
+	const initialUrl = new URL(initialHref ?? MEMORY_ROOT_PATH, origin);
 	const initialPayload =
 		bootstrap === undefined
 			? undefined
@@ -502,21 +563,19 @@ export function createMemoryHost<MountTarget = unknown>(
 		...MEMORY_CLIENT_CONTRACT,
 		runtimeVersion: MEMORY_RUNTIME_VERSION,
 	};
-	const apiVersion = initialPayload?.apiVersion ?? MEMORY_API_VERSION;
 	const devMode = options?.devMode === true;
 	const defaultTarget =
-		options?.mountTarget !== undefined
-			? options.mountTarget
-			: ({ kind: "memory-mount-target" } as unknown as MountTarget);
+		mountTarget !== undefined
+			? mountTarget
+			: ({ kind: MEMORY_MOUNT_TARGET_KIND } as unknown as MountTarget);
 
-	let epoch = createRandomId();
-	let nextNavigationIndex = 1;
 	let entries: Array<HostHistoryEntry> = [
 		{
 			href: initialUrl.href,
 			userState: options?.historyState,
+			stateRevision: createRandomId(),
 			entryKey: options?.historyEntryKey ?? createRandomId(),
-			position: { epoch, index: 0 },
+			position: { epoch: createRandomId(), index: 0 },
 			navigationIndex: 0,
 		},
 	];
@@ -536,13 +595,6 @@ export function createMemoryHost<MountTarget = unknown>(
 	const scrollAndFocusCalls: Array<MemoryScrollAndFocusCall> = [];
 	const savedScrolls = new Map<string, HostScrollPosition>();
 	let scrollPosition: HostScrollPosition = { x: 0, y: 0 };
-
-	let leavingState:
-		| {
-				readonly nav: PendingNav;
-				readonly unsettledTraversal: HostUnsettledTraversal;
-		  }
-		| undefined;
 
 	let activeListeners: HostEventHandlers | undefined;
 	let activeRuntimeHooks:
@@ -569,11 +621,11 @@ export function createMemoryHost<MountTarget = unknown>(
 	function resolveStylesheetMode(
 		bundle: string,
 	): "success" | "failure" | "manual" {
-		const specific = options?.stylesheetOutcomes?.[bundle];
+		const specific = stylesheetOutcomes?.[bundle];
 		if (specific !== undefined) {
 			return specific;
 		}
-		const mode = options?.stylesheetMode ?? "immediate-success";
+		const mode = stylesheetMode ?? "immediate-success";
 		if (mode === "immediate-failure") {
 			return "failure";
 		}
@@ -584,6 +636,11 @@ export function createMemoryHost<MountTarget = unknown>(
 	}
 
 	function defaultFetch(request: Request): Promise<Response> {
+		if (request.cache === FETCH_CACHE_ONLY_IF_CACHED) {
+			return Promise.reject(
+				new TypeError("The memory host has no HTTP cache."),
+			);
+		}
 		const url = new URL(request.url);
 		const assets = url.searchParams.has(
 			HTTP_PROTOCOL.queryKeys.assetPreload,
@@ -594,9 +651,9 @@ export function createMemoryHost<MountTarget = unknown>(
 		) {
 			const cleanUrl = stripTransportKeys(url);
 			const destination = readDestination(cleanUrl);
-			const routeHandler = options?.routes?.[destination] ??
-				options?.routes?.[cleanUrl.pathname] ??
-				options?.routes?.["*"] ?? { routes: [] };
+			const routeHandler = routes?.[destination] ??
+				routes?.[cleanUrl.pathname] ??
+				routes?.[MEMORY_HANDLER_WILDCARD] ?? { routes: [] };
 			if (routeHandler instanceof Response) {
 				return Promise.resolve(routeHandler.clone());
 			}
@@ -618,9 +675,9 @@ export function createMemoryHost<MountTarget = unknown>(
 		}
 		const keyWithMethod = `${request.method.toUpperCase()} ${url.pathname}`;
 		const endpointHandler =
-			options?.endpoints?.[keyWithMethod] ??
-			options?.endpoints?.[url.pathname] ??
-			options?.endpoints?.["*"];
+			endpoints?.[keyWithMethod] ??
+			endpoints?.[url.pathname] ??
+			endpoints?.[MEMORY_HANDLER_WILDCARD];
 		if (endpointHandler === undefined) {
 			return Promise.reject(
 				new Error(
@@ -636,7 +693,13 @@ export function createMemoryHost<MountTarget = unknown>(
 				? endpointHandler(url, request)
 				: endpointHandler;
 		return Promise.resolve(produced).then((value) => {
-			return buildMemoryEndpointResponse(value, apiVersion);
+			return buildMemoryEndpointResponse(value, {
+				apiVersion:
+					request.headers.get(
+						HTTP_PROTOCOL.requestHeaders.apiVersion,
+					) ?? MEMORY_API_VERSION,
+				clientBuildId,
+			});
 		});
 	}
 
@@ -702,54 +765,22 @@ export function createMemoryHost<MountTarget = unknown>(
 		return Result.succeed(undefined);
 	}
 
-	function findDepartedIndex(departed: HostHistoryEntry): number {
-		if (departed.entryKey !== undefined) {
-			const byKey = entries.findIndex(
-				(entry) => entry.entryKey === departed.entryKey,
-			);
-			if (byKey !== -1) {
-				return byKey;
-			}
-		}
-		if (departed.navigationIndex !== undefined) {
-			const byNav = entries.findIndex(
-				(entry) => entry.navigationIndex === departed.navigationIndex,
-			);
-			if (byNav !== -1) {
-				return byNav;
-			}
-		}
-		if (departed.position !== undefined) {
-			const pos = departed.position;
-			const byPos = entries.findIndex((entry) => {
-				return (
-					entry.position?.epoch === pos.epoch &&
-					entry.position.index === pos.index
-				);
-			});
-			if (byPos !== -1) {
-				return byPos;
-			}
-		}
-		return -1;
-	}
-
 	return {
 		resolveMountTarget: (override) => {
 			if (override !== undefined) {
 				return Result.succeed(override);
 			}
-			if (options?.failMountTarget !== undefined) {
-				return Result.fail(options.failMountTarget);
+			if (failMountTarget !== undefined) {
+				return Result.fail(failMountTarget);
 			}
 			return Result.succeed(defaultTarget);
 		},
 
 		readBootstrapData: (): HostBootstrapData => {
-			if (options?.bootstrap !== undefined) {
-				return checkHostBootstrapData(options.bootstrap)
-					? options.bootstrap
-					: { kind: "parsed", payload: options.bootstrap };
+			if (bootstrap !== undefined) {
+				return checkHostBootstrapData(bootstrap)
+					? bootstrap
+					: { kind: "parsed", payload: bootstrap };
 			}
 			return {
 				kind: "parsed",
@@ -767,17 +798,27 @@ export function createMemoryHost<MountTarget = unknown>(
 		readHistoryEntry: () => Result.succeed(currentEntry()),
 
 		writeHistoryEntry: ({ href, historyState, historyEntry }) => {
-			if (historyEntry.kind === "keep") {
-				return Result.succeed(historyEntry.entry);
-			}
 			const current = currentEntry();
+			if (
+				historyEntry.expected !== undefined &&
+				!sameHistoryEntry({
+					expected: historyEntry.expected,
+					observed: current,
+				})
+			) {
+				return Result.fail({
+					cause: new Error(
+						"The history entry changed before the write.",
+					),
+				});
+			}
 			if (historyEntry.kind === "boot") {
-				epoch = createRandomId();
 				const booted: HostHistoryEntry = {
 					href: current.href,
 					userState: current.userState,
+					stateRevision: current.stateRevision,
 					entryKey: current.entryKey ?? createRandomId(),
-					position: { epoch, index: 0 },
+					position: { epoch: createRandomId(), index: 0 },
 					navigationIndex: current.navigationIndex ?? 0,
 				};
 				entries[historyIndex] = booted;
@@ -790,22 +831,27 @@ export function createMemoryHost<MountTarget = unknown>(
 				const adopted: HostHistoryEntry = {
 					...current,
 					entryKey: createRandomId(),
+					position: selectWrittenPosition({
+						current: current.position,
+						placement: "replace",
+					}),
 				};
 				entries[historyIndex] = adopted;
 				return Result.succeed(adopted);
 			}
 			const absoluteHref = new URL(href, current.href).href;
+			const position = selectWrittenPosition({
+				current: current.position,
+				placement: historyEntry.placement,
+			});
 			if (historyEntry.placement === "push") {
-				const nextPosIndex =
-					current.position?.epoch === epoch
-						? current.position.index + 1
-						: historyIndex + 1;
 				const pushed: HostHistoryEntry = {
 					href: absoluteHref,
 					userState: historyState,
+					stateRevision: createRandomId(),
 					entryKey: createRandomId(),
-					position: { epoch, index: nextPosIndex },
-					navigationIndex: nextNavigationIndex++,
+					position,
+					navigationIndex: historyIndex + 1,
 				};
 				entries = [...entries.slice(0, historyIndex + 1), pushed];
 				historyIndex = entries.length - 1;
@@ -814,8 +860,9 @@ export function createMemoryHost<MountTarget = unknown>(
 			const replaced: HostHistoryEntry = {
 				href: absoluteHref,
 				userState: historyState,
+				stateRevision: createRandomId(),
 				entryKey: createRandomId(),
-				position: current.position ?? { epoch, index: historyIndex },
+				position,
 				navigationIndex: current.navigationIndex,
 			};
 			entries[historyIndex] = replaced;
@@ -825,28 +872,41 @@ export function createMemoryHost<MountTarget = unknown>(
 		traverseHistory: (delta) => traverse(delta, "queued"),
 
 		cancelTraversal: (traversal): CancelTraversalResult => {
-			const departedIndex = findDepartedIndex(traversal.departed);
-			if (departedIndex !== -1) {
-				historyIndex = departedIndex;
-				return { kind: "settled" };
+			const decision = decideHistoryReturn({
+				traversal,
+				current: currentEntry(),
+			});
+			if (decision.kind === "failed") {
+				return decision;
 			}
-			epoch = createRandomId();
+			if (decision.kind === "move") {
+				const { distance } = decision;
+				const target = entries[historyIndex + distance];
+				if (
+					target !== undefined &&
+					checkReturnedToDepartedEntry({
+						departed: traversal.departed,
+						arrived: target,
+					})
+				) {
+					historyIndex += distance;
+					return { kind: "settled" };
+				}
+			}
 			const replaced: HostHistoryEntry = {
 				href: traversal.departed.href,
 				userState: traversal.departed.userState,
+				stateRevision: createRandomId(),
 				entryKey: createRandomId(),
-				position: { epoch, index: 0 },
+				position: { epoch: createRandomId(), index: 0 },
 				navigationIndex: currentEntry().navigationIndex,
 			};
 			entries[historyIndex] = replaced;
 			return { kind: "replaced", entry: replaced };
 		},
 
-		leaveDocument: ({ load, pendingNav, unsettledTraversal }) => {
+		leaveDocument: ({ load }) => {
 			documentLoads.push(load);
-			if (pendingNav !== undefined && unsettledTraversal !== undefined) {
-				leavingState = { nav: pendingNav, unsettledTraversal };
-			}
 			return Result.succeed(undefined);
 		},
 
@@ -855,31 +915,25 @@ export function createMemoryHost<MountTarget = unknown>(
 			return Result.succeed(undefined);
 		},
 
-		clearPendingHostState: () => {
-			leavingState = undefined;
-		},
-
 		checkReturningHistory: () => false,
 
-		getLeavingNav: () => leavingState?.nav,
-
-		getLeavingTraversal: () => leavingState?.unsettledTraversal,
-
 		fetch: (request) => {
-			return options?.fetchFn !== undefined
-				? options.fetchFn(request)
-				: defaultFetch(request);
+			if (
+				transport === undefined ||
+				(transport.kind === "global" &&
+					request.cache === FETCH_CACHE_ONLY_IF_CACHED)
+			) {
+				return defaultFetch(request);
+			}
+			return transport.fetchFn(request);
 		},
 
 		loadModule: (url) => {
-			if (
-				options?.modules !== undefined &&
-				Object.hasOwn(options.modules, url)
-			) {
-				return Promise.resolve(options.modules[url]);
+			if (modules !== undefined && Object.hasOwn(modules, url)) {
+				return Promise.resolve(modules[url]);
 			}
-			if (options?.loadModuleFn !== undefined) {
-				return options.loadModuleFn(url);
+			if (loadModuleFn !== undefined) {
+				return loadModuleFn.call(options, url);
 			}
 			return Promise.reject(
 				new Error(`No memory host module registered for ${url}.`),
@@ -892,9 +946,9 @@ export function createMemoryHost<MountTarget = unknown>(
 					resolveResidentView: ({ pattern }) =>
 						viewsByPattern.get(pattern),
 				}),
-		...(options?.residentImmediatePacks === undefined
+		...(residentImmediatePacks === undefined
 			? {}
-			: { residentImmediatePacks: options.residentImmediatePacks }),
+			: { residentImmediatePacks }),
 
 		readInitialHead: () => Result.succeed(head),
 
@@ -1035,7 +1089,6 @@ export function createMemoryHost<MountTarget = unknown>(
 						if (activeListeners === registered) {
 							activeListeners = undefined;
 						}
-						leavingState = undefined;
 					});
 				},
 			).pipe(Effect.asVoid);
@@ -1106,6 +1159,7 @@ export function createMemoryHost<MountTarget = unknown>(
 				...current,
 				href: absoluteHref,
 				userState,
+				stateRevision: createRandomId(),
 				entryKey: entryKey ?? current.entryKey,
 			};
 		},
@@ -1116,9 +1170,10 @@ export function createMemoryHost<MountTarget = unknown>(
 			const nextEntry: HostHistoryEntry = {
 				href: absoluteHref,
 				userState,
-				entryKey: entryKey ?? createRandomId(),
+				stateRevision: createRandomId(),
+				entryKey,
 				position: undefined,
-				navigationIndex: nextNavigationIndex++,
+				navigationIndex: historyIndex + 1,
 			};
 			entries = [...entries.slice(0, historyIndex + 1), nextEntry];
 			historyIndex = entries.length - 1;
@@ -1152,17 +1207,8 @@ export function createMemoryHost<MountTarget = unknown>(
 			activeListeners?.onPageHide();
 		},
 
-		triggerPageShowPersisted: (href) => {
-			activeListeners?.onPageShowPersisted({
-				currentHref:
-					href === undefined
-						? currentEntry().href
-						: new URL(href, currentEntry().href).href,
-			});
-		},
-
-		setPointerModality: (modality) => {
-			activeListeners?.onPointerModalityChange(modality);
+		triggerPageShowPersisted: () => {
+			activeListeners?.onTraversal();
 		},
 
 		triggerTouchCancel: () => {

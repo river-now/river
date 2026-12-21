@@ -4,13 +4,11 @@ import type { ClientCtx } from "./ctx.ts";
 import { AssetPreloadError } from "./errors.ts";
 import { readAssetPreload } from "./read-page.ts";
 import { recordBuildSkewAndRetire } from "./route-cache.ts";
-import { checkScopeClosed } from "./runtime.ts";
 
 /**
  * Asks the server for the assets that it discloses for the page at `url` and
- * starts their low-priority downloads. A page that the server's task
- * middleware redirects, a page that the server does not answer as Vorma, and a
- * page whose middleware discloses nothing start no download. Build skew
+ * starts their low-priority downloads. The client skips downloads for
+ * redirects, non-Vorma responses, and pages with no disclosed assets. Build skew
  * retires the route caches, as it does for a prefetch, and fails the preload.
  */
 export function preloadAssetsEffect(
@@ -27,7 +25,10 @@ export function preloadAssetsEffect(
 			Fiber.join,
 			(fiber) => Fiber.interrupt(fiber),
 		);
-		if (scope !== ctx.generation.scope || checkScopeClosed(ctx.scope)) {
+		if (
+			scope !== ctx.generation.scope ||
+			ctx.decisions.lifecycle === "disposed"
+		) {
 			return yield* Effect.interrupt;
 		}
 		switch (read.kind) {

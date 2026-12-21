@@ -29,9 +29,6 @@ pub(crate) const TRANSITION_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1
 /// TTL granted on each `paranoid_instances` registration and heartbeat refresh (60 seconds).
 pub(crate) const INSTANCE_TTL_MICROS: i64 = 60_000_000;
 
-/// Limit the work that a heartbeat can spend on abandoned registrations.
-const REGISTRATION_CLEANUP_BATCH: i32 = 32;
-
 /// Returns the `protocol_version` recorded in `paranoid_instances` for `mode`.
 pub(crate) const fn protocol_version_for_mode(mode: RuntimeMode) -> i32 {
 	match mode {
@@ -104,7 +101,7 @@ pub(crate) async fn try_refresh_instance(
 		renewal_clock = &PgClockMicrosSql,
 		table = &layout.instances,
 		clock = &PgStatementMicrosSql,
-		batch = &REGISTRATION_CLEANUP_BATCH,
+		batch = &c::REGISTRATION_CLEANUP_BATCH,
 		ttl = &ttl,
 	);
 	run_transaction_write::<_, DatabaseError>(pool, label, async |tx| {

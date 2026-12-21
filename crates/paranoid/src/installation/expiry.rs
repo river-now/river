@@ -87,13 +87,13 @@ pub(crate) async fn expire_scoped(
 type ScopeWindowRow = (i64, i32, i32, Option<i16>, Option<i16>);
 
 fn decode_scope_window(
-	(cutoff, examined, deleted, min, max): ScopeWindowRow,
+	(cutoff_micros, examined, deleted, min, max): ScopeWindowRow,
 ) -> Result<Window, ParanoidError> {
 	for found in [min, max].into_iter().flatten() {
 		check_row_format_version(found)?;
 	}
 	Ok(Window {
-		cutoff,
+		cutoff_micros,
 		examined: examined.cast_unsigned(),
 		deleted: deleted.cast_unsigned(),
 		last: None,
@@ -105,7 +105,7 @@ pub(crate) async fn expire_step(
 	ctx: &RuntimeContext,
 	step: &ExpiryStep,
 	limit: NonZeroU32,
-	cutoff: Option<i64>,
+	cutoff_micros: Option<i64>,
 ) -> Result<Window, ParanoidError> {
 	let source = match step {
 		ExpiryStep::Legacy(_) => ExpirySource::Legacy,
@@ -116,7 +116,14 @@ pub(crate) async fn expire_step(
 		ExpiryStep::Permits(_) => ExpirySource::Permits,
 	};
 
-	let query = expiry_query(ctx, source, limit, Some(step), cutoff, tx.storage_mode());
+	let query = expiry_query(
+		ctx,
+		source,
+		limit,
+		Some(step),
+		cutoff_micros,
+		tx.storage_mode(),
+	);
 	if matches!(step, ExpiryStep::Records(_)) {
 		ctx.coherence.track_writes(tx, None);
 	}
@@ -124,31 +131,35 @@ pub(crate) async fn expire_step(
 		.fetch_one_mapped(c::CLEANUP_LABEL, query, |row| {
 			let examined = row.try_get::<i32, _>(1)? as u32;
 			let last = if examined == limit.get() {
-				let time = row.try_get(5)?;
+				let expires_at_micros = row.try_get(5)?;
 				Some(match source {
 					ExpirySource::Legacy => {
-						ExpiryStep::Legacy(Some((time, row.try_get::<Bytea, _>(7)?.0)))
+						ExpiryStep::Legacy(Some((expires_at_micros, row.try_get::<Bytea, _>(7)?.0)))
 					}
 					ExpirySource::Records(_) => ExpiryStep::Records(Some((
-						time,
+						expires_at_micros,
 						row.try_get(6)?,
 						row.try_get::<Bytea, _>(7)?.0,
 						row.try_get::<Bytea, _>(8)?.0,
 					))),
 					ExpirySource::Permits => ExpiryStep::Permits(Some((
-						time,
+						expires_at_micros,
 						row.try_get(6)?,
 						row.try_get::<Bytea, _>(7)?.0,
 						row.try_get(8)?,
 					))),
-					ExpirySource::Leases => {
-						ExpiryStep::Leases(Some((time, row.try_get(6)?, row.try_get(7)?)))
-					}
-					ExpirySource::Events(_) => {
-						ExpiryStep::Events(Some((time, row.try_get(6)?, row.try_get(7)?)))
-					}
+					ExpirySource::Leases => ExpiryStep::Leases(Some((
+						expires_at_micros,
+						row.try_get(6)?,
+						row.try_get(7)?,
+					))),
+					ExpirySource::Events(_) => ExpiryStep::Events(Some((
+						expires_at_micros,
+						row.try_get(6)?,
+						row.try_get(7)?,
+					))),
 					ExpirySource::Buckets(_) => ExpiryStep::Buckets(Some((
-						time,
+						expires_at_micros,
 						row.try_get(6)?,
 						row.try_get::<Bytea, _>(7)?.0,
 					))),
@@ -158,7 +169,7 @@ pub(crate) async fn expire_step(
 			};
 			Ok((
 				Window {
-					cutoff: row.try_get(0)?,
+					cutoff_micros: row.try_get(0)?,
 					examined,
 					deleted: row.try_get::<i32, _>(2)? as u32,
 					last,
@@ -185,7 +196,7 @@ enum ExpirySource<'a> {
 }
 
 pub(crate) struct Window {
-	pub(crate) cutoff: i64,
+	pub(crate) cutoff_micros: i64,
 	pub(crate) examined: u32,
 	pub(crate) deleted: u32,
 	pub(crate) last: Option<ExpiryStep>,
@@ -196,7 +207,7 @@ fn expiry_query(
 	source: ExpirySource<'_>,
 	limit: NonZeroU32,
 	after: Option<&ExpiryStep>,
-	cutoff: Option<i64>,
+	cutoff_micros: Option<i64>,
 	mode: RuntimeMode,
 ) -> PortableQuery {
 	let (table, columns, identity) = match source {
@@ -236,9 +247,9 @@ fn expiry_query(
 		sql.push_text("WITH ");
 	}
 	sql.push_text("observation AS MATERIALIZED (SELECT ");
-	if let Some(upper) = cutoff {
+	if let Some(upper_micros) = cutoff_micros {
 		sql.push_text("LEAST(");
-		sql.push_argument(&upper);
+		sql.push_argument(&upper_micros);
 		sql.push_text(",");
 		sql.push_argument(&PgStatementMicrosSql);
 		sql.push_text(")");
@@ -280,6 +291,10 @@ fn expiry_query(
 					c::KV_DOMAIN_ENCRYPTED_RAW,
 					c::KV_DOMAIN_ENCRYPTED_DOCUMENT,
 					c::KV_DOMAIN_DOCUMENT,
+					c::KV_DOMAIN_SCOPED_RAW,
+					c::KV_DOMAIN_SCOPED_DOCUMENT,
+					c::KV_DOMAIN_SCOPED_ENCRYPTED_RAW,
+					c::KV_DOMAIN_SCOPED_ENCRYPTED_DOCUMENT,
 					c::KV_DOMAIN_CACHE_ENTRY,
 				]
 				.iter()
@@ -426,29 +441,29 @@ fn expiry_query(
 	}
 	.bind_validated(i64::from(limit.get()));
 	query = match after {
-		Some(ExpiryStep::Legacy(Some((time, key)))) => {
-			query.bind_validated(*time).bind_validated(key.as_slice())
-		}
-		Some(ExpiryStep::Records(Some((time, domain, namespace, key)))) => query
-			.bind_validated(*time)
+		Some(ExpiryStep::Legacy(Some((expires_at_micros, key)))) => query
+			.bind_validated(*expires_at_micros)
+			.bind_validated(key.as_slice()),
+		Some(ExpiryStep::Records(Some((expires_at_micros, domain, namespace, key)))) => query
+			.bind_validated(*expires_at_micros)
 			.bind_validated(*domain)
 			.bind_validated(namespace.as_slice())
 			.bind_validated(key.as_slice()),
-		Some(ExpiryStep::Permits(Some((time, kind, key, slot)))) => query
-			.bind_validated(*time)
+		Some(ExpiryStep::Permits(Some((expires_at_micros, kind, key, slot)))) => query
+			.bind_validated(*expires_at_micros)
 			.bind_validated(*kind)
 			.bind_validated(key.as_slice())
 			.bind_validated(*slot),
-		Some(ExpiryStep::Leases(Some((time, domain, key)))) => query
-			.bind_validated(*time)
+		Some(ExpiryStep::Leases(Some((expires_at_micros, domain, key)))) => query
+			.bind_validated(*expires_at_micros)
 			.bind_validated(*domain)
 			.bind_validated(key.as_str()),
-		Some(ExpiryStep::Events(Some((time, name, seq)))) => query
-			.bind_validated(*time)
+		Some(ExpiryStep::Events(Some((expires_at_micros, name, seq)))) => query
+			.bind_validated(*expires_at_micros)
 			.bind_validated(name.as_str())
 			.bind_validated(*seq),
-		Some(ExpiryStep::Buckets(Some((time, name, key)))) => query
-			.bind_validated(*time)
+		Some(ExpiryStep::Buckets(Some((expires_at_micros, name, key)))) => query
+			.bind_validated(*expires_at_micros)
 			.bind_validated(name.as_str())
 			.bind_validated(key.as_slice()),
 		_ => query,

@@ -40,6 +40,9 @@ type FrameBuffer = {
 
 /** A complete frame; comments and cursor-only frames contain no event. */
 export type SseFrame = {
+	/** Last valid ID field in this frame, including an explicit empty reset.
+	 * Absent when an event inherits the previous cursor. */
+	readonly explicitId: string | undefined;
 	/** Parsed data event for the frame, or `undefined` for comment-only and cursor-only frames. */
 	readonly event: SseEvent | undefined;
 };
@@ -130,6 +133,8 @@ export function createSseParser(input: {
 		}
 		buffer.linePosition = "subsequent";
 		if (value === "") {
+			const explicitId =
+				buffer.idSize === 0 ? undefined : buffer.idBuffer;
 			buffer.dataSize = 0;
 			buffer.eventTypeSize = 0;
 			buffer.idSize = 0;
@@ -145,7 +150,7 @@ export function createSseParser(input: {
 						};
 			buffer.data = "";
 			buffer.eventType = "";
-			return { event };
+			return { event, explicitId };
 		}
 		if (value.startsWith(":")) {
 			return undefined;

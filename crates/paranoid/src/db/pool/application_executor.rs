@@ -1,11 +1,11 @@
 use super::{
-	PgSession, PoolInner, StatementInterruptionGuard, TxInner, connection::TransactionConnection,
-	reservoir::Lease,
+	PgSession, PoolInner, SavepointOwner, StatementInterruptionGuard, TxInner,
+	connection::TransactionConnection, reservoir::Lease,
 };
 use crate::contract::constants::*;
 use crate::db::{
 	DatabaseOperationKind as Kind, DriverError, PgQueryResult, PgRow,
-	transaction_sql::{self, Batch, LockEffect},
+	transaction_sql::{self, Batch, LockEffect, SqlScope},
 	wire::{Connection, Request, Response, Session, Statement},
 };
 
@@ -20,8 +20,11 @@ fn label(kind: Kind) -> &'static str {
 	}
 }
 
-fn application_request(statement: Statement) -> Result<(Request, LockEffect, Batch), DriverError> {
-	let (effect, parts, batch) = transaction_sql::inspect(&statement.sql)
+fn application_request(
+	statement: Statement,
+	scope: SqlScope,
+) -> Result<(Request, LockEffect, Batch), DriverError> {
+	let (effect, parts, batch) = transaction_sql::inspect_for(&statement.sql, scope)
 		.map_err(|error| DriverError::Configuration(Box::new(error)))?;
 	Ok((Request::query(&statement, &parts)?, effect, batch))
 }
@@ -33,7 +36,7 @@ impl PoolInner {
 		template: &str,
 		statement: Statement,
 	) -> Result<QueryStream<'static>, DriverError> {
-		let (request, _, _) = application_request(statement)?;
+		let (request, _, _) = application_request(statement, SqlScope::Pooled)?;
 		if let Some(observer) = &self.operation_observer {
 			observer.record_operation(kind, label(kind), Some(template))?;
 		}
@@ -47,8 +50,17 @@ impl TxInner<'_> {
 		kind: Kind,
 		template: &str,
 		statement: Statement,
+		scope: SqlScope,
 	) -> Result<QueryStream<'_>, DriverError> {
-		let (request, effect, batch) = application_request(statement)?;
+		let scope = if self.savepoint_owner == SavepointOwner::Paranoid {
+			SqlScope::Managed
+		} else {
+			scope
+		};
+		let (request, effect, batch) = application_request(statement, scope)?;
+		if self.savepoint_owner == SavepointOwner::Paranoid && batch != Batch::Work {
+			return Err(DriverError::ManagedSavepoint);
+		}
 		if effect == LockEffect::MayRelease {
 			self.admission = None;
 		}
@@ -136,7 +148,7 @@ impl<'a> QueryStream<'a> {
 		session: &'a mut PgSession,
 		statement: Statement,
 	) -> Result<Self, DriverError> {
-		let (request, _, _) = application_request(statement)?;
+		let (request, _, _) = application_request(statement, SqlScope::Dedicated)?;
 		let connection = session.take()?;
 		Self::new(Owner::Dedicated(session), connection, request)
 	}

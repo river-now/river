@@ -17,6 +17,10 @@ pub enum DriverError {
 	/// Invalid connection or execution settings.
 	#[error("invalid PostgreSQL request")]
 	Configuration(Cause),
+	/// Application SQL tried to control a savepoint inside a Paranoid rollback
+	/// scope. No statement in the submitted batch was sent to PostgreSQL.
+	#[error("Paranoid owns savepoint control during this operation")]
+	ManagedSavepoint,
 	/// A value could not be sent in the requested representation.
 	#[error("invalid PostgreSQL parameter")]
 	Encode(Cause),

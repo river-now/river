@@ -103,6 +103,26 @@ impl ApiEndpointContract {
 		}
 		Ok(())
 	}
+
+	fn validate_redirects(&self) -> Result<(), &'static str> {
+		if let Some(reply) = &self.reply_contract {
+			if reply.meaning.trim().is_empty() {
+				return Err("a shared reply contract must specify its meaning");
+			}
+		} else if !self.redirect_patterns.is_empty() {
+			return Err("typed redirects require a shared reply contract");
+		}
+		if !self
+			.redirect_patterns
+			.is_sorted_by(|left, right| left < right)
+		{
+			return Err("declare each redirect pattern once in sorted order");
+		}
+		for pattern in &self.redirect_patterns {
+			compile_api_pattern(pattern).map_err(|_| "invalid typed redirect pattern")?;
+		}
+		Ok(())
+	}
 }
 
 // JSON bodies and response types need only the symbolic declarations. Expand
@@ -271,13 +291,17 @@ impl DeclarationContractBody {
 				)
 				.map_err(|error| format!("view {:?}: server search: {error}", loader.pattern))?;
 		}
-		if self
-			.not_found_view
-			.as_ref()
-			.and_then(|view| view.types.as_ref())
-			.is_some_and(|types| types.input.is_some())
-		{
-			return Err("a not-found view cannot declare input".into());
+		if let Some(view) = &self.not_found_view {
+			if view.requires_server_read && view.types.is_none() {
+				return Err("a client-only not-found view cannot require a server read".into());
+			}
+			if view
+				.types
+				.as_ref()
+				.is_some_and(|types| types.input.is_some())
+			{
+				return Err("a not-found view cannot declare input".into());
+			}
 		}
 		let views: Vec<_> = self.view_inputs().collect();
 		let patterns = views
@@ -393,6 +417,7 @@ impl DeclarationContractBody {
 			.map_err(|error| format!("{}: {error}", label()))?;
 			endpoint
 				.validate_input()
+				.and_then(|()| endpoint.validate_redirects())
 				.map_err(|error| format!("{}: {error}", label()))?;
 			match endpoint.api_endpoint_input_kind {
 				ApiEndpointInputKind::Search => inputs.check_search(

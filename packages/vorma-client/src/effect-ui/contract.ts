@@ -18,6 +18,7 @@ export const EFFECT_UI_CONTRACT = {
 			prefetch: "@vorma/client/effect-ui/Prefetch",
 			preloadAssets: "@vorma/client/effect-ui/PreloadAssets",
 			revalidate: "@vorma/client/effect-ui/Revalidate",
+			endSession: "@vorma/client/effect-ui/EndSession",
 			invalidateClientData:
 				"@vorma/client/effect-ui/InvalidateClientData",
 			callApiEndpoint: "@vorma/client/effect-ui/CallApiEndpoint",

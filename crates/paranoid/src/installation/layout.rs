@@ -114,6 +114,7 @@ const SCHEMA_EXISTS_TEMPLATE: SqlTemplate = sql_template!(c::PG_SCHEMA_EXISTS_SQ
 const MISSING_INSTALLATION_TABLE_TEMPLATE: SqlTemplate =
 	sql_template!(c::PG_MISSING_INSTALLATION_TABLE_SQL);
 const RELATION_EXISTS_TEMPLATE: SqlTemplate = sql_template!(c::PG_RELATION_EXISTS_SQL);
+const RELATION_PAIR_EXISTS_TEMPLATE: SqlTemplate = sql_template!(c::PG_RELATION_PAIR_EXISTS_SQL);
 
 impl PgLayout {
 	/// Derives all 11 V2 tables and built-in index identifiers inside `schema`.
@@ -737,6 +738,20 @@ pub(crate) async fn relation_exists(
 	tx.fetch_one_scalar(
 		c::DB_INSTALLATION_VALIDATE_TABLE_LABEL,
 		owned_portable_query(RELATION_EXISTS_TEMPLATE).bind_validated(table.quoted().to_string()),
+	)
+	.await
+}
+
+/// Report each relation's presence in argument order from one snapshot.
+pub(crate) async fn check_relation_pair(
+	tx: &mut Tx<'_, impl AccessMode>,
+	[first, second]: [&PgQualifiedTableName; 2],
+) -> Result<(bool, bool), DatabaseError> {
+	tx.fetch_one_as(
+		c::DB_INSTALLATION_VALIDATE_TABLE_LABEL,
+		owned_portable_query(RELATION_PAIR_EXISTS_TEMPLATE)
+			.bind_validated(first.quoted().to_string())
+			.bind_validated(second.quoted().to_string()),
 	)
 	.await
 }

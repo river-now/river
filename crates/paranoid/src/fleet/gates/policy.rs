@@ -331,10 +331,7 @@ pub(in crate::fleet) async fn activate(
 	generation: i64,
 	controls: Controls,
 ) -> Result<(), ParanoidError> {
-	let _work = ctx
-		.lifecycle
-		.enter_work()
-		.ok_or_else(ParanoidError::runtime_stopped)?;
+	let _work = ctx.lifecycle.enter_database_work(&database)?;
 	ctx.write(database, c::GATE_OPEN_POLICY_LABEL, async |tx| {
 		let coexisting = tx.storage_mode() == RuntimeMode::V1Coexisting;
 		if controls.kind == c::GATE_KIND_SEMAPHORE {

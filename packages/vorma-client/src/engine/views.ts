@@ -1,7 +1,7 @@
 import type * as Effect from "effect/Effect";
 import type * as Option from "effect/Option";
 import type * as Scope from "effect/Scope";
-import { CLIENT_SYMBOL_KEYS } from "../protocol/contract.ts";
+import { CLIENT_SYMBOL_KEYS, PATTERN_PROTOCOL } from "../protocol/contract.ts";
 import type { VormaClient } from "./coordinator.ts";
 import type { AppContract, RuntimeApp } from "./generated-types.ts";
 import type {
@@ -190,6 +190,8 @@ type ViewRetention = {
 	 * (path and query). Revisits keep the original expiration time. A blocking
 	 * revisit can skip the server request while every matched layer is fresh.
 	 * Immediate transitions check each entering layer independently.
+	 * If the clock fails, Vorma reports the failure and skips timed reuse
+	 * whenever it cannot verify freshness. Prepared outputs still render.
 	 * A kept prefetch is available for one navigation even after this time.
 	 * That navigation keeps the original expiration time for later revisits.
 	 *
@@ -228,7 +230,8 @@ export type ViewDef<
 		readonly component?: Component;
 		/** Renders a descendant failure when no closer error component handles it. */
 		readonly childErrorComponent?: ChildErrorComponent;
-		/** Optional client loader executed during page preparation for this view position. */
+		/** Vorma runs the loader during page preparation. When the page commits,
+		 * the view receives the exact result, including its object identity. */
 		readonly clientLoader?: (
 			ctx: never,
 		) => Effect.Effect<ClientOutput, unknown, any>;
@@ -322,6 +325,17 @@ export type BrandedErrorView = {
 	readonly [ERROR_VIEW_MARKER]: true;
 };
 
+/** A route's error component, created with `defineErrorView` or its adapter's factory. */
+export type RendererNeutralErrorViewDef<
+	Pattern extends string = string,
+	Component extends NonNullable<unknown> = NonNullable<unknown>,
+> = BrandedErrorView & {
+	/** Route pattern that identifies this error view. */
+	readonly pattern: Pattern;
+	/** Component that renders the error at this route. */
+	readonly component: Component;
+};
+
 // Retain tuple positions so two exports with the same pattern and brand
 // cannot collapse into one type. Index once even for a large shared module.
 type ViewExportPositions<Items extends ReadonlyArray<unknown>, Brand> = {
@@ -374,25 +388,22 @@ export type SelectViewExport<
 /** Defines an error module independently of a route's successful view. */
 export function defineErrorView<
 	const Pattern extends ErrorViewPattern<RuntimeApp>,
-	Component,
+	Component extends NonNullable<unknown>,
 >(def: {
 	readonly pattern: Pattern;
 	readonly component: Component;
-}): {
-	readonly pattern: Pattern;
-	readonly component: Component;
-} & BrandedErrorView {
-	return Object.defineProperty(def, ERROR_VIEW_MARKER, {
-		value: true,
-	}) as {
-		readonly pattern: Pattern;
-		readonly component: Component;
-	} & BrandedErrorView;
+}): RendererNeutralErrorViewDef<Pattern, Component> {
+	const { pattern, component } = def;
+	return Object.freeze({
+		pattern,
+		component,
+		[ERROR_VIEW_MARKER]: true as const,
+	});
 }
 
 export function checkErrorView(
 	value: unknown,
-): value is { readonly pattern: string; readonly component: unknown } {
+): value is RendererNeutralErrorViewDef {
 	return (
 		typeof value === "object" &&
 		value !== null &&
@@ -402,44 +413,158 @@ export function checkErrorView(
 	);
 }
 
-/**
- * A view as the core reads it. `Component` is the component type of the
- * application's renderer, which the core never inspects. A definition without
- * a component is a pass-through view.
- */
-export type RendererNeutralViewDef<
-	Component = unknown,
-	ChildErrorComponent = Component,
+type ViewFields<
+	Component,
+	ChildErrorComponent,
+	LoaderCtx,
+	LeaveCtx,
+	CommitCtx,
+	Pattern extends string = string,
 > = ViewRetention & {
 	/** Route pattern matched by this view definition. */
-	readonly pattern: string;
+	readonly pattern: Pattern;
 	/** Absent for a pass-through view, which renders only its `Outlet`. */
 	readonly component?: Component;
 	/** Renders a descendant failure when no closer error component handles it. */
 	readonly childErrorComponent?: ChildErrorComponent;
 	/** Optional client loader executed during page preparation for this view position. */
 	readonly clientLoader?: (
-		ctx: ClientLoaderCtx<RuntimeApp>,
+		ctx: LoaderCtx,
 	) => Effect.Effect<unknown, unknown, any>;
 	/** Optional pre-flight guard run before leaving a committed page that contains this view. */
-	readonly beforeLeave?: BeforeLeaveFn<RuntimeApp, any>;
+	readonly beforeLeave?: (
+		ctx: LeaveCtx,
+	) => Effect.Effect<void | CancelPageCommit, unknown, any>;
 	/** Optional hook run before committing a page transition involving this view. */
-	readonly beforePageCommit?: BeforePageCommitFn<RuntimeApp, any>;
+	readonly beforePageCommit?: (
+		ctx: CommitCtx,
+	) => Effect.Effect<void | CancelPageCommit, unknown, any>;
 };
 
-/** Marks a view definition so that a module's default export can be recognized as a view. */
-export function brandRendererNeutralView<Def extends object>(
-	def: Def,
-): Def & BrandedView {
-	return Object.defineProperty(def, VIEW_MARKER, {
-		value: true,
-	}) as Def & BrandedView;
+/** Unbranded options for a custom adapter's `brandRendererNeutralView` call. */
+export type RendererNeutralViewOptions<
+	Component = unknown,
+	ChildErrorComponent = Component,
+	App extends AppContract = RuntimeApp,
+	Pattern extends ViewPattern<App> = ViewPattern<App>,
+> = ViewFields<
+	Component,
+	ChildErrorComponent,
+	ClientLoaderCtx<App, NoInfer<Pattern>>,
+	BeforeLeaveCtx<App>,
+	BeforePageCommitCtx<App>,
+	Pattern
+>;
+
+/**
+ * Hosts store branded definitions for many routes. Only the engine can
+ * supply the application and route context required to invoke their hooks.
+ */
+export type RendererNeutralViewDef<
+	Component = unknown,
+	ChildErrorComponent = Component,
+> = BrandedView & AdapterViewOptions<Component, ChildErrorComponent>;
+
+/** Once selected for the matching route the engine supplies its runtime context. */
+export type RuntimeViewDef = BrandedView & RendererNeutralViewOptions;
+
+export type AdapterViewOptions<
+	Component = unknown,
+	ChildErrorComponent = Component,
+> = ViewFields<Component, ChildErrorComponent, never, never, never>;
+export type AdapterNotFoundViewOptions<Component = unknown> = Omit<
+	AdapterViewOptions<Component>,
+	"pattern" | "childErrorComponent" | "retainTimeMillis"
+>;
+
+/** Capture declared hooks once, including inherited and non-enumerable ones. */
+function captureViewBehavior(options: AdapterNotFoundViewOptions) {
+	const { beforeLeave, beforePageCommit, clientLoader, staleTimeMillis } =
+		options;
+	return {
+		...(beforeLeave === undefined ? {} : { beforeLeave }),
+		...(beforePageCommit === undefined ? {} : { beforePageCommit }),
+		...(clientLoader === undefined ? {} : { clientLoader }),
+		...(staleTimeMillis === undefined ? {} : { staleTimeMillis }),
+	};
+}
+
+/** Capture a custom renderer's declared view options. An annotated hook can
+ * supply the application contract. The declared pattern determines the loader's route. */
+export function brandRendererNeutralView<
+	const Def extends { readonly pattern: string },
+	App extends AppContract = RuntimeApp,
+	const Pattern extends ViewPattern<App> = ViewPattern<App>,
+>(
+	def: Def & RendererNeutralViewOptions<unknown, unknown, App, Pattern>,
+): Readonly<Pick<Def, keyof Def & keyof RendererNeutralViewOptions>> &
+	BrandedView;
+export function brandRendererNeutralView(
+	def: AdapterViewOptions,
+): RendererNeutralViewDef {
+	return defineAdapterView(def);
+}
+
+export function defineAdapterView<Component, ChildErrorComponent>(
+	def: AdapterViewOptions<Component, ChildErrorComponent>,
+	adapter?: {
+		readonly componentFn: (component: Component) => unknown;
+		readonly childErrorComponentFn: (
+			component: ChildErrorComponent,
+		) => unknown;
+	},
+): RendererNeutralViewDef {
+	const { pattern, retainTimeMillis, component, childErrorComponent } = def;
+	return Object.freeze({
+		[VIEW_MARKER]: true,
+		pattern,
+		...captureViewBehavior(def),
+		...(retainTimeMillis === undefined ? {} : { retainTimeMillis }),
+		...(component === undefined
+			? {}
+			: {
+					component:
+						adapter === undefined
+							? component
+							: adapter.componentFn(component),
+				}),
+		...(childErrorComponent === undefined
+			? {}
+			: {
+					childErrorComponent:
+						adapter === undefined
+							? childErrorComponent
+							: adapter.childErrorComponentFn(
+									childErrorComponent,
+								),
+				}),
+	});
+}
+
+export function defineAdapterNotFoundView<Component>(
+	def: AdapterNotFoundViewOptions<Component>,
+	componentFn?: (component: Component) => unknown,
+): RendererNeutralViewDef {
+	const { component } = def;
+	return Object.freeze({
+		[VIEW_MARKER]: true,
+		pattern: PATTERN_PROTOCOL.notFoundPattern,
+		...captureViewBehavior(def),
+		...(component === undefined
+			? {}
+			: {
+					component:
+						componentFn === undefined
+							? component
+							: componentFn(component),
+				}),
+	});
 }
 
 /** Returns whether `value` was branded as a view definition by `brandRendererNeutralView`. */
 export function checkRendererNeutralView(
 	value: unknown,
-): value is RendererNeutralViewDef {
+): value is RuntimeViewDef {
 	return (
 		typeof value === "object" &&
 		value !== null &&

@@ -55,7 +55,8 @@ impl<Kind> fmt::Debug for PgRecords<Kind> {
 }
 
 impl<Kind> PgRecords<Kind> {
-	/// Returns this collection’s namespace.
+	/// Returns the physical namespace, including scope framing when bound.
+	/// The independent storage domain is also part of the address.
 	pub fn namespace(&self) -> &RecordNamespace {
 		self.entries.namespace()
 	}
@@ -216,6 +217,63 @@ impl<Kind> PgRecords<Kind> {
 		self.entries.cleanup_expired_with_delay(pool, request).await
 	}
 }
+impl<S: crate::StorageScope> crate::ScopedStorage<'_, S> {
+	/// Open plaintext bytes within this scope. Local keys remain unchanged.
+	pub fn raw(&self, namespace: RecordNamespace) -> Result<PgRaw, crate::InvalidInputError> {
+		Ok(PgRecords {
+			entries: Entries::new(
+				self.context(),
+				RecordDomain::ScopedRaw(self.namespace(&namespace)?),
+			),
+			kind: RawBytes,
+		})
+	}
+
+	/// Open authenticated bytes bound to this scope and collection.
+	pub fn encrypted_raw(
+		&self,
+		namespace: RecordNamespace,
+		keyset: Arc<Keyset>,
+	) -> Result<PgEncryptedRaw, crate::InvalidInputError> {
+		Ok(PgRecords {
+			entries: Entries::new(
+				self.context(),
+				RecordDomain::ScopedEncryptedRaw(self.namespace(&namespace)?),
+			),
+			kind: EncryptedBytes(keyset),
+		})
+	}
+
+	/// Open documents within this scope. Typed and encoded views keep the same address.
+	pub fn documents(
+		&self,
+		namespace: RecordNamespace,
+	) -> Result<PgDocuments, crate::InvalidInputError> {
+		Ok(PgRecords {
+			entries: Entries::new(
+				self.context(),
+				RecordDomain::ScopedDocument(self.namespace(&namespace)?),
+			),
+			kind: Documents,
+		})
+	}
+
+	/// Open authenticated documents bound to this scope and collection.
+	pub fn encrypted_documents(
+		&self,
+		namespace: RecordNamespace,
+		keyset: Arc<Keyset>,
+	) -> Result<PgEncryptedDocuments, crate::InvalidInputError> {
+		Ok(PgRecords {
+			entries: Entries::new(
+				self.context(),
+				RecordDomain::ScopedEncryptedDocument(self.namespace(&namespace)?),
+			),
+			kind: EncryptedDocuments(keyset),
+		})
+	}
+}
+
 impl PgRaw {
 	pub(crate) fn new(ctx: Arc<RuntimeContext>, namespace: RecordNamespace) -> Self {
 		Self {
@@ -334,12 +392,17 @@ impl Entries {
 				return Ok((LockedWrite::KeepExisting, RecordReencryption::Missing));
 			};
 			let (header, envelope, cipher) = match self.domain() {
-				KvDomain::EncryptedRaw => (
+				KvDomain::ScopedEncryptedRaw | KvDomain::EncryptedRaw => (
 					[].as_slice(),
 					entry.body.as_slice(),
-					RecordEncryption::raw(keyset, self.ctx.installation_id, self.namespace(), key)?,
+					RecordEncryption::raw(
+						keyset,
+						self.ctx.installation_id,
+						self.native_collection(),
+						key,
+					)?,
 				),
-				KvDomain::EncryptedDocument => {
+				KvDomain::ScopedEncryptedDocument | KvDomain::EncryptedDocument => {
 					let document = Representation::parse(self, key, entry)?;
 					(
 						document.header,
@@ -347,7 +410,7 @@ impl Entries {
 						RecordEncryption::document(
 							keyset,
 							self.ctx.installation_id,
-							self.namespace(),
+							self.native_collection(),
 							key,
 							document.header,
 							document.version,

@@ -84,7 +84,7 @@ impl Representation<'_> {
 		let cipher = RecordEncryption::document(
 			keyset,
 			entries.ctx.installation_id,
-			entries.namespace(),
+			entries.native_collection(),
 			key,
 			self.header,
 			self.version,

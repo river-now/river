@@ -11,6 +11,7 @@ import type {
 	CheckedApiEndpointCall,
 	ApiEndpointSelector,
 } from "./engine/generated-types.ts";
+import type { WatchProjection } from "./engine/projection.ts";
 import type {
 	ClientServices,
 	NavTarget,
@@ -60,6 +61,8 @@ export type ClientBindings<App extends AppContract> = {
 	readonly pageStateAtom: Atom.Atom<Option.Option<PageState<App>>>;
 	/** Consume one event stream, with no automatic reconnection. */
 	readonly streamApiEndpoint: StreamEndpointOperation<App, VormaClient>;
+	/** Follow an authorized projection from a snapshot or from the stream itself. */
+	readonly watchProjection: WatchProjection<App, VormaClient>;
 	/** Calls a declared query or mutation and returns its typed response. */
 	readonly callApiEndpoint: {
 		<const Call extends ApiEndpointSelector>(
@@ -120,7 +123,7 @@ export type ClientBindings<App extends AppContract> = {
 			pattern: Pattern,
 		): Option.Option<PatternMatch<App, Pattern>>;
 	};
-	/** Creates a reactive query for a declared endpoint. */
+	/** Creates a reactive query. */
 	readonly createQueryAtom: {
 		<const Call extends ApiEndpointSelector & { readonly kind: "query" }>(
 			input:

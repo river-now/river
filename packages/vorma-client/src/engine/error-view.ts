@@ -6,22 +6,22 @@ import type { FrameError } from "./core-state.ts";
 import type { ClientCtx } from "./ctx.ts";
 import { reportFailure } from "./events.ts";
 import type { HostStylesheetSet } from "./host.ts";
-import { selectView } from "./modules.ts";
+import { selectModuleLoader, selectView } from "./modules.ts";
 import { checkErrorView } from "./views.ts";
 
 export function resolveBundledErrorView(
 	ctx: ClientCtx,
 	failure: FrameError,
 ): FrameError {
-	if (ctx.host.moduleDelivery !== "bundled") {
+	const { host } = ctx;
+	if (host.moduleDelivery !== "bundled") {
 		return failure;
 	}
 	const { pattern } = failure;
 	if (pattern === undefined) {
 		return failure;
 	}
-	const { resolveResidentErrorView } = ctx.host;
-	const result = Result.try(() => resolveResidentErrorView?.(pattern));
+	const result = Result.try(() => host.resolveResidentErrorView?.(pattern));
 	if (Result.isFailure(result)) {
 		reportFailure(ctx, "error-view", result.failure);
 		return failure;
@@ -60,7 +60,10 @@ export function prepareErrorView(
 		if (assets?.importUrl === undefined) {
 			return failure;
 		}
-		const loadModule = ctx.options.loadModuleFn ?? ctx.host.loadModule;
+		const loadModule = selectModuleLoader(
+			ctx.host,
+			ctx.options.loadModuleFn,
+		);
 		// The initial document already applied the server error's CSS. Keep
 		// those handles even if an edit changed their URLs during boot.
 		const bundles = assets.cssBundles ?? [];

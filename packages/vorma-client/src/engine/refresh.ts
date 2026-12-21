@@ -4,25 +4,25 @@ import {
 	REFRESH_HOOK,
 } from "../protocol/contract.ts";
 import type { RouteEntry } from "./core-state.ts";
-import type { RendererNeutralViewDef } from "./views.ts";
+import type { RuntimeViewDef } from "./views.ts";
 
 type ComponentGraph = Map<string, Iterable<readonly [string, unknown]>>;
 type CollectFamilies = (graph: ComponentGraph) => void;
 type RefreshRuntime = {
 	readonly commit: (
 		graph: ComponentGraph,
-		views: ReadonlyArray<RendererNeutralViewDef>,
+		views: ReadonlyArray<RuntimeViewDef>,
 	) => void;
 };
 
 // A module can arrive after cancellation or be fetched exclusively for prefetch.
 // Only an accepted frame owns the authority to apply its definitions.
 const collectors = LIVE_VIEWS
-	? new WeakMap<RendererNeutralViewDef, CollectFamilies>()
+	? new WeakMap<RuntimeViewDef, CollectFamilies>()
 	: undefined;
 
 export function rememberRefreshFamilies(
-	view: RendererNeutralViewDef,
+	view: RuntimeViewDef,
 	imported: unknown,
 ): void {
 	if (
@@ -45,7 +45,7 @@ export function refreshCommittedViews(
 		return;
 	}
 	const graph: ComponentGraph = new Map();
-	const views: Array<RendererNeutralViewDef> = [];
+	const views: Array<RuntimeViewDef> = [];
 	for (const { view } of entries) {
 		if (view === undefined) {
 			continue;

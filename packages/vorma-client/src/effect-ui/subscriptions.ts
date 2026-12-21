@@ -48,7 +48,7 @@ function normalizeDeps(
 /**
  * Subscribes to a selected slice of `ClientState` from `AtomRegistry`,
  * dispatching `toMsgFn` initially and whenever the selected value changes
- * under structural equality. For pure view rendering, prefer reading
+ * under structural equality, including property order. For pure view rendering, prefer reading
  * `VormaClientState`, `VormaPageState`, `VormaNavState`, or another `UiAtom`
  * directly in `reads`.
  */
@@ -83,6 +83,7 @@ export function clientStateSubscription<Selected, Msg>(options: {
 					if (
 						last.kind === "set" &&
 						compareValuesForStructuralEquality({
+							propertyOrder: "compare",
 							left: last.value,
 							right: selected,
 						})

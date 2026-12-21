@@ -15,7 +15,8 @@ mod collector;
 mod history;
 mod key;
 
-pub use collector::{PendingWrite, ReadCollector, ReadSet, WriteCollector};
+pub use collector::{PendingRead, PendingWrite, ReadCollector, ReadSet, WakeHints, WriteCollector};
+pub use history::{LocalDeadline, SourceExpiration};
 pub use key::{DependencyKey, DependencyKeyError};
 
 use history::{History, SourceCheckpoint};
@@ -33,8 +34,10 @@ use tokio::time::Instant;
 /// Largest identity (excluding namespace and protocol framing) in bytes.
 pub const MAX_DEPENDENCY_IDENTITY_BYTES: usize = 4096;
 
-const MAX_DEPENDENCIES: usize = 256;
-const MAX_EVIDENCE_BYTES: usize = 64 * 1024;
+/// Maximum number of distinct dependencies in a single bounded observation.
+pub const MAX_DEPENDENCIES: usize = 256;
+/// Maximum bytes in one source checkpoint or in all keys of one observation.
+pub const MAX_EVIDENCE_BYTES: usize = 64 * 1024;
 const NOTIFICATION_CAPACITY: usize = 128;
 
 /// How recent a proof must be for reuse. All variants observe local changes.
@@ -164,13 +167,22 @@ impl Coherence {
 
 	/// Estimate the local wakeup for a source-clock expiration, counting
 	/// from the start of the source snapshot so network or processing time
-	/// never extends the wait. Recheck authority before any reuse.
-	pub fn source_expiration(&self, unix_micros: i64) -> Option<Instant> {
-		let history = lock(&self.0.history);
-		let remaining = unix_micros.saturating_sub(history.source_micros?);
-		history.checked_at?.checked_add(Duration::from_micros(
-			remaining.try_into().unwrap_or_default(),
-		))
+	/// never extends the wait. Only an unavailable source clock returns
+	/// `None`. Recheck authority before any reuse.
+	pub fn source_expiration(&self, unix_micros: i64) -> Option<LocalDeadline> {
+		lock(&self.0.history).source_expiration(unix_micros)
+	}
+
+	/// Track a source expiration through waits and delivery. Each checkpoint
+	/// may shorten the local estimate, but cannot extend it past an earlier
+	/// estimate or the supplied limit. Without a local limit, a deadline
+	/// beyond local range still tracks source-clock changes and loss.
+	pub fn track_source_expiration(
+		&self,
+		unix_micros: i64,
+		limit: Option<Instant>,
+	) -> SourceExpiration {
+		SourceExpiration::track(self, unix_micros, limit)
 	}
 
 	/// Capture the starting boundary for a new read, before accessing data.
@@ -196,15 +208,19 @@ impl Coherence {
 
 	/// Forget every earlier proof, including joins to in-flight work.
 	pub fn reset(&self) {
-		lock(&self.0.history).reset();
+		let waits = lock(&self.0.history).reset();
 		let _ = self.0.events.send(Invalidation::Reset);
+		for waiter in waits.iter().filter_map(std::sync::Weak::upgrade) {
+			waiter.changed.notify_waiters();
+		}
 	}
 
 	/// Apply all changes since the previous successful check atomically.
 	/// Pass the instant *before* taking the source snapshot. Providers must
-	/// serialize advances and call [`Self::reset`] on any gap.
+	/// serialize advances and call [`Self::reset`] on any gap. An advance without
+	/// a source clock invalidates earlier evidence with a source expiration.
 	pub fn advance(&self, checked_at: Instant, keys: &[DependencyKey]) {
-		lock(&self.0.history).advance(checked_at, keys, None, &self.0.events);
+		self.apply_snapshot(checked_at, keys, None);
 	}
 
 	/// Advance with portable visibility evidence. Supply the source clock
@@ -217,26 +233,34 @@ impl Coherence {
 		checkpoint: Vec<u8>,
 		source_micros: i64,
 	) {
-		lock(&self.0.history).advance(
+		self.apply_snapshot(
 			checked_at,
 			keys,
 			Some(SourceCheckpoint {
 				bytes: checkpoint,
 				source_micros,
 			}),
-			&self.0.events,
 		);
+	}
+
+	fn apply_snapshot(
+		&self,
+		checked_at: Instant,
+		keys: &[DependencyKey],
+		checkpoint: Option<SourceCheckpoint>,
+	) {
+		// Keep clock changes out of the bounded key stream so that clock
+		// checks cannot cause receiver lag.
+		let waits = lock(&self.0.history).advance(checked_at, keys, checkpoint, &self.0.events);
+		for waiter in waits.iter().filter_map(std::sync::Weak::upgrade) {
+			waiter.changed.notify_waiters();
+		}
 	}
 
 	/// Validate local history and expiration only. For a database or fleet
 	/// guarantee, first prepare the batch or use [`Self::validate`].
 	pub fn is_current(&self, reads: &ReadSet) -> bool {
-		self.current(reads, false)
-	}
-
-	fn current(&self, reads: &ReadSet, as_child: bool) -> bool {
-		reads.source.ptr_eq(&Arc::downgrade(&self.0))
-			&& lock(&self.0.history).current(reads, as_child)
+		reads.source.ptr_eq(&Arc::downgrade(&self.0)) && lock(&self.0.history).current(reads)
 	}
 
 	/// Verify a batch of complete local read sets with at most one source
@@ -253,7 +277,7 @@ impl Coherence {
 		}
 		let history = lock(&self.0.history);
 		sets.iter()
-			.map(|set| set.source.ptr_eq(&Arc::downgrade(&self.0)) && history.current(set, false))
+			.map(|set| set.source.ptr_eq(&Arc::downgrade(&self.0)) && history.current(set))
 			.collect()
 	}
 

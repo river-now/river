@@ -6,8 +6,10 @@ use super::{Coordinator, PgCoherence};
 use crate::ParanoidError;
 use crate::contract::constants as c;
 use crate::db::bytea::Bytea;
+use crate::db::pool::TransactionOutcome;
 use crate::db::{
-	BeforeCommitHook, DatabaseError, PgQualifiedTableName, Tx, Write, owned_portable_query,
+	BeforeCommitHook, BorrowedWriteTx, DatabaseError, FromRow, PgQualifiedTableName, PortableQuery,
+	Tx, Write, owned_portable_query,
 };
 use crate::installation::layout::NativeCollection;
 use futures_core::future::BoxFuture;
@@ -49,6 +51,8 @@ pub struct SqlDependencyKey {
 impl SqlDependency {
 	/// Identify a value, its absence, or membership in a collection. The
 	/// version uses four bytes of the [identity limit](primitives_rs::coherence::MAX_DEPENDENCY_IDENTITY_BYTES).
+	/// Keep secrets out of identities. They appear in the change history
+	/// and can be stored alongside a blocked workflow's schedule.
 	pub fn key(&self, identity: &[u8]) -> Result<SqlDependencyKey, DependencyKeyError> {
 		if identity.len()
 			> primitives_rs::coherence::MAX_DEPENDENCY_IDENTITY_BYTES - size_of::<u32>()
@@ -67,27 +71,72 @@ impl SqlDependency {
 	}
 }
 
-impl SqlDependencyKey {
-	/// Record a dependency on committed data from this installation's
-	/// primary. The application must run the query itself and call
-	/// [`ReadCollector::unprovable`] if the result depends on uncommitted
-	/// changes or a snapshot that predates the collector.
-	pub fn record_read(&self, reads: &ReadCollector) {
-		if self.coverage == SqlWriterCoverage::AllWriters
-			&& self.coherence.driver().source.owns(reads)
-		{
-			reads.record(self.key.clone());
-		} else {
-			reads.unprovable();
-		}
-	}
-}
-
 impl PgCoherence {
+	/// Run a bounded application query on this installation's primary in a
+	/// fresh read-only transaction. Declare every value, absence and range
+	/// that can affect the result. All writers must report those dependencies
+	/// on commit. Unconfirmed coverage permits a read but prevents reuse.
+	/// Keep query results bounded and record time dependencies on `reads`.
+	pub async fn read_sql<Row: FromRow>(
+		&self,
+		reads: &ReadCollector,
+		dependencies: &[SqlDependencyKey],
+		query: PortableQuery,
+	) -> Result<Vec<Row>, ParanoidError> {
+		let pending = reads.pending();
+		let _work = self
+			.ctx
+			.lifecycle
+			.enter_work()
+			.ok_or_else(ParanoidError::runtime_stopped)?;
+		self.record_sql_dependencies(reads, dependencies)?;
+		let rows = self
+			.ctx
+			.read_with_evidence(
+				&self.ctx.app_pool,
+				c::COHERENCE_READ_SQL_LABEL,
+				Some(reads),
+				async |tx| Ok(query.fetch_all_as(tx).await?),
+			)
+			.await?;
+		pending.complete();
+		Ok(rows)
+	}
+
+	pub(crate) fn record_sql_dependencies(
+		&self,
+		reads: &ReadCollector,
+		dependencies: &[SqlDependencyKey],
+	) -> Result<(), ParanoidError> {
+		if dependencies.is_empty() {
+			return Err(ParanoidError::invalid_input(
+				"dependencies",
+				"a tracked query needs at least one dependency",
+			));
+		}
+		self.driver().require_collector(reads)?;
+		for dependency in dependencies {
+			if !Arc::ptr_eq(&self.ctx, &dependency.coherence.ctx) {
+				return Err(ParanoidError::config_mismatch(
+					"a SQL dependency belongs to another runtime",
+				));
+			}
+			match dependency.coverage {
+				SqlWriterCoverage::AllWriters => reads.record(dependency.key.clone()),
+				SqlWriterCoverage::Unconfirmed => reads.unprovable(),
+			}
+		}
+		Ok(())
+	}
+
 	/// Define a versioned family of dependencies once per runtime. Writers
 	/// can report changes during rollout. Declare [`SqlWriterCoverage::AllWriters`]
 	/// only after every relevant writer, including older versions, participates.
 	/// A runtime must use the same coverage for each namespace and version pair.
+	/// If coverage can lapse, stop accepting the affected version before the
+	/// gap. Resume with a new version so that readers cannot validate evidence
+	/// from before the gap. During a change in meaning, every writer must
+	/// report changes for every version that readers can still validate.
 	pub fn sql_dependency(
 		&self,
 		namespace: &str,
@@ -120,14 +169,10 @@ impl PgCoherence {
 	/// when the caller rolls back to a savepoint.
 	pub async fn touch(
 		&self,
-		tx: &mut Tx<'_, Write>,
+		tx: impl BorrowedWriteTx<'_>,
 		keys: &[SqlDependencyKey],
 	) -> Result<(), ParanoidError> {
-		let _work = self
-			.ctx
-			.lifecycle
-			.enter_work()
-			.ok_or_else(ParanoidError::runtime_stopped)?;
+		let _work = self.ctx.lifecycle.enter_database_work::<Write>(&tx)?;
 		if keys.is_empty()
 			|| keys
 				.iter()
@@ -159,14 +204,10 @@ impl PgCoherence {
 	/// records the changes even when the application omits the collector.
 	pub async fn capture_writes(
 		&self,
-		tx: &mut Tx<'_, Write>,
+		tx: impl BorrowedWriteTx<'_>,
 		writes: &WriteCollector,
 	) -> Result<(), ParanoidError> {
-		let _work = self
-			.ctx
-			.lifecycle
-			.enter_work()
-			.ok_or_else(ParanoidError::runtime_stopped)?;
+		let _work = self.ctx.lifecycle.enter_database_work::<Write>(&tx)?;
 		self.ctx
 			.write(tx, c::COHERENCE_WRITES_LABEL, async |tx| {
 				let source = self.driver().pending(tx);
@@ -232,9 +273,11 @@ impl super::Driver {
 	pub(super) fn registered(&self, collection: Option<NativeCollection<'_>>) -> bool {
 		let registered = self.collections.lock().expect("local collection registry");
 		match collection {
-			Some(NativeCollection { domain, namespace }) => registered
-				.get(&domain)
-				.is_some_and(|names| names.contains(namespace)),
+			Some(collection) => collection.registration_name().is_some_and(|name| {
+				registered
+					.get(&collection.domain)
+					.is_some_and(|names| names.contains(name))
+			}),
 			None => registered
 				.keys()
 				.any(|domain| *domain != c::COHERENCE_COUNTER),
@@ -247,7 +290,10 @@ impl super::Driver {
 		collection: NativeCollection<'_>,
 	) -> Result<(), ParanoidError> {
 		if !self.registered(Some(collection)) {
-			let NativeCollection { domain, namespace } = collection;
+			let domain = collection.domain;
+			let namespace = collection.registration_name().ok_or_else(|| {
+				ParanoidError::invalid_input("namespace", "invalid scoped collection identity")
+			})?;
 			self.storage.register(ctx, domain, namespace).await?;
 			self.collections
 				.lock()
@@ -328,19 +374,27 @@ impl BeforeCommitHook for PendingChanges {
 							.take()
 					})
 					.collect();
-				tx.on_commit_result(move |committed| {
-					if !complete || !committed {
+				tx.on_transaction_outcome(move |outcome| match outcome {
+					TransactionOutcome::NotCommitted => {
+						for capture in captures {
+							capture.rolled_back();
+						}
+					}
+					TransactionOutcome::Committed if complete => {
+						let keys: Vec<_> = changes.into_iter().collect();
+						for source in pending.subscribers.values() {
+							source.invalidate(&keys);
+						}
+						for capture in captures {
+							capture.committed(&keys);
+						}
+					}
+					TransactionOutcome::Committed | TransactionOutcome::Unknown => {
+						// Dropping unresolved captures also invalidates selective
+						// evidence for each enclosing application operation.
 						for source in pending.subscribers.values() {
 							source.reset();
 						}
-						return;
-					}
-					let keys: Vec<_> = changes.into_iter().collect();
-					for source in pending.subscribers.values() {
-						source.invalidate(&keys);
-					}
-					for capture in captures {
-						capture.committed(&keys);
 					}
 				});
 			}

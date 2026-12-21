@@ -2,16 +2,17 @@ import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
-import * as Option from "effect/Option";
 import * as Atom from "effect/reactivity/Atom";
 import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import * as Result from "effect/Result";
 import * as Scope from "effect/Scope";
 import { installInChildScope } from "primitives-ts/__internal";
 import {
-	applicationContextsAtom,
+	reserveClientRegistry,
 	coreCommittedFrameAtom,
+	coreStateAtom,
 	linkSnapshotAtomFamily,
 	makeLinkAtomKey,
 } from "./atoms.ts";
@@ -19,8 +20,7 @@ import type { LinkAtomKey, LinkAtomSnapshot } from "./atoms.ts";
 import { admitBootstrap } from "./boot.ts";
 import { createClientCtx, createManagedClientFromCtx } from "./client.ts";
 import {
-	commitRenderFailure,
-	selectStylesheets,
+	commitMountedFrame,
 	awaitFrameCommit as awaitRenderedFrameCommit,
 	confirmFrameCommit as confirmRenderedFrameCommit,
 } from "./commit.ts";
@@ -38,15 +38,19 @@ import type {
 } from "./ctx.ts";
 import { prepareErrorView, resolveBundledErrorView } from "./error-view.ts";
 import { ClientBootError } from "./errors.ts";
+import type { NavError } from "./errors.ts";
 import { reportFailure, reportUnhandledNavError } from "./events.ts";
 import type { AppContract, RuntimeApp } from "./generated-types.ts";
 import type { NavigationHost } from "./host.ts";
 import { createLinkIntent as createInternalLinkIntent } from "./link-intent.ts";
-import type { LinkIntent } from "./link-intent.ts";
+import type { LinkIntent, LinkIntentSource } from "./link-intent.ts";
+import { readNavigationBaseHref } from "./navigation-host.ts";
 import { toBrowserPageError } from "./page-error.ts";
+import { hostCommitInProgress } from "./presentation.ts";
 import type { RetainResourceFn } from "./resources.ts";
-import { addSyncFinalizer, checkScopeClosed, closeScope } from "./runtime.ts";
-import { getCoreState, updateState } from "./state.ts";
+import { getMountedDeparture } from "./revalidation.ts";
+import { addSyncFinalizer, closeScope, reportDiagnostic } from "./runtime.ts";
+import { getCoreState, notifyObserver } from "./state.ts";
 import { checkNavigableHref, resolveTargetHref } from "./targets.ts";
 import type {
 	SharedClientOptions,
@@ -63,7 +67,7 @@ export type {
 } from "./ctx.ts";
 export type { FrameError };
 export { reportUnhandledNavError, toBrowserPageError };
-export type { LinkIntent };
+export type { LinkIntent, LinkIntentSource };
 export {
 	linkSnapshotAtomFamily,
 	makeLinkAtomKey,
@@ -149,9 +153,11 @@ export function projectUiAdapterFrame(
 	return projected;
 }
 
-/** Committed frame atom already projected to the public UI adapter `UiAdapterFrame` snapshot. */
+/** The current frame for reactive renderers. A notification can describe an
+ * earlier frame if a subscriber navigates again. Read the atom for the latest
+ * frame. Synchronous renderers should use `host.subscribeToFrame`. */
 export const committedFrameAtom: Atom.Atom<UiAdapterFrame | undefined> =
-	Atom.readable((get) => projectUiAdapterFrame(get(coreCommittedFrameAtom)));
+	Atom.readable((get) => projectUiAdapterFrame(get(coreStateAtom).frame));
 
 /**
  * Try the route's own presentation, then successful ancestor layouts from
@@ -198,11 +204,15 @@ export type VormaUiAdapterHost = {
 	readonly getServices: () => Context.Context<
 		VormaClient | AtomRegistry.AtomRegistry
 	>;
-	/** Returns the active host base URL used to resolve relative link hrefs. */
-	readonly getBaseHref: () => string;
+	/** Resolve relative links only against a successful host URL read. */
+	readonly getBaseHref: () => Result.Result<string, NavError>;
 	/** Returns the latest projected committed frame, or `undefined` before first commit or after disposal. */
 	readonly getFrame: () => UiAdapterFrame | undefined;
-	/** Subscribes to projected committed `UiAdapterFrame` updates and returns an unsubscribe function. */
+	/** Synchronous renderers should render `getFrame()` at mount and subscribe
+	 * here for subsequent frames. Vorma calls the listener before requesting
+	 * confirmation, even inside an atom batch. If a listener publishes a newer
+	 * frame, Vorma stops delivering the older one. Call the returned function
+	 * to unsubscribe. */
 	readonly subscribeToFrame: (
 		listener: (frame: UiAdapterFrame | undefined) => void,
 	) => () => void;
@@ -272,6 +282,12 @@ function reportRenderFailureOnCtx(
 		readonly cause: unknown;
 	},
 ): void {
+	// A history or document hook can report a failure of the departing frame.
+	// Apply its error view only if that frame remains mounted after the hook.
+	if (hostCommitInProgress(ctx.decisions.presentation)) {
+		queueMicrotask(() => reportRenderFailureOnCtx(ctx, input));
+		return;
+	}
 	reportFailure(ctx, "render", input.cause);
 	const state = getCoreState(ctx);
 	const frame = state.frame;
@@ -329,70 +345,69 @@ function reportRenderFailureOnCtx(
 		) {
 			return;
 		}
-		const { host } = ctx;
-		const applied = Result.flatMap(
-			selectStylesheets(current, error),
-			(stylesheets) => {
-				if (
-					host.moduleDelivery === "bundled" ||
-					(stylesheets.length === current.stylesheets.length &&
-						stylesheets.every(
-							(sheet, index) =>
-								sheet === current.stylesheets[index],
-						))
-				) {
-					return Result.succeed(current.stylesheets);
-				}
-				return Result.flatMap(
-					host.planDocumentUpdate({
-						head: current.head,
-						previousDocumentAttrs: current.documentAttrs,
-						nextDocumentAttrs: current.documentAttrs,
-						stylesheets,
-						stylesheetsOnly: true,
-					}),
-					(plan) => {
-						return Result.map(
-							host.applyDocumentUpdate(plan),
-							() => stylesheets,
-						);
-					},
-				);
-			},
-		);
+		if (hostCommitInProgress(ctx.decisions.presentation)) {
+			queueMicrotask(() => present(error));
+			return;
+		}
 		const retiring = !handlingError && error === failure;
-		if (Result.isFailure(applied)) {
-			reportFailure(ctx, "error-view", applied.failure);
-			// A document error cannot keep the failed subtree mounted.
-			if (!retiring) {
-				return;
-			}
-		}
-		if (
-			getCoreState(ctx).frame !== current ||
-			getCoreState(ctx).lifecycle === "disposed"
-		) {
-			return;
-		}
-		const stylesheets = Result.isSuccess(applied)
-			? applied.success
-			: current.stylesheets;
-		if (retiring) {
-			const published = commitRenderFailure(
-				ctx,
-				current,
-				error,
-				stylesheets,
-			);
-			if (Result.isFailure(published)) {
-				reportFailure(ctx, "render", published.failure.cause);
-			}
-			return;
-		}
-		const next = { ...current, error, stylesheets };
-		updateState(ctx, (state) => {
-			return state.frame === current ? { ...state, frame: next } : state;
+		const prepared = {
+			...current,
+			error,
+			entries: retiring
+				? current.entries.slice(0, error.positionIndex)
+				: current.entries,
+		};
+		const removing = retiring || handlingError;
+		const result = commitMountedFrame(ctx, {
+			current,
+			prepared,
+			update: {
+				kind: handlingError
+					? "retire-error-styles"
+					: retiring
+						? "retire-view"
+						: "error-view",
+			},
 		});
+		if (Result.isSuccess(result) || result.failure.stage === "superseded") {
+			return;
+		}
+		const rejected = result.failure;
+		if (
+			rejected.stage !== "document" ||
+			(rejected.historyWritten && rejected.interruptedEntry === undefined)
+		) {
+			reportFailure(ctx, "render", rejected.cause);
+			return;
+		}
+		if (!removing) {
+			if (!rejected.historyWritten) {
+				reportFailure(ctx, "error-view", rejected.cause);
+			}
+			return;
+		}
+		// Recovery can be refused, or the current document can remain visible
+		// until the replacement loads. Do not mount a failed subtree again.
+		// Retiring obsolete reads may itself have republished idle layers.
+		const visible = getMountedDeparture(ctx, current);
+		if (visible === undefined || visible.error !== current.error) {
+			return;
+		}
+		const retired = commitMountedFrame(ctx, {
+			current: visible,
+			prepared: {
+				...visible,
+				error,
+				entries: visible.entries.slice(0, error.positionIndex),
+			},
+			update: { kind: handlingError ? "asset-metadata" : "data" },
+		});
+		if (
+			Result.isFailure(retired) &&
+			retired.failure.stage !== "superseded"
+		) {
+			reportFailure(ctx, "render", retired.failure.cause);
+		}
 	}
 	present(failure);
 	if (
@@ -444,7 +459,7 @@ export function createUiAdapterHost(
 		client,
 		registry: ctx.registry,
 		getServices,
-		getBaseHref: () => ctx.host.getCurrentHref(),
+		getBaseHref: () => readNavigationBaseHref(ctx),
 		getFrame: () => {
 			const core = getCoreState(ctx);
 			return core.lifecycle === "disposed"
@@ -456,10 +471,13 @@ export function createUiAdapterHost(
 				return () => undefined;
 			}
 			const subscription = Scope.forkUnsafe(ctx.scope, "sequential");
-			addSyncFinalizer(
-				subscription,
-				ctx.registry.subscribe(committedFrameAtom, listener),
-			);
+			function notify(frame: CoreFrame | undefined) {
+				listener(projectUiAdapterFrame(frame));
+			}
+			ctx.frameListeners.add(notify);
+			addSyncFinalizer(subscription, () => {
+				ctx.frameListeners.delete(notify);
+			});
 			return () => closeScope(subscription);
 		},
 		confirmFrameCommit: (revision) =>
@@ -491,8 +509,60 @@ export type UiAdapterDefinitionOptions<
 	/** UI adapter implementation bound to this client definition. */
 	readonly uiAdapter: UiAdapter<MountTarget>;
 	/** Optional task scheduler for `AtomRegistry.make` (e.g., `@effect/atom-react`'s `scheduleTask`). */
-	readonly scheduleTask?: ((f: () => void) => () => void) | undefined;
+	readonly scheduleTask?: ((taskFn: () => void) => () => void) | undefined;
 };
+
+/** Read only the declared settings. Applications can supply inherited getters
+ * or non-enumerable fields, and each read can return a different value. */
+export function captureClientOptions<Services, ServicesError, MountTarget>(
+	options: SharedClientOptions<
+		RuntimeApp,
+		Services,
+		ServicesError,
+		MountTarget
+	>,
+) {
+	const {
+		services,
+		browserProgram,
+		prepareRequestFn,
+		beforeLeaveFn,
+		commitPageFn,
+		workIndicator,
+		revalidateOnWindowFocus,
+		revalidationRetrySchedule,
+		mountTarget,
+		clock,
+		loadModuleFn,
+	} = options;
+	return {
+		...(services === undefined ? {} : { services }),
+		...(browserProgram === undefined ? {} : { browserProgram }),
+		...(prepareRequestFn === undefined ? {} : { prepareRequestFn }),
+		...(beforeLeaveFn === undefined ? {} : { beforeLeaveFn }),
+		...(commitPageFn === undefined ? {} : { commitPageFn }),
+		...(workIndicator === undefined ? {} : { workIndicator }),
+		...(revalidateOnWindowFocus === undefined
+			? {}
+			: { revalidateOnWindowFocus }),
+		...(revalidationRetrySchedule === undefined
+			? {}
+			: { revalidationRetrySchedule }),
+		...(mountTarget === undefined ? {} : { mountTarget }),
+		...(clock === undefined ? {} : { clock }),
+		...(loadModuleFn === undefined ? {} : { loadModuleFn }),
+	};
+}
+
+type ClientDefinitionInput<Services, ServicesError, MountTarget> =
+	UiAdapterDefinitionOptions<
+		RuntimeApp,
+		Services,
+		ServicesError,
+		MountTarget
+	> & {
+		readonly clientContract: ClientCtx["clientContract"];
+	};
 
 /**
  * Creates an inert `VormaClientDefinition` (`{ layer, boot }`) bound to a
@@ -507,189 +577,228 @@ export function createClientDefinitionWithUiAdapter<
 	ServicesError = never,
 	MountTarget = unknown,
 >(
-	input: UiAdapterDefinitionOptions<
-		RuntimeApp,
-		Services,
-		ServicesError,
-		MountTarget
-	> & { readonly clientContract: ClientCtx["clientContract"] },
+	input: ClientDefinitionInput<Services, ServicesError, MountTarget>,
 ): VormaClientDefinition<RuntimeApp, Services, ServicesError> {
-	const assembleContext: Effect.Effect<
+	const { options, uiAdapter, scheduleTask, clientContract } = input;
+	return createConfiguredClient({
+		clientContract,
+		uiAdapter,
+		scheduleTask,
+		options: { ...captureClientOptions(options), host: options.host },
+	});
+}
+
+/** Assemble the client from the settings that the adapter captured at definition time. */
+export function createConfiguredClient<Services, ServicesError, MountTarget>(
+	input: ClientDefinitionInput<Services, ServicesError, MountTarget>,
+): VormaClientDefinition<RuntimeApp, Services, ServicesError> {
+	const { uiAdapter } = input;
+	function assembleContext(
+		closeSession: Effect.Effect<void>,
+	): Effect.Effect<
 		Context.Context<VormaClient | AtomRegistry.AtomRegistry | Services>,
 		ClientBootError | ServicesError,
 		Scope.Scope
-	> = Effect.gen(function* () {
-		const navigationHost = input.options.host;
-		if (navigationHost === undefined) {
-			return yield* Effect.fail(
-				new ClientBootError({
-					reason: "failure",
-					msg: "A NavigationHost is required to boot a Vorma client.",
-					cause: new Error(
-						"Missing NavigationHost in SharedClientOptions.host.",
-					),
-				}),
-			);
-		}
-		const outerScope = yield* Effect.scope;
-		const ambientContext = yield* Effect.context<never>();
-		const clock =
-			input.options.clock ?? Context.get(ambientContext, Clock.Clock);
-		const registry = AtomRegistry.make(
-			input.scheduleTask === undefined
-				? {}
-				: { scheduleTask: input.scheduleTask },
-		);
-
-		// Dispose the registry after the renderer, client outputs, and application services.
-		yield* Effect.addFinalizer(() => {
-			return Effect.sync(() => {
-				registry.set(applicationContextsAtom, Option.none());
-				registry.dispose();
-			});
-		});
-
-		let host: VormaUiAdapterHost | undefined;
-		let effectiveServices: Context.Context<never> = ambientContext;
-
-		const awaitCommitFn = input.uiAdapter.awaitCommit;
-		const renderer: RendererBinding<MountTarget> = {
-			mountRoot: (target, scope) => {
-				if (host === undefined) {
-					throw new Error(
-						"UI adapter host was not initialized before mount.",
-					);
-				}
-				return input.uiAdapter.mountRoot({ target, host, scope });
-			},
-			...(awaitCommitFn === undefined
-				? {}
-				: {
-						awaitCommit: (coreFrame) => {
-							if (host === undefined) {
-								throw new Error(
-									"UI adapter host was not initialized before commit.",
-								);
-							}
-							const projected = projectUiAdapterFrame(coreFrame)!;
-							return awaitCommitFn({ frame: projected, host });
-						},
+	> {
+		return Effect.gen(function* () {
+			const resourceScope = yield* Effect.scope;
+			const navigationHost = input.options.host;
+			if (navigationHost === undefined) {
+				return yield* Effect.fail(
+					new ClientBootError({
+						reason: "failure",
+						msg: "A NavigationHost is required to boot a Vorma client.",
+						cause: new Error(
+							"Missing NavigationHost in SharedClientOptions.host.",
+						),
 					}),
-		};
+				);
+			}
+			const ambientContext = yield* Effect.context<never>();
+			const clock =
+				input.options.clock ?? Context.get(ambientContext, Clock.Clock);
+			const registry = AtomRegistry.make(
+				input.scheduleTask === undefined
+					? {}
+					: { scheduleTask: input.scheduleTask },
+			);
 
-		const activeCtx = createClientCtx({
-			clientContract: input.clientContract,
-			host: navigationHost,
-			registry,
-			getServices: () => effectiveServices,
-			options: input.options,
-			renderer,
-			clock,
-		});
+			const registration = reserveClientRegistry(registry, "owned");
+			let host: VormaUiAdapterHost | undefined;
+			let effectiveServices: Context.Context<never> = ambientContext;
 
-		const managed = createManagedClientFromCtx(activeCtx);
+			const awaitCommitFn = uiAdapter.awaitCommit;
+			const renderer: RendererBinding<MountTarget> = {
+				mountRoot: (target, scope) => {
+					if (host === undefined) {
+						throw new Error(
+							"UI adapter host was not initialized before mount.",
+						);
+					}
+					return uiAdapter.mountRoot({ target, host, scope });
+				},
+				...(awaitCommitFn === undefined
+					? {}
+					: {
+							awaitCommit: (coreFrame) => {
+								if (host === undefined) {
+									throw new Error(
+										"UI adapter host was not initialized before commit.",
+									);
+								}
+								const projected =
+									projectUiAdapterFrame(coreFrame)!;
+								return awaitCommitFn.call(uiAdapter, {
+									frame: projected,
+									host,
+								});
+							},
+						}),
+			};
 
-		const coreServices = Context.add(
-			Context.add(
+			const activeCtx = createClientCtx({
+				clientContract: input.clientContract,
+				host: navigationHost,
+				registry,
+				getServices: () => effectiveServices,
+				options: input.options,
+				renderer,
+				clock,
+			});
+
+			// Dispose the registry after the renderer, client outputs, and application services.
+			yield* Effect.addFinalizer(() => {
+				return Effect.sync(() => {
+					notifyObserver(activeCtx, () => registration.release());
+					notifyObserver(activeCtx, () => registry.dispose());
+				});
+			});
+
+			const managed = createManagedClientFromCtx(activeCtx, closeSession);
+
+			const coreServices = Context.add(
 				Context.add(
-					Context.add(ambientContext, VormaClient, managed.client),
-					VormaInternalCtx,
-					activeCtx,
+					Context.add(
+						Context.add(
+							ambientContext,
+							VormaClient,
+							managed.client,
+						),
+						VormaInternalCtx,
+						activeCtx,
+					),
+					AtomRegistry.AtomRegistry,
+					registry,
 				),
+				Clock.Clock,
+				clock,
+			);
+			effectiveServices = coreServices;
+
+			// Reserve teardown order before any application service can reenter
+			// shutdown. Client outputs and the renderer must close before services.
+			const serviceScope = yield* Scope.fork(resourceScope, "sequential");
+			yield* Effect.addFinalizer(managed.disposeEffect);
+			const admitted = yield* admitBootstrap(activeCtx);
+
+			const appServicesContext: Context.Context<Services> =
+				input.options.services === undefined
+					? (Context.empty() as Context.Context<Services>)
+					: yield* Layer.buildWithMemoMap(
+							input.options.services,
+							registry.get(Atom.runtime.memoMap),
+							serviceScope,
+						).pipe(Effect.provide(coreServices));
+
+			effectiveServices = Context.merge(
+				ambientContext,
+				appServicesContext as Context.Context<never>,
+			);
+			effectiveServices = Context.add(
+				effectiveServices,
+				VormaClient,
+				managed.client,
+			);
+			effectiveServices = Context.add(
+				effectiveServices,
+				VormaInternalCtx,
+				activeCtx,
+			);
+			effectiveServices = Context.add(
+				effectiveServices,
 				AtomRegistry.AtomRegistry,
 				registry,
-			),
-			Clock.Clock,
-			clock,
-		);
-		effectiveServices = coreServices;
-
-		// Reserve teardown order before any application service can reenter
-		// shutdown. Client outputs and the renderer must close before services.
-		const serviceScope = yield* Scope.fork(outerScope, "sequential");
-		yield* Effect.addFinalizer(managed.disposeEffect);
-		const admitted = yield* admitBootstrap(activeCtx);
-
-		const appServicesContext: Context.Context<Services> =
-			input.options.services === undefined
-				? (Context.empty() as Context.Context<Services>)
-				: yield* Layer.buildWithMemoMap(
-						input.options.services,
-						registry.get(Atom.runtime.memoMap),
-						serviceScope,
-					).pipe(Effect.provide(coreServices));
-		if (checkScopeClosed(outerScope)) {
-			return yield* Effect.interrupt;
-		}
-
-		effectiveServices = Context.merge(
-			ambientContext,
-			appServicesContext as Context.Context<never>,
-		);
-		effectiveServices = Context.add(
-			effectiveServices,
-			VormaClient,
-			managed.client,
-		);
-		effectiveServices = Context.add(
-			effectiveServices,
-			VormaInternalCtx,
-			activeCtx,
-		);
-		effectiveServices = Context.add(
-			effectiveServices,
-			AtomRegistry.AtomRegistry,
-			registry,
-		);
-		effectiveServices = Context.add(effectiveServices, Clock.Clock, clock);
-
-		host = createUiAdapterHost(activeCtx, managed.client, () => {
-			return effectiveServices as Context.Context<
-				VormaClient | AtomRegistry.AtomRegistry
-			>;
-		});
-		registry.set(applicationContextsAtom, Option.some(effectiveServices));
-
-		yield* managed.boot(admitted);
-
-		const assembledContext = effectiveServices as Context.Context<
-			VormaClient | AtomRegistry.AtomRegistry | Services
-		>;
-
-		// Forked after the client finalizer so LIFO stops `browserProgram` FIRST.
-		if (input.options.browserProgram !== undefined) {
-			yield* Effect.forkIn(
-				input.options.browserProgram.pipe(
-					Effect.provide(assembledContext),
-					Effect.catchCause((cause) => {
-						return Cause.hasInterruptsOnly(cause)
-							? Effect.void
-							: Effect.sync(() => {
-									reportFailure(
-										activeCtx,
-										"listener",
-										Cause.squash(cause),
-									);
-								});
-					}),
-				),
-				outerScope,
 			);
-		}
+			effectiveServices = Context.add(
+				effectiveServices,
+				Clock.Clock,
+				clock,
+			);
 
-		// A host hook may have closed the caller's scope during boot.
-		if (checkScopeClosed(outerScope)) {
-			return yield* Effect.interrupt;
-		}
-		return assembledContext;
-	});
+			host = createUiAdapterHost(activeCtx, managed.client, () => {
+				return effectiveServices as Context.Context<
+					VormaClient | AtomRegistry.AtomRegistry
+				>;
+			});
+			notifyObserver(activeCtx, () =>
+				registration.publish(effectiveServices),
+			);
 
-	// A caller may finalize unrelated clients in parallel. Each client still
-	// needs its own ordered teardown from browser program through registry.
-	const acquireContext = installInChildScope(assembleContext).pipe(
+			if (getCoreState(activeCtx).lifecycle === "disposed") {
+				return yield* Effect.interrupt;
+			}
+			yield* managed.boot(admitted);
+			if (activeCtx.decisions.lifecycle !== "ready") {
+				return yield* Effect.interrupt;
+			}
+
+			const assembledContext = effectiveServices as Context.Context<
+				VormaClient | AtomRegistry.AtomRegistry | Services
+			>;
+
+			// Start browser program cancellation first on owner shutdown.
+			// An early endSession can also start client cleanup independently.
+			// Application services must outlive both.
+			if (input.options.browserProgram !== undefined) {
+				yield* Effect.forkIn(
+					input.options.browserProgram.pipe(
+						Effect.provide(assembledContext),
+						Effect.catchCause((cause) => {
+							return Cause.hasInterruptsOnly(cause)
+								? Effect.void
+								: Effect.sync(() => {
+										reportFailure(
+											activeCtx,
+											"listener",
+											Cause.squash(cause),
+										);
+									});
+						}),
+					),
+					resourceScope,
+				);
+			}
+
+			return assembledContext;
+		});
+	}
+
+	const acquireContext = installInChildScope((sessionScope, closeSession) => {
+		return Effect.gen(function* () {
+			// Register resources before the startup fiber. Closing the session
+			// interrupts and joins startup before releasing anything that it can use,
+			// including when a service ends the session during its own acquisition.
+			const resources = yield* Scope.fork(sessionScope, "sequential");
+			const startup = yield* Effect.forkIn(
+				Scope.provide(assembleContext(closeSession), resources),
+				sessionScope,
+			);
+			return yield* Fiber.join(startup);
+		});
+	}).pipe(
 		Effect.onError((cause) => {
 			return Effect.sync(() => {
-				const render = input.uiAdapter.renderStartupFailure;
+				const render = uiAdapter.renderStartupFailure;
 				if (
 					render === undefined ||
 					input.options.host === undefined ||
@@ -710,11 +819,11 @@ export function createClientDefinitionWithUiAdapter<
 						input.options.mountTarget,
 					);
 					if (Result.isSuccess(target)) {
-						render(target.success);
+						render.call(uiAdapter, target.success);
 					}
 				});
 				if (Result.isFailure(rendered)) {
-					console.error("The startup fallback failed.");
+					reportDiagnostic("The startup fallback failed.");
 				}
 			});
 		}),

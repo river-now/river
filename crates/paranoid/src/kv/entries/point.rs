@@ -3,7 +3,7 @@
 use crate::contract::constants as c;
 use crate::db::audited_sql::{PgClockMicrosSql, PgStatementMicrosSql};
 use crate::db::bytea::Bytea;
-use crate::db::{AuditedSqlBuilder, Database, Read, Tx, Write, owned_portable_query};
+use crate::db::{AuditedSqlBuilder, Database, LockingTx, Read, Tx, Write, owned_portable_query};
 use crate::error::ParanoidError;
 use crate::installation::format_fence::{check_row_format_version, write_format_version};
 use crate::installation::mode::RuntimeMode;
@@ -147,12 +147,9 @@ impl Entries {
 		database: impl Database<Read>,
 		key: &RecordKey,
 	) -> Result<Option<StoredEntry>, ParanoidError> {
+		self.validate_key(key)?;
 		self.record_read(&database, Some(key));
-		let _work = self
-			.ctx
-			.lifecycle
-			.enter_work()
-			.ok_or_else(ParanoidError::runtime_stopped)?;
+		let _work = self.ctx.lifecycle.enter_database_work(&database)?;
 		if let Some(pool) = self.ctx.native_pool(&database) {
 			return Ok(self.observe_native_point(pool, key).await?.0);
 		}
@@ -173,12 +170,9 @@ impl Entries {
 		database: impl Database<Read>,
 		key: &RecordKey,
 	) -> Result<(Option<StoredEntry>, StateTimestampMicros), ParanoidError> {
+		self.validate_key(key)?;
 		self.record_read(&database, Some(key));
-		let _work = self
-			.ctx
-			.lifecycle
-			.enter_work()
-			.ok_or_else(ParanoidError::runtime_stopped)?;
+		let _work = self.ctx.lifecycle.enter_database_work(&database)?;
 		if let Some(pool) = self.ctx.native_pool(&database) {
 			return self.observe_native_point(pool, key).await;
 		}
@@ -194,19 +188,17 @@ impl Entries {
 
 	pub(crate) async fn observe_for_share(
 		&self,
-		tx: &mut Tx<'_, Write>,
+		mut tx: impl LockingTx<'_>,
 		key: &RecordKey,
 	) -> Result<(Option<StoredEntry>, StateTimestampMicros), ParanoidError> {
+		self.validate_key(key)?;
 		if let Some(reads) = &self.reads {
 			reads.unprovable();
 		}
-		let _work = self
-			.ctx
-			.lifecycle
-			.enter_work()
-			.ok_or_else(ParanoidError::runtime_stopped)?;
+		let _work = self.ctx.lifecycle.enter_database_work(&tx)?;
+		// Locking reads need write admission for lazy storage migration.
 		self.ctx
-			.write(tx, self.labels.get, async |tx| {
+			.write(tx.borrow_for_lock().0, self.labels.get, async |tx| {
 				if self.uses_v1(tx)? {
 					let (table, namespace) = self.v1_target();
 					let observation = read_v1_row_observation(
@@ -270,12 +262,9 @@ impl Entries {
 		key: &RecordKey,
 		label: &'static str,
 	) -> Result<RecordHeaderObservation, ParanoidError> {
+		self.validate_key(key)?;
 		self.record_read(&database, Some(key));
-		let _work = self
-			.ctx
-			.lifecycle
-			.enter_work()
-			.ok_or_else(ParanoidError::runtime_stopped)?;
+		let _work = self.ctx.lifecycle.enter_database_work(&database)?;
 		if let Some(pool) = self.ctx.native_pool(&database) {
 			let row = self
 				.ctx
@@ -312,11 +301,8 @@ impl Entries {
 		body: &[u8],
 		ttl: Ttl,
 	) -> Result<RecordWriteResult, ParanoidError> {
-		let _work = self
-			.ctx
-			.lifecycle
-			.enter_work()
-			.ok_or_else(ParanoidError::runtime_stopped)?;
+		self.validate_key(key)?;
+		let _work = self.ctx.lifecycle.enter_database_work(&database)?;
 		self.write_single(
 			database,
 			self.labels.set,
@@ -364,11 +350,8 @@ impl Entries {
 		body: &[u8],
 		ttl: Ttl,
 	) -> Result<ConditionalRecordWriteResult, ParanoidError> {
-		let _work = self
-			.ctx
-			.lifecycle
-			.enter_work()
-			.ok_or_else(ParanoidError::runtime_stopped)?;
+		self.validate_key(key)?;
+		let _work = self.ctx.lifecycle.enter_database_work(&database)?;
 		self.write_single(
 			database,
 			self.labels.set_if_absent,
@@ -438,11 +421,8 @@ impl Entries {
 		database: impl Database<Write>,
 		key: &RecordKey,
 	) -> Result<bool, ParanoidError> {
-		let _work = self
-			.ctx
-			.lifecycle
-			.enter_work()
-			.ok_or_else(ParanoidError::runtime_stopped)?;
+		self.validate_key(key)?;
+		let _work = self.ctx.lifecycle.enter_database_work(&database)?;
 		self.write_single(
 			database,
 			self.labels.delete,
@@ -468,11 +448,8 @@ impl Entries {
 		database: impl Database<Write>,
 		key: &RecordKey,
 	) -> Result<(), ParanoidError> {
-		let _work = self
-			.ctx
-			.lifecycle
-			.enter_work()
-			.ok_or_else(ParanoidError::runtime_stopped)?;
+		self.validate_key(key)?;
+		let _work = self.ctx.lifecycle.enter_database_work(&database)?;
 		self.write_single(
 			database,
 			self.labels.delete_live,
@@ -526,11 +503,8 @@ impl Entries {
 		key: &RecordKey,
 		op: MetadataOp,
 	) -> Result<RecordMetadata, ParanoidError> {
-		let _work = self
-			.ctx
-			.lifecycle
-			.enter_work()
-			.ok_or_else(ParanoidError::runtime_stopped)?;
+		self.validate_key(key)?;
+		let _work = self.ctx.lifecycle.enter_database_work(&database)?;
 		let label = match op {
 			MetadataOp::Touch => self.labels.touch,
 			MetadataOp::SetTtl(_) => self.labels.set_ttl,
@@ -616,11 +590,8 @@ impl Entries {
 		missing: MissingKeyPolicy,
 		decide_fn: impl FnOnce(LockedEntry) -> Result<(LockedWrite, Out), E>,
 	) -> Result<Out, E> {
-		let _work = self
-			.ctx
-			.lifecycle
-			.enter_work()
-			.ok_or_else(ParanoidError::runtime_stopped)?;
+		self.validate_key(key)?;
+		let _work = self.ctx.lifecycle.enter_database_work(&database)?;
 		let mut decide_fn = Some(decide_fn);
 		self.ctx
 			.write(database, self.labels.mutate, async |tx| {

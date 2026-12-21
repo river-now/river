@@ -62,7 +62,7 @@ const InvalidationOptions = Schema.Struct({
 });
 
 // Native Fetch values (including Headers) stay intact. The transport owns
-// method, body and signal and requires a mode permitting protocol headers.
+// method, body, and signal and requires a mode that permits protocol headers.
 const FetchOptions = Schema.declare<ApiEndpointRequestOptions>(
 	(value): value is ApiEndpointRequestOptions => {
 		return (
@@ -72,6 +72,9 @@ const FetchOptions = Schema.declare<ApiEndpointRequestOptions>(
 			(!("method" in value) || value.method === undefined) &&
 			(!("body" in value) || value.body === undefined) &&
 			(!("signal" in value) || value.signal === undefined) &&
+			(!("redirect" in value) ||
+				value.redirect === undefined ||
+				value.redirect === HTTP_PROTOCOL.fetch.redirect.error) &&
 			(!("mode" in value) ||
 				value.mode === undefined ||
 				value.mode === READABLE_FETCH_MODES.cors ||
@@ -83,6 +86,9 @@ const FetchOptions = Schema.declare<ApiEndpointRequestOptions>(
 const endpointFields = {
 	...pathFields,
 	method: Schema.String,
+	apiVersion: Schema.String,
+	responseKind: Schema.Literal(HTTP_PROTOCOL.responseKind.json),
+	cachePolicy: Schema.Literals(Object.values(HTTP_PROTOCOL.cachePolicy)),
 	formInput: Schema.optional(Schema.Unknown),
 	skipWorkIndicator: Schema.optional(Schema.Boolean),
 	skipAutoRevalidate: Schema.optional(Schema.Boolean),
@@ -148,6 +154,9 @@ const EndpointFailure = Schema.Union([
 	Schema.instanceOf(ApiVersionRejectedError),
 ]);
 
+// Each command closes over its own client. Effect memoizes both individual
+// layers and the merged layer by identity, independently of the input client.
+
 /** Effect UI Command service that runs `client.navigate`. */
 export class VormaNavigate extends Command.Service<VormaNavigate>()(
 	EFFECT_UI_CONTRACT.serviceIds.commands.navigate,
@@ -165,7 +174,7 @@ export class VormaNavigate extends Command.Service<VormaNavigate>()(
 			const client = yield* VormaClient;
 			return ({ target }) => client.navigate(target);
 		}),
-	);
+	).pipe(Layer.fresh);
 }
 
 /** Effect UI Command service that runs `client.traverseHistory`. */
@@ -185,7 +194,7 @@ export class VormaTraverseHistory extends Command.Service<VormaTraverseHistory>(
 			const client = yield* VormaClient;
 			return ({ delta }) => client.traverseHistory(delta);
 		}),
-	);
+	).pipe(Layer.fresh);
 }
 
 /** Effect UI Command service that runs `client.prefetch` with fiber-interruption cancellation. */
@@ -210,7 +219,7 @@ export class VormaPrefetch extends Command.Service<VormaPrefetch>()(
 			const client = yield* VormaClient;
 			return ({ target }) => client.prefetch(target);
 		}),
-	);
+	).pipe(Layer.fresh);
 }
 
 /** Effect UI Command service that runs `client.preloadAssets` with fiber-interruption cancellation. */
@@ -230,7 +239,7 @@ export class VormaPreloadAssets extends Command.Service<VormaPreloadAssets>()(
 			const client = yield* VormaClient;
 			return ({ target }) => client.preloadAssets(target);
 		}),
-	);
+	).pipe(Layer.fresh);
 }
 
 /** Effect UI Command service that runs `client.revalidate`. */
@@ -256,7 +265,18 @@ export class VormaRevalidate extends Command.Service<VormaRevalidate>()(
 				);
 			};
 		}),
-	);
+	).pipe(Layer.fresh);
+}
+
+/** End the session when the application observes an access or account change. */
+export class VormaEndSession extends Command.Service<VormaEndSession>()(
+	EFFECT_UI_CONTRACT.serviceIds.commands.endSession,
+	{ args: {}, success: Schema.Void, error: Schema.Never },
+) {
+	/** Bind session teardown to the mounted client. */
+	static readonly layer = this.toLayer(
+		Effect.map(VormaClient, (client) => () => client.endSession()),
+	).pipe(Layer.fresh);
 }
 
 /** Effect UI Command service that runs `client.invalidateClientData`. */
@@ -276,7 +296,7 @@ export class VormaInvalidateClientData extends Command.Service<VormaInvalidateCl
 			const client = yield* VormaClient;
 			return ({ options }) => client.invalidateClientData(options);
 		}),
-	);
+	).pipe(Layer.fresh);
 }
 
 /** Effect UI Command service that runs `client.callApiEndpoint` with fiber-interruption cancellation. */
@@ -296,19 +316,20 @@ export class VormaCallApiEndpoint extends Command.Service<VormaCallApiEndpoint>(
 			const client = yield* VormaClient;
 			return ({ call }) => client.callApiEndpoint<typeof call>(call);
 		}),
-	);
+	).pipe(Layer.fresh);
 }
 
-/** Combined Layer providing all Vorma Effect UI Command services from `VormaClient`. */
+/** Builds all Effect UI commands for the supplied client, isolated from other clients in the same layer graph. */
 export const VormaCommandsLayer = Layer.mergeAll(
 	VormaNavigate.layer,
 	VormaTraverseHistory.layer,
 	VormaPrefetch.layer,
 	VormaPreloadAssets.layer,
 	VormaRevalidate.layer,
+	VormaEndSession.layer,
 	VormaInvalidateClientData.layer,
 	VormaCallApiEndpoint.layer,
-);
+).pipe(Layer.fresh);
 
 /** Union of all Vorma Command services provided automatically inside a mounted Vorma Effect UI tree. */
 export type VormaCommandServices =
@@ -317,6 +338,7 @@ export type VormaCommandServices =
 	| VormaPrefetch
 	| VormaPreloadAssets
 	| VormaRevalidate
+	| VormaEndSession
 	| VormaInvalidateClientData
 	| VormaCallApiEndpoint;
 
@@ -357,6 +379,11 @@ export function revalidateCommand(options?: RevalidationOptions) {
 			? {}
 			: { skipWorkIndicator: options.skipWorkIndicator },
 	);
+}
+
+/** Permanently retire this client. Its own commands can be interrupted during teardown. */
+export function endSessionCommand() {
+	return VormaEndSession.make({});
 }
 
 /** Creates a client-data invalidation Command. Match with `Command.match({ onSuccess, onFailure })` in `update`. */

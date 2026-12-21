@@ -19,7 +19,10 @@ const WorkspaceSectionView = Html.component({
 	update: ($, message) => {
 		return SectionMsg.match(message, {
 			Retry: () => {
-				if ($.props.serverOutput.kind === "error") {
+				if (
+					$.props.serverOutput.kind === "error" ||
+					$.props.serverOutput.kind === "idle"
+				) {
 					$.props.serverOutput.retryFn();
 				}
 				return $.model;
@@ -33,11 +36,15 @@ const WorkspaceSectionView = Html.component({
 				? h.p
 						.attr("data-section-status", "pending")
 						.children("Loading section data...")
-				: state.kind === "error"
+				: state.kind === "idle" || state.kind === "error"
 					? h.div
-							.attr("data-section-status", "error")
+							.attr("data-section-status", state.kind)
 							.children(
-								h.p("Unable to load section data."),
+								h.p(
+									state.kind === "idle"
+										? "Section data needs a refresh."
+										: "Unable to load section data.",
+								),
 								h.button
 									.attr("type", "button")
 									.on("click", SectionMsg.Retry())

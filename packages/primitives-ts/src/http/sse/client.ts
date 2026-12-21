@@ -19,11 +19,13 @@ import {
 } from "../../contract.ts";
 import { encodeUtf8 } from "../../encoding/utf8/index.ts";
 import { fetchScoped } from "../fetch/index.ts";
+import { captureFetchTransport } from "../fetch/transport.ts";
 import type { FetchRequestOptions } from "../request-init.ts";
 import { withRequestFields } from "../request-init.ts";
 import { trimHttpWhitespace } from "../syntax.ts";
 import { createSseParser } from "./parser.ts";
 import type { SseEvent, SseParser } from "./parser.ts";
+import { readSseChunk } from "./read-chunk.ts";
 
 /** Explicit reconnect attempt budget and bounded retry delay settings. */
 export type SseReconnectPolicy = {
@@ -78,11 +80,11 @@ export type SseClientOptions = {
 };
 
 /**
- * Invalid limits, retry settings, timeouts, URL, native Request options, or
+ * Invalid limits, retry settings, callbacks, timeouts, URL, native Request options, or
  * request headers that contain `Accept` or `Last-Event-ID`.
  */
 export class SseOptionsError extends Data.TaggedError("SseOptionsError")<{
-	/** Optional underlying error thrown while validating the URL or `Request` options. */
+	/** The underlying error when a stream option could not be read or validated. */
 	readonly cause?: unknown;
 }> {}
 
@@ -278,24 +280,19 @@ function parseEventStreamBody(
 		: Result.succeed(body);
 }
 
-function validateSseOptions(input: SseClientOptions): Result.Result<
-	{
-		readonly baseRequest: Request;
-		readonly fetchFn: ((request: Request) => Promise<Response>) | undefined;
-		readonly maxFrameSize: number;
-		readonly openTimeoutMillis: number | undefined;
-		readonly idleTimeoutMillis: number | undefined;
-		readonly reconnect: SseReconnectPolicy;
-		readonly onStateChangeFn:
-			| ((state: SseConnectionState) => void)
-			| undefined;
-	},
-	SseOptionsError
-> {
-	const { maxFrameSize, openTimeoutMillis, idleTimeoutMillis } = input;
-	const reconnect = input.reconnect;
-	if (!reconnect) {
-		return Result.fail(new SseOptionsError({}));
+function captureSseOptions(input: SseClientOptions) {
+	const {
+		maxFrameSize,
+		openTimeoutMillis,
+		idleTimeoutMillis,
+		reconnect,
+		onStateChangeFn,
+	} = input;
+	if (
+		!reconnect ||
+		(onStateChangeFn !== undefined && typeof onStateChangeFn !== "function")
+	) {
+		return undefined;
 	}
 	const { maxAttempts, minDelayMillis, maxDelayMillis } = reconnect;
 	if (
@@ -311,57 +308,49 @@ function validateSseOptions(input: SseClientOptions): Result.Result<
 				value !== undefined && (!checkDelay(value) || value === 0),
 		)
 	) {
-		return Result.fail(new SseOptionsError({}));
+		return undefined;
 	}
-	const initial = Result.try({
-		try: () => {
-			const options: FetchRequestOptions = input.request ?? {};
-			const headers = new Headers(options.headers);
-			// Inspect the original fields before the native Request guard can
-			// silently remove a header, for example in no-cors mode.
-			if (
-				options.method !== undefined ||
-				options.body !== undefined ||
-				options.signal !== undefined ||
-				options.cache !== undefined ||
-				headers.has(HTTP_HEADER_ACCEPT) ||
-				headers.has(HTTP_HEADER_LAST_EVENT_ID)
-			) {
-				return undefined;
-			}
-			headers.set(HTTP_HEADER_ACCEPT, SSE_MEDIA_TYPE);
-			return new Request(
-				input.url,
-				withRequestFields({
-					options,
-					fields: {
-						headers,
-						method: HTTP_METHOD_GET,
-						cache: FETCH_CACHE_NO_STORE,
-						body: null,
-						signal: null,
-					},
-				}),
-			);
-		},
-		catch: (cause) => new SseOptionsError({ cause }),
-	});
-	if (Result.isFailure(initial)) {
-		return Result.fail(initial.failure);
+	const request: FetchRequestOptions | undefined = input.request;
+	const options = request === undefined ? {} : request;
+	const headers = new Headers(options.headers);
+	// Inspect the original fields before the native Request guard can
+	// silently remove a header, for example in no-cors mode.
+	if (
+		options.method !== undefined ||
+		options.body !== undefined ||
+		options.signal !== undefined ||
+		options.cache !== undefined ||
+		headers.has(HTTP_HEADER_ACCEPT) ||
+		headers.has(HTTP_HEADER_LAST_EVENT_ID)
+	) {
+		return undefined;
 	}
-	const baseRequest = initial.success;
-	if (baseRequest === undefined || baseRequest.mode === FETCH_MODE_NO_CORS) {
-		return Result.fail(new SseOptionsError({}));
+	headers.set(HTTP_HEADER_ACCEPT, SSE_MEDIA_TYPE);
+	const baseRequest = new Request(
+		input.url,
+		withRequestFields({
+			options,
+			fields: {
+				headers,
+				method: HTTP_METHOD_GET,
+				cache: FETCH_CACHE_NO_STORE,
+				body: null,
+				signal: null,
+			},
+		}),
+	);
+	if (baseRequest.mode === FETCH_MODE_NO_CORS) {
+		return undefined;
 	}
-	return Result.succeed({
+	return {
 		baseRequest,
-		fetchFn: input.fetchFn,
+		fetchFn: captureFetchTransport(input)?.fetchFn,
 		maxFrameSize,
 		openTimeoutMillis,
 		idleTimeoutMillis,
 		reconnect: { maxAttempts, minDelayMillis, maxDelayMillis },
-		onStateChangeFn: input.onStateChangeFn,
-	});
+		onStateChangeFn: onStateChangeFn?.bind(input),
+	};
 }
 
 function withOptionalTimeout<A, E>(
@@ -399,9 +388,15 @@ function withOptionalTimeout<A, E>(
 export function createSseStream(
 	input: SseClientOptions,
 ): Stream.Stream<SseEvent, SseOptionsError | SseClientError> {
-	const validated = validateSseOptions(input);
+	const validated = Result.try({
+		try: () => captureSseOptions(input),
+		catch: (cause) => new SseOptionsError({ cause }),
+	});
 	if (Result.isFailure(validated)) {
 		return Stream.fail(validated.failure);
+	}
+	if (validated.success === undefined) {
+		return Stream.fail(new SseOptionsError({}));
 	}
 	const config = validated.success;
 
@@ -507,7 +502,6 @@ export function createSseStream(
 
 					const body = parseEventStreamBody(response);
 					if (Result.isFailure(body)) {
-						void response.body?.cancel().catch(() => undefined);
 						yield* Scope.close(attemptScope, Exit.void);
 						return yield* Effect.fail(body.failure);
 					}
@@ -529,7 +523,6 @@ export function createSseStream(
 						body.success.getReader(),
 					);
 					if (Result.isFailure(readerResult)) {
-						void response.body?.cancel().catch(() => undefined);
 						yield* Scope.close(attemptScope, Exit.void);
 						return {
 							kind: "retry",
@@ -636,10 +629,10 @@ export function createSseStream(
 							continue;
 						}
 
-						const readChunk = Effect.tryPromise({
-							try: () => attempt.reader.read(),
-							catch: (cause) => new SseTransportError({ cause }),
-						});
+						const readChunk = readSseChunk(
+							attempt.reader,
+							(cause) => new SseTransportError({ cause }),
+						);
 
 						const read = yield* Effect.result(
 							withOptionalTimeout(

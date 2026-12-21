@@ -16,15 +16,17 @@ use http::header::{
 use http::uri::PathAndQuery;
 use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, Uri};
 use http_body_util::{BodyExt, Either, Empty, Limited};
-use primitives_rs::async_work::memoized_tasks::{TaskCtx, TaskRuntime};
+use primitives_rs::__internal::contract::HTTP_HEADER_LAST_EVENT_ID;
+use primitives_rs::async_work::memoized_tasks::{TaskRuntime, TaskScope};
 use primitives_rs::http::cross_origin_protection::CrossOriginProtection;
 use primitives_rs::http::range_requests::unsatisfied_content_range;
 use serde_json::Value;
 use tower_layer::Layer;
 use tower_service::Service;
 use vorma_contract::contract::{
-	ACCEPT_RANGES_BYTES, ASSET_PRELOAD_QUERY_KEY, DEV_CLIENT_SCRIPT_PATH, DEV_CRITICAL_CSS_PATH,
-	DEV_OVERLAY_CSS_PATH, DEV_READINESS_PATH, IMMUTABLE_CACHE_CONTROL, NO_STORE_CACHE_CONTROL,
+	ACCEPT_RANGES_BYTES, ANY_MEDIA_RANGE, ASSET_PRELOAD_QUERY_KEY, DEV_CLIENT_SCRIPT_PATH,
+	DEV_CRITICAL_CSS_PATH, DEV_OVERLAY_CSS_PATH, DEV_READINESS_PATH, HEADER_FLAG_VALUE,
+	IMMUTABLE_CACHE_CONTROL, JSON_CONTENT_TYPE, JSON_MEDIA_TYPE, NO_STORE_CACHE_CONTROL,
 	NOT_FOUND_VIEW_PATTERN, PROTOCOL_VERSION, TEXT_CONTENT_TYPE, TRANSPORT_QUERY_KEYS,
 	TransitionMode, UNNAMED_BUILD_QUERY_VALUE, VIEW_PAYLOAD_QUERY_KEY,
 	X_CONTENT_TYPE_OPTIONS_NOSNIFF,
@@ -44,9 +46,15 @@ use crate::ctx::{
 	MatchedApiEndpoint, MatchedPage, PageRenderMode, PageRequestMode, PatternMatch, RequestFacts,
 	RequestKind, RequestedBuild,
 };
-use crate::declarations::{ApiEndpointInputSource, InputError, Invocation, input_failure_outcome};
+use crate::declarations::{
+	ApiEndpointInputSource, ApiEndpointInvocationInput, InputError, Invocation,
+	input_failure_outcome,
+};
 use crate::document::DocumentRules;
-use crate::execution::{Committed, FailedPosition, PhaseInvocation, PhaseResult, run_phase};
+use crate::execution::{
+	Committed, FailedPosition, PhaseInvocation, PhaseResult, SearchKeys, StrictSearch,
+	ViewPreparation, prepare_view_phase, run_phase,
+};
 use crate::finalize::{
 	ACCEPTS_CLIENT_REDIRECT_HEADER, API_VERSION_HEADER, CLIENT_BUILD_ID_HEADER,
 	CONTRACT_VERSION_HEADER, HtmlFinalization, PROTOCOL_VERSION_HEADER, PageContract,
@@ -54,20 +62,19 @@ use crate::finalize::{
 	finalize_api_endpoint_failure, finalize_api_endpoint_or_report, finalize_api_endpoint_success,
 	finalize_build_skew, finalize_dev_client_script, finalize_dev_critical_css,
 	finalize_dev_overlay_css, finalize_event_stream, finalize_html, finalize_json,
-	finalize_not_modified, finalize_page_or_report, finalize_readiness, finalize_redirect,
-	finalize_status, is_json_content_type, reject_api_version, strip_head_body,
+	finalize_not_modified, finalize_page_or_report, finalize_path_failure, finalize_readiness,
+	finalize_redirect, finalize_status, is_json_content_type, reject_api_version,
+	reject_build_only_api_call, strip_head_body,
 };
-use crate::outcome::{
-	Contribution, HandlerLabel, Outcome, RedirectKind, Redirection, ResolveTarget,
-	invalid_input_outcome,
-};
+use crate::http_cache;
+use crate::outcome::{Contribution, HandlerLabel, RedirectKind, Redirection, ResolveTarget};
 use crate::pattern::DecodedMatch;
 use crate::payload::{
 	DocumentInput, prepare_preload_assets, render_document, to_document_attrs_wire, to_head_wire,
 };
 use crate::plan::{
-	ApiEndpointInputPlan, ApiEndpointNode, ClassifiedRequest, CurrentServingPlan, MatchDecodeError,
-	NotFoundViewNode, ServingPlan, ViewNode, ViewPosition,
+	ApiEndpointInputPlan, ApiEndpointNode, ClassifiedRequest, CurrentServingPlan, NotFoundViewNode,
+	ServingPlan, ViewNode, ViewPosition,
 };
 use crate::search::{ParsedSearch, QueryIndex, SearchShape};
 use crate::static_public_asset::{
@@ -80,8 +87,8 @@ use primitives_rs::http::form_data::{FormContentType, FormContentTypeError};
 /// returns after the host has mounted Vorma's routes.
 ///
 /// In development, Vorma answers `GET` and `HEAD` requests to its exact
-/// readiness path with no query string, Vorma version headers, or client
-/// build ID header. The response identifies the build that Vorma can serve.
+/// readiness path with no query string, Vorma version headers, client
+/// build ID header, or live marker. The response identifies the build that Vorma can serve.
 /// If Vorma cannot read or validate the latest build, the probe returns 500.
 /// These probes bypass the host and all application routes.
 /// Every other request goes to the host, including all production traffic.
@@ -137,11 +144,11 @@ where
 	}
 
 	fn call(&mut self, mut request: Request<RequestBody>) -> Self::Future {
+		let readiness_path =
+			request.uri().path() == DEV_READINESS_PATH && request.uri().query().is_none();
 		if let Some(inner) = &self.dev_readiness
-			&& request.uri().path() == DEV_READINESS_PATH
-			&& request.uri().query().is_none()
+			&& readiness_path
 			&& is_unversioned_get_or_head(request.method(), request.headers())
-			&& !request.headers().contains_key(CLIENT_BUILD_ID_HEADER)
 		{
 			// No host call will consume the capacity reserved by poll_ready.
 			self.host = self.host.clone();
@@ -150,7 +157,8 @@ where
 			let cached = request.extensions_mut().remove::<RequestBuildSnapshot>();
 			return future::Either::Left(
 				async move {
-					let response = inner.handle_readiness(cached).await;
+					let mut response = inner.handle_readiness(cached).await;
+					http_cache::vary_on_routing_headers(response.headers_mut());
 					let response = if is_head {
 						strip_head_body(response)
 					} else {
@@ -161,11 +169,16 @@ where
 				.boxed(),
 			);
 		}
-		future::Either::Right(
-			self.host
-				.call(request)
-				.map_ok(|response| response.map(Either::Right)),
-		)
+		let wrap: fn(Response<HostBody>) -> Self::Response =
+			if self.dev_readiness.is_some() && readiness_path {
+				|mut response| {
+					http_cache::vary_on_routing_headers(response.headers_mut());
+					response.map(Either::Right)
+				}
+			} else {
+				|response| response.map(Either::Right)
+			};
+		future::Either::Right(self.host.call(request).map_ok(wrap))
 	}
 }
 
@@ -185,8 +198,10 @@ where
 /// the complete path.
 ///
 /// Every handler of a request (task middleware, server view loaders, and API
-/// endpoints) runs in its own Tokio task, so a `tokio::task_local!` value that
-/// the host sets around the call to this service is not visible to any handler.
+/// endpoints) runs in its own Tokio task. Access checks also run in isolated
+/// tasks, including checks before Vorma reads a request body and checks on
+/// an open projection. Handlers and policies cannot read a `tokio::task_local!`
+/// value that the host sets around the service call.
 /// A host that has per-request values puts them in the request's extensions,
 /// which every handler reads from `request`.
 ///
@@ -194,7 +209,9 @@ where
 /// answers with an empty 404 unless [`AppService::set_fallback`] replaces it.
 /// So does a request with a path that cannot be percent-decoded as UTF-8,
 /// which matches no Vorma pattern. A request with a matched param or splat
-/// value that cannot be decoded gets status 400.
+/// value that cannot be decoded retains its winning route. Vorma returns
+/// status 400 only after admission, origin, middleware and applicable access
+/// checks have passed.
 ///
 /// Vorma collects a JSON request body in memory before it decodes it, and it
 /// decodes a form body as the body arrives, with its uploaded files in
@@ -212,10 +229,25 @@ where
 /// limit wins; axum's `DefaultBodyLimit` does not apply to a fallback
 /// service.
 ///
-/// A generated API client supplies both the Vorma protocol version and
-/// the application's API version. A version mismatch returns 409 before
-/// task middleware, dispatch, or fallback. Hosts serving non-Vorma HTTP callers
-/// can still accept requests without any Vorma version or build headers.
+/// A generated API client supplies the Vorma protocol and endpoint versions.
+/// The winning method and path must serve that exact declaration. A missing
+/// or incompatible endpoint receives a marked 409 before Vorma task middleware,
+/// dispatch or fallback, even when another route could accept the same input.
+/// Every admitted reply echoes the selected contract. Host layers needing this
+/// guarantee must run inside Vorma admission.
+/// An endpoint call carrying only a client build ID as its version information
+/// also receives the build-skew signal, even if the route moved or became a
+/// page. Page reads name a build in the query string. Ordinary HTTP requests
+/// without Vorma version or build headers use the primary implementation.
+/// The live subscription marker always reserves the request for a subscription,
+/// even when the version headers are missing.
+/// Only endpoints with the standard request policy accept ordinary calls.
+///
+/// The rejection covers only the incoming request. A browser or intermediary
+/// can transmit a mutation more than once even without a redirect. An earlier
+/// transmission may have committed. If repeating a write would violate a
+/// business invariant, enforce that invariant on the server and provide an
+/// authorized way to recover the original outcome.
 ///
 /// A page request with the query parameter `vorma-json` asks for a JSON
 /// navigation payload. Typed requests pin the protocol, page contract, and
@@ -225,16 +257,17 @@ where
 /// headers the query value selects an exact build, or `_` accepts any build.
 /// An empty value gets status 400.
 ///
-/// By default, a `GET` or `HEAD` with the reserved `vorma-assets` query key
-/// receives a 404 whether or not a page matches. It bypasses task middleware,
-/// build-skew checks, and the fallback. Matched API endpoints still run normally.
+/// By default, a page `GET` or `HEAD` with the reserved `vorma-assets` query
+/// key receives a 404 whether or not a page matches. It bypasses task
+/// middleware, build-skew checks, and the fallback. API calls keep their
+/// endpoint version checks and dispatch even with this query key.
 ///
 /// With [`AppBuilder::enable_asset_preloading`](crate::AppBuilder::enable_asset_preloading),
 /// a page request with the query parameter `vorma-assets` instead asks for the
 /// URLs of the page's view modules, their static dependencies, and their
 /// stylesheets, which the browser client downloads ahead of a navigation
 /// without running them. Its value names the build as for `vorma-json`. Vorma
-/// runs task middleware and checks the page's strict search policy without
+/// runs task middleware, checks search inputs and enforces access policies without
 /// running server or client loaders. Matching assets can include views that a
 /// server loader would reject. The preload response contains no server data
 /// from those views.
@@ -257,8 +290,8 @@ impl<State, Fallback: Clone> Clone for AppService<State, Fallback> {
 
 pub(crate) struct AppServiceInner<State> {
 	#[cfg(feature = "coherence")]
-	pub(crate) coherence: Option<Arc<crate::coherence::CoherenceConfig>>,
-	pub(crate) api_version: HeaderValue,
+	pub(crate) coherence: Option<Arc<crate::coherence::CoherenceConfig<State>>>,
+	pub(crate) live_version: HeaderValue,
 	pub(crate) contract_version: HeaderValue,
 	pub(crate) has_not_found_view: bool,
 	pub(crate) asset_preloading: bool,
@@ -404,16 +437,23 @@ where
 		let mut fallback = std::mem::replace(&mut self.fallback, clone);
 		let inner = Arc::clone(&self.inner);
 		async move {
-			let policy = inner.response_policy(&request);
+			let mut policy = inner.response_policy(&request);
 			let (mut parts, body) = request.into_parts();
 			let cached = parts.extensions.get::<RequestBuildSnapshot>().cloned();
 			let response = if let Some(plan) = inner.read_plan(cached).await {
 				let Some(handler) = inner.select_handler(&plan, &parts) else {
 					drop(plan);
-					return fallback
-						.call(Request::from_parts(parts, body))
-						.await
-						.map(|response| response.map(Either::Right));
+					return fallback.call(Request::from_parts(parts, body)).await.map(
+						|mut response| {
+							http_cache::vary(response.headers_mut());
+							if matches!(policy.storage, Storage::Prohibited)
+								|| http_cache::prohibits_storage(response.headers())
+							{
+								http_cache::prevent_storage(response.headers_mut());
+							}
+							response.map(Either::Right)
+						},
+					);
 				};
 				drop(fallback);
 				parts.extensions.remove::<RequestBuildSnapshot>();
@@ -421,11 +461,23 @@ where
 					RequestHandler::Immediate(response) => response,
 					#[cfg(feature = "coherence")]
 					RequestHandler::Subscription { live_path } => {
+						policy.storage = Storage::Prohibited;
 						inner
 							.respond_subscription(&plan, parts, body, live_path)
 							.await
 					}
 					RequestHandler::Route(route) => {
+						if let ClassifiedRequest::ApiEndpoint { node, .. } = &route.classified {
+							let declaration = &node.declaration;
+							if declaration.request_policy.cache
+								== crate::ResponseCachePolicy::NoStore
+								|| (declaration.types.response_kind
+									== crate::ApiEndpointResponseKind::EventStream
+									&& parts.headers.contains_key(API_VERSION_HEADER))
+							{
+								policy.storage = Storage::Prohibited;
+							}
+						}
 						inner.respond_route(&plan, parts, body, route).await
 					}
 				}
@@ -460,18 +512,26 @@ struct MatchedRoute<'plan, State> {
 /// Request-wide rules also apply to early exits and in-layout 404 responses.
 struct ResponsePolicy {
 	head: bool,
-	#[cfg(feature = "coherence")]
-	conditional: bool,
+	storage: Storage,
+}
+
+enum Storage {
+	Application,
+	Prohibited,
 }
 
 impl ResponsePolicy {
-	fn apply(self, response: Response<VormaBody>) -> Response<VormaBody> {
-		#[cfg(feature = "coherence")]
-		let response = if self.conditional {
-			private_response(response)
-		} else {
-			response
-		};
+	fn apply(self, mut response: Response<VormaBody>) -> Response<VormaBody> {
+		let status = response.status();
+		let headers = response.headers_mut();
+		http_cache::vary(headers);
+		if matches!(self.storage, Storage::Prohibited)
+			|| !(status.is_success() || status == StatusCode::NOT_MODIFIED)
+			|| headers.contains_key(crate::finalize::CLIENT_REDIRECT_HEADER)
+			|| http_cache::prohibits_storage(headers)
+		{
+			http_cache::prevent_storage(headers);
+		}
 		if self.head {
 			strip_head_body(response)
 		} else {
@@ -484,7 +544,6 @@ impl ResponsePolicy {
 enum Dispatch<'plan, State> {
 	ApiEndpoint {
 		node: &'plan ApiEndpointNode<State>,
-		decoded_match: DecodedMatch,
 	},
 	View {
 		positions: Vec<ViewPosition<'plan, State>>,
@@ -511,15 +570,15 @@ enum PageResponse {
 }
 
 #[cfg(feature = "coherence")]
-enum CoherenceAdmission {
+enum CoherenceAdmission<State> {
 	Inactive,
 	Unavailable,
-	Bound(Box<crate::coherence::RequestCoherence>),
+	Bound(Box<crate::coherence::RequestCoherence<State>>),
 }
 
 #[cfg(feature = "coherence")]
-impl CoherenceAdmission {
-	fn bound(&self) -> Option<&crate::coherence::RequestCoherence> {
+impl<State> CoherenceAdmission<State> {
+	fn bound(&self) -> Option<&crate::coherence::RequestCoherence<State>> {
 		match self {
 			Self::Bound(request) => Some(request),
 			Self::Inactive | Self::Unavailable => None,
@@ -527,45 +586,87 @@ impl CoherenceAdmission {
 	}
 }
 
+struct Operation<State> {
+	scope: TaskScope<State>,
+	#[cfg(feature = "coherence")]
+	evidence: crate::coherence::Evidence,
+}
+
+impl<State> From<TaskScope<State>> for Operation<State> {
+	fn from(scope: TaskScope<State>) -> Self {
+		Self {
+			scope,
+			#[cfg(feature = "coherence")]
+			evidence: Default::default(),
+		}
+	}
+}
+
 /// What every invocation of one request shares.
 struct RequestSession<'plan, State> {
+	middleware_allows_response_reuse: bool,
 	#[cfg(feature = "coherence")]
-	coherence: CoherenceAdmission,
-	api_version: HeaderValue,
+	coherence: CoherenceAdmission<State>,
 	contract_version: HeaderValue,
 	plan: &'plan Arc<ServingPlan<State>>,
 	facts: Arc<RequestFacts>,
-	task_ctx: TaskCtx<State>,
+	task_ctx: TaskScope<State>,
 	accepts_client_redirect: bool,
 }
 impl<State> RequestSession<'_, State> {
-	fn loader_context(&self) -> TaskCtx<State> {
+	fn check_input(&self) -> crate::access::CheckInput<State> {
+		crate::access::CheckInput {
+			request_parts: self.facts.request_parts.clone(),
+			middleware_extensions: self.facts.middleware_extensions.clone(),
+			tasks: self.task_ctx.clone(),
+			checks: self.facts.checks.clone(),
+		}
+	}
+
+	#[cfg(feature = "coherence")]
+	fn fresh_check(&self) -> crate::access::CheckInput<State> {
+		crate::access::CheckInput {
+			request_parts: self.facts.request_parts.clone(),
+			middleware_extensions: self.facts.middleware_extensions.clone(),
+			tasks: self.task_ctx.fork_reads().request_only(),
+			checks: Default::default(),
+		}
+	}
+
+	fn loader_context(&self) -> Operation<State> {
 		#[cfg(feature = "coherence")]
 		if self.coherence.bound().is_some() {
-			return self.task_ctx.fork_reads();
+			return self.task_ctx.fork_reads().into();
 		}
-		self.task_ctx.clone()
+		self.task_ctx.clone().into()
 	}
 
 	fn page_contract(&self) -> PageContract<'_> {
 		page_contract(&self.plan.snapshot, &self.contract_version)
 	}
 
-	/// A navigation redirect is a client redirect when the request accepts
-	/// one; an endpoint redirect is always a 3xx response. A page request's
-	/// redirect has the view cache policy, and an endpoint request's redirect
-	/// that Vorma cannot assemble gets the endpoint failure envelope.
+	/// Typed endpoint callers must inspect every redirect before sending
+	/// another request. Keep the exact admitted version on the source reply.
 	fn finalize_redirect(
 		&self,
 		redirection: Redirection,
 		contribution: &Contribution,
 	) -> Response<VormaBody> {
-		let contract = match self.facts.kind {
+		let contract = match &self.facts.kind {
 			RequestKind::Page { .. } => ResponseContract::Page(self.page_contract()),
-			RequestKind::ApiEndpoint { .. } => ResponseContract::Api(&self.api_version),
+			RequestKind::ApiEndpoint { matched, .. } => ResponseContract::Api(&matched.version),
 		};
 		let form = match redirection.kind {
-			RedirectKind::ApiEndpoint => RedirectForm::ApiEndpoint,
+			RedirectKind::ApiEndpoint { version }
+				if self
+					.facts
+					.request_parts
+					.headers
+					.contains_key(API_VERSION_HEADER) =>
+			{
+				RedirectForm::ApiEndpointFollowedByClient(version)
+			}
+			RedirectKind::ApiEndpoint { .. } => RedirectForm::ApiEndpoint,
 			RedirectKind::Nav if self.accepts_client_redirect => RedirectForm::NavFollowedByClient,
 			RedirectKind::Nav => RedirectForm::NavResponse,
 		};
@@ -617,21 +718,23 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 		)
 	}
 
-	fn spawn_invocation<Input>(
+	fn spawn_invocation<Input, Output>(
 		&self,
 		session: &RequestSession<'_, State>,
-		task_ctx: TaskCtx<State>,
+		operation: &Operation<State>,
 		invoke_handler_fn: &(
-		     dyn Fn(Invocation<State, Input>) -> BoxFuture<'static, Outcome> + Send + Sync
+		     dyn Fn(Invocation<State, Input>) -> BoxFuture<'static, Output> + Send + Sync
 		 ),
 		decoded_match: DecodedMatch,
 		input: Input,
 		label: HandlerLabel,
-	) -> PhaseInvocation {
+	) -> PhaseInvocation<Output> {
 		let future = invoke_handler_fn(Invocation {
 			state: Arc::clone(self.tasks.state()),
 			facts: Arc::clone(&session.facts),
-			task_ctx,
+			task_ctx: operation.scope.scoped(),
+			#[cfg(feature = "coherence")]
+			evidence: operation.evidence.clone(),
 			decoded_match,
 			input,
 			label: label.clone(),
@@ -640,13 +743,20 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 	}
 
 	fn response_policy<RequestBody>(&self, request: &Request<RequestBody>) -> ResponsePolicy {
+		#[cfg(feature = "coherence")]
+		let conditional = self.coherence.is_some()
+			&& request
+				.headers()
+				.contains_key(vorma_contract::contract::COHERENCE_HEADER);
+		#[cfg(not(feature = "coherence"))]
+		let conditional = false;
 		ResponsePolicy {
 			head: request.method() == Method::HEAD,
-			#[cfg(feature = "coherence")]
-			conditional: self.coherence.is_some()
-				&& request
-					.headers()
-					.contains_key(vorma_contract::contract::COHERENCE_HEADER),
+			storage: if conditional || http_cache::requests_typed_stream(request.headers()) {
+				Storage::Prohibited
+			} else {
+				Storage::Application
+			},
 		}
 	}
 
@@ -682,63 +792,53 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 		// Only the reserved typed transport selects this operation. Ordinary
 		// application requests keep their declared route, even on this path.
 		// A stale subscription must never reach a mutation after a deploy.
-		if parts.method == Method::POST
-			&& parts.headers.contains_key(API_VERSION_HEADER)
-			&& parts
-				.headers
-				.get_all(vorma_contract::contract::COHERENCE_HEADER)
-				.iter()
-				.any(|header| header == vorma_contract::contract::COHERENCE_LIVE)
+		if parts.headers.contains_key(API_VERSION_HEADER)
+			&& requests_live_subscription(&parts.headers)
 		{
 			#[cfg(feature = "coherence")]
-			if let Some(live_path) = self
-				.coherence
-				.as_ref()
-				.and_then(|config| config.live_path())
+			if parts.method == Method::POST
+				&& let Some(live_path) = self
+					.coherence
+					.as_ref()
+					.and_then(|config| config.live_path())
 				&& path.as_deref() == Ok(live_path)
 			{
 				return Some(RequestHandler::Subscription { live_path });
 			}
-			return Some(RequestHandler::Immediate(finalize_status(
-				StatusCode::CONFLICT,
-				Some(ResponseContract::Api(&self.api_version)),
+			return Some(RequestHandler::Immediate(reject_api_version(
+				&HeaderValue::from_static(vorma_contract::contract::ABSENT_API_VERSION),
 			)));
 		}
-		let classified = match &path {
-			Ok(path) => plan.classify(&method, path),
-			Err(_) => Ok(None),
+		let mut classified = path
+			.as_ref()
+			.ok()
+			.and_then(|path| plan.classify(&method, path));
+		// Select strictly within the winning route, even when a path
+		// parameter is malformed. Never search by digest across routes.
+		let endpoint = match &mut classified {
+			Some(ClassifiedRequest::ApiEndpoint { node, .. }) => {
+				if let Some(version) = parts.headers.get(API_VERSION_HEADER)
+					&& let Some(variant) = node.additional.get(version)
+				{
+					*node = variant;
+				}
+				Some((&node.version, node.declaration.request_policy))
+			}
+			_ => None,
 		};
-		let endpoint = matches!(
-			classified,
-			Ok(Some(ClassifiedRequest::ApiEndpoint { .. })) | Err(MatchDecodeError::ApiEndpoint(_))
-		);
 		let search_entries = read_search_entries(&parts.uri);
 		let transport = match self.admit_transport(snapshot, parts, &search_entries, endpoint) {
 			Ok(transport) => transport,
 			Err(response) => return Some(RequestHandler::Immediate(response)),
 		};
 		match (path, classified) {
-			(Ok(path), Ok(Some(classified))) => Some(RequestHandler::Route(MatchedRoute {
+			(Ok(path), Some(classified)) => Some(RequestHandler::Route(MatchedRoute {
 				method,
 				path,
 				classified,
 				transport,
 				search_entries,
 			})),
-			// A matched param or splat value that cannot be decoded is
-			// Vorma's own input.
-			(_, Err(error)) => {
-				let contract = match error {
-					MatchDecodeError::ApiEndpoint(_) => ResponseContract::Api(&self.api_version),
-					MatchDecodeError::View(_) => {
-						ResponseContract::Page(page_contract(snapshot, &self.contract_version))
-					}
-				};
-				Some(RequestHandler::Immediate(finalize_status(
-					StatusCode::BAD_REQUEST,
-					Some(contract),
-				)))
-			}
 			_ => None,
 		}
 	}
@@ -763,7 +863,6 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 			mut search_entries,
 		} = route;
 		let snapshot = &plan.snapshot;
-		let contract = ResponseContract::Api(&self.api_version);
 		let (kind, dispatch) = match classified {
 			ClassifiedRequest::View { positions } => {
 				let (mode, answer) = match prepare_page_request(
@@ -795,6 +894,7 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 				node,
 				decoded_match,
 			} => {
+				let contract = ResponseContract::Api(&node.version);
 				let RequestTransport::Api {
 					requested_client_build_id,
 				} = transport
@@ -826,59 +926,39 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 					return reject(StatusCode::FORBIDDEN);
 				}
 				let response_kind = node.declaration.types.response_kind;
-				if parts.headers.contains_key(API_VERSION_HEADER)
-					&& (parts.headers.get_all(http::header::ACCEPT).iter().eq([
-						&HeaderValue::from_static(
-							primitives_rs::__internal::contract::SSE_MEDIA_TYPE,
-						),
-					])) != (response_kind == crate::ApiEndpointResponseKind::EventStream)
-				{
-					return reject(StatusCode::BAD_REQUEST);
-				}
 				let last_event_id = if response_kind == crate::ApiEndpointResponseKind::EventStream
 				{
-					match crate::event_stream::read_last_event_id(&parts.headers) {
-						Ok(cursor) => cursor.map(str::to_owned),
-						Err(()) => {
-							return reject(StatusCode::BAD_REQUEST);
-						}
-					}
+					crate::event_stream::read_last_event_id(&parts.headers)
+						.map(|cursor| cursor.map(str::to_owned))
 				} else {
-					None
+					Ok(None)
 				};
 				let kind = RequestKind::ApiEndpoint {
 					matched: MatchedApiEndpoint {
+						version: node.version.clone(),
+						request_policy: node.declaration.request_policy,
+						semantic_revision: node.declaration.semantic_revision,
 						response_kind,
 						last_event_id,
 						kind: node.declaration.kind,
 						method: node.declaration.method.clone(),
 						pattern: node.declaration.pattern,
-						decoded_match: decoded_match.clone(),
+						decoded_match,
 					},
 					requested_client_build_id,
 				};
-				(
-					kind,
-					Dispatch::ApiEndpoint {
-						node,
-						decoded_match,
-					},
-				)
+				(kind, Dispatch::ApiEndpoint { node })
 			}
 		};
 		let (session, middleware) = self
 			.run_request_middleware(plan, parts, kind, &method, &path)
 			.await;
 		match dispatch {
-			Dispatch::ApiEndpoint {
-				node,
-				decoded_match,
-			} => {
+			Dispatch::ApiEndpoint { node } => {
 				self.respond_api_endpoint(ApiEndpointRespondInput {
 					session: &session,
 					middleware,
 					node,
-					decoded_match,
 					search_entries: &search_entries,
 					body,
 				})
@@ -917,9 +997,14 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 	{
 		use crate::coherence::one_header;
 		use vorma_contract::contract::{COHERENCE_HEADER, MAX_COHERENCE_LIVE_BYTES};
-		let contract = ResponseContract::Api(&self.api_version);
+		let contract = ResponseContract::Api(&self.live_version);
 		let reject = |status| finalize_status(status, Some(contract));
-		let transport = match self.admit_transport(&plan.snapshot, &parts, &[], true) {
+		let transport = match self.admit_transport(
+			&plan.snapshot,
+			&parts,
+			&[],
+			Some((&self.live_version, crate::EndpointRequestPolicy::default())),
+		) {
 			Ok(transport) => transport,
 			Err(response) => return response,
 		};
@@ -941,23 +1026,18 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 		{
 			return reject(StatusCode::FORBIDDEN);
 		}
-		if one_header(&parts.headers, COHERENCE_HEADER).is_none()
-			|| !one_header(&parts.headers, http::header::CONTENT_TYPE.as_str())
-				.is_some_and(is_json_content_type)
-			|| !one_header(&parts.headers, http::header::ACCEPT.as_str())
-				.is_some_and(|value| value == primitives_rs::__internal::contract::SSE_MEDIA_TYPE)
-			|| parts.uri.query().is_some()
-		{
-			return reject(StatusCode::BAD_REQUEST);
-		}
 		let kind = RequestKind::ApiEndpoint {
 			matched: MatchedApiEndpoint {
+				version: self.live_version.clone(),
+				request_policy: crate::EndpointRequestPolicy::default(),
+				semantic_revision: None,
 				response_kind: crate::ApiEndpointResponseKind::EventStream,
 				kind: crate::ApiEndpointKind::Query,
 				method: Method::POST,
 				pattern: live_path,
-				last_event_id: None,
-				decoded_match: DecodedMatch::default(),
+				last_event_id: crate::event_stream::read_last_event_id(&parts.headers)
+					.map(|cursor| cursor.map(str::to_owned)),
+				decoded_match: Ok(DecodedMatch::default()),
 			},
 			requested_client_build_id: Some(build),
 		};
@@ -993,7 +1073,7 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 				contract,
 			)
 		};
-		let request = match session.coherence {
+		let request = match &session.coherence {
 			CoherenceAdmission::Bound(request) => request,
 			CoherenceAdmission::Inactive => {
 				return reject_after_middleware(StatusCode::FORBIDDEN, contribution);
@@ -1002,6 +1082,26 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 				return reject_after_middleware(StatusCode::SERVICE_UNAVAILABLE, contribution);
 			}
 		};
+		let authorized = match request.authorize_subscription(session.fresh_check()).await {
+			Ok(authorized) => authorized,
+			Err(failure) => {
+				return reject_after_middleware(
+					crate::access::failure_status(failure),
+					contribution,
+				);
+			}
+		};
+		let parts = &session.facts.request_parts;
+		if !one_header(&parts.headers, COHERENCE_HEADER)
+			.is_some_and(|header| header == vorma_contract::contract::COHERENCE_LIVE)
+			|| !one_header(&parts.headers, http::header::CONTENT_TYPE.as_str())
+				.is_some_and(is_json_content_type)
+			|| !accepts_response_kind(&parts.headers, crate::ApiEndpointResponseKind::EventStream)
+			|| parts.headers.contains_key(HTTP_HEADER_LAST_EVENT_ID)
+			|| parts.uri.query().is_some()
+		{
+			return reject_after_middleware(StatusCode::BAD_REQUEST, contribution);
+		}
 		let limit = self.max_request_body_size.min(MAX_COHERENCE_LIVE_BYTES);
 		let body = match Limited::new(body, limit).collect().await {
 			Ok(collected) => collected.to_bytes(),
@@ -1012,8 +1112,14 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 				);
 			}
 		};
-		let Some(subscription) = request.subscribe(&body).await else {
-			return reject_after_middleware(StatusCode::FORBIDDEN, contribution);
+		let subscription = match authorized.subscribe(&body).await {
+			Ok(subscription) => subscription,
+			Err(failure) => {
+				return reject_after_middleware(
+					crate::access::failure_status(failure),
+					contribution,
+				);
+			}
 		};
 		let pending = crate::event_stream::PendingEventStream::subscription(subscription);
 		let mut response = private_response(finalize_api_endpoint_or_report(
@@ -1041,7 +1147,7 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 		RequestBody::Error: Into<Box<dyn StdError + Send + Sync>>,
 	{
 		let session = request.session;
-		let contract = ResponseContract::Api(&self.api_version);
+		let contract = ResponseContract::Api(&request.node.version);
 		let contribution = match request.middleware {
 			PhaseResult::Completed { contribution, .. } => contribution,
 			PhaseResult::Redirect {
@@ -1065,11 +1171,34 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 			}
 		};
 		let node: &ApiEndpointNode<State> = request.node;
+		let label = HandlerLabel::ApiEndpoint(node.declaration.pattern);
+		if let Err(failure) = node
+			.declaration
+			.rule
+			.check_prerequisite(&label, session.check_input())
+			.await
+		{
+			let mut contribution = contribution;
+			let status = crate::access::failure_status(failure);
+			contribution.status = Some(status);
+			return finalize_api_endpoint_or_report(
+				finalize_api_endpoint_failure(status, None, &contribution, contract),
+				contract,
+			);
+		}
+		let RequestKind::ApiEndpoint { matched, .. } = &session.facts.kind else {
+			unreachable!("endpoint dispatch requires a matched endpoint");
+		};
+		let Ok(decoded_match) = &matched.decoded_match else {
+			return finalize_api_endpoint_or_report(
+				finalize_path_failure(StatusCode::BAD_REQUEST, &contribution, contract),
+				contract,
+			);
+		};
 		let body_limit = node
 			.declaration
 			.max_request_body_size
 			.unwrap_or(self.max_request_body_size);
-		let label = HandlerLabel::ApiEndpoint(node.declaration.pattern);
 		let headers = &session.facts.request_parts.headers;
 		let has_unknown_search_param = node.declaration.reject_unknown_search_params
 			&& request.search_entries.iter().any(|(key, _)| {
@@ -1082,64 +1211,88 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 					ApiEndpointInputPlan::Json | ApiEndpointInputPlan::FormData(_) => false,
 				}
 			});
-		let source = if has_unknown_search_param {
+		let invalid_transport = matched.last_event_id.is_err()
+			|| (headers.contains_key(API_VERSION_HEADER)
+				&& !accepts_response_kind(headers, matched.response_kind));
+		let validation = if invalid_transport || has_unknown_search_param {
 			Err(InputError::Invalid)
 		} else {
-			match &node.input {
-				ApiEndpointInputPlan::None => Ok(ApiEndpointInputSource::None),
-				ApiEndpointInputPlan::Search(shape) => QueryIndex::new(request.search_entries)
-					.parse_search_for_decode(shape)
-					.map(|parsed| ApiEndpointInputSource::Search {
-						value: parsed.value,
-						raw_json: parsed.raw_json,
-					})
-					.map_err(|_| InputError::Invalid),
-				ApiEndpointInputPlan::Json => {
-					let mut content_types = headers.get_all(CONTENT_TYPE).iter();
-					match (content_types.next(), content_types.next()) {
-						(Some(content_type), None) if is_json_content_type(content_type) => {
-							match Limited::new(request.body, body_limit).collect().await {
-								Ok(collected) => {
-									Ok(ApiEndpointInputSource::Json(collected.to_bytes()))
-								}
-								Err(error) => Err(InputError::BodyRead(error)),
-							}
+			Ok(())
+		};
+		let source = match &node.input {
+			ApiEndpointInputPlan::None => Ok(ApiEndpointInputSource::None),
+			ApiEndpointInputPlan::Search(shape) => QueryIndex::new(request.search_entries)
+				.parse_search_for_decode(shape)
+				.map(|parsed| ApiEndpointInputSource::Search {
+					value: parsed.value,
+					raw_json: parsed.raw_json,
+				})
+				.map_err(|_| InputError::Invalid),
+			ApiEndpointInputPlan::Json | ApiEndpointInputPlan::FormData(_)
+				if validation.is_err() =>
+			{
+				Err(InputError::Invalid)
+			}
+			ApiEndpointInputPlan::Json => {
+				let mut content_types = headers.get_all(CONTENT_TYPE).iter();
+				match (content_types.next(), content_types.next()) {
+					(Some(content_type), None) if is_json_content_type(content_type) => {
+						match Limited::new(request.body, body_limit).collect().await {
+							Ok(collected) => Ok(ApiEndpointInputSource::Json(collected.to_bytes())),
+							Err(error) => Err(InputError::BodyRead(error)),
 						}
-						// Several values are not one media type, as for a form.
-						(Some(_), Some(_)) => Err(InputError::Invalid),
-						(Some(_), None) | (None, _) => Err(InputError::UnsupportedMediaType),
 					}
+					// Several values are not one media type, as for a form.
+					(Some(_), Some(_)) => Err(InputError::Invalid),
+					(Some(_), None) | (None, _) => Err(InputError::UnsupportedMediaType),
 				}
-				// A form is read while it is decoded, so uploaded files stream to
-				// temporary files instead of memory.
-				ApiEndpointInputPlan::FormData(limits) => {
-					match FormContentType::from_headers(headers) {
-						Ok(media_type) => Ok(ApiEndpointInputSource::FormData {
-							media_type,
-							config: limits.to_decode_config(body_limit),
-							body: request
-								.body
-								.into_data_stream()
-								.map_ok(|mut data| data.copy_to_bytes(data.remaining()))
-								.map_err(Into::into)
-								.boxed(),
-						}),
-						Err(FormContentTypeError::Invalid) => Err(InputError::Invalid),
-						Err(FormContentTypeError::Unsupported) => {
-							Err(InputError::UnsupportedMediaType)
-						}
-					}
+			}
+			// A form is read while it is decoded, so uploaded files stream to
+			// temporary files instead of memory.
+			ApiEndpointInputPlan::FormData(limits) => {
+				match FormContentType::from_headers(headers) {
+					Ok(media_type) => Ok(ApiEndpointInputSource::FormData {
+						media_type,
+						config: limits.to_decode_config(body_limit),
+						body: request
+							.body
+							.into_data_stream()
+							.map_ok(|mut data| data.copy_to_bytes(data.remaining()))
+							.map_err(Into::into)
+							.boxed(),
+					}),
+					Err(FormContentTypeError::Invalid) => Err(InputError::Invalid),
+					Err(FormContentTypeError::Unsupported) => Err(InputError::UnsupportedMediaType),
 				}
 			}
 		};
 		let endpoint_ctx = session.loader_context();
+		#[cfg(feature = "coherence")]
+		let endpoint_ctx = if node.declaration.tracked
+			&& validation.is_ok()
+			&& node.declaration.kind == crate::ApiEndpointKind::Query
+			&& session.coherence.bound().is_some()
+			&& let Ok(input) = &source
+		{
+			Operation {
+				evidence: crate::coherence::RequestCoherence::<State>::query(
+					&node.version,
+					&session.facts.request_parts.uri,
+					input,
+					endpoint_ctx.scope.reads().clone(),
+				),
+				..endpoint_ctx
+			}
+		} else {
+			endpoint_ctx
+		};
 		let invocation = match source {
 			Ok(source) => self.spawn_invocation(
 				session,
-				endpoint_ctx.clone(),
+				&endpoint_ctx,
 				&*node.declaration.invoke_handler_fn,
-				request.decoded_match,
-				source,
+				decoded_match.clone(),
+				ApiEndpointInvocationInput { source, validation },
 				label,
 			),
 			Err(error) => PhaseInvocation {
@@ -1149,7 +1302,7 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 		};
 		#[cfg(feature = "coherence")]
 		let mut completed_json = false;
-		let response = match run_phase(vec![((), Some(invocation))], contribution).await {
+		let response = match run_phase(vec![Some(invocation)], contribution).await {
 			PhaseResult::Completed {
 				contribution,
 				positions,
@@ -1162,10 +1315,12 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 						contract,
 						&session.facts.request_parts.method,
 					),
-					Some(Committed::NotModified { .. }) => {
-						finalize_not_modified(&contribution, contract)
-					}
-					Some(Committed::Completed { output, .. }) => {
+					Some(Committed::NotModified) => finalize_not_modified(
+						&session.facts.request_parts.headers,
+						&contribution,
+						contract,
+					),
+					Some(Committed::Completed { output }) => {
 						#[cfg(feature = "coherence")]
 						{
 							completed_json = output.is_some()
@@ -1173,7 +1328,7 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 						}
 						finalize_api_endpoint_success(output.as_deref(), &contribution, contract)
 					}
-					Some(Committed::NoHandler { .. }) | None => {
+					Some(Committed::NoHandler) | None => {
 						finalize_api_endpoint_success(None, &contribution, contract)
 					}
 				}
@@ -1202,14 +1357,23 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 		{
 			use vorma_contract::contract::{COHERENCE_TOKEN_HEADER, INVALIDATED_HEADER};
 			let header = match node.declaration.kind {
-				crate::ApiEndpointKind::Query => request
-					.query_token(endpoint_ctx.reads())
+				crate::ApiEndpointKind::Query => endpoint_ctx
+					.evidence
+					.wire(request, true)
+					.and_then(|proof| HeaderValue::try_from(proof.coherence_token).ok())
 					.map(|value| (COHERENCE_TOKEN_HEADER, value)),
-				crate::ApiEndpointKind::Mutation => endpoint_ctx
-					.writes()
-					.snapshot()
-					.and_then(|writes| request.invalidated(&writes))
-					.map(|value| (INVALIDATED_HEADER, value)),
+				crate::ApiEndpointKind::Mutation => match endpoint_ctx.scope.writes().snapshot() {
+					Some(writes) => request
+						.invalidated(
+							node.declaration.pattern,
+							&session.facts.request_parts.headers,
+							&writes,
+							session.fresh_check(),
+						)
+						.await
+						.map(|value| (INVALIDATED_HEADER, value)),
+					None => None,
+				},
 			};
 			if let Some((name, value)) = header {
 				let mut response = private_response(response);
@@ -1245,12 +1409,15 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 		kind: RequestKind,
 		method: &Method,
 		path: &str,
-	) -> (RequestSession<'plan, State>, PhaseResult<()>) {
+	) -> (RequestSession<'plan, State>, PhaseResult) {
 		let snapshot = &plan.snapshot;
 		let client_build_id = &snapshot.metadata.client_build_id;
-		let accepts_client_redirect = parts.headers.contains_key(ACCEPTS_CLIENT_REDIRECT_HEADER);
+		let accepts_client_redirect = parts.headers.contains_key(ACCEPTS_CLIENT_REDIRECT_HEADER)
+			|| parts.headers.contains_key(API_VERSION_HEADER);
 		let target_resolver: Arc<dyn ResolveTarget> = plan.clone();
 		let facts = Arc::new(RequestFacts {
+			conditional_request: Default::default(),
+			checks: Arc::default(),
 			target_resolver,
 			request_parts: Arc::new(parts),
 			middleware_extensions: Arc::new(http::Extensions::new()),
@@ -1260,13 +1427,15 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 		});
 		let selected = plan.select_middleware(method, path);
 		let mut session = RequestSession {
+			middleware_allows_response_reuse: selected
+				.iter()
+				.all(|node| node.declaration.allows_response_reuse),
 			#[cfg(feature = "coherence")]
 			coherence: CoherenceAdmission::Inactive,
-			api_version: self.api_version.clone(),
 			contract_version: self.contract_version.clone(),
 			plan,
 			facts,
-			task_ctx: self.tasks.task_ctx(),
+			task_ctx: self.tasks.task_ctx().request_only(),
 			accepts_client_redirect,
 		};
 		#[cfg(feature = "coherence")]
@@ -1285,13 +1454,13 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 			.map(|node| {
 				let invocation = self.spawn_invocation(
 					&session,
-					session.task_ctx.clone(),
+					&session.task_ctx.clone().into(),
 					&*node.declaration.invoke_handler_fn,
 					DecodedMatch::default(),
 					(),
 					HandlerLabel::TaskMiddleware(Arc::clone(&node.pattern)),
 				);
-				((), Some(invocation))
+				Some(invocation)
 			})
 			.collect();
 		let mut middleware = run_phase(middleware, Contribution::default()).await;
@@ -1299,12 +1468,23 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 			ref mut contribution,
 			..
 		} = middleware
-			&& !contribution.extension_inserters.is_empty()
 		{
-			let inserters = std::mem::take(&mut contribution.extension_inserters);
-			let mut extensions = http::Extensions::new();
-			inserters.apply_to(&mut extensions);
-			Arc::make_mut(&mut session.facts).middleware_extensions = Arc::new(extensions);
+			if !contribution.extension_inserters.is_empty() {
+				let inserters = std::mem::take(&mut contribution.extension_inserters);
+				let mut extensions = http::Extensions::new();
+				inserters.apply_to(&mut extensions);
+				Arc::make_mut(&mut session.facts).middleware_extensions = Arc::new(extensions);
+			}
+			if session.middleware_allows_response_reuse
+				&& let RequestKind::ApiEndpoint { matched, .. } = &session.facts.kind
+			{
+				let conditional = crate::ConditionalRequest::capture(
+					matched,
+					&session.facts.request_parts,
+					contribution,
+				);
+				Arc::make_mut(&mut session.facts).conditional_request = conditional;
+			}
 		}
 		#[cfg(feature = "coherence")]
 		if let Some(config) = &self.coherence
@@ -1343,6 +1523,7 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 					);
 				}
 			};
+			session.task_ctx = session.task_ctx.bound(binding.tasks.clone());
 			let facts = Arc::make_mut(&mut session.facts);
 			Arc::make_mut(&mut facts.middleware_extensions).insert(binding);
 			let headers = &facts.request_parts.headers;
@@ -1370,11 +1551,12 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 					CoherenceAdmission::Unavailable
 				} else if let Some(request) = crate::coherence::RequestCoherence::bind(
 					config,
+					plan,
 					&session.task_ctx,
 					facts,
 					crate::coherence::ProofVersions {
 						contract_version: &self.contract_version,
-						api_version: &self.api_version,
+						live_version: &self.live_version,
 					},
 				)
 				.await
@@ -1388,17 +1570,21 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 		(session, middleware)
 	}
 
-	// Every Vorma service checks typed requests before middleware and fallback.
+	// Version admission precedes middleware and fallback. Validate the selected
+	// endpoint's response format and cursor after its access prerequisites.
 	// A route may have moved or a GET endpoint may now occupy a former page URL.
 	fn admit_transport(
 		&self,
 		snapshot: &BuildSnapshot,
 		parts: &http::request::Parts,
 		entries: &[(String, String)],
-		endpoint: bool,
+		endpoint: Option<(&HeaderValue, crate::EndpointRequestPolicy)>,
 	) -> Result<RequestTransport, Response<VormaBody>> {
 		let headers = &parts.headers;
 		let has_api = headers.contains_key(API_VERSION_HEADER);
+		// A subscription marker still identifies typed traffic when a proxy
+		// drops the version headers. Keep build-only callers' skew signal.
+		let missing_subscription_version = !has_api && requests_live_subscription(headers);
 		let has_protocol = headers.contains_key(PROTOCOL_VERSION_HEADER);
 		let reads_page = matches!(parts.method, Method::GET | Method::HEAD);
 		let browser = snapshot.metadata.browser().is_some();
@@ -1412,19 +1598,6 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 		if has_api && has_page {
 			return Err(finalize_status(StatusCode::BAD_REQUEST, None));
 		}
-		// Ordinary endpoint calls may include browser query keys. Typed page
-		// preloads must remain opaque even when an endpoint occupies the path.
-		if browser
-			&& reads_page
-			&& !self.asset_preloading
-			&& !has_api
-			&& (!endpoint || has_page)
-			&& entries
-				.iter()
-				.any(|(key, _)| key == ASSET_PRELOAD_QUERY_KEY)
-		{
-			return Err(finalize_status(StatusCode::NOT_FOUND, None));
-		}
 		let matches = |name, expected: &HeaderValue| headers.get_all(name).iter().eq([expected]);
 		let protocol_matches = || {
 			matches(
@@ -1432,22 +1605,62 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 				&HeaderValue::from_static(PROTOCOL_VERSION),
 			)
 		};
-		if has_api || (endpoint && !has_page) {
-			let api = Some(ResponseContract::Api(&self.api_version));
-			if has_api && (!matches(API_VERSION_HEADER, &self.api_version) || !protocol_matches()) {
-				return Err(reject_api_version(&self.api_version));
+		// A build ID header alone identifies an endpoint call even after
+		// route removal. Page reads name a build in the query string.
+		if has_api
+			|| missing_subscription_version
+			|| (!has_page
+				&& (endpoint.is_some()
+					|| (!has_protocol && headers.contains_key(CLIENT_BUILD_ID_HEADER))))
+		{
+			let absent = HeaderValue::from_static(vorma_contract::contract::ABSENT_API_VERSION);
+			let (version, request_policy) =
+				endpoint.unwrap_or((&absent, crate::EndpointRequestPolicy::default()));
+			let api = Some(ResponseContract::Api(version));
+			if has_api
+				&& (endpoint.is_none()
+					|| !matches(API_VERSION_HEADER, version)
+					|| !protocol_matches())
+			{
+				return Err(reject_api_version(version));
+			}
+			if has_api
+				&& headers.contains_key(ACCEPTS_CLIENT_REDIRECT_HEADER)
+				&& !matches(
+					ACCEPTS_CLIENT_REDIRECT_HEADER,
+					&HeaderValue::from_static(HEADER_FLAG_VALUE),
+				) {
+				return Err(finalize_status(StatusCode::BAD_REQUEST, api));
 			}
 			let requested_client_build_id = read_requested_client_build_id(headers)
 				.map_err(|()| finalize_status(StatusCode::BAD_REQUEST, api))?;
-			if !has_api && (has_protocol || requested_client_build_id.is_some()) {
-				return Err(reject_api_version(&self.api_version));
-			}
-			if !endpoint {
-				return Err(finalize_status(StatusCode::BAD_REQUEST, api));
+			if !has_api {
+				if has_protocol {
+					return Err(reject_api_version(version));
+				}
+				if requested_client_build_id.is_some() {
+					return Err(reject_build_only_api_call(version));
+				}
+				if missing_subscription_version
+					|| request_policy.admission == crate::EndpointAdmission::TypedOnly
+				{
+					return Err(reject_api_version(version));
+				}
 			}
 			return Ok(RequestTransport::Api {
-				requested_client_build_id,
+				requested_client_build_id: requested_client_build_id.map(str::to_owned),
 			});
+		}
+		// Ordinary endpoint calls may include browser query keys. Typed page
+		// preloads must remain opaque even when an endpoint occupies the path.
+		if browser
+			&& reads_page
+			&& !self.asset_preloading
+			&& entries
+				.iter()
+				.any(|(key, _)| key == ASSET_PRELOAD_QUERY_KEY)
+		{
+			return Err(finalize_status(StatusCode::NOT_FOUND, None));
 		}
 		if !has_page && !has_protocol {
 			return Ok(RequestTransport::Ordinary);
@@ -1467,7 +1680,7 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 		{
 			return Err(finalize_build_skew(contract));
 		}
-		if !reads_page || endpoint {
+		if !reads_page || endpoint.is_some() {
 			return Err(finalize_status(StatusCode::BAD_REQUEST, page));
 		}
 		let mode = read_page_request_mode(entries)
@@ -1489,7 +1702,7 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 		let (mut parts, _body) = request.into_parts();
 		let snapshot: &BuildSnapshot = &plan.snapshot;
 		let mut search_entries = read_search_entries(&parts.uri);
-		let transport = match self.admit_transport(snapshot, &parts, &search_entries, false) {
+		let transport = match self.admit_transport(snapshot, &parts, &search_entries, None) {
 			Ok(transport) => transport,
 			Err(response) => return response,
 		};
@@ -1519,12 +1732,12 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 		if let Some(root) = root_node {
 			pattern_matches.push(PatternMatch {
 				pattern: root.pattern.to_owned(),
-				decoded_match: DecodedMatch::default(),
+				decoded_match: Ok(DecodedMatch::default()),
 			});
 		}
 		pattern_matches.push(PatternMatch {
 			pattern: NOT_FOUND_VIEW_PATTERN.to_owned(),
-			decoded_match: DecodedMatch::default(),
+			decoded_match: Ok(DecodedMatch::default()),
 		});
 		let kind = RequestKind::Page {
 			matched: MatchedPage {
@@ -1548,7 +1761,7 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 				.into_iter()
 				.map(|node| ViewPosition {
 					node,
-					decoded_match: DecodedMatch::default(),
+					decoded_match: Ok(DecodedMatch::default()),
 				})
 				.collect(),
 			not_found_node: Some(not_found_node),
@@ -1562,21 +1775,54 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 		&self,
 		request: PageRespondInput<'_, '_, '_, State>,
 	) -> Response<VormaBody> {
+		let requires_server_read = !request.session.middleware_allows_response_reuse
+			|| request.positions.iter().any(|position| {
+				position.node.kind.server_loader().is_some_and(|loader| {
+					loader.server.rule.cache == crate::ResponseCachePolicy::NoStore
+				})
+			})
+			|| request
+				.not_found_node
+				.and_then(|node| node.server_loader())
+				.is_some_and(|loader| loader.rule.cache == crate::ResponseCachePolicy::NoStore);
+		let mut response = self.check_and_render_page(request).await;
+		if requires_server_read {
+			http_cache::prevent_storage(response.headers_mut());
+		}
+		response
+	}
+
+	async fn check_and_render_page(
+		&self,
+		request: PageRespondInput<'_, '_, '_, State>,
+	) -> Response<VormaBody> {
 		let session = request.session;
-		let PageAnswer::Render(page_response) = request.answer else {
-			return self.respond_asset_preload(request);
+		let contribution = match request.answer {
+			PageAnswer::Render(page_response) => match self.extract_page_middleware_contribution(
+				session,
+				request.browser,
+				request.middleware,
+				page_response,
+			) {
+				Ok(contribution) => contribution,
+				Err(response) => return response,
+			},
+			PageAnswer::AssetPreload => match request.middleware {
+				PhaseResult::Redirect {
+					contribution,
+					redirection,
+				} => return session.finalize_redirect(redirection, &contribution),
+				PhaseResult::Failed { contribution, .. } => {
+					return self.respond_asset_preload(
+						session,
+						request.browser,
+						contribution,
+						std::iter::empty(),
+					);
+				}
+				PhaseResult::Completed { contribution, .. } => contribution,
+			},
 		};
-		let contribution = match self.extract_page_middleware_contribution(
-			session,
-			request.browser,
-			request.middleware,
-			page_response,
-		) {
-			Ok(contribution) => contribution,
-			Err(response) => return response,
-		};
-		let first_unknown_reject_index =
-			unknown_search_rejection(&request.positions, request.search_entries);
 		// Each loader's search is parsed once from one index of the query: its
 		// decoder reads it here and the payload carries it to the browser.
 		let query = QueryIndex::new(request.search_entries);
@@ -1588,31 +1834,66 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 				Some(query.parse_search_for_decode(search).map_err(|_| ()))
 			})
 			.collect();
+		if request
+			.positions
+			.iter()
+			.any(|position| position.decoded_match.is_err())
+		{
+			let mut status = StatusCode::BAD_REQUEST;
+			for (position, search) in request.positions.iter().zip(&searches) {
+				// An invalid segment prevents selecting this view's resource.
+				// Other positions still know which resource they protect.
+				let Ok(decoded_match) = &position.decoded_match else {
+					if let Some(loader) = position.node.kind.server_loader()
+						&& let Err(failure) = loader
+							.server
+							.rule
+							.check_prerequisite(
+								&HandlerLabel::ServerViewLoader(position.node.pattern),
+								session.check_input(),
+							)
+							.await
+					{
+						status = crate::access::failure_status(failure);
+						break;
+					}
+					continue;
+				};
+				if let Some(invocation) = self.spawn_server_view_loader(
+					session,
+					session.loader_context(),
+					position.node,
+					decoded_match,
+					search.as_ref(),
+				) && let Some(denied) = invocation.check_access().await
+				{
+					status = denied;
+					break;
+				}
+			}
+			let contract = session.page_contract();
+			return finalize_page_or_report(
+				finalize_path_failure(status, &contribution, ResponseContract::Page(contract)),
+				contract,
+			);
+		}
+		let strict = strict_search(&request.positions, request.search_entries);
 		let count = request.positions.len() + usize::from(request.not_found_node.is_some());
 		let mut phase = Vec::with_capacity(count);
 		let mut slots = Vec::with_capacity(count);
 		for (index, position) in request.positions.iter().enumerate() {
 			let search = searches[index].as_ref();
+			let decoded_match = position.decoded_match.as_ref().expect("validated path");
 			let loader_ctx = session.loader_context();
 			slots.push(build_view_render_slot(
 				position.node,
-				&position.decoded_match,
+				decoded_match,
 				search
 					.and_then(|search_result| search_result.as_ref().ok())
 					.map(|parsed| &parsed.value),
 			));
-			if first_unknown_reject_index == Some(index) {
-				phase.push((
-					index,
-					Some(PhaseInvocation {
-						future: future::ready(invalid_input_outcome()).boxed(),
-						label: HandlerLabel::ServerViewLoader(position.node.pattern),
-					}),
-				));
-				break;
-			}
 			#[cfg(feature = "coherence")]
-			if let Some(coherence) = session.coherence.bound()
+			let loader_ctx = if let Some(coherence) = session.coherence.bound()
 				&& position
 					.node
 					.kind
@@ -1623,36 +1904,31 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 			{
 				let evidence = coherence.route(
 					position.node.pattern,
-					&position.decoded_match,
+					decoded_match,
 					search.and_then(|parsed| parsed.as_ref().ok()),
-					loader_ctx.reads().clone(),
+					loader_ctx.scope.reads().clone(),
 				);
-				let unchanged = matches!(&evidence, crate::coherence::RouteEvidence::Unchanged(_));
-				slots[index].evidence = evidence;
-				if unchanged {
-					phase.push((index, None));
-					continue;
+				slots[index].evidence = evidence.clone();
+				Operation {
+					evidence,
+					..loader_ctx
 				}
-			}
-			phase.push((
-				index,
-				self.spawn_server_view_loader(
-					session,
-					loader_ctx,
-					position.node,
-					&position.decoded_match,
-					search,
-				),
+			} else {
+				loader_ctx
+			};
+			phase.push(self.spawn_server_view_loader(
+				session,
+				loader_ctx,
+				position.node,
+				decoded_match,
+				search,
 			));
 		}
 		let empty_match = DecodedMatch::default();
-		if let Some(node) = request.not_found_node
-			&& first_unknown_reject_index.is_none()
-		{
-			let index = slots.len();
+		if let Some(node) = request.not_found_node {
 			slots.push(RenderRouteSlot {
 				#[cfg(feature = "coherence")]
-				evidence: crate::coherence::RouteEvidence::Untracked,
+				evidence: Default::default(),
 				pattern: NOT_FOUND_VIEW_PATTERN,
 				packs: &[],
 				decoded_match: &empty_match,
@@ -1663,20 +1939,48 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 				client_view_module: node.client_view_module(),
 				transition_mode: TransitionMode::Blocking,
 				has_server_loader: node.server_loader().is_some(),
+				requires_server_read: node
+					.server_loader()
+					.is_some_and(|loader| loader.rule.cache == crate::ResponseCachePolicy::NoStore),
 			});
 			let invocation = node.server_loader().map(|server_loader| {
 				let label = HandlerLabel::ServerViewLoader(NOT_FOUND_VIEW_PATTERN);
 				self.spawn_invocation(
 					session,
-					session.loader_context(),
+					&session.loader_context(),
 					&*server_loader.invoke_handler_fn,
 					DecodedMatch::default(),
 					(),
 					label,
 				)
 			});
-			phase.push((index, invocation));
+			phase.push(invocation);
 		}
+		let phase = prepare_view_phase(phase, strict);
+		let PageAnswer::Render(page_response) = request.answer else {
+			let (contribution, allowed) = match run_phase(phase, contribution).await {
+				PhaseResult::Redirect {
+					contribution,
+					redirection,
+				} => return session.finalize_redirect(redirection, &contribution),
+				PhaseResult::Failed { contribution, .. } => (contribution, false),
+				PhaseResult::Completed {
+					mut contribution, ..
+				} => {
+					if request.not_found_node.is_some() {
+						contribution.status = Some(StatusCode::NOT_FOUND);
+					}
+					(contribution, true)
+				}
+			};
+			let modules = slots.iter().filter_map(|slot| slot.client_view_module);
+			return self.respond_asset_preload(
+				session,
+				request.browser,
+				contribution,
+				allowed.then_some(modules).into_iter().flatten(),
+			);
+		};
 		self.run_view_phase_and_render(RunViewPhaseInput {
 			session,
 			browser: request.browser,
@@ -1689,45 +1993,14 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 		.await
 	}
 
-	fn respond_asset_preload(
+	fn respond_asset_preload<'a>(
 		&self,
-		request: PageRespondInput<'_, '_, '_, State>,
+		session: &RequestSession<'_, State>,
+		browser: &'a BrowserBuildAssets,
+		contribution: Contribution,
+		views: impl Iterator<Item = &'a ClientModule>,
 	) -> Response<VormaBody> {
-		let session = request.session;
-		let browser = request.browser;
-		let (contribution, allowed) = match request.middleware {
-			PhaseResult::Redirect {
-				contribution,
-				redirection,
-			} => return session.finalize_redirect(redirection, &contribution),
-			PhaseResult::Failed { contribution, .. } => (contribution, false),
-			PhaseResult::Completed {
-				mut contribution, ..
-			} => {
-				if unknown_search_rejection(&request.positions, request.search_entries).is_some() {
-					contribution.status = Some(StatusCode::BAD_REQUEST);
-					(contribution, false)
-				} else {
-					if request.not_found_node.is_some() {
-						contribution.status = Some(StatusCode::NOT_FOUND);
-					}
-					(contribution, true)
-				}
-			}
-		};
-		let views = request
-			.positions
-			.iter()
-			.filter_map(|position| position.node.kind.client_view_module())
-			.chain(
-				request
-					.not_found_node
-					.and_then(|node| node.client_view_module()),
-			);
-		let assets = prepare_preload_assets(
-			&browser.client_entry,
-			allowed.then_some(views).into_iter().flatten(),
-		);
+		let assets = prepare_preload_assets(&browser.client_entry, views);
 		let payload = AssetPreloadPayload {
 			modules: assets.module_urls,
 			css_bundles: assets.css_bundle_urls,
@@ -1742,7 +2015,7 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 		&self,
 		session: &RequestSession<'_, State>,
 		browser: &BrowserBuildAssets,
-		middleware: PhaseResult<()>,
+		middleware: PhaseResult,
 		page_response: PageResponse,
 	) -> Result<Contribution, Response<VormaBody>> {
 		match middleware {
@@ -1774,37 +2047,25 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 	fn spawn_server_view_loader(
 		&self,
 		session: &RequestSession<'_, State>,
-		loader_ctx: TaskCtx<State>,
+		loader_ctx: Operation<State>,
 		node: &ViewNode<State>,
 		decoded_match: &DecodedMatch,
 		search: Option<&Result<ParsedSearch, ()>>,
-	) -> Option<PhaseInvocation> {
+	) -> Option<PhaseInvocation<ViewPreparation>> {
 		let server_loader = node.kind.server_loader()?;
 		let label = HandlerLabel::ServerViewLoader(server_loader.pattern);
-		let invocation = match search {
-			Some(Err(())) => PhaseInvocation {
-				future: future::ready(invalid_input_outcome()).boxed(),
-				label,
-			},
-			search => {
-				let input = match search {
-					Some(Ok(parsed)) => parsed.clone(),
-					_ => ParsedSearch {
-						value: Value::Null,
-						raw_json: None,
-					},
-				};
-				self.spawn_invocation(
-					session,
-					loader_ctx,
-					&*server_loader.server.invoke_handler_fn,
-					decoded_match.clone(),
-					input,
-					label,
-				)
-			}
-		};
-		Some(invocation)
+		let input = search.cloned().unwrap_or(Ok(ParsedSearch {
+			value: Value::Null,
+			raw_json: None,
+		}));
+		Some(self.spawn_invocation(
+			session,
+			&loader_ctx,
+			&*server_loader.server.invoke_handler_fn,
+			decoded_match.clone(),
+			input,
+			label,
+		))
 	}
 
 	async fn run_view_phase_and_render(
@@ -1875,16 +2136,11 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 		let mut routes = Vec::with_capacity(input.committed.len());
 		let mut views = Vec::with_capacity(input.committed.len());
 		let mut immediate_packs = Vec::new();
-		for committed in &input.committed {
-			let (index, output) = match committed {
+		for (index, committed) in input.committed.iter().enumerate() {
+			let output = match committed {
 				Committed::EventStream { .. } => unreachable!("only an endpoint can stream"),
-				Committed::Completed {
-					position_key,
-					output,
-				} => (*position_key, output.as_deref()),
-				Committed::NotModified { position_key } | Committed::NoHandler { position_key } => {
-					(*position_key, None)
-				}
+				Committed::Completed { output } => output.as_deref(),
+				Committed::NotModified | Committed::NoHandler => None,
 			};
 			let slot = &input.slots[index];
 			// A committed layout owns its packs even when its child fails.
@@ -1925,7 +2181,9 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 					.client_view_module
 					.map(|module| module.import_url.as_str()),
 				transition_mode: slot.transition_mode,
-				has_server_loader: (coherence.is_some()
+				requires_server_read: slot.requires_server_read,
+				has_server_loader: (slot.requires_server_read
+					|| coherence.is_some()
 					|| slot.transition_mode == TransitionMode::Immediate)
 					.then_some(slot.has_server_loader),
 				server_output: output,
@@ -2016,7 +2274,23 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 						.map(PathAndQuery::as_str)
 						.unwrap_or("/"),
 				);
+				let headers = match crate::finalize::replay_headers(
+					contribution,
+					ResponseContract::Page(contract),
+				) {
+					Ok(headers) => headers,
+					Err(error) => return finalize_page_or_report(Err(error), contract),
+				};
+				// The browser cannot inspect the original document's response headers.
+				let prohibits_reuse = !session.middleware_allows_response_reuse
+					|| page.failure.is_some()
+					|| !input.complete_match
+					|| coherence.is_some()
+					|| page.routes.iter().any(|route| route.requires_server_read)
+					|| http_cache::prohibits_storage(&headers)
+					|| headers.contains_key(http::header::VARY);
 				let payload = BootstrapPayload {
+					prohibits_reuse,
 					page,
 					client_build_id: client_build_id.as_str(),
 					protocol_version: PROTOCOL_VERSION,
@@ -2028,7 +2302,10 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 						.runtime_version
 						.to_str()
 						.expect("hex runtime version"),
-					api_version: self.api_version.to_str().expect("hex API version"),
+					live_version: self
+						.live_version
+						.to_str()
+						.expect("hex subscription version"),
 					destination,
 					document_attrs: to_document_attrs_wire(document),
 					is_dev: browser.runtime_mode == RuntimeMode::Dev,
@@ -2060,8 +2337,8 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 						});
 						finalize_html(HtmlFinalization {
 							html,
-							contribution,
-							contract,
+							status: contribution.status,
+							headers,
 							default_csp: &self.default_csp,
 							snapshot: &session.plan.snapshot,
 							head: &head,
@@ -2080,13 +2357,7 @@ impl<State: Send + Sync + 'static> AppServiceInner<State> {
 
 #[cfg(feature = "coherence")]
 fn private_response(mut response: Response<VormaBody>) -> Response<VormaBody> {
-	let headers = response.headers_mut();
-	headers.insert(
-		CACHE_CONTROL,
-		HeaderValue::from_static(NO_STORE_CACHE_CONTROL),
-	);
-	headers.remove(http::header::ETAG);
-	headers.remove(http::header::LAST_MODIFIED);
+	http_cache::prevent_storage(response.headers_mut());
 	response
 }
 
@@ -2094,6 +2365,33 @@ fn read_search_entries(uri: &Uri) -> Vec<(String, String)> {
 	form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
 		.into_owned()
 		.collect()
+}
+
+// For typed calls, Accept identifies one transport. Lists (including
+// coalesced duplicate fields) cannot select a different response reader.
+fn accepts_response_kind(headers: &HeaderMap, kind: crate::ApiEndpointResponseKind) -> bool {
+	let mut values = headers.get_all(http::header::ACCEPT).iter();
+	let value = values.next();
+	if values.next().is_some() {
+		return false;
+	}
+	match kind {
+		crate::ApiEndpointResponseKind::EventStream => {
+			value.is_some_and(|value| value == primitives_rs::__internal::contract::SSE_MEDIA_TYPE)
+		}
+		crate::ApiEndpointResponseKind::Json => {
+			!headers.contains_key(HTTP_HEADER_LAST_EVENT_ID)
+				&& value.is_none_or(|value| {
+					value == ANY_MEDIA_RANGE
+						|| value
+							.as_bytes()
+							.eq_ignore_ascii_case(JSON_MEDIA_TYPE.as_bytes())
+						|| value
+							.as_bytes()
+							.eq_ignore_ascii_case(JSON_CONTENT_TYPE.as_bytes())
+				})
+		}
+	}
 }
 
 enum RequestTransport {
@@ -2106,14 +2404,22 @@ enum RequestTransport {
 
 fn is_unversioned_get_or_head(method: &Method, headers: &HeaderMap) -> bool {
 	matches!(*method, Method::GET | Method::HEAD)
-		&& ![
-			PROTOCOL_VERSION_HEADER,
-			CONTRACT_VERSION_HEADER,
-			RUNTIME_VERSION_HEADER,
-			API_VERSION_HEADER,
-		]
-		.iter()
-		.any(|name| headers.contains_key(name))
+		&& !http_cache::VERSION_HEADERS
+			.iter()
+			.any(|name| headers.contains_key(name))
+		&& !requests_live_subscription(headers)
+}
+
+// An intermediary can combine repeated header lines. A proof batch is
+// JSON, so none of its comma-separated strings is a bare live marker.
+fn requests_live_subscription(headers: &HeaderMap) -> bool {
+	use vorma_contract::contract::{COHERENCE_HEADER, COHERENCE_LIVE};
+	headers.get_all(COHERENCE_HEADER).iter().any(|header| {
+		header
+			.as_bytes()
+			.split(|byte| *byte == b',')
+			.any(|part| part.trim_ascii() == COHERENCE_LIVE.as_bytes())
+	})
 }
 
 fn page_contract<'a>(
@@ -2198,13 +2504,13 @@ fn read_page_request_mode(entries: &[(String, String)]) -> Result<PageRequestMod
 /// The build that an endpoint request names in `x-vorma-client-build-id`.
 /// Several values, an empty value, or a value that is not visible ASCII are
 /// an error.
-fn read_requested_client_build_id(headers: &HeaderMap) -> Result<Option<String>, ()> {
+fn read_requested_client_build_id(headers: &HeaderMap) -> Result<Option<&str>, ()> {
 	let mut values = headers.get_all(CLIENT_BUILD_ID_HEADER).iter();
 	match (values.next(), values.next()) {
 		(None, _) => Ok(None),
 		(Some(_), Some(_)) => Err(()),
 		(Some(value), None) => match value.to_str() {
-			Ok(id) if crate::build_output::is_visible_ascii(id) => Ok(Some(id.to_owned())),
+			Ok(id) if crate::build_output::is_visible_ascii(id) => Ok(Some(id)),
 			_ => Err(()),
 		},
 	}
@@ -2246,9 +2552,8 @@ fn without_transport_params(uri: &Uri) -> Uri {
 
 struct ApiEndpointRespondInput<'session, 'plan, State, RequestBody> {
 	session: &'session RequestSession<'plan, State>,
-	middleware: PhaseResult<()>,
+	middleware: PhaseResult,
 	node: &'plan ApiEndpointNode<State>,
-	decoded_match: DecodedMatch,
 	search_entries: &'session [(String, String)],
 	body: RequestBody,
 }
@@ -2261,7 +2566,7 @@ fn build_view_render_slot<'a, State>(
 	let client_view_module = node.kind.client_view_module();
 	RenderRouteSlot {
 		#[cfg(feature = "coherence")]
-		evidence: crate::coherence::RouteEvidence::Untracked,
+		evidence: Default::default(),
 		packs: &node.packs,
 		pattern: node.pattern,
 		decoded_match,
@@ -2275,39 +2580,49 @@ fn build_view_render_slot<'a, State>(
 		client_view_module,
 		transition_mode: node.transition_mode,
 		has_server_loader: node.kind.server_loader().is_some(),
+		requires_server_read: node
+			.kind
+			.server_loader()
+			.is_some_and(|loader| loader.server.rule.cache == crate::ResponseCachePolicy::NoStore),
 	}
 }
 
 /// Every page request checks ownership against the entire matched chain.
 /// The dedicated not-found view owns no search keys.
-fn unknown_search_rejection<State>(
+fn strict_search<State>(
 	positions: &[ViewPosition<'_, State>],
 	entries: &[(String, String)],
-) -> Option<usize> {
+) -> Option<StrictSearch> {
 	let first_strict = positions
 		.iter()
 		.position(|position| position.node.reject_unknown_search_params)?;
 	let leaf = positions.last()?.node;
-	entries
-		.iter()
-		.any(|(key, _)| {
-			!leaf.search_owners.iter().any(|owner| {
-				owner
-					.search
-					.as_ref()
-					.is_some_and(|shape| shape.owns_query_key(key))
-			}) && !leaf
-				.client_only_search_owners
-				.iter()
-				.any(|owner| owner.shape.owns_query_key(key))
-		})
-		.then_some(first_strict)
+	let unknown = entries.iter().any(|(key, _)| {
+		!leaf.search_owners.iter().any(|owner| {
+			owner
+				.search
+				.as_ref()
+				.is_some_and(|shape| shape.owns_query_key(key))
+		}) && !leaf
+			.client_only_search_owners
+			.iter()
+			.any(|owner| owner.shape.owns_query_key(key))
+	});
+	Some(StrictSearch {
+		first: first_strict,
+		label: HandlerLabel::ServerViewLoader(positions[first_strict].node.pattern),
+		keys: if unknown {
+			SearchKeys::Unknown
+		} else {
+			SearchKeys::Known
+		},
+	})
 }
 
 struct PageRespondInput<'session, 'plan, 'entries, State> {
 	session: &'session RequestSession<'plan, State>,
 	browser: &'plan BrowserBuildAssets,
-	middleware: PhaseResult<()>,
+	middleware: PhaseResult,
 	positions: Vec<ViewPosition<'plan, State>>,
 	not_found_node: Option<&'plan NotFoundViewNode<State>>,
 	search_entries: &'entries [(String, String)],
@@ -2316,7 +2631,7 @@ struct PageRespondInput<'session, 'plan, 'entries, State> {
 
 struct RenderRouteSlot<'a> {
 	#[cfg(feature = "coherence")]
-	evidence: crate::coherence::RouteEvidence,
+	evidence: crate::coherence::Evidence,
 	packs: &'a [String],
 	pattern: &'a str,
 	decoded_match: &'a DecodedMatch,
@@ -2327,12 +2642,13 @@ struct RenderRouteSlot<'a> {
 	client_view_module: Option<&'a ClientModule>,
 	transition_mode: TransitionMode,
 	has_server_loader: bool,
+	requires_server_read: bool,
 }
 
 struct RunViewPhaseInput<'session, 'plan, 'request, State> {
 	session: &'session RequestSession<'plan, State>,
 	browser: &'plan BrowserBuildAssets,
-	phase: Vec<(usize, Option<PhaseInvocation>)>,
+	phase: Vec<Option<PhaseInvocation>>,
 	slots: &'request [RenderRouteSlot<'request>],
 	contribution: Contribution,
 	page_response: PageResponse,
@@ -2343,7 +2659,7 @@ struct RenderPageInput<'session, 'plan, 'request, State> {
 	session: &'session RequestSession<'plan, State>,
 	browser: &'plan BrowserBuildAssets,
 	slots: &'request [RenderRouteSlot<'request>],
-	committed: Vec<Committed<usize>>,
+	committed: Vec<Committed>,
 	failed_position: Option<FailedPosition>,
 	contribution: Contribution,
 	page_response: PageResponse,
@@ -2376,7 +2692,8 @@ fn to_immediate_pack_wire<'a>(
 /// prefix for static public assets, and it serves the published file with
 /// that decoded name. A path that cannot be decoded, or that names no
 /// published file, passes on to the inner service. The inner service also
-/// receives requests with Vorma version headers so that it can check compatibility.
+/// receives requests with a Vorma version header, a client build ID header,
+/// or a live subscription marker so that it can check compatibility.
 ///
 /// The layer evaluates `If-Match` and `If-None-Match` before byte ranges.
 /// Published files have no entity tags, so only a single wildcard matches.
@@ -2406,9 +2723,10 @@ fn to_immediate_pack_wire<'a>(
 /// status depends on request headers outside the cache key.
 ///
 /// In development, the layer reads the build metadata for each `GET` or `HEAD`
-/// without Vorma version headers. When forwarding a request, it passes the
-/// snapshot or read error in request extensions. [`AppService`] and
-/// [`MountedApp`] reuse the result while it remains current.
+/// with no Vorma version header, client build ID header, or live subscription
+/// marker. The layer forwards the snapshot or read error in the request
+/// extensions. [`AppService`] and [`MountedApp`] reuse the result while it
+/// remains current.
 #[derive(Clone)]
 pub struct StaticPublicAssetsLayer {
 	build: Arc<BuildOutput>,
@@ -2462,10 +2780,14 @@ where
 		let mut inner = std::mem::replace(&mut self.inner, clone);
 		if !is_unversioned_get_or_head(request.method(), request.headers()) {
 			return async move {
-				inner
-					.call(request)
-					.await
-					.map(|response| response.map(Either::Right))
+				let can_select_asset =
+					matches!(*request.method(), Method::GET | Method::HEAD | Method::POST);
+				inner.call(request).await.map(|mut response| {
+					if can_select_asset {
+						http_cache::vary_on_routing_headers(response.headers_mut());
+					}
+					response.map(Either::Right)
+				})
 			}
 			.boxed();
 		}
@@ -2478,7 +2800,7 @@ where
 					find_static_public_asset_file_name(snapshot, request.uri().path())
 			{
 				drop(inner);
-				let response = serve_static_public_asset(
+				let mut response = serve_static_public_asset(
 					public_dir,
 					snapshot,
 					request.method(),
@@ -2486,15 +2808,16 @@ where
 					request.headers(),
 				)
 				.await;
+				http_cache::vary_on_routing_headers(response.headers_mut());
 				return Ok(response.map(Either::Left));
 			}
 			request
 				.extensions_mut()
 				.insert(RequestBuildSnapshot { build, read });
-			inner
-				.call(request)
-				.await
-				.map(|response| response.map(Either::Right))
+			inner.call(request).await.map(|mut response| {
+				http_cache::vary_on_routing_headers(response.headers_mut());
+				response.map(Either::Right)
+			})
 		}
 		.boxed()
 	}

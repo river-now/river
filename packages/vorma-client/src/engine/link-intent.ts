@@ -2,28 +2,31 @@ import * as Result from "effect/Result";
 import * as Scope from "effect/Scope";
 import type { ClientCtx } from "./ctx.ts";
 import { reportFailure } from "./events.ts";
+import { readNavigationBaseHref } from "./navigation-host.ts";
 import { holdPrefetch } from "./route-cache.ts";
+import type { ClientTimerHandle } from "./runtime.ts";
 import { addSyncFinalizer, closeScope, MAX_TIMER_MILLIS } from "./runtime.ts";
 import { getCoreState } from "./state.ts";
 import { checkNavigableOrigin } from "./targets.ts";
 
-/*
-The intent that holds a prefetch while a pointer or focus rests on a link,
-or while a touch tap starts on a link, without depending on a renderer or DOM.
-Pointer modality lives on `ClientCtx` (updated by the active `NavigationHost`)
-and resets on client disposal. Intent delay timers run through `ctx.runtime`.
-*/
+/**
+ * Independent reasons to hold one prefetch. Use `hover` for mouse or pen
+ * hover and `touch` for a tap from pointerdown or touchstart through activation.
+ * Ignore the pointer enter and leave events that a touch produces. End touch
+ * interest even when the gesture produces no click.
+ */
+export type LinkIntentSource = "hover" | "focus" | "touch";
 
 /** Per-link prefetch intent controller bound to one client instance. */
 export type LinkIntent = {
-	/** Starts a prefetch hold after the delay, or 100 ms when omitted (`0` for immediate touch prefetch). */
+	/** Touch starts immediately. Hover and focus wait for the configured delay, which defaults to 100 milliseconds. */
 	readonly start: (
-		source: "pointer" | "focus" | "touch",
+		source: LinkIntentSource,
 		delayMillis: number | undefined,
 	) => void;
-	/** Records that the pointer or focus left; a pointer leaving during touch input is ignored unless touch itself ends. */
-	readonly end: (source: "pointer" | "focus" | "touch") => void;
-	/** Releases pointer and touch interest when the host cancels its gesture or scrolls. */
+	/** Ends just this source. Keep touch through a pending click so navigation can adopt the request. */
+	readonly end: (source: LinkIntentSource) => void;
+	/** Ends hover and touch together for a cancellation with no known pointer type. */
 	readonly cancelPointer: () => void;
 	/** Clears all active intent sources, cancels pending delay timers, and releases any held prefetch. */
 	readonly reset: () => void;
@@ -61,39 +64,87 @@ export function createLinkIntent(input: {
 }): LinkIntent {
 	const { ctx } = input;
 	const holdFn = input.holdPrefetchFn ?? ((url) => holdPrefetch(ctx, url));
-	const timer = ctx.runtime.createTimerHandle();
 	type IntentState =
 		| { readonly kind: "idle" }
-		| { readonly kind: "delayed" }
+		| { readonly kind: "delayed"; readonly timer: ClientTimerHandle }
 		| { readonly kind: "starting" }
 		| { readonly kind: "holding"; readonly release: () => void };
 	let state: IntentState = { kind: "idle" };
-	const sources = new Set<"pointer" | "focus" | "touch">();
+	const sources = new Set<LinkIntentSource>();
 	let touchGuard: Scope.Closeable | undefined;
 
-	function detachTouchCleanup(): void {
-		if (touchGuard !== undefined) {
-			const active = touchGuard;
-			touchGuard = undefined;
-			closeScope(active);
+	function checkIntentCurrent(pending: IntentState): boolean {
+		return state === pending && getCoreState(ctx).lifecycle !== "disposed";
+	}
+
+	function releaseUnusedResources(): void {
+		if (sources.has("touch")) {
+			return;
+		}
+		// Host cleanup can synchronously start another gesture. Retire all
+		// old ownership first, preserving independent focus and hover.
+		const guard = touchGuard;
+		touchGuard = undefined;
+		const retired = sources.size === 0 ? state : undefined;
+		if (retired !== undefined) {
+			state = { kind: "idle" };
+		}
+		if (guard !== undefined) {
+			closeScope(guard);
+		}
+		if (retired?.kind === "delayed") {
+			retired.timer.cancel();
+		} else if (retired?.kind === "holding") {
+			retired.release();
 		}
 	}
 
+	function end(source: LinkIntentSource): void {
+		sources.delete(source);
+		releaseUnusedResources();
+	}
+
+	function reset(): void {
+		sources.clear();
+		releaseUnusedResources();
+	}
+
+	function failIntent(pending: IntentState, cause: unknown): void {
+		if (!checkIntentCurrent(pending)) {
+			return;
+		}
+		reset();
+		reportFailure(ctx, "link", cause);
+	}
+
 	function startHold(pending: IntentState): void {
-		if (state !== pending) {
+		if (!checkIntentCurrent(pending)) {
 			return;
 		}
 		const starting = { kind: "starting" } as const;
 		state = starting;
-		const href = input.getHref();
-		if (state !== starting) {
+		const target = Result.try(() => input.getHref());
+		if (!checkIntentCurrent(starting)) {
 			return;
 		}
+		if (Result.isFailure(target)) {
+			failIntent(starting, target.failure);
+			return;
+		}
+		const href = target.success;
 		if (href === undefined) {
 			state = { kind: "idle" };
 			return;
 		}
-		const baseHref = ctx.host.getCurrentHref();
+		const base = readNavigationBaseHref(ctx);
+		if (!checkIntentCurrent(starting)) {
+			return;
+		}
+		if (Result.isFailure(base)) {
+			failIntent(starting, base.failure.cause);
+			return;
+		}
+		const baseHref = base.success;
 		const url = Result.try(() => new URL(href, baseHref));
 		if (
 			Result.isFailure(url) ||
@@ -102,54 +153,60 @@ export function createLinkIntent(input: {
 			state = { kind: "idle" };
 			return;
 		}
-		const release = holdFn(url.success);
-		if (state !== starting) {
+		const held = Result.try(() => holdFn(url.success));
+		if (Result.isFailure(held)) {
+			failIntent(starting, held.failure);
+			return;
+		}
+		const release = held.success;
+		if (!checkIntentCurrent(starting)) {
 			release();
 			return;
 		}
 		state = { kind: "holding", release };
 	}
 
-	function releaseHold(): void {
-		detachTouchCleanup();
-		const previous = state;
-		state = { kind: "idle" };
-		if (previous.kind === "delayed") {
-			timer.cancel();
-		} else if (previous.kind === "holding") {
-			previous.release();
-		}
-	}
-
-	function releaseSource(source: "pointer" | "focus" | "touch"): void {
-		sources.delete(source);
-		if (sources.size === 0) {
-			releaseHold();
-		}
-	}
-
 	function attachTouchLeakGuard(): void {
 		if (
 			touchGuard !== undefined ||
-			ctx.host.attachTouchCancelGuard === undefined ||
 			getCoreState(ctx).lifecycle === "disposed"
 		) {
 			return;
 		}
-		function handleScrollOrCancel(): void {
-			sources.delete("pointer");
-			sources.delete("touch");
-			if (sources.size === 0) {
-				releaseHold();
-			} else {
-				detachTouchCleanup();
-			}
-		}
 		const guard = Scope.forkUnsafe(ctx.scope);
 		touchGuard = guard;
-		addSyncFinalizer(
-			guard,
-			ctx.host.attachTouchCancelGuard(handleScrollOrCancel),
+		function checkActiveGuard(): boolean {
+			return (
+				touchGuard === guard &&
+				getCoreState(ctx).lifecycle !== "disposed"
+			);
+		}
+		function handleScrollOrCancel(): void {
+			if (checkActiveGuard()) {
+				end("touch");
+			}
+		}
+		const attached = Result.try(() => {
+			const attach = ctx.host.attachTouchCancelGuard;
+			if (checkActiveGuard()) {
+				return attach?.call(ctx.host, handleScrollOrCancel);
+			}
+			return undefined;
+		});
+		if (Result.isFailure(attached)) {
+			handleScrollOrCancel();
+			reportFailure(ctx, "link", attached.failure);
+			return;
+		}
+		if (attached.success === undefined) {
+			if (touchGuard === guard) {
+				touchGuard = undefined;
+				closeScope(guard);
+			}
+			return;
+		}
+		addSyncFinalizer(guard, attached.success, (cause) =>
+			reportFailure(ctx, "link", cause),
 		);
 	}
 
@@ -165,46 +222,39 @@ export function createLinkIntent(input: {
 					return;
 				}
 				sources.add(source);
-				if (ctx.pointerModality === "touch") {
-					attachTouchLeakGuard();
-				}
 				if (state.kind !== "idle") {
 					return;
 				}
-				const pending: IntentState = { kind: "delayed" };
+				const pending: IntentState = {
+					kind: "delayed",
+					timer: ctx.runtime.createTimerHandle(),
+				};
 				state = pending;
-				timer.schedule(validatedDelay.success, () => {
-					startHold(pending);
-				});
+				pending.timer.schedule(
+					validatedDelay.success,
+					() => startHold(pending),
+					(cause) => failIntent(pending, cause),
+				);
 				return;
 			}
+			const pending = state;
 			sources.add(source);
 			attachTouchLeakGuard();
-			// A touch can first produce pointerenter and arm the hover delay.
-			if (state.kind === "delayed") {
-				timer.cancel();
-			} else if (state.kind !== "idle") {
+			if (!sources.has(source) || !checkIntentCurrent(pending)) {
 				return;
 			}
-			startHold(state);
-		},
-		end: (source) => {
-			if (source === "pointer" && ctx.pointerModality === "touch") {
-				if (sources.has("pointer") || state.kind !== "idle") {
-					attachTouchLeakGuard();
-				}
+			if (pending.kind === "delayed") {
+				pending.timer.cancel();
+			} else if (pending.kind !== "idle") {
 				return;
 			}
-			releaseSource(source);
+			startHold(pending);
 		},
+		end,
 		cancelPointer: () => {
-			detachTouchCleanup();
-			sources.delete("touch");
-			releaseSource("pointer");
+			sources.delete("hover");
+			end("touch");
 		},
-		reset: () => {
-			sources.clear();
-			releaseHold();
-		},
+		reset,
 	};
 }

@@ -96,12 +96,9 @@ impl Entries {
 		key: &RecordKey,
 		decode_fn: impl FnOnce(StoredEntry) -> Result<T, ParanoidError>,
 	) -> Result<Option<RecordSnapshot<T>>, ParanoidError> {
+		self.validate_key(key)?;
 		self.record_read(&database, Some(key));
-		let _work = self
-			.ctx
-			.lifecycle
-			.enter_work()
-			.ok_or_else(ParanoidError::runtime_stopped)?;
+		let _work = self.ctx.lifecycle.enter_database_work(&database)?;
 		let row = if let Some(pool) = self.ctx.native_pool(&database) {
 			let row = self
 				.ctx
@@ -144,11 +141,7 @@ impl Entries {
 		change: RecordChange<V>,
 		encode_fn: impl FnOnce(V) -> Result<(Option<i32>, Vec<u8>), ParanoidError>,
 	) -> Result<RevisionOutcome<T>, ParanoidError> {
-		let _work = self
-			.ctx
-			.lifecycle
-			.enter_work()
-			.ok_or_else(ParanoidError::runtime_stopped)?;
+		let _work = self.ctx.lifecycle.enter_database_work(&database)?;
 		if revision.context != self.record_context() {
 			return Err(ParanoidError::invalid_input(
 				"revision",

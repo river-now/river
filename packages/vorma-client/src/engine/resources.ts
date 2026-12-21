@@ -7,6 +7,7 @@ import * as Option from "effect/Option";
 import * as RcMap from "effect/RcMap";
 import type * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import * as Scope from "effect/Scope";
+import { createJoinableScope } from "primitives-ts/__internal";
 import type { VormaClient } from "./coordinator.ts";
 import type { AppContract, RuntimeApp } from "./generated-types.ts";
 import type { ClientServices } from "./generated-types.ts";
@@ -133,9 +134,9 @@ export function defineResource<Args extends [] | [key: unknown], Value, E, R>(
 				}
 			}
 			const shared = generations.get(owner) ?? open(owner);
-			// A failed or cancelled read detaches its own child scope. A successful
-			// read keeps it attached until the layer releases the resource.
-			const hold = Scope.forkUnsafe(scope);
+			// Failed or cancelled acquisitions stay attached until their
+			// cleanup finishes. A successful read stays for the layer's lifetime.
+			const { scope: hold, close } = createJoinableScope(scope);
 			shared.holds++;
 			Effect.runSync(
 				Scope.addFinalizer(
@@ -175,7 +176,7 @@ export function defineResource<Args extends [] | [key: unknown], Value, E, R>(
 				const values =
 					layers.get(scope) ?? MutableHashMap.empty<Args, Value>();
 				if (MutableHashMap.has(values, key)) {
-					yield* Scope.close(hold, Exit.void);
+					yield* close(Exit.void);
 				} else {
 					MutableHashMap.set(values, key, value);
 					layers.set(scope, values);
@@ -183,9 +184,7 @@ export function defineResource<Args extends [] | [key: unknown], Value, E, R>(
 				return value;
 			}).pipe(
 				Effect.onExit((exit) => {
-					return Exit.isFailure(exit)
-						? Scope.close(hold, exit)
-						: Effect.void;
+					return Exit.isFailure(exit) ? close(exit) : Effect.void;
 				}),
 			);
 		});

@@ -1,20 +1,13 @@
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
-import * as Layer from "effect/Layer";
-import * as Option from "effect/Option";
-import * as Atom from "effect/reactivity/Atom";
-import type * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import type * as Result from "effect/Result";
 import * as Stream from "effect/Stream";
 import { CLIENT_SERVICE_IDS } from "../protocol/contract.ts";
-import { applicationContextsAtom } from "./atoms.ts";
 import type { ClientCtx } from "./ctx.ts";
 import type { ApiEndpointStreamOptions } from "./endpoint-stream.ts";
-import { clientUnavailableError } from "./errors.ts";
 import type {
 	ApiEndpointError,
 	AssetPreloadError,
-	ClientUnavailableError,
 	InvalidTargetError,
 	NavError,
 	PrefetchError,
@@ -27,6 +20,7 @@ import type {
 	CheckedStreamApiEndpointCall,
 	NavTarget,
 } from "./generated-types.ts";
+import type { ProjectionArguments, ProjectionSelector } from "./projection.ts";
 import { toTargetHref } from "./targets.ts";
 import type {
 	ApiEndpointSuccess,
@@ -56,27 +50,6 @@ export class VormaInternalCtx extends Context.Service<
 	VormaInternalCtx,
 	ClientCtx
 >()(CLIENT_SERVICE_IDS.clientCtx) {}
-
-/**
- * Each registry has an Effect `AtomRuntime` that provides `VormaClient`, `AtomRegistry`,
- * and the application's configured `services`. It reads its context from the
- * active `AtomRegistry` (with zero module globals) and fails with
- * `ClientUnavailableError` when run outside a mounted Vorma client.
- */
-export const clientRuntime: Atom.AtomRuntime<
-	VormaClient | AtomRegistry.AtomRegistry,
-	ClientUnavailableError
-> = Atom.runtime((get) => {
-	return Option.match(get(applicationContextsAtom), {
-		onNone: () => {
-			return Layer.effectContext(Effect.fail(clientUnavailableError()));
-		},
-		onSome: (contexts) => Layer.succeedContext(contexts),
-	}) as Layer.Layer<
-		VormaClient | AtomRegistry.AtomRegistry,
-		ClientUnavailableError
-	>;
-});
 
 /** Navigates the mounted Vorma client to a typed route target or raw href. */
 export function navigate(
@@ -156,6 +129,13 @@ export function revalidate(
 	});
 }
 
+/** Retire the client and remove displayed data when the account or access changes.
+ * This effect initiates teardown. The client owner waits for cleanup.
+ * Boot the next client from a fresh document. */
+export function endSession(): Effect.Effect<void, never, VormaClient> {
+	return Effect.flatMap(VormaClient, (client) => client.endSession());
+}
+
 /** Invalidates cached client data (full or scoped) and revalidates unless `skipRevalidate` is set. */
 export function invalidateClientData(
 	options?: InvalidateClientDataOptions,
@@ -169,11 +149,13 @@ export function invalidateClientData(
 /**
  * Calls a declared API query or mutation. Unless `skipAutoRevalidate` is set,
  * successful mutations started after the first page commit trigger revalidation.
- * With coherence enabled, Vorma keeps results that the server confirms are
- * current and refreshes if a dispatched mutation fails or is cancelled.
- * Mutations started before the first commit only evict cached results on
- * success, failure, or cancellation after dispatch. Call `revalidate` after
+ * Vorma also refreshes if a dispatched mutation fails or is cancelled and
+ * may have committed. Coherence can preserve confirmed results on success.
+ * Mutations that start before the first commit defer background refresh
+ * even on failure or cancellation after dispatch. Call `revalidate` after
  * boot to refresh the displayed page after an early write.
+ * Deferring background refresh still retires cached results and restarts
+ * affected pending reads, including after failure or cancellation.
  */
 export function callApiEndpoint<
 	const Call extends AnyApiEndpointCall<RuntimeApp>,
@@ -193,7 +175,7 @@ export function callApiEndpoint<
 	});
 }
 
-/** One subscription issues one request. The consuming scope owns its lifetime. */
+/** Each subscription starts a stream that the consuming scope owns. */
 export function streamApiEndpoint<const Call extends ApiEndpointSelector>(
 	call: CheckedStreamApiEndpointCall<RuntimeApp, Call>,
 	options?: ApiEndpointStreamOptions,
@@ -201,6 +183,17 @@ export function streamApiEndpoint<const Call extends ApiEndpointSelector>(
 	return Stream.unwrap(
 		Effect.map(VormaClient, (client) =>
 			client.streamApiEndpoint<Call>(call, options),
+		),
+	);
+}
+
+/** Specialized to the application's declared event types by the generated module. */
+export function watchProjection<const Call extends ProjectionSelector>(
+	...[call, options]: ProjectionArguments<RuntimeApp, Call>
+) {
+	return Stream.unwrap(
+		Effect.map(VormaClient, (client) =>
+			client.watchProjection<Call>(call, options),
 		),
 	);
 }

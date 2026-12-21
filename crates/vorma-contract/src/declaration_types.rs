@@ -10,12 +10,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use crate::contract::{
-	ClientContract, DeclarationContractBody, FieldPresence, MAX_DECLARATION_BYTES,
-	MAX_RECURSIVE_TYPE_WORK, MAX_TYPE_DEPTH, PROTOCOL_VERSION,
+	ApiEndpointKind, ClientContract, DeclarationContractBody, ENDPOINT_DOMAIN, FieldPresence,
+	MAX_DECLARATION_BYTES, MAX_RECURSIVE_TYPE_WORK, MAX_TYPE_DEPTH, PAGE_DOMAIN, PROTOCOL_VERSION,
+	REPLY_DOMAIN, ResponseCachePolicy, SUBSCRIPTION_DOMAIN, SUBSCRIPTION_METHOD,
 	TypeDeclarationContract as Definition, TypeExpressionContract as Expression,
-	TypeFieldContract as Field, TypesContract, wire_types::fingerprint,
+	TypeFieldContract as Field, TypesContract, VIEW_REQUEST_METHOD, wire_types::fingerprint,
 };
+use crate::middleware::{RequestRequirements, overlaps_subscription};
 use crate::search::{SearchFieldShape, SearchJsonNode, SearchScalar, SearchShape};
+use primitives_rs::path_matcher::{PatternComparison, patterns_can_match_one_path};
 
 mod json;
 
@@ -51,7 +54,7 @@ impl DeclarationContractBody {
 		}
 		let identities = definitions.identities()?;
 		definitions.check_json_values(self)?;
-		definitions.check_record_keys(self)?;
+		definitions.check_json_contracts(self)?;
 		let resolve = |expression: &Expression| {
 			identities
 				.expression(expression, &BTreeMap::new())
@@ -66,6 +69,7 @@ impl DeclarationContractBody {
 		let mut loaders = Vec::new();
 		for view in &self.server_view_loaders {
 			let value = (
+				view.requires_server_read,
 				view.transition_mode,
 				view.reject_unknown_search_params,
 				search_identity(view.search_shape.as_ref())?,
@@ -99,12 +103,64 @@ impl DeclarationContractBody {
 					.as_ref()
 					.map(types)
 					.transpose()
-					.map(|types| (types,))
+					.map(|types| (view.requires_server_read, types))
 			})
 			.transpose()?;
-		let mut endpoints = Vec::with_capacity(self.api_endpoints.len());
+		let requirements = RequestRequirements::new(&self.middleware)?;
+		let mut endpoint_versions = BTreeMap::new();
+		let mut reply_shapes = BTreeMap::new();
 		for endpoint in &self.api_endpoints {
-			endpoints.push((
+			let matched = if requirements.is_empty() {
+				Default::default()
+			} else {
+				let target = crate::compile_api_pattern(&endpoint.pattern)?;
+				requirements.matching(&endpoint.method, |left| {
+					patterns_can_match_one_path(PatternComparison {
+						left,
+						right: target.as_pattern(),
+					})
+				})
+			};
+			if endpoint.request_policy.cache == ResponseCachePolicy::PublicReuse {
+				if endpoint.api_endpoint_kind == ApiEndpointKind::Mutation {
+					return Err(format!(
+						"{} {}: a mutation cannot permit response reuse",
+						endpoint.method, endpoint.pattern
+					));
+				}
+				if !matched.per_request.is_empty() {
+					return Err(format!(
+						"{} {}: query reuse requires every matching middleware to allow response reuse",
+						endpoint.method, endpoint.pattern
+					));
+				}
+			}
+			let wire_types = types(&endpoint.types)?;
+			if let Some(reply) = &endpoint.reply_contract {
+				let [_, output, declared_error] = &wire_types;
+				let shape = fingerprint((
+					REPLY_DOMAIN,
+					endpoint.api_endpoint_response_kind,
+					output,
+					declared_error,
+				));
+				if let Some(previous) = reply_shapes.insert(reply.clone(), shape.clone())
+					&& previous != shape
+				{
+					return Err(format!(
+						"{} {}: the shared reply contract has inconsistent transports, output or declared errors",
+						endpoint.method, endpoint.pattern
+					));
+				}
+			}
+			let version = fingerprint((
+				ENDPOINT_DOMAIN,
+				PROTOCOL_VERSION,
+				endpoint.semantic_revision,
+				&endpoint.reply_contract,
+				&endpoint.redirect_patterns,
+				endpoint.request_policy,
+				matched.revisions,
 				&endpoint.method,
 				&endpoint.pattern,
 				endpoint.api_endpoint_kind,
@@ -112,20 +168,57 @@ impl DeclarationContractBody {
 				endpoint.api_endpoint_input_kind,
 				endpoint.reject_unknown_search_params,
 				search_identity(endpoint.search_shape.as_ref())?,
-				types(&endpoint.types)?,
+				wire_types,
 			));
+			endpoint_versions.insert(format!("{} {}", endpoint.method, endpoint.pattern), version);
 		}
-		endpoints.sort_unstable_by_key(|row| (row.0, row.1));
+		let mut page_patterns = Vec::new();
+		if !requirements.is_empty() {
+			for pattern in self
+				.server_view_loaders
+				.iter()
+				.map(|view| &view.pattern)
+				.chain(self.client_views.iter().map(|view| &view.pattern))
+			{
+				page_patterns.push(crate::compile_view_pattern(pattern)?);
+			}
+		}
+		let page_requests = requirements.matching(VIEW_REQUEST_METHOD, |left| {
+			self.not_found_view.is_some()
+				|| page_patterns.iter().any(|view| {
+					patterns_can_match_one_path(PatternComparison {
+						left,
+						right: view.as_pattern(),
+					})
+				})
+		});
 		loaders.sort_by_key(|row| row.0);
 		views.sort_by_key(|row| row.0);
 		// Bundled clients can retain local route selection across deployments.
-		// A change to precedence or middleware must invalidate that selection.
+		// Changes to precedence, middleware or response reuse requirements
+		// must invalidate that selection.
 		let mut packs = self.immediate_packs.iter().collect::<Vec<_>>();
 		packs.sort_unstable_by_key(|pack| &pack.id);
 		Ok(ClientContract {
 			protocol_version: PROTOCOL_VERSION,
-			contract_version: fingerprint((loaders, views, fallback, packs)),
-			api_version: fingerprint(endpoints),
+			contract_version: fingerprint((
+				PAGE_DOMAIN,
+				loaders,
+				views,
+				fallback,
+				packs,
+				page_requests.revisions,
+				page_requests.per_request,
+			)),
+			live_version: fingerprint((
+				SUBSCRIPTION_DOMAIN,
+				PROTOCOL_VERSION,
+				requirements
+					.matching(SUBSCRIPTION_METHOD, overlaps_subscription)
+					.revisions,
+			)),
+			endpoint_versions,
+			reply_shapes,
 		})
 	}
 }

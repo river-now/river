@@ -1,12 +1,13 @@
-import * as Exit from "effect/Exit";
+import type * as Scope from "effect/Scope";
 import type {
 	AttemptExecutor,
 	FreshnessAttempt,
 	FreshnessDemand,
 	FreshnessFacts,
-	RevalidationExit,
+	RefreshRun,
 	RevalidationWaiter,
 } from "./ctx.ts";
+import type { ClientTimerHandle } from "./runtime.ts";
 import type { RevalidationState } from "./types.ts";
 
 /*
@@ -20,8 +21,7 @@ after their new state is installed.
 
 export type FreshnessTransition = {
 	readonly facts: FreshnessFacts;
-	readonly completions: ReadonlyArray<() => void>;
-	readonly shouldStartAttempt: boolean;
+	readonly completions: ReadonlyArray<RevalidationWaiter>;
 };
 const IDLE_ATTEMPT: FreshnessAttempt = { phase: "idle" };
 export const INITIAL_FRESHNESS: FreshnessFacts = {
@@ -40,6 +40,55 @@ export function getFreshnessAttempt(facts: FreshnessFacts): FreshnessAttempt {
 		: IDLE_ATTEMPT;
 }
 
+export function getDebounceOwner(
+	facts: FreshnessFacts,
+): ClientTimerHandle | undefined {
+	const attempt = getFreshnessAttempt(facts);
+	return attempt.phase === "debouncing" ? attempt.owner : undefined;
+}
+
+/** The running attempt itself grants permission to publish the page. */
+export function getRefreshRun(facts: FreshnessFacts): RefreshRun | undefined {
+	const attempt = getFreshnessAttempt(facts);
+	return attempt.phase === "running" &&
+		attempt.executor.kind === "revalidation"
+		? attempt.executor
+		: undefined;
+}
+
+export function getRefreshOwner(facts: FreshnessFacts): symbol | undefined {
+	return getRefreshRun(facts)?.owner;
+}
+
+/** Changed owners become cleanup obligations of this transition. A listener
+ * may have installed a new attempt by the time cleanup actually runs. */
+export function captureFreshnessChange(
+	previous: FreshnessFacts,
+	transition: FreshnessTransition,
+) {
+	const run = getRefreshRun(previous);
+	const timer = getDebounceOwner(previous);
+	const pending = getFreshnessDemand(previous)?.queryReads;
+	const retained = getFreshnessDemand(transition.facts)?.queryReads;
+	return {
+		...transition,
+		retiredQueryReads:
+			pending === undefined ||
+			pending === "failed" ||
+			pending === retained
+				? []
+				: [...pending].filter(
+						(scope) =>
+							retained === "failed" || !retained?.has(scope),
+					),
+		retiredRun: run === getRefreshRun(transition.facts) ? undefined : run,
+		retiredTimer:
+			timer === getDebounceOwner(transition.facts) ? undefined : timer,
+	};
+}
+
+export type FreshnessChange = ReturnType<typeof captureFreshnessChange>;
+
 function getAttemptWaiters(
 	facts: FreshnessFacts,
 ): ReadonlyArray<RevalidationWaiter> {
@@ -49,13 +98,6 @@ function getAttemptWaiters(
 		: [];
 }
 
-function settleWaiters(
-	waiters: ReadonlyArray<RevalidationWaiter>,
-	exit: RevalidationExit,
-): ReadonlyArray<() => void> {
-	return waiters.map((waiter) => () => waiter(exit));
-}
-
 /** A global demand replaces all pending query reads. A scoped demand adds its own reads. */
 export function registerDemand(
 	facts: FreshnessFacts,
@@ -63,14 +105,17 @@ export function registerDemand(
 		readonly sequence: number;
 		readonly waiter: RevalidationWaiter | undefined;
 		readonly skipWorkIndicator: boolean;
-		readonly queryRead?: symbol;
+		readonly queryRead?: Scope.Closeable;
 		readonly scoped?: boolean;
+		readonly debounce?: ClientTimerHandle | undefined;
 	},
 ): FreshnessTransition {
 	const attempt = getFreshnessAttempt(facts);
 	const previous = getFreshnessDemand(facts);
 	const queryReads = new Set(
-		input.scoped === true && attempt.phase !== "failed"
+		input.scoped === true &&
+			attempt.phase !== "failed" &&
+			previous?.queryReads !== "failed"
 			? previous?.queryReads
 			: undefined,
 	);
@@ -105,11 +150,12 @@ export function registerDemand(
 				attempt:
 					attempt.phase === "running"
 						? { ...attempt, renewal: "renewed" }
-						: IDLE_ATTEMPT,
+						: input.debounce === undefined
+							? IDLE_ATTEMPT
+							: { phase: "debouncing", owner: input.debounce },
 			},
 		},
 		completions: [],
-		shouldStartAttempt: attempt.phase !== "running",
 	};
 }
 
@@ -139,21 +185,23 @@ export function startAttempt(
 }
 
 /** Hands a running attempt to the candidate that takes the slot, which then executes it. */
-export function transferAttempt(
+export function transferAttemptToNavigation(
 	facts: FreshnessFacts,
-	executor: AttemptExecutor,
 ): FreshnessFacts {
 	const state = facts.state;
 	if (
 		state.kind === "idle" ||
 		state.attempt.phase !== "running" ||
-		state.attempt.executor === executor
+		state.attempt.executor.kind === "navigation"
 	) {
 		return facts;
 	}
 	return {
 		...facts,
-		state: { ...state, attempt: { ...state.attempt, executor } },
+		state: {
+			...state,
+			attempt: { ...state.attempt, executor: { kind: "navigation" } },
+		},
 	};
 }
 
@@ -162,49 +210,38 @@ function completeIfSatisfied(
 	demand: FreshnessDemand,
 ): FreshnessTransition {
 	if (facts.state.kind === "idle") {
-		return { facts, completions: [], shouldStartAttempt: false };
+		return { facts, completions: [] };
 	}
 	if (demand.page.kind === "awaiting") {
 		return {
 			facts: { ...facts, state: { ...facts.state, demand } },
 			completions: [],
-			shouldStartAttempt: false,
 		};
 	}
-	if (demand.queryReads.size > 0) {
-		const nextAttempt: FreshnessAttempt =
-			facts.state.attempt.phase === "running"
-				? {
-						phase: "awaiting-queries",
-						waiters: [
-							...getAttemptWaiters(facts),
-							...demand.waiters,
-						],
-					}
-				: facts.state.attempt;
+	if (demand.queryReads === "failed" || demand.queryReads.size > 0) {
+		const suspended = facts.state.attempt.phase === "failed";
 		return {
 			facts: {
-				...facts,
 				state: {
 					kind: "outstanding",
-					demand:
-						facts.state.attempt.phase === "running"
-							? { ...demand, waiters: [] }
-							: demand,
-					attempt: nextAttempt,
+					demand: { ...demand, waiters: [] },
+					attempt: suspended
+						? facts.state.attempt
+						: {
+								phase: "awaiting-queries",
+								waiters: [
+									...getAttemptWaiters(facts),
+									...demand.waiters,
+								],
+							},
 				},
 			},
 			completions: [],
-			shouldStartAttempt: false,
 		};
 	}
 	return {
 		facts: { ...facts, state: { kind: "idle" } },
-		completions: settleWaiters(
-			[...getAttemptWaiters(facts), ...demand.waiters],
-			Exit.succeed({ kind: "revalidated" }),
-		),
-		shouldStartAttempt: false,
+		completions: [...getAttemptWaiters(facts), ...demand.waiters],
 	};
 }
 
@@ -215,12 +252,12 @@ export function satisfyDemand(
 ): FreshnessTransition {
 	const state = facts.state;
 	if (state.kind === "idle") {
-		return { facts, completions: [], shouldStartAttempt: false };
+		return { facts, completions: [] };
 	}
 	const { demand, attempt } = state;
 	if (input.sequence <= demand.afterSequence) {
-		if (attempt.phase === "failed") {
-			return { facts, completions: [], shouldStartAttempt: false };
+		if (attempt.phase === "failed" || attempt.phase === "debouncing") {
+			return { facts, completions: [] };
 		}
 		return {
 			facts: {
@@ -238,7 +275,6 @@ export function satisfyDemand(
 				},
 			},
 			completions: [],
-			shouldStartAttempt: true,
 		};
 	}
 	return completeIfSatisfied(facts, {
@@ -250,16 +286,20 @@ export function satisfyDemand(
 /** An accepted query batch completes the demand or settles its waiters with the failure. */
 export function settleDemandQueries(
 	facts: FreshnessFacts,
-	queryRead: symbol,
-	exit: RevalidationExit,
+	queryRead: Scope.Closeable,
+	result: "revalidated" | "failed",
 ): FreshnessTransition {
 	const { state } = facts;
-	if (state.kind === "idle" || !state.demand.queryReads.has(queryRead)) {
-		return { facts, completions: [], shouldStartAttempt: false };
+	if (
+		state.kind === "idle" ||
+		state.demand.queryReads === "failed" ||
+		!state.demand.queryReads.has(queryRead)
+	) {
+		return { facts, completions: [] };
 	}
 	const { demand } = state;
-	if (Exit.isSuccess(exit) && exit.value.kind === "revalidated") {
-		const queryReads = new Set(demand.queryReads);
+	if (result === "revalidated") {
+		const queryReads = new Set(state.demand.queryReads);
 		queryReads.delete(queryRead);
 		return completeIfSatisfied(facts, { ...demand, queryReads });
 	}
@@ -268,33 +308,26 @@ export function settleDemandQueries(
 			...facts,
 			state: {
 				kind: "outstanding",
-				demand: { ...demand, waiters: [] },
+				demand: { ...demand, queryReads: "failed", waiters: [] },
 				attempt: {
 					phase: "failed",
 					coveredSequence: demand.afterSequence,
 				},
 			},
 		},
-		completions: settleWaiters(
-			[...getAttemptWaiters(facts), ...demand.waiters],
-			exit,
-		),
-		shouldStartAttempt: false,
+		completions: [...getAttemptWaiters(facts), ...demand.waiters],
 	};
 }
 
 /** Settles the running batch and permits another attempt only for a renewed demand. */
-export function failAttempt(
-	facts: FreshnessFacts,
-	exit: RevalidationExit,
-): FreshnessTransition {
+export function failAttempt(facts: FreshnessFacts): FreshnessTransition {
 	const state = facts.state;
 	if (state.kind === "idle") {
-		return { facts, completions: [], shouldStartAttempt: false };
+		return { facts, completions: [] };
 	}
 	const { demand, attempt } = state;
 	const coveredSequence =
-		attempt.phase === "idle" || attempt.phase === "awaiting-queries"
+		attempt.phase !== "running" && attempt.phase !== "failed"
 			? demand.afterSequence
 			: attempt.coveredSequence;
 	const again =
@@ -310,8 +343,7 @@ export function failAttempt(
 					: { phase: "failed", coveredSequence },
 			},
 		},
-		completions: settleWaiters(getAttemptWaiters(facts), exit),
-		shouldStartAttempt: again,
+		completions: getAttemptWaiters(facts),
 	};
 }
 
@@ -323,7 +355,7 @@ export function failAttempt(
 export function abandonAttempt(facts: FreshnessFacts): FreshnessTransition {
 	const state = facts.state;
 	if (state.kind === "idle" || state.attempt.phase !== "running") {
-		return { facts, completions: [], shouldStartAttempt: false };
+		return { facts, completions: [] };
 	}
 	return {
 		facts: {
@@ -341,7 +373,6 @@ export function abandonAttempt(facts: FreshnessFacts): FreshnessTransition {
 			},
 		},
 		completions: [],
-		shouldStartAttempt: false,
 	};
 }
 
@@ -350,6 +381,7 @@ export function checkStartableAttempt(facts: FreshnessFacts): boolean {
 	return (
 		state.kind === "outstanding" &&
 		state.attempt.phase !== "running" &&
+		state.attempt.phase !== "debouncing" &&
 		state.attempt.phase !== "awaiting-queries" &&
 		(state.attempt.phase !== "failed" ||
 			state.demand.afterSequence > state.attempt.coveredSequence)
@@ -357,20 +389,13 @@ export function checkStartableAttempt(facts: FreshnessFacts): boolean {
 }
 
 /** Retires a demand and settles every pending observation with its terminal exit. */
-export function retireDemand(
-	facts: FreshnessFacts,
-	exit: RevalidationExit,
-): FreshnessTransition {
+export function retireDemand(facts: FreshnessFacts): FreshnessTransition {
 	return {
 		facts: { ...facts, state: { kind: "idle" } },
-		completions: settleWaiters(
-			[
-				...getAttemptWaiters(facts),
-				...(getFreshnessDemand(facts)?.waiters ?? []),
-			],
-			exit,
-		),
-		shouldStartAttempt: false,
+		completions: [
+			...getAttemptWaiters(facts),
+			...(getFreshnessDemand(facts)?.waiters ?? []),
+		],
 	};
 }
 
@@ -389,7 +414,8 @@ export function deriveRevalidationSlice(input: {
 		facts.state.attempt.phase === "running" ||
 		facts.state.attempt.phase === "awaiting-queries"
 			? "running"
-			: checkStartableAttempt(facts)
+			: facts.state.attempt.phase === "debouncing" ||
+				  checkStartableAttempt(facts)
 				? "scheduled"
 				: "suspended";
 	const { skipWorkIndicator } = facts.state.demand;
@@ -400,4 +426,67 @@ export function deriveRevalidationSlice(input: {
 		return current;
 	}
 	return { phase, skipWorkIndicator, lastResult: current.lastResult };
+}
+
+export type FreshnessEvent =
+	| {
+			readonly kind: "debounce-elapsed" | "debounce-failed";
+			readonly owner: ClientTimerHandle;
+	  }
+	| {
+			readonly kind: "finish-refresh";
+			readonly owner: symbol;
+			readonly outcome: "failed" | "redirect" | "destination-changed";
+	  }
+	| { readonly kind: "satisfy"; readonly sequence: number }
+	| {
+			readonly kind: "queries";
+			readonly queryRead: Scope.Closeable;
+			readonly result: "revalidated" | "failed";
+	  }
+	| { readonly kind: "fail" | "retire" | "abandon" };
+
+export function decideFreshness(
+	facts: FreshnessFacts,
+	event: FreshnessEvent,
+): FreshnessTransition {
+	switch (event.kind) {
+		case "debounce-failed":
+		case "debounce-elapsed":
+			if (
+				facts.state.kind === "idle" ||
+				getDebounceOwner(facts) !== event.owner
+			) {
+				return { facts, completions: [] };
+			}
+			if (event.kind === "debounce-failed") {
+				return retireDemand(facts);
+			}
+			return {
+				facts: { state: { ...facts.state, attempt: IDLE_ATTEMPT } },
+				completions: [],
+			};
+		case "finish-refresh":
+			if (event.owner !== getRefreshOwner(facts)) {
+				return { facts, completions: [] };
+			}
+			switch (event.outcome) {
+				case "redirect":
+					return retireDemand(facts);
+				case "failed":
+					return failAttempt(facts);
+				case "destination-changed":
+					return abandonAttempt(facts);
+			}
+		case "satisfy":
+			return satisfyDemand(facts, event);
+		case "queries":
+			return settleDemandQueries(facts, event.queryRead, event.result);
+		case "fail":
+			return failAttempt(facts);
+		case "retire":
+			return retireDemand(facts);
+		case "abandon":
+			return abandonAttempt(facts);
+	}
 }

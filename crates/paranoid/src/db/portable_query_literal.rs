@@ -12,7 +12,7 @@
 //! alter the type. Arrays use the `ARRAY[...]` constructor so every element passes through the
 //! same encoder. Types without a dedicated `PortableQueryArgument` implementation (`numeric`,
 //! custom enums, domains, multidimensional arrays) can be bound through [`PgLiteral::TextCast`]
-//! and [`PgLiteral::Array`], whose type names are [`AuditedSql`](super::AuditedSql) fragments.
+//! and [`PgLiteral::Array`]. Both use [`AuditedSql`](super::AuditedSql) fragments for type names.
 
 use std::fmt::Write as _;
 

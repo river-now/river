@@ -6,20 +6,19 @@ import * as UiAtom from "effect/ui/UiAtom";
 import * as UiSchema from "effect/ui/UiSchema";
 import { unconfirmedNoteMessage } from "../../../contract.ts";
 import {
+	"GET /api/ping" as ping,
+	"POST /api/note" as saveNote,
+} from "../vorma.gen.app.ts";
+import {
 	createQueryAtom,
 	callApiEndpointCommand,
 	createView,
 	viewPropsSchema,
 } from "../vorma.gen.app.ts";
 
-const PingQuery = UiAtom.share(
-	createQueryAtom({
-		kind: "query",
-		method: "GET",
-		pattern: "/api/ping",
-	}),
-	{ name: "ExamplePingQuery" },
-);
+const PingQuery = UiAtom.share(createQueryAtom(ping()), {
+	name: "ExamplePingQuery",
+});
 
 const HomeMessage = UiSchema.TaggedEnum({
 	ClickedSendNote: {},
@@ -53,12 +52,11 @@ const HomeView = Html.component({
 					return $.model;
 				}
 				return $.set(NoteState.Sending()).run(
-					callApiEndpointCommand({
-						kind: "mutation",
-						method: "POST",
-						pattern: "/api/note",
-						input: { text: "hello" },
-					}).pipe(
+					callApiEndpointCommand(
+						saveNote({
+							input: { text: "hello" },
+						}),
+					).pipe(
 						Command.match({
 							onSuccess: (result) => {
 								return result.kind === "success"

@@ -1,5 +1,19 @@
 import * as Result from "effect/Result";
-import { checkHistoryDelta } from "../engine/host.ts";
+import type { HistoryPlacement } from "../engine/history.ts";
+import {
+	sameHistoryEntry,
+	sameHistorySlot,
+	selectWrittenPosition,
+} from "../engine/history.ts";
+import type {
+	CancelTraversalResult,
+	HostHistoryEntry,
+	HostHistoryPosition,
+	HostUnverifiedWrite,
+	HostDocumentLoad,
+	HostDocumentLoadResult,
+} from "../engine/host.ts";
+import { checkHistoryDelta, historyRefusal } from "../engine/host.ts";
 import { BROWSER_STATE_PROTOCOL } from "../protocol/contract.ts";
 import { createRandomId } from "../random-id.ts";
 import type { ScrollPosition } from "./scroll.ts";
@@ -31,43 +45,28 @@ const SCROLL_STORAGE_KEY = BROWSER_STATE_PROTOCOL.scrollStorageKey;
 /** Bounds the remembered positions; the browser's own history bound is of this order. */
 const REMEMBERED_SCROLL_LIMIT = 50;
 
-/** Where an entry is among the entries that Vorma wrote in one epoch. */
-export type HistoryPosition = {
-	readonly epoch: string;
-	readonly index: number;
-};
+// The browser keeps a deserialized state object for the current entry.
+// A replacement creates a new object even when the key and URL survive.
+// Keep revisions local to the document without extending the object's lifetime.
+const stateRevisions = new WeakMap<object, string>();
 
-export type BrowserHistoryEntry = {
-	readonly href: string;
-	readonly userState: unknown;
-	readonly entryKey: string | undefined;
-	/** The entry's position; undefined for an entry that Vorma did not write. */
-	readonly position: HistoryPosition | undefined;
-	/** The index of the entry in the Navigation API's entries; undefined where the browser has no Navigation API. */
-	readonly navigationIndex: number | undefined;
-};
-
-/**
- * How a document load writes history: `push` adds an entry, `replace`
- * replaces the current entry, and `reload` loads the current entry again.
- */
-export type DocumentLoad =
-	| { readonly kind: "push"; readonly href: string }
-	| { readonly kind: "replace"; readonly href: string }
-	| { readonly kind: "reload" };
-
-/**
- * How a write places its entry: `push` adds an entry after the current one,
- * `replace` replaces the current entry and keeps its position, and
- * `replace-in-new-epoch` replaces the current entry and starts a new epoch, as
- * the entry that a document boots on does.
- */
-export type HistoryPlacement = "push" | "replace" | "replace-in-new-epoch";
+function readStateRevision(state: Record<string, unknown>): string | undefined {
+	if (state[USER_STATE_FIELD] === undefined) {
+		return undefined;
+	}
+	let revision = stateRevisions.get(state);
+	if (revision === undefined) {
+		revision = createRandomId();
+		stateRevisions.set(state, revision);
+	}
+	return revision;
+}
 
 export type HistoryStateError = {
 	readonly kind: "history-state-error";
 	readonly msg: string;
 	readonly cause: unknown;
+	readonly unrestored?: HostUnverifiedWrite;
 };
 
 /** The history state as a record of fields; a state that is not an object holds no fields. */
@@ -80,7 +79,7 @@ function readStateRecord(value: unknown): Record<string, unknown> {
 /** The position that the state's fields hold; undefined when they hold none. */
 function readPosition(
 	state: Record<string, unknown>,
-): HistoryPosition | undefined {
+): HostHistoryPosition | undefined {
 	const epoch = state[ENTRY_EPOCH_FIELD];
 	const index = state[ENTRY_INDEX_FIELD];
 	return typeof epoch === "string" &&
@@ -90,20 +89,6 @@ function readPosition(
 		index >= 0
 		? { epoch, index }
 		: undefined;
-}
-
-/** The position of an entry that a write places relative to the current entry's position. */
-function selectWrittenPosition(input: {
-	readonly current: HistoryPosition | undefined;
-	readonly placement: HistoryPlacement;
-}): HistoryPosition {
-	const { current, placement } = input;
-	if (current === undefined || placement === "replace-in-new-epoch") {
-		return { epoch: createRandomId(), index: 0 };
-	}
-	return placement === "push"
-		? { epoch: current.epoch, index: current.index + 1 }
-		: current;
 }
 
 /** The index of the current entry in the Navigation API's entries; undefined where the browser has no Navigation API. */
@@ -126,19 +111,29 @@ function readNavigationIndex(): number | undefined {
 
 /** Reads native user state and Vorma's entry fields without imposing a user-data codec. */
 export function readBrowserHistoryEntry(): Result.Result<
-	BrowserHistoryEntry,
+	HostHistoryEntry,
+	HistoryStateError
+> {
+	return Result.map(readHistorySnapshot(), ({ entry }) => entry);
+}
+
+function readHistorySnapshot(): Result.Result<
+	{ readonly entry: HostHistoryEntry; readonly snapshot: unknown },
 	HistoryStateError
 > {
 	const read = Result.try(() => {
-		const state = readStateRecord(window.history.state);
+		const snapshot: unknown = window.history.state;
+		const state = readStateRecord(snapshot);
 		const entryKey = state[ENTRY_KEY_FIELD];
-		return {
+		const entry = {
 			href: window.location.href,
 			userState: state[USER_STATE_FIELD],
+			stateRevision: readStateRevision(state),
 			entryKey: typeof entryKey === "string" ? entryKey : undefined,
 			position: readPosition(state),
 			navigationIndex: readNavigationIndex(),
 		};
+		return { entry, snapshot };
 	});
 	return Result.isSuccess(read)
 		? Result.succeed(read.success)
@@ -155,7 +150,7 @@ export function writeBrowserHistoryEntry(input: {
 	readonly placement: HistoryPlacement;
 	readonly userState: unknown;
 	readonly entryKey: string;
-}): Result.Result<BrowserHistoryEntry, HistoryStateError> {
+}): Result.Result<HostHistoryEntry, HistoryStateError> {
 	const written = Result.try(() => {
 		const current = readStateRecord(window.history.state);
 		const position = selectWrittenPosition({
@@ -190,7 +185,15 @@ export function writeBrowserHistoryEntry(input: {
 	// position too, since boot and same-URL writes can preserve the address.
 	const entry = readBrowserHistoryEntry();
 	if (Result.isFailure(entry)) {
-		return entry;
+		return Result.fail({
+			...entry.failure,
+			unrestored: {
+				href: input.href,
+				entryKey: input.entryKey,
+				position: written.success,
+				placement: input.placement === "push" ? "push" : "replace",
+			},
+		});
 	}
 	const { href, entryKey, position } = entry.success;
 	if (
@@ -274,44 +277,154 @@ function readUrlWithoutFragment(url: URL): string {
 	return fragmentStart === -1 ? url.href : url.href.slice(0, fragmentStart);
 }
 
-/**
- * Loads a URL as a document. A push or a replace to a URL that has a fragment
- * and equals the current URL apart from its fragment would only move the
- * browser to the fragment without loading a document, so this function writes
- * that entry with `pushState` or `replaceState` and then reloads it. The
- * result is an error when the browser refused.
- */
-export function loadDocument(load: DocumentLoad): Result.Result<void, unknown> {
-	return Result.try(() => {
-		if (load.kind === "reload") {
-			window.location.reload();
-			return;
-		}
-		const target = new URL(load.href, window.location.href);
-		const isFragmentNavigation =
-			target.href.includes("#") &&
-			readUrlWithoutFragment(target) ===
-				readUrlWithoutFragment(new URL(window.location.href));
-		if (!isFragmentNavigation) {
-			if (load.kind === "push") {
-				window.location.assign(target.href);
-			} else {
-				window.location.replace(target.href);
-			}
-			return;
-		}
-		// A fresh key distinguishes an applied write from a rate-limited one
-		// even when the current entry already has the requested fragment.
-		const written = writeBrowserHistoryEntry({
-			href: target.href,
+type RecoverHistoryWriteFn = (movement: {
+	readonly placement: "push" | "replace";
+	readonly departed: HostHistoryEntry;
+	readonly arrived: HostHistoryEntry;
+}) =>
+	| Exclude<CancelTraversalResult, { kind: "replaced" }>
+	| { readonly kind: "deferred" | "superseded" };
+
+/** A fragment change alone does not load a new document. Write that
+ * entry first, then reload it and report any failure to the host. */
+export function loadDocument(
+	load: HostDocumentLoad,
+	recoverWriteFn: RecoverHistoryWriteFn,
+): HostDocumentLoadResult {
+	if (load.kind === "reload") {
+		return Result.mapError(
+			Result.try(() => window.location.reload()),
+			historyRefusal,
+		);
+	}
+	const urls = Result.try(() => {
+		const current = new URL(window.location.href);
+		return { current, target: new URL(load.href, current) };
+	});
+	if (Result.isFailure(urls)) {
+		return Result.fail({ cause: urls.failure });
+	}
+	const { current, target } = urls.success;
+	if (
+		!target.href.includes("#") ||
+		readUrlWithoutFragment(target) !== readUrlWithoutFragment(current)
+	) {
+		return Result.mapError(
+			Result.try(() => {
+				if (load.kind === "push") {
+					window.location.assign(target.href);
+				} else {
+					window.location.replace(target.href);
+				}
+			}),
+			historyRefusal,
+		);
+	}
+	const before = readHistorySnapshot();
+	if (Result.isFailure(before)) {
+		return Result.fail({ cause: before.failure.cause });
+	}
+	// A reload handler can mutate the object that history.state returned.
+	const snapshot = Result.try(() => {
+		return load.kind === "replace"
+			? structuredClone(before.success.snapshot)
+			: undefined;
+	});
+	if (Result.isFailure(snapshot)) {
+		return Result.fail({ cause: snapshot.failure });
+	}
+	// A fresh key distinguishes an applied write from a rate-limited one
+	// even when the current entry already has the requested fragment.
+	const written = writeBrowserHistoryEntry({
+		href: target.href,
+		placement: load.kind,
+		entryKey: createRandomId(),
+		userState: undefined,
+	});
+	if (Result.isFailure(written)) {
+		return Result.fail(written.failure);
+	}
+	const movement = {
+		placement: load.kind,
+		departed: before.success.entry,
+		arrived: written.success,
+	};
+	const reload = Result.try(() => window.location.reload());
+	if (Result.isSuccess(reload)) {
+		return Result.succeed(movement);
+	}
+	// The browser has already changed history. Never overwrite a later
+	// navigation. Going back after a push leaves that entry in Forward.
+	const observed = readBrowserHistoryEntry();
+	const recovery = Result.isFailure(observed)
+		? { kind: "failed", cause: observed.failure.cause }
+		: !sameHistoryEntry({
+					expected: written.success,
+					observed: observed.success,
+			  })
+			? { kind: "superseded" }
+			: load.kind === "push"
+				? recoverWriteFn({ ...movement, placement: "push" })
+				: restoreReplacedEntry(
+						before.success.entry,
+						snapshot.success,
+						recoverWriteFn,
+					);
+	return Result.fail({
+		...(recovery.kind === "failed" || recovery.kind === "superseded"
+			? { unrestored: movement }
+			: {}),
+		cause: {
+			kind: "interrupted-reload",
+			message:
+				"The browser changed history and refused the document reload.",
 			placement: load.kind,
-			entryKey: createRandomId(),
-			userState: undefined,
-		});
-		if (Result.isFailure(written)) {
-			throw written.failure.cause;
-		}
-		window.location.reload();
+			cause: reload.failure,
+			recovery,
+		},
+	});
+}
+
+function restoreReplacedEntry(
+	departed: HostHistoryEntry,
+	snapshot: unknown,
+	recoverWriteFn: RecoverHistoryWriteFn,
+): ReturnType<RecoverHistoryWriteFn> {
+	const restored = Result.try(() =>
+		window.history.replaceState(snapshot, "", departed.href),
+	);
+	if (Result.isFailure(restored)) {
+		return { kind: "failed", cause: restored.failure };
+	}
+	const current = readHistorySnapshot();
+	if (Result.isFailure(current)) {
+		return { kind: "failed", cause: current.failure.cause };
+	}
+	const { entry, snapshot: restoredState } = current.success;
+	if (
+		!sameHistorySlot({ expected: departed, observed: entry }) ||
+		(entry.userState === undefined) !== (departed.userState === undefined)
+	) {
+		return {
+			kind: "failed",
+			cause: new Error(
+				"The browser did not restore the replaced history entry.",
+			),
+		};
+	}
+	// The temporary entry had a fresh key. Restoring the original key in
+	// this synchronous write restores the original snapshot, even for values
+	// such as typed arrays that have new object identities after cloning.
+	if (departed.stateRevision !== undefined) {
+		stateRevisions.set(
+			readStateRecord(restoredState),
+			departed.stateRevision,
+		);
+	}
+	return recoverWriteFn({
+		placement: "replace",
+		departed,
+		arrived: { ...entry, stateRevision: departed.stateRevision },
 	});
 }
 

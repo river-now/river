@@ -45,6 +45,7 @@ pub struct PgTopicConfig<T, C> {
 pub struct PgTopic<T, C> {
 	ctx: Arc<RuntimeContext>,
 	key: TopicKey,
+	local_key: Option<TopicKey>,
 	schema: Arc<StateSchema<T, C>>,
 	writer_version: WriterVersion,
 	event_ttl: Ttl,
@@ -55,6 +56,7 @@ impl<T, C> Clone for PgTopic<T, C> {
 		Self {
 			ctx: Arc::clone(&self.ctx),
 			key: self.key.clone(),
+			local_key: self.local_key.clone(),
 			schema: Arc::clone(&self.schema),
 			writer_version: self.writer_version,
 			event_ttl: self.event_ttl,
@@ -138,15 +140,21 @@ impl<T, C> PgTopic<T, C> {
 		Ok(Self {
 			ctx,
 			key: config.key,
+			local_key: None,
 			schema: config.schema,
 			writer_version,
 			event_ttl: config.event_ttl,
 		})
 	}
 
-	/// Returns the Topic's key.
+	pub(crate) fn bind_scope(mut self, name: String) -> Self {
+		self.local_key = Some(std::mem::replace(&mut self.key, TopicKey::scoped(name)));
+		self
+	}
+
+	/// Returns the logical topic key without its scope.
 	pub fn key(&self) -> &TopicKey {
-		&self.key
+		self.local_key.as_ref().unwrap_or(&self.key)
 	}
 
 	/// Publishes `value` as the Topic's next event in 1 CTE statement, in its own transaction or
@@ -159,11 +167,7 @@ impl<T, C> PgTopic<T, C> {
 	where
 		C: StdError + Send + Sync + 'static,
 	{
-		let _work = self
-			.ctx
-			.lifecycle
-			.enter_work()
-			.ok_or_else(ParanoidError::runtime_stopped)?;
+		let _work = self.ctx.lifecycle.enter_database_work(&database)?;
 
 		let payload = self
 			.schema
@@ -202,10 +206,7 @@ impl<T, C> PgTopic<T, C> {
 		limit: NonZeroU32,
 	) -> Result<u64, ParanoidError> {
 		let ctx = &self.ctx;
-		let _work = ctx
-			.lifecycle
-			.enter_work()
-			.ok_or_else(ParanoidError::runtime_stopped)?;
+		let _work = ctx.lifecycle.enter_database_work(&database)?;
 		let label = c::TOPIC_CLEANUP_EXPIRED_LABEL;
 		Ok(u64::from(
 			expire_scoped(
@@ -221,13 +222,16 @@ impl<T, C> PgTopic<T, C> {
 	}
 
 	/// Builds an owned subscription handle for this Topic without database work.
-	pub fn subscription(&self, key: SubscriptionKey) -> PgTopicSubscription<T, C> {
-		PgTopicSubscription {
-			ctx: Arc::clone(&self.ctx),
-			topic_key: self.key.clone(),
-			schema: Arc::clone(&self.schema),
+	pub fn subscription(
+		&self,
+		key: SubscriptionKey,
+	) -> Result<PgTopicSubscription<T, C>, InvalidInputError> {
+		PgTopicSubscription::new(
+			Arc::clone(&self.ctx),
+			self.key.clone(),
 			key,
-		}
+			Arc::clone(&self.schema),
+		)
 	}
 }
 
@@ -268,6 +272,13 @@ impl<T, C> PgTopicSubscription<T, C> {
 		schema: Arc<StateSchema<T, C>>,
 	) -> Result<Self, InvalidInputError> {
 		validate_schema(&schema)?;
+		if topic_cursor_counter_key(topic_key.as_str(), key.as_str()).len() > crate::kv::MAX_KEY_LEN
+		{
+			return Err(InvalidInputError::new(
+				"subscription",
+				"encoded subscription cursor exceeds the key length limit",
+			));
+		}
 		Ok(Self {
 			ctx,
 			topic_key,
@@ -282,11 +293,7 @@ impl<T, C> PgTopicSubscription<T, C> {
 
 	/// Reads the subscription's current cursor in 1 SELECT. An absent cursor reads as `0`.
 	pub async fn fetch_cursor(&self, database: impl Database<Read>) -> Result<i64, ParanoidError> {
-		let _work = self
-			.ctx
-			.lifecycle
-			.enter_work()
-			.ok_or_else(ParanoidError::runtime_stopped)?;
+		let _work = self.ctx.lifecycle.enter_database_work(&database)?;
 		let ctx = &self.ctx;
 		let topic_key = &self.topic_key;
 		let sub_key = &self.key;
@@ -347,11 +354,7 @@ impl<T, C> PgTopicSubscription<T, C> {
 		change: CursorChange,
 	) -> Result<i64, ParanoidError> {
 		validate_cursor_sequence(sequence)?;
-		let _work = self
-			.ctx
-			.lifecycle
-			.enter_work()
-			.ok_or_else(ParanoidError::runtime_stopped)?;
+		let _work = self.ctx.lifecycle.enter_database_work(&database)?;
 		let ctx = &self.ctx;
 		let topic_key = &self.topic_key;
 		let sub_key = &self.key;
@@ -374,7 +377,7 @@ impl<T, C> PgTopicSubscription<T, C> {
 	}
 
 	/// Reads a bounded page after the stored cursor without changing it.
-	/// An empty page can cover expired events. Use the examined sequence to continue.
+	/// An empty page can cover expired events. Continue with [`Self::read_after_page`].
 	pub async fn read_new_events(
 		&self,
 		database: impl Database<Read>,
@@ -386,8 +389,44 @@ impl<T, C> PgTopicSubscription<T, C> {
 		self.read_page(database, options, None).await
 	}
 
-	/// Reads a page after an explicit sequence without moving the stored cursor.
-	pub async fn read_after(
+	fn validated_progress<'a>(
+		&self,
+		page: &'a PgTopicReadResult<T>,
+	) -> Result<&'a PageProgress, ParanoidError> {
+		let progress = &page.progress;
+		if progress.topic != self.topic_key
+			|| progress.subscription != self.key
+			|| progress.installation != self.ctx.installation_id
+		{
+			return Err(ParanoidError::invalid_input(
+				"page",
+				"page belongs to a different subscription",
+			));
+		}
+		Ok(progress)
+	}
+
+	/// Continue after a page from this exact installation, topic, scope
+	/// and subscription. Uses the original progress even if public page
+	/// fields were edited. The durable cursor stays unchanged.
+	pub async fn read_after_page(
+		&self,
+		database: impl Database<Read>,
+		page: &PgTopicReadResult<T>,
+		options: PgTopicReadOptions,
+	) -> Result<PgTopicReadResult<T>, ParanoidError>
+	where
+		C: StdError + Send + Sync + 'static,
+	{
+		let progress = self.validated_progress(page)?;
+		self.read_page(database, options, Some(progress.through))
+			.await
+	}
+
+	/// Seek within this subscription without moving its durable cursor.
+	/// A numeric sequence has no origin. Check the source and authorization
+	/// of external offsets before seeking. Use [`Self::read_after_page`] for pagination.
+	pub async fn read_after_sequence(
 		&self,
 		database: impl Database<Read>,
 		sequence: i64,
@@ -409,11 +448,7 @@ impl<T, C> PgTopicSubscription<T, C> {
 	where
 		C: StdError + Send + Sync + 'static,
 	{
-		let _work = self
-			.ctx
-			.lifecycle
-			.enter_work()
-			.ok_or_else(ParanoidError::runtime_stopped)?;
+		let _work = self.ctx.lifecycle.enter_database_work(&database)?;
 		let ctx = &self.ctx;
 		let topic_key = &self.topic_key;
 		let sub_key = &self.key;
@@ -437,22 +472,10 @@ impl<T, C> PgTopicSubscription<T, C> {
 		page: &PgTopicReadResult<T>,
 	) -> Result<(), ParanoidError> {
 		let ctx = &self.ctx;
-		let _work = ctx
-			.lifecycle
-			.enter_work()
-			.ok_or_else(ParanoidError::runtime_stopped)?;
+		let _work = ctx.lifecycle.enter_database_work(&database)?;
 		let topic_key = &self.topic_key;
 		let sub_key = &self.key;
-		let progress = &page.progress;
-		if progress.topic != *topic_key
-			|| progress.subscription != *sub_key
-			|| progress.installation != ctx.installation_id
-		{
-			return Err(ParanoidError::invalid_input(
-				"page",
-				"page belongs to a different subscription",
-			));
-		}
+		let progress = self.validated_progress(page)?;
 		ctx.write(database, c::TOPIC_CURSOR_LABEL, async |tx| {
 			tx.storage_mode().require_v2_storage()?;
 			let (cursor, now) = lock_or_init_cursor_v2(tx, &ctx.layout, topic_key, sub_key).await?;
@@ -485,11 +508,7 @@ impl<T, C> PgTopicSubscription<T, C> {
 	where
 		C: StdError + Send + Sync + 'static,
 	{
-		let _work = self
-			.ctx
-			.lifecycle
-			.enter_work()
-			.ok_or_else(ParanoidError::runtime_stopped)?;
+		let _work = self.ctx.lifecycle.enter_database_work(&database)?;
 		let ctx = &self.ctx;
 		let topic_key = &self.topic_key;
 		let sub_key = &self.key;
@@ -504,7 +523,7 @@ impl<T, C> PgTopicSubscription<T, C> {
 				lock_or_init_cursor_v2(tx, &ctx.layout, topic_key, sub_key).await?;
 
 			let raw = read_events_v2(
-				tx.as_read_mut(),
+				tx.as_read_tx_mut(),
 				&ctx.layout,
 				topic_key,
 				sub_key,

@@ -33,16 +33,14 @@ impl Entries {
 		database: impl Database<Read>,
 		keys: &[RecordKey],
 	) -> Result<(Vec<Option<StoredEntry>>, StateTimestampMicros), ParanoidError> {
+		for key in keys {
+			self.validate_key(key)?;
+		}
 		if self.reads.is_some() {
 			for key in keys {
 				self.record_read(&database, Some(key));
 			}
 		}
-		let _work = self
-			.ctx
-			.lifecycle
-			.enter_work()
-			.ok_or_else(ParanoidError::runtime_stopped)?;
 		self.ctx
 			.read_with_evidence(
 				database,
@@ -171,11 +169,9 @@ impl Entries {
 		bodies: &[Vec<u8>],
 		ttl: Ttl,
 	) -> Result<RecordWriteResult, ParanoidError> {
-		let _work = self
-			.ctx
-			.lifecycle
-			.enter_work()
-			.ok_or_else(ParanoidError::runtime_stopped)?;
+		for key in keys {
+			self.validate_key(key)?;
+		}
 		let key_bytes: Vec<Vec<u8>> = keys.iter().map(|k| k.as_bytes().to_vec()).collect();
 		let max_i64 = i64::MAX;
 		let legacy_query_fn = || {
@@ -318,11 +314,10 @@ impl Entries {
 		database: impl Database<Write>,
 		keys: &[RecordKey],
 	) -> Result<u64, ParanoidError> {
-		let _work = self
-			.ctx
-			.lifecycle
-			.enter_work()
-			.ok_or_else(ParanoidError::runtime_stopped)?;
+		for key in keys {
+			self.validate_key(key)?;
+		}
+		let _work = self.ctx.lifecycle.enter_database_work(&database)?;
 		crate::records::check_many_record_keys(keys, crate::records::MAX_MANY_RECORD_ENTRIES)?;
 		if keys.is_empty() {
 			return Ok(0);
@@ -461,12 +456,9 @@ impl Entries {
 		database: impl Database<Read>,
 		selection: &RecordKeySelection,
 	) -> Result<RecordLiveCount, ParanoidError> {
+		self.validate_selection(selection)?;
 		self.record_read(&database, None);
-		let _work = self
-			.ctx
-			.lifecycle
-			.enter_work()
-			.ok_or_else(ParanoidError::runtime_stopped)?;
+		let _work = self.ctx.lifecycle.enter_database_work(&database)?;
 		self.ctx
 			.read_with_evidence(
 				database,
@@ -474,18 +466,19 @@ impl Entries {
 				self.reads.as_ref(),
 				async |tx| {
 					let source = ScanSource::for_entries(self, tx).await?;
-					let (
-						count,
-						min_format_version,
-						max_format_version_seen,
-						now_micros,
-						first_expiry,
-					) = source.count(tx, selection, self.labels.count_live).await?;
-					self.record_expiry(first_expiry, now_micros);
-					check_format_version_bounds([min_format_version, max_format_version_seen])?;
+					let row = source.count(tx, selection, self.labels.count_live).await?;
+					// Expired rows can reappear after a backward clock step.
+					// Live rows still bound the next retry even after proof loss.
+					if row.has_expired_records
+						&& let Some(reads) = &self.reads
+					{
+						reads.unprovable();
+					}
+					self.record_expiry(row.first_live_expiry_micros, row.observed_at_micros);
+					check_format_version_bounds([row.min_format_version, row.max_format_version])?;
 					Ok(RecordLiveCount::new(
-						count.max(0) as u64,
-						StateTimestampMicros::new(now_micros),
+						row.live_count.max(0) as u64,
+						StateTimestampMicros::new(row.observed_at_micros),
 					))
 				},
 			)
@@ -548,14 +541,11 @@ impl Entries {
 			Option<i32>,
 		) -> Result<T, ParanoidError>,
 	) -> Result<RecordPageOutcome<T>, ParanoidError> {
+		self.validate_selection(request.selection())?;
 		let context = self.record_context();
 		request.require_context(&context)?;
 		self.record_read(&database, None);
-		let _work = self
-			.ctx
-			.lifecycle
-			.enter_work()
-			.ok_or_else(ParanoidError::runtime_stopped)?;
+		let _work = self.ctx.lifecycle.enter_database_work(&database)?;
 		self.ctx
 			.read_with_evidence(
 				database,
@@ -654,11 +644,10 @@ impl Entries {
 		selection: &SlotSelection,
 		prepare_entry_fn: impl FnOnce(&RecordKey) -> Result<(Option<i32>, Vec<u8>), ParanoidError>,
 	) -> Result<RecordSlotResult, ParanoidError> {
-		let _work = self
-			.ctx
-			.lifecycle
-			.enter_work()
-			.ok_or_else(ParanoidError::runtime_stopped)?;
+		for key in selection.sorted_keys() {
+			self.validate_key(key)?;
+		}
+		let _work = self.ctx.lifecycle.enter_database_work(&database)?;
 		if selection.is_empty() {
 			return Ok(RecordSlotResult::Empty);
 		}
@@ -827,10 +816,7 @@ impl Entries {
 		limit: NonZeroU32,
 	) -> Result<u64, ParanoidError> {
 		let ctx = &self.ctx;
-		let _work = ctx
-			.lifecycle
-			.enter_work()
-			.ok_or_else(ParanoidError::runtime_stopped)?;
+		let _work = ctx.lifecycle.enter_database_work(&database)?;
 		let label = self.labels.cleanup_expired;
 		let source = ExpiryScope::Records(self.native_collection());
 		if ctx.mode.load() == RuntimeMode::V2Native {
@@ -869,11 +855,8 @@ impl Entries {
 		database: impl Database<Write>,
 		request: &RecordDeleteBatchRequest,
 	) -> Result<RecordDeleteBatchResult, ParanoidError> {
-		let _work = self
-			.ctx
-			.lifecycle
-			.enter_work()
-			.ok_or_else(ParanoidError::runtime_stopped)?;
+		self.validate_selection(request.selection())?;
+		let _work = self.ctx.lifecycle.enter_database_work(&database)?;
 		// In V2Migrating, delete_step can touch legacy storage before encountering an
 		// unsupported format_version in V2 storage. Roll back the whole batch on failure.
 		self.ctx
@@ -889,11 +872,8 @@ impl Entries {
 		database: impl Database<Write>,
 		request: &RecordSelectionDeleteRequest,
 	) -> Result<RecordSelectionDeleteResult, ParanoidError> {
-		let _work = self
-			.ctx
-			.lifecycle
-			.enter_work()
-			.ok_or_else(ParanoidError::runtime_stopped)?;
+		self.validate_selection(request.selection())?;
+		let _work = self.ctx.lifecycle.enter_database_work(&database)?;
 		// A later window can encounter an unsupported row format.
 		self.ctx
 			.write_with_savepoint(database, self.labels.delete_many, async |tx| {

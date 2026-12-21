@@ -3,7 +3,7 @@
 
 use crate::ParanoidError;
 use crate::contract::constants as c;
-use crate::db::audited_sql::{PgClockMicrosSql, PgFunctionBodySql};
+use crate::db::audited_sql::{PgClockMicrosSql, PgFunctionBodySql, PgRegclassSql};
 use crate::db::{AuditedSql, PgIdentifier, PgQualifiedTableName, Tx, Write, owned_portable_query};
 use crate::installation::bootstrap_lock::acquire_transaction_lock;
 use crate::installation::context::RuntimeContext;
@@ -25,6 +25,25 @@ pub(super) struct Storage {
 
 fn identifier(name: &str) -> PgIdentifier {
 	PgIdentifier::new(name).expect("valid coherence identifier")
+}
+
+#[derive(Clone, Copy)]
+enum TriggerSource {
+	Records,
+	Counters,
+	Machines,
+}
+
+async fn lock_for_registration(
+	tx: &mut Tx<'_, Write>,
+	table: &PgQualifiedTableName,
+) -> Result<(), ParanoidError> {
+	let lock = audited_sql!(
+		"LOCK TABLE {table} IN SHARE ROW EXCLUSIVE MODE NOWAIT",
+		table = table
+	);
+	tx.exec(c::COHERENCE_ACTIVATION_LABEL, lock).await?;
+	Ok(())
 }
 
 impl Storage {
@@ -230,6 +249,9 @@ impl Storage {
 		crate::db::run_transaction_write(&ctx.background_pool, label, async |tx| {
 			acquire_transaction_lock(tx).await?;
 			ctx.admit(tx).await?;
+			if domain == c::COHERENCE_MACHINE {
+				return self.register_machine_table(ctx, tx).await;
+			}
 			let registered = || {
 				owned_portable_query(audited_sql!(
 					"SELECT EXISTS (SELECT 1 FROM {collections} WHERE domain OPERATOR(pg_catalog.=) $1 \
@@ -243,16 +265,12 @@ impl Storage {
 				return Ok(());
 			}
 			let counters = domain == c::COHERENCE_COUNTER;
-			let table = if counters {
-				&ctx.layout.counters
+			let (source, table) = if counters {
+				(TriggerSource::Counters, &ctx.layout.counters)
 			} else {
-				&ctx.layout.kv
+				(TriggerSource::Records, &ctx.layout.kv)
 			};
-			let lock = audited_sql!(
-				"LOCK TABLE {table} IN SHARE ROW EXCLUSIVE MODE NOWAIT",
-				table = table
-			);
-			tx.exec(c::COHERENCE_ACTIVATION_LABEL, lock).await?;
+			lock_for_registration(tx, table).await?;
 			let first = audited_sql!(
 				"SELECT NOT EXISTS (SELECT 1 FROM {collections} WHERE \
 				 (domain OPERATOR(pg_catalog.=) {counter}) OPERATOR(pg_catalog.=) {counters})",
@@ -261,7 +279,7 @@ impl Storage {
 				counters = &counters,
 			);
 			if tx.fetch_one_scalar::<bool>(label, first).await? {
-				for statement in self.trigger(ctx, counters, table) {
+				for statement in self.trigger(ctx, source, table) {
 					tx.exec(label, statement).await?;
 				}
 			}
@@ -281,38 +299,89 @@ impl Storage {
 		.await
 	}
 
+	// Earlier readers interpret every non-counter registration as evidence
+	// that the records trigger exists. Keep machines out of that registry.
+	// The trigger itself is the installation marker under the bootstrap lock.
+	async fn register_machine_table(
+		&self,
+		ctx: &RuntimeContext,
+		tx: &mut Tx<'_, Write>,
+	) -> Result<(), ParanoidError> {
+		let label = c::COHERENCE_REGISTER_LABEL;
+		let table = crate::machine::machine_table(&ctx.layout);
+		let query = audited_sql!(
+			"SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger WHERE \
+			 tgrelid OPERATOR(pg_catalog.=) {table}::pg_catalog.oid \
+			 AND tgname OPERATOR(pg_catalog.=) $1::pg_catalog.name \
+			 AND tgenabled OPERATOR(pg_catalog.=) 'A')",
+			table = &PgRegclassSql(&table),
+		);
+		if !tx
+			.fetch_one_scalar::<bool>(
+				label,
+				owned_portable_query(query).bind_validated(c::TRIGGER_CAPTURE),
+			)
+			.await?
+		{
+			lock_for_registration(tx, &table).await?;
+			for statement in self.trigger(ctx, TriggerSource::Machines, &table) {
+				tx.exec(label, statement).await?;
+			}
+		}
+		Ok(())
+	}
+
 	fn trigger(
 		&self,
 		ctx: &RuntimeContext,
-		counters: bool,
+		source: TriggerSource,
 		table: &PgQualifiedTableName,
 	) -> [AuditedSql; 5] {
 		let function = PgQualifiedTableName::new(
 			ctx.layout.schema().clone(),
-			identifier(if counters {
-				c::FUNCTION_CAPTURE_COUNTER
-			} else {
-				c::FUNCTION_CAPTURE_RECORD
+			identifier(match source {
+				TriggerSource::Counters => c::FUNCTION_CAPTURE_COUNTER,
+				TriggerSource::Records => c::FUNCTION_CAPTURE_RECORD,
+				TriggerSource::Machines => c::FUNCTION_CAPTURE_MACHINE,
 			}),
 		);
-		let payload = if counters {
-			audited_sql!(
-				"IF COALESCE(NEW.domain, OLD.domain) OPERATOR(pg_catalog.<>) {domain} THEN RETURN NULL; END IF; \
+		let payload = match source {
+			TriggerSource::Machines => audited_sql!(
+				"IF (NEW.id IS NOT NULL AND OLD.id IS NOT NULL AND \
+				  (NEW.id IS DISTINCT FROM OLD.id OR NEW.kind IS DISTINCT FROM OLD.kind)) \
+				 OR pg_catalog.octet_length(COALESCE(NEW.kind, OLD.kind)) OPERATOR(pg_catalog.>) {budget} \
+				 THEN payload_bytes := ''::pg_catalog.bytea; ELSE \
+				 payload_bytes := pg_catalog.int2send({domain}) \
+				  OPERATOR(pg_catalog.||) COALESCE(NEW.kind, OLD.kind) \
+				  OPERATOR(pg_catalog.||) COALESCE(NEW.id, OLD.id); END IF;",
+				domain = &c::COHERENCE_MACHINE,
+				budget = &i64::try_from(super::keys::MAX_MACHINE_KIND_BYTES)
+					.expect("bounded machine kind"),
+			),
+			TriggerSource::Counters => {
+				audited_sql!(
+					"IF COALESCE(NEW.domain, OLD.domain) OPERATOR(pg_catalog.<>) {domain} THEN RETURN NULL; END IF; \
 				 payload_bytes := pg_catalog.int2send({counter}) OPERATOR(pg_catalog.||) \
 				 pg_catalog.convert_to(COALESCE(NEW.key, OLD.key), 'UTF8');",
-				domain = &c::COUNTER_DOMAIN_COUNTER,
-				counter = &c::COHERENCE_COUNTER,
-			)
-		} else {
-			// PostgreSQL can store compressible keys larger than the wire
-			// budget. An empty payload makes this delta unprovable without
-			// rejecting a valid write or retaining an unbounded identity.
-			let budget = i64::try_from(super::keys::MAX_NAMESPACE_AND_KEY_BYTES)
-				.expect("bounded record key");
-			audited_sql!(
-				"IF NOT EXISTS (SELECT 1 FROM {collections} AS s WHERE \
+					domain = &c::COUNTER_DOMAIN_COUNTER,
+					counter = &c::COHERENCE_COUNTER,
+				)
+			}
+			TriggerSource::Records => {
+				// PostgreSQL can store compressible keys larger than the wire
+				// budget. An empty payload makes this delta unprovable without
+				// rejecting a valid write or retaining an unbounded identity.
+				let budget = i64::try_from(super::keys::MAX_NAMESPACE_AND_KEY_BYTES)
+					.expect("bounded record key");
+				audited_sql!(
+					"IF NOT EXISTS (SELECT 1 FROM {collections} AS s WHERE \
 				 s.domain OPERATOR(pg_catalog.=) COALESCE(NEW.domain, OLD.domain) \
-				 AND s.namespace OPERATOR(pg_catalog.=) COALESCE(NEW.namespace, OLD.namespace)) \
+				 AND s.namespace OPERATOR(pg_catalog.=) CASE WHEN COALESCE(NEW.domain, OLD.domain) OPERATOR(pg_catalog.=) \
+				 ANY(ARRAY[{raw}, {document}, {encrypted_raw}, {encrypted_document}]) THEN \
+				 pg_catalog.substr(COALESCE(NEW.namespace, OLD.namespace), 1, 3 \
+				  OPERATOR(pg_catalog.+) (pg_catalog.get_byte(COALESCE(NEW.namespace, OLD.namespace), 1) \
+				  OPERATOR(pg_catalog.*) 256) OPERATOR(pg_catalog.+) pg_catalog.get_byte(COALESCE(NEW.namespace, OLD.namespace), 2)) \
+				 ELSE COALESCE(NEW.namespace, OLD.namespace) END) \
 				 THEN RETURN NULL; END IF; \
 				 IF pg_catalog.octet_length(COALESCE(NEW.namespace, OLD.namespace))::pg_catalog.int8 \
 				  OPERATOR(pg_catalog.+) pg_catalog.octet_length(COALESCE(NEW.key, OLD.key)) \
@@ -321,9 +390,14 @@ impl Storage {
 				  OPERATOR(pg_catalog.||) pg_catalog.int4send(pg_catalog.octet_length(COALESCE(NEW.namespace, OLD.namespace))) \
 				  OPERATOR(pg_catalog.||) COALESCE(NEW.namespace, OLD.namespace) \
 				  OPERATOR(pg_catalog.||) COALESCE(NEW.key, OLD.key); END IF;",
-				collections = &self.collections,
-				budget = &budget,
-			)
+					collections = &self.collections,
+					raw = &c::KV_DOMAIN_SCOPED_RAW,
+					document = &c::KV_DOMAIN_SCOPED_DOCUMENT,
+					encrypted_raw = &c::KV_DOMAIN_SCOPED_ENCRYPTED_RAW,
+					encrypted_document = &c::KV_DOMAIN_SCOPED_ENCRYPTED_DOCUMENT,
+					budget = &budget,
+				)
+			}
 		};
 		let mut body = crate::db::AuditedSqlBuilder::new();
 		body.push_text("DECLARE payload_bytes pg_catalog.bytea; BEGIN ");
@@ -341,13 +415,25 @@ impl Storage {
 				function = &function,
 				body = &PgFunctionBodySql(&body.finish()),
 			),
-			audited_sql!(
-				"CREATE TRIGGER {trigger} AFTER INSERT OR UPDATE OR DELETE ON {table} \
-				 FOR EACH ROW EXECUTE FUNCTION {function}()",
-				trigger = &trigger,
-				table = table,
-				function = &function,
-			),
+			match source {
+				// Every semantic checkpoint change advances revision. Lease,
+				// scheduler and lossless payload maintenance preserve the view.
+				TriggerSource::Machines => audited_sql!(
+					"CREATE TRIGGER {trigger} AFTER INSERT OR DELETE OR UPDATE OF \
+					 kind, id, behavior, revision ON {table} \
+					 FOR EACH ROW EXECUTE FUNCTION {function}()",
+					trigger = &trigger,
+					table = table,
+					function = &function,
+				),
+				TriggerSource::Counters | TriggerSource::Records => audited_sql!(
+					"CREATE TRIGGER {trigger} AFTER INSERT OR UPDATE OR DELETE ON {table} \
+					 FOR EACH ROW EXECUTE FUNCTION {function}()",
+					trigger = &trigger,
+					table = table,
+					function = &function,
+				),
+			},
 			audited_sql!(
 				"ALTER TABLE {table} ENABLE ALWAYS TRIGGER {trigger}",
 				table = table,

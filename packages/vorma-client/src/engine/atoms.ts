@@ -1,10 +1,15 @@
 import type * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Atom from "effect/reactivity/Atom";
+import type * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import * as Result from "effect/Result";
+import type { VormaClient } from "./coordinator.ts";
 import { INITIAL_CORE_STATE } from "./core-state.ts";
 import type { CommittedFrame, CoreState, CoreFrame } from "./core-state.ts";
-import { InvalidTargetError } from "./errors.ts";
+import type { ClientUnavailableError } from "./errors.ts";
+import { clientUnavailableError, InvalidTargetError } from "./errors.ts";
 import type { RuntimeApp } from "./generated-types.ts";
 import type {
 	AnyPatternMatch,
@@ -40,17 +45,129 @@ state is stored at module scope, so concurrent clients and parallel tests stay
 strictly isolated.
 */
 
-/** Authoritative internal state atom populated per client `AtomRegistry`. */
-export const coreStateAtom: Atom.Writable<CoreState> = Atom.make<CoreState>(
-	INITIAL_CORE_STATE,
-).pipe(Atom.keepAlive);
-
-/** Assembled Effect services for a mounted client (`VormaClient | AtomRegistry | Services`). */
-export const applicationContextsAtom: Atom.Writable<
-	Option.Option<Context.Context<never>>
-> = Atom.make<Option.Option<Context.Context<never>>>(Option.none()).pipe(
+const writableCoreState = Atom.make<CoreState>(INITIAL_CORE_STATE).pipe(
 	Atom.keepAlive,
 );
+
+export const coreStateAtom: Atom.Atom<CoreState> = writableCoreState;
+
+/** Nested batches mark direct children stale but delay propagation through
+ * intermediate atoms. Publish the small shared link input with the frame.
+ * Individual selectors read one of these two snapshots directly. */
+export function writeCoreState(
+	registry: AtomRegistry.AtomRegistry,
+	state: CoreState,
+): void {
+	Atom.batch(() => {
+		registry.set(writableCoreState, state);
+		if (registry.has(linkRawInputsAtom)) {
+			registry.get(linkRawInputsAtom);
+		}
+	});
+}
+
+type RegistryMount = { readonly kind: "mounting" };
+type ClientRegistration =
+	| { readonly kind: "available" }
+	| RegistryMount
+	| {
+			readonly kind: "mounted";
+			readonly owner: RegistryMount;
+			readonly services: Context.Context<never>;
+	  }
+	| { readonly kind: "disposing" };
+
+const registrationAtom = Atom.make<ClientRegistration>({
+	kind: "available",
+}).pipe(Atom.keepAlive);
+
+/** Services become available only after the client assembles the whole context. */
+export const applicationContextsAtom = Atom.readable((get) => {
+	const registration = get(registrationAtom);
+	return registration.kind === "mounted"
+		? Option.some(registration.services)
+		: Option.none();
+}).pipe(Atom.keepAlive);
+
+/**
+ * This Effect runtime provides the mounted client, its registry, and the
+ * application's configured services. It fails with `ClientUnavailableError`
+ * outside a mounted Vorma client.
+ */
+export const clientRuntime: Atom.AtomRuntime<
+	VormaClient | AtomRegistry.AtomRegistry,
+	ClientUnavailableError
+> = Atom.runtime((get) => {
+	return Option.match(get(applicationContextsAtom), {
+		onNone: () => {
+			return Layer.effectContext(Effect.fail(clientUnavailableError()));
+		},
+		onSome: (contexts) => Layer.succeedContext(contexts),
+	}) as Layer.Layer<
+		VormaClient | AtomRegistry.AtomRegistry,
+		ClientUnavailableError
+	>;
+});
+
+/** Reserve the registry before a host or application hook can start a second
+ * client. An owned registry remains unavailable during disposal callbacks. */
+export function reserveClientRegistry(
+	registry: AtomRegistry.AtomRegistry,
+	ownership: "owned" | "borrowed",
+) {
+	function setRegistration(registration: ClientRegistration) {
+		// Invalidate every stage of a query before any stage rebuilds.
+		// Keep cached runtime services in sync even when a subscriber
+		// mounts a replacement client inside an outer batch.
+		Atom.batch(() => {
+			registry.set(registrationAtom, registration);
+			if (registry.has(applicationContextsAtom)) {
+				registry.get(applicationContextsAtom);
+			}
+			if (registry.has(clientRuntime.layer)) {
+				registry.get(clientRuntime.layer);
+			}
+			if (registry.has(clientRuntime)) {
+				registry.get(clientRuntime);
+			}
+		});
+	}
+	// Initialize both nodes before user code can observe service publication.
+	registry.get(applicationContextsAtom);
+	if (registry.get(registrationAtom).kind !== "available") {
+		throw new Error("A Vorma client already owns this AtomRegistry.");
+	}
+	const mounting = { kind: "mounting" } as const;
+	registry.set(registrationAtom, mounting);
+	return {
+		publish(services: Context.Context<never>) {
+			if (registry.get(registrationAtom) !== mounting) {
+				throw new Error(
+					"The client no longer owns the registry mount.",
+				);
+			}
+			setRegistration({
+				kind: "mounted",
+				owner: mounting,
+				services,
+			});
+		},
+		release() {
+			const current = registry.get(registrationAtom);
+			if (
+				current !== mounting &&
+				(current.kind !== "mounted" || current.owner !== mounting)
+			) {
+				return;
+			}
+			setRegistration(
+				ownership === "owned"
+					? { kind: "disposing" }
+					: { kind: "available" },
+			);
+		},
+	};
+}
 
 /** Authoritative internal global query-refresh epoch incremented by revalidation and full invalidation. */
 export const writableRefreshEpochAtom: Atom.Writable<number> = Atom.make(
@@ -161,27 +278,32 @@ export const buildSkewAtom: Atom.Atom<Option.Option<BuildSkew>> =
 		equalsOptionRef,
 	);
 
+/** Synchronous reads and reactive subscriptions project the same installed frame. */
+export function projectClientState(
+	core: CoreState,
+): Option.Option<ClientState<RuntimeApp>> {
+	if (core.frame === undefined) {
+		return Option.none();
+	}
+	const page = derivePage(core.frame);
+	return Option.some<ClientState<RuntimeApp>>({
+		page,
+		nav: core.nav,
+		lastNavResult: core.lastNavResult,
+		revalidation: core.revalidation,
+		hasDeferredMutationRefresh: core.hasDeferredMutationRefresh,
+		prefetches: core.prefetches,
+		apiEndpointCalls: core.apiEndpointCalls,
+		workIndicator: { active: core.workIndicatorActive },
+		buildSkew: core.buildSkew,
+	});
+}
+
 /** Derived full `ClientState` snapshot atom; `Option.none()` before the first page commits. */
 export const clientStateAtom: Atom.Atom<
 	Option.Option<ClientState<RuntimeApp>>
 > = Atom.withEquality(
-	Atom.readable((get) => {
-		const core = get(coreStateAtom);
-		if (core.frame === undefined) {
-			return Option.none();
-		}
-		const page = derivePage(core.frame);
-		return Option.some<ClientState<RuntimeApp>>({
-			page,
-			nav: core.nav,
-			lastNavResult: core.lastNavResult,
-			revalidation: core.revalidation,
-			prefetches: core.prefetches,
-			apiEndpointCalls: core.apiEndpointCalls,
-			workIndicator: { active: core.workIndicatorActive },
-			buildSkew: core.buildSkew,
-		});
-	}),
+	Atom.readable((get) => projectClientState(get(coreStateAtom))),
 	(left, right) => {
 		if (Option.isNone(left)) {
 			return Option.isNone(right);
@@ -196,6 +318,8 @@ export const clientStateAtom: Atom.Atom<
 			Object.is(leftState.nav, rightState.nav) &&
 			Object.is(leftState.lastNavResult, rightState.lastNavResult) &&
 			Object.is(leftState.revalidation, rightState.revalidation) &&
+			leftState.hasDeferredMutationRefresh ===
+				rightState.hasDeferredMutationRefresh &&
 			Object.is(leftState.prefetches, rightState.prefetches) &&
 			Object.is(
 				leftState.apiEndpointCalls,
@@ -208,7 +332,7 @@ export const clientStateAtom: Atom.Atom<
 	},
 );
 
-/** Internal family yielding the matched entry for a route pattern from `pageStateAtom`. */
+/** The matched entry for a route pattern in the committed frame. */
 export const patternMatchAtomFamily: (
 	pattern: string,
 ) => Atom.Atom<Option.Option<AnyPatternMatch<RuntimeApp>>> = Atom.family(
@@ -217,14 +341,10 @@ export const patternMatchAtomFamily: (
 	): Atom.Atom<Option.Option<AnyPatternMatch<RuntimeApp>>> => {
 		return Atom.withEquality(
 			Atom.readable((get): Option.Option<AnyPatternMatch<RuntimeApp>> => {
-				const page = get(pageStateAtom);
-				if (Option.isNone(page)) {
-					return Option.none();
-				}
-				const found = page.value.matches.find(
-					(match) => match.pattern === pattern,
+				const entry = get(coreStateAtom).frame?.entries.find(
+					(entry) => entry.match.pattern === pattern,
 				);
-				return Option.fromNullishOr(found);
+				return Option.fromNullishOr(entry?.match);
 			}),
 			equalsOptionRef,
 		);
@@ -308,26 +428,10 @@ const linkRawInputsAtom: Atom.Atom<LinkRawInputs> = Atom.withEquality(
 	equalsLinkRawInputs,
 );
 
-type LinkMatchBase =
-	| { readonly kind: "unbooted" }
-	| {
-			readonly kind: "ready";
-			readonly facts: ParsedLinkMatchFacts | undefined;
-	  };
-
-/** Pre-parsed navigation facts shared across all link atoms for a single navigation state. */
-const linkMatchBaseAtom: Atom.Atom<LinkMatchBase> = Atom.readable(
-	(get): LinkMatchBase => {
-		const raw = get(linkRawInputsAtom);
-		if (raw.kind !== "ready") {
-			return raw;
-		}
-		return {
-			kind: "ready",
-			facts: parseLinkMatchFacts(raw),
-		};
-	},
-);
+const linkFacts = new WeakMap<
+	LinkRawInputs,
+	ParsedLinkMatchFacts | undefined
+>();
 
 function equalsLinkState(left: LinkState, right: LinkState): boolean {
 	return (
@@ -377,42 +481,36 @@ export function makeLinkAtomKey(input: {
 	};
 }
 
-/**
- * Per-link reactive snapshot family keyed structurally by `LinkAtomKey`.
- * Because equality compares only the link's own booleans, unrelated links do
- * not notify or re-render on navigation.
- */
+/** All links share one parse per distinct set of navigation inputs. */
+export function readLinkSnapshot(
+	get: Atom.AtomContext,
+	key: LinkAtomKey,
+): LinkAtomSnapshot {
+	const raw = get(linkRawInputsAtom);
+	if (raw.kind === "unbooted" || key.href === undefined) {
+		return EMPTY_LINK_SNAPSHOT;
+	}
+	if (!linkFacts.has(raw)) {
+		linkFacts.set(raw, parseLinkMatchFacts(raw));
+	}
+	return computeLinkStateWithCurrentPage({
+		href: key.href,
+		targetPattern: key.targetPattern,
+		facts: linkFacts.get(raw),
+		rules: key,
+	});
+}
+
+/** Unrelated links do not notify or re-render on navigation. */
 export const linkSnapshotAtomFamily = Atom.family((key: LinkAtomKey) => {
-	const rules: LinkStateRules = {
-		skipMatching: key.skipMatching,
-		includeSearch: key.includeSearch,
-		includeHash: key.includeHash,
-	};
-	return Atom.readable((get): LinkAtomSnapshot => {
-		const base = get(linkMatchBaseAtom);
-		if (base.kind === "unbooted") {
-			return EMPTY_LINK_SNAPSHOT;
-		}
-		if (key.href === undefined) {
-			return EMPTY_LINK_SNAPSHOT;
-		}
-		const computed = computeLinkStateWithCurrentPage({
-			href: key.href,
-			targetPattern: key.targetPattern,
-			facts: base.facts,
-			rules,
-		});
-		return {
-			state: computed.state,
-			isCurrentPage: computed.isCurrentPage,
-		};
-	}).pipe(Atom.withEquality(equalsLinkAtomSnapshot));
+	return Atom.readable((get) => readLinkSnapshot(get, key)).pipe(
+		Atom.withEquality(equalsLinkAtomSnapshot),
+	);
 });
 
 /** Per-link public `LinkState` family keyed structurally by `LinkAtomKey`. */
 export const linkStateAtomFamily = Atom.family((key: LinkAtomKey) => {
-	const snapshotAtom = linkSnapshotAtomFamily(key);
-	return Atom.readable((get) => get(snapshotAtom).state).pipe(
+	return Atom.readable((get) => readLinkSnapshot(get, key).state).pipe(
 		Atom.withEquality(equalsLinkState),
 	);
 });

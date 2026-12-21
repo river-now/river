@@ -4,7 +4,7 @@ use primitives_rs::crypto::encryption::EncryptError;
 
 use primitives_rs::secret_bytes::SecretBytes;
 
-use crate::db::{Database, Read, Tx, Write};
+use crate::db::{Database, LockingTx, Read, Write};
 use crate::error::{ParanoidError, TaskError};
 use crate::kv::entries::MissingKeyPolicy;
 use crate::kv::raw::model::encryption::{
@@ -33,7 +33,7 @@ impl PgEncryptedRaw {
 		RecordEncryption::raw(
 			&self.kind.0,
 			self.entries.ctx.installation_id,
-			self.namespace(),
+			self.entries.native_collection(),
 			key,
 		)
 	}
@@ -94,10 +94,11 @@ impl PgEncryptedRaw {
 		)))
 	}
 
-	/// Reads a live encrypted record with a shared lock until the transaction ends.
+	/// Reads one encrypted record and locks its row `FOR SHARE` until the transaction ends or
+	/// rolls back past the read. This blocks updates and deletes. A missing row cannot be locked.
 	pub async fn get_bytes_observation_with_lock(
 		&self,
-		tx: &mut Tx<'_, Write>,
+		tx: impl LockingTx<'_>,
 		key: &RecordKey,
 	) -> Result<RecordObservation<DecryptedRawValue>, ParanoidError> {
 		let (entry, observed_at) = self.entries.observe_for_share(tx, key).await?;
@@ -123,9 +124,7 @@ impl PgEncryptedRaw {
 		request: &RecordManyReadRequest,
 	) -> Result<RecordManyReadResult<DecryptedRawValue>, ParanoidError> {
 		let pending = self.entries.pending_read();
-		if !self.entries.ctx.lifecycle.is_running() {
-			return Err(ParanoidError::runtime_stopped());
-		}
+		let _work = self.entries.ctx.lifecycle.enter_database_work(&database)?;
 		if request.is_empty() {
 			return pending.finish(Ok(RecordManyReadResult::Empty));
 		}
@@ -148,9 +147,7 @@ impl PgEncryptedRaw {
 		database: impl Database<Write>,
 		request: RecordManySetRequest<&[u8]>,
 	) -> Result<RecordManyWriteResult, ParanoidError> {
-		if !self.entries.ctx.lifecycle.is_running() {
-			return Err(ParanoidError::runtime_stopped());
-		}
+		let _work = self.entries.ctx.lifecycle.enter_database_work(&database)?;
 		if request.is_empty() {
 			return Ok(RecordManyWriteResult::Empty);
 		}

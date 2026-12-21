@@ -1,6 +1,6 @@
 //! Single-job execution lifecycle, heartbeat supervision, panic isolation, and shutdown cleanup.
 
-use std::collections::HashMap;
+use crate::installation::supervision::WorkerTasks;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -36,8 +36,7 @@ pub(super) type JoinedJob =
 /// Tracks in-flight job tasks and unsettled claims that must be returned to pending on shutdown or
 /// error.
 pub(super) struct WorkerJobs {
-	tasks: tokio::task::JoinSet<Result<ProcessedJobOutcome, ParanoidError>>,
-	running: HashMap<tokio::task::Id, ClaimReceipt>,
+	tasks: WorkerTasks<Result<ProcessedJobOutcome, ParanoidError>, ClaimReceipt>,
 	unsettled: Vec<ClaimReceipt>,
 	unspawned_return_error: Option<ParanoidError>,
 }
@@ -45,8 +44,7 @@ pub(super) struct WorkerJobs {
 impl WorkerJobs {
 	pub(super) fn new() -> Self {
 		Self {
-			tasks: tokio::task::JoinSet::new(),
-			running: HashMap::new(),
+			tasks: WorkerTasks::new(),
 			unsettled: Vec::new(),
 			unspawned_return_error: None,
 		}
@@ -76,22 +74,15 @@ impl WorkerJobs {
 
 	pub(super) fn spawn(&mut self, runtime: &WorkerRuntime, claimed_job: ClaimedJob) {
 		let receipt = claimed_job.receipt().clone();
-		let task = self.tasks.spawn_on(
+		self.tasks.spawn(
+			&runtime.ctx.lifecycle,
+			receipt,
 			process_claimed_queue_job(runtime.clone(), claimed_job),
-			runtime.ctx.lifecycle.executor(),
 		);
-		self.running.insert(task.id(), receipt);
 	}
 
 	pub(super) async fn join_next(&mut self) -> Option<JoinedJob> {
-		let (task, joined) = match self.tasks.join_next_with_id().await? {
-			Ok((task, result)) => (task, Ok(result)),
-			Err(error) => (error.id(), Err(error)),
-		};
-		let claimed_job = self
-			.running
-			.remove(&task)
-			.expect("each running job task has a tracked claim");
+		let (claimed_job, joined) = self.tasks.join_next().await?;
 		if !matches!(joined, Ok(Ok(_))) {
 			self.unsettled.push(claimed_job);
 		}

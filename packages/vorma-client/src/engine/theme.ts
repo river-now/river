@@ -8,6 +8,7 @@ import {
 	THEME_PREFERENCE_SYSTEM,
 } from "../protocol/contract.ts";
 import { VormaClient } from "./coordinator.ts";
+import { getClientBinding } from "./ctx.ts";
 
 /** Vorma builds omit the controller for applications without a theme.
  * Unbundled hosts read the document configuration directly. */
@@ -86,16 +87,29 @@ export const activeThemeAtom = /* @__PURE__ */ Atom.make<
 export const themeAtom: Atom.Atom<ThemeState | undefined> =
 	/* @__PURE__ */ Atom.readable((get) => get(activeThemeAtom)?.state);
 
-/** Applies the preference immediately. A storage failure leaves the new theme active in this document. */
+/** Applies the preference while this client's theme is active. A storage
+ * failure leaves the new theme active in this document. A retired client
+ * fails with `ThemeUnavailableError` even if another client uses its registry. */
 export function setThemePreference(
 	preference: ThemePreference,
 ): Effect.Effect<void, ThemeUnavailableError | ThemeStorageError, VormaClient> {
 	return Effect.gen(function* () {
 		const client = yield* VormaClient;
-		const theme = client.registry.get(activeThemeAtom);
+		const binding = getClientBinding(client);
+		if (
+			binding === undefined ||
+			binding.ctx.decisions.lifecycle === "disposed"
+		) {
+			return yield* Effect.fail(new ThemeUnavailableError());
+		}
+		const theme = binding.ctx.registry.get(activeThemeAtom);
 		if (theme === undefined) {
 			return yield* Effect.fail(new ThemeUnavailableError());
 		}
-		yield* theme.setPreference(preference);
+		return yield* Effect.suspend(() => {
+			return binding.ctx.decisions.lifecycle === "disposed"
+				? Effect.fail(new ThemeUnavailableError())
+				: theme.setPreference(preference);
+		});
 	});
 }

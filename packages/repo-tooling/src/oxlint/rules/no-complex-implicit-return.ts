@@ -1,25 +1,11 @@
-import { defineRule, type ESTree, type SourceCode } from "@oxlint/plugins";
+import type { ESTree, SourceCode } from "@oxlint/plugins";
+import { defineRule } from "@oxlint/plugins";
 import { MESSAGE_IDS, RULE_NAMES } from "../../contract.ts";
+import { unwrapExpression } from "./shared.ts";
 
 export const RULE_NAME = RULE_NAMES.noComplexImplicitReturn;
 
 const MSG_ID = MESSAGE_IDS.noComplexImplicitReturn.useBraces;
-
-function findReturnedObjectLiteral(
-	node: ESTree.Expression,
-): ESTree.ObjectExpression | undefined {
-	let current = node;
-	while (
-		current.type === "ParenthesizedExpression" ||
-		current.type === "TSAsExpression" ||
-		current.type === "TSSatisfiesExpression" ||
-		current.type === "TSTypeAssertion" ||
-		current.type === "TSNonNullExpression"
-	) {
-		current = current.expression;
-	}
-	return current.type === "ObjectExpression" ? current : undefined;
-}
 
 function getWrappingParenRange(
 	source: SourceCode,
@@ -75,7 +61,11 @@ export const rule = defineRule({
 					return;
 				}
 				const isMultiLine = body.loc.start.line !== body.loc.end.line;
-				const objectLiteral = findReturnedObjectLiteral(body);
+				const expression = unwrapExpression(body);
+				const objectLiteral =
+					expression.type === "ObjectExpression"
+						? expression
+						: undefined;
 				if (!isMultiLine && !objectLiteral) {
 					return;
 				}
@@ -84,7 +74,9 @@ export const rule = defineRule({
 					messageId: MSG_ID,
 					fix(fixer) {
 						const outer = getWrappingParenRange(source, body);
-						const keep = testHidesComment(source, outer, body);
+						const keep =
+							body.type === "SequenceExpression" ||
+							testHidesComment(source, outer, body);
 						const start = keep ? outer[0] : body.range[0];
 						const end = keep ? outer[1] : body.range[1];
 						// The object literal carries its own parens when a

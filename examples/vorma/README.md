@@ -84,18 +84,15 @@ Use the generated module from a Fetch host with `@vorma/client` and `effect`.
 ```ts
 import * as Effect from "effect/Effect";
 import * as Result from "effect/Result";
-import { createApiClient } from "./api/vorma.gen.api.ts";
+import {
+	createApiClient,
+	"GET /api/ping" as ping,
+} from "./api/vorma.gen.api.ts";
 
 const api = Result.getOrThrow(
 	createApiClient({ origin: "http://localhost:8080" }),
 );
-const reply = await Effect.runPromise(
-	api.callApiEndpoint({
-		kind: "query",
-		method: "GET",
-		pattern: "/api/ping",
-	}),
-);
+const reply = await Effect.runPromise(api.callApiEndpoint(ping()));
 if (reply.kind === "success") console.log(reply.output.status);
 ```
 

@@ -1,7 +1,8 @@
 import * as Effect from "effect/Effect";
 import * as Result from "effect/Result";
+import type { BrowserNavigationHost } from "./host.ts";
 import { rememberRefreshFamilies } from "./refresh.ts";
-import type { RendererNeutralViewDef } from "./views.ts";
+import type { RuntimeViewDef } from "./views.ts";
 import { checkRendererNeutralView } from "./views.ts";
 
 /*
@@ -53,7 +54,7 @@ export function selectView<View extends { readonly pattern: string }>(input: {
 export function validateView(input: {
 	readonly view: unknown;
 	readonly pattern: string;
-}): Result.Result<RendererNeutralViewDef, string> {
+}): Result.Result<RuntimeViewDef, string> {
 	if (!checkRendererNeutralView(input.view)) {
 		return Result.fail(`Invalid view for ${input.pattern}.`);
 	}
@@ -87,12 +88,21 @@ export function importDynamicModule(url: string): Promise<unknown> {
 	return import(/* @vite-ignore */ url);
 }
 
+type ModuleLoader = BrowserNavigationHost<unknown>["loadModule"];
+
+export function selectModuleLoader<MountTarget>(
+	host: BrowserNavigationHost<MountTarget>,
+	loadModuleFn: ModuleLoader | undefined,
+): ModuleLoader {
+	return loadModuleFn ?? ((url) => host.loadModule(url));
+}
+
 /** Loads a position's module and selects the view that has the position's pattern. */
 export function loadView(input: {
 	readonly url: string;
 	readonly pattern: string;
-	readonly loadModuleFn?: (url: string) => Promise<unknown>;
-}): Effect.Effect<RendererNeutralViewDef, ModuleLoadError> {
+	readonly loadModuleFn?: ModuleLoader;
+}): Effect.Effect<RuntimeViewDef, ModuleLoadError> {
 	const loadModule = input.loadModuleFn ?? importDynamicModule;
 	return Effect.gen(function* () {
 		const imported = yield* Effect.tryPromise({

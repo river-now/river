@@ -1,6 +1,2 @@
 packages:
     - "packages/*"
-
-minimumReleaseAgeExclude:
-    - "effect@4.2.1"
-    - "@effect/atom-react@4.2.1"

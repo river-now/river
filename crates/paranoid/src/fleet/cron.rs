@@ -8,7 +8,7 @@ use std::time::Duration;
 use primitives_rs::time::sleep_for;
 
 use crate::db::Database;
-use crate::error::{ClaimRelease, ParanoidError, ParanoidErrorKind, TaskError};
+use crate::error::{ParanoidError, ParanoidErrorKind, TaskClaimRelease, TaskError};
 use crate::fleet::lease::{
 	LeaseClaimBackend, PgLease, PgLeaseAcquireWaitOptions, PgLeaseHolder, PgLeaseRunOptions,
 };
@@ -222,11 +222,8 @@ impl PgCron {
 					PgCronTaskErrorAction::Continue => {}
 					PgCronTaskErrorAction::ReleaseLeadership => break TenureEnd::Ended,
 					PgCronTaskErrorAction::Stop => {
-						let settlement = guard.release().await;
-						return TenureEnd::TaskStopped {
-							error,
-							release: settlement.release,
-						};
+						let (_, release) = guard.release_with_error().await;
+						return TenureEnd::TaskStopped { error, release };
 					}
 				}
 			}
@@ -263,7 +260,7 @@ impl fmt::Debug for PgCron {
 
 enum TenureEnd<E> {
 	Stopped,
-	TaskStopped { error: E, release: ClaimRelease },
+	TaskStopped { error: E, release: TaskClaimRelease },
 	Ended,
 }
 

@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use http::Method;
 use http::request::Parts;
-use primitives_rs::async_work::memoized_tasks::TaskCtx;
+use primitives_rs::async_work::memoized_tasks::TaskScope;
 
 use crate::build_output::{CspSources, StaticPublicAssets};
 use crate::document::DocumentRules;
@@ -19,6 +19,8 @@ use crate::{declarations::ApiEndpointKind, href::PageHrefs};
 /// The request facts that every handler of one request shares.
 #[derive(Clone)]
 pub(crate) struct RequestFacts {
+	pub(crate) conditional_request: crate::ConditionalRequest,
+	pub(crate) checks: Arc<crate::access::Checks>,
 	pub(crate) target_resolver: Arc<dyn ResolveTarget>,
 	pub(crate) request_parts: Arc<Parts>,
 	pub(crate) middleware_extensions: Arc<http::Extensions>,
@@ -72,11 +74,11 @@ pub enum PageRenderMode {
 /// an asset preload request names in `vorma-assets`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RequestedBuild {
-	/// The browser client's build ID. A request from another build than the
-	/// server's gets the build-skew answer.
+	/// The browser client's build ID. A raw page request requires an exact
+	/// build match. A typed page request can name another build if the
+	/// protocol, page, and runtime versions match.
 	Named(String),
-	/// The value `_`, which names no build: the request gets the payload
-	/// whatever the server's build is.
+	/// The value `_` requests a payload without specifying a build.
 	Unnamed,
 }
 
@@ -151,7 +153,7 @@ pub struct MatchedPage {
 #[derive(Clone, Debug)]
 pub struct PatternMatch {
 	pub(crate) pattern: String,
-	pub(crate) decoded_match: DecodedMatch,
+	pub(crate) decoded_match: Result<DecodedMatch, vorma_contract::PathWireError>,
 }
 
 impl PatternMatch {
@@ -164,7 +166,7 @@ impl PatternMatch {
 	) -> Self {
 		Self {
 			pattern: pattern.into(),
-			decoded_match: DecodedMatch::new(params, splat_values),
+			decoded_match: Ok(DecodedMatch::new(params, splat_values)),
 		}
 	}
 
@@ -192,7 +194,7 @@ impl MatchedPage {
 		self.pattern_matches
 			.iter()
 			.find(|pattern_match| pattern_match.pattern == pattern)
-			.map(|pattern_match| Params::from_decoded_match(pattern_match.decoded_match.clone()))
+			.map(|pattern_match| Params::from_decoded_match(pattern_match.decoded_match.clone()?))
 			.transpose()
 	}
 
@@ -205,17 +207,24 @@ impl MatchedPage {
 /// The API endpoint that Vorma matched for a request.
 #[derive(Clone, Debug)]
 pub struct MatchedApiEndpoint {
+	/// Revision of this operation, independent of shared reply semantics.
+	pub semantic_revision: Option<std::num::NonZeroU64>,
+	/// The selected endpoint contract, including for ordinary callers.
+	pub version: http::HeaderValue,
+	/// The selected endpoint's admission and cache requirements.
+	pub request_policy: crate::EndpointRequestPolicy,
 	/// How the endpoint returns its output.
 	pub response_kind: crate::ApiEndpointResponseKind,
-	/// An untrusted replay cursor supplied by a stream consumer, if present.
-	pub last_event_id: Option<String>,
+	/// An untrusted replay cursor supplied by a stream consumer. Middleware can
+	/// inspect malformed input before Vorma enforces the selected transport.
+	pub last_event_id: Result<Option<String>, crate::InvalidLastEventId>,
 	/// How the browser treats a call to the endpoint.
 	pub kind: ApiEndpointKind,
 	/// The endpoint's declared method. A `HEAD` request has the method `GET`.
 	pub method: Method,
 	/// The endpoint's pattern as written.
 	pub pattern: &'static str,
-	pub(crate) decoded_match: DecodedMatch,
+	pub(crate) decoded_match: Result<DecodedMatch, vorma_contract::PathWireError>,
 }
 
 impl MatchedApiEndpoint {
@@ -226,17 +235,21 @@ impl MatchedApiEndpoint {
 	pub fn new(
 		kind: ApiEndpointKind,
 		method: Method,
+		version: http::HeaderValue,
 		pattern: &'static str,
 		params: Vec<(String, String)>,
 		splat_values: Vec<String>,
 	) -> Self {
 		Self {
 			response_kind: crate::ApiEndpointResponseKind::Json,
-			last_event_id: None,
+			version,
+			request_policy: crate::EndpointRequestPolicy::default(),
+			semantic_revision: None,
+			last_event_id: Ok(None),
 			kind,
 			method,
 			pattern,
-			decoded_match: DecodedMatch::new(params, splat_values),
+			decoded_match: Ok(DecodedMatch::new(params, splat_values)),
 		}
 	}
 
@@ -246,7 +259,7 @@ impl MatchedApiEndpoint {
 		&self,
 	) -> Result<Option<Params>, ParamDecodeError> {
 		(Params::PATTERN == self.pattern)
-			.then(|| Params::from_decoded_match(self.decoded_match.clone()))
+			.then(|| Params::from_decoded_match(self.decoded_match.clone()?))
 			.transpose()
 	}
 }
@@ -267,9 +280,9 @@ pub struct TaskMiddlewareCtx<State> {
 	/// arrived, and the host server still sees the raw request. For an
 	/// endpoint call, the URI is as it arrived.
 	pub request_parts: Arc<Parts>,
-	/// The request's task context, which the request's task middleware and
-	/// handlers share.
-	pub task_ctx: TaskCtx<State>,
+	/// The request's task scope. Vorma starts a fresh scope when it binds
+	/// an authorized caller after middleware.
+	pub task_ctx: TaskScope<State>,
 	/// Each static public asset's published URL by its source file name.
 	pub static_public_assets: Arc<StaticPublicAssets>,
 	/// Turns page targets into hrefs.
@@ -299,7 +312,9 @@ impl<State> TaskMiddlewareCtx<State> {
 }
 
 /// What a server view loader receives.
-pub struct ServerViewLoaderCtx<State, Params, Input> {
+pub struct ServerViewLoaderCtx<State, Params, Input, G = ()> {
+	/// The grant from this operation's access policy. Public operations receive `()`.
+	pub grant: G,
 	/// The state of the task runtime that the application gave to
 	/// [`crate::LoadedApp::service`].
 	pub state: Arc<State>,
@@ -325,9 +340,9 @@ pub struct ServerViewLoaderCtx<State, Params, Input> {
 	/// Typed request-scoped values attached by [`crate::TaskMiddleware`] via
 	/// [`Continue::set_extension`](crate::Continue::set_extension).
 	pub middleware_extensions: Arc<http::Extensions>,
-	/// The request's task context, which the request's task middleware and
-	/// handlers share.
-	pub task_ctx: TaskCtx<State>,
+	/// The request's task scope. Vorma starts a fresh scope when it binds
+	/// an authorized caller after middleware.
+	pub task_ctx: TaskScope<State>,
 	/// Each static public asset's published URL by its source file name.
 	pub static_public_assets: Arc<StaticPublicAssets>,
 	/// Turns page targets into hrefs.
@@ -339,7 +354,7 @@ pub struct ServerViewLoaderCtx<State, Params, Input> {
 	pub latest_known_client_build_id: String,
 }
 
-impl<State, Params, Input> ServerViewLoaderCtx<State, Params, Input> {
+impl<State, Params, Input, G> ServerViewLoaderCtx<State, Params, Input, G> {
 	/// Reads a typed request-scoped extension contributed by task middleware
 	/// (`Continue::set_extension`), falling back to the incoming request's
 	/// extensions (`request_parts.extensions`).
@@ -351,7 +366,9 @@ impl<State, Params, Input> ServerViewLoaderCtx<State, Params, Input> {
 }
 
 /// What a dedicated not-found view loader receives.
-pub struct ServerNotFoundLoaderCtx<State> {
+pub struct ServerNotFoundLoaderCtx<State, G = ()> {
+	/// The grant from this operation's access policy. Public operations receive `()`.
+	pub grant: G,
 	/// The state of the task runtime that the application gave to
 	/// [`crate::LoadedApp::service`] or [`crate::LoadedApp::not_found_service`].
 	pub state: Arc<State>,
@@ -369,9 +386,9 @@ pub struct ServerNotFoundLoaderCtx<State> {
 	/// Typed request-scoped values attached by [`crate::TaskMiddleware`] via
 	/// [`Continue::set_extension`](crate::Continue::set_extension).
 	pub middleware_extensions: Arc<http::Extensions>,
-	/// The request's task context, which the request's task middleware and
-	/// handlers share.
-	pub task_ctx: TaskCtx<State>,
+	/// The request's task scope. Vorma starts a fresh scope when it binds
+	/// an authorized caller after middleware.
+	pub task_ctx: TaskScope<State>,
 	/// Each static public asset's published URL by its source file name.
 	pub static_public_assets: Arc<StaticPublicAssets>,
 	/// Turns page targets into hrefs.
@@ -383,7 +400,7 @@ pub struct ServerNotFoundLoaderCtx<State> {
 	pub latest_known_client_build_id: String,
 }
 
-impl<State> ServerNotFoundLoaderCtx<State> {
+impl<State, G> ServerNotFoundLoaderCtx<State, G> {
 	/// Reads a typed request-scoped extension contributed by task middleware
 	/// (`Continue::set_extension`), falling back to the incoming request's
 	/// extensions (`request_parts.extensions`).
@@ -395,7 +412,16 @@ impl<State> ServerNotFoundLoaderCtx<State> {
 }
 
 /// What an API endpoint receives.
-pub struct ApiEndpointCtx<State, Params, Input> {
+pub struct ApiEndpointCtx<State, Params, Input, G = ()> {
+	/// Verified request and middleware metadata for conditional GETs.
+	/// In direct handler tests use the default to require the full output.
+	pub conditional_request: crate::ConditionalRequest,
+	/// The grant from this operation's access policy. Public operations receive `()`.
+	pub grant: G,
+	/// The exact declared version selected for this request.
+	pub version: http::HeaderValue,
+	/// The selected endpoint's admission and cache requirements.
+	pub request_policy: crate::EndpointRequestPolicy,
 	/// Untrusted replay cursor on a stream request. Validate its meaning and authority before use.
 	pub last_event_id: Option<String>,
 	/// The state of the task runtime that the application gave to
@@ -413,9 +439,9 @@ pub struct ApiEndpointCtx<State, Params, Input> {
 	/// Typed request-scoped values attached by [`crate::TaskMiddleware`] via
 	/// [`Continue::set_extension`](crate::Continue::set_extension).
 	pub middleware_extensions: Arc<http::Extensions>,
-	/// The request's task context, which the request's task middleware and
-	/// handlers share.
-	pub task_ctx: TaskCtx<State>,
+	/// The request's task scope. Vorma starts a fresh scope when it binds
+	/// an authorized caller after middleware.
+	pub task_ctx: TaskScope<State>,
 	/// Each static public asset's published URL by its source file name.
 	pub static_public_assets: Arc<StaticPublicAssets>,
 	/// Turns page targets into hrefs.
@@ -426,7 +452,7 @@ pub struct ApiEndpointCtx<State, Params, Input> {
 	pub requested_client_build_id: Option<String>,
 }
 
-impl<State, Params, Input> ApiEndpointCtx<State, Params, Input> {
+impl<State, Params, Input, G> ApiEndpointCtx<State, Params, Input, G> {
 	/// Reads a typed request-scoped extension contributed by task middleware
 	/// (`Continue::set_extension`), falling back to the incoming request's
 	/// extensions (`request_parts.extensions`).
@@ -453,7 +479,7 @@ impl RequestFacts {
 	pub(crate) fn to_task_middleware_ctx<State>(
 		&self,
 		state: Arc<State>,
-		task_ctx: TaskCtx<State>,
+		task_ctx: TaskScope<State>,
 	) -> TaskMiddlewareCtx<State> {
 		TaskMiddlewareCtx {
 			state,
@@ -468,10 +494,10 @@ impl RequestFacts {
 		}
 	}
 
-	pub(crate) fn to_server_view_loader_ctx<State, Params, Input>(
+	pub(crate) fn to_server_view_loader_ctx<State, Params, Input, G>(
 		&self,
-		handler_facts: HandlerFacts<State, Params, Input>,
-	) -> ServerViewLoaderCtx<State, Params, Input> {
+		handler_facts: HandlerFacts<State, Params, Input, G>,
+	) -> ServerViewLoaderCtx<State, Params, Input, G> {
 		let RequestKind::Page {
 			matched,
 			mode: PageRequestMode::Render(mode),
@@ -482,6 +508,7 @@ impl RequestFacts {
 			unreachable!("only a rendered page request invokes server view loaders");
 		};
 		ServerViewLoaderCtx {
+			grant: handler_facts.grant,
 			matched_page: matched.clone(),
 			page_render_mode: mode.clone(),
 			state: handler_facts.state,
@@ -498,11 +525,12 @@ impl RequestFacts {
 		}
 	}
 
-	pub(crate) fn to_server_not_found_loader_ctx<State>(
+	pub(crate) fn to_server_not_found_loader_ctx<State, G>(
 		&self,
+		grant: G,
 		state: Arc<State>,
-		task_ctx: TaskCtx<State>,
-	) -> ServerNotFoundLoaderCtx<State> {
+		task_ctx: TaskScope<State>,
+	) -> ServerNotFoundLoaderCtx<State, G> {
 		let RequestKind::Page {
 			matched,
 			mode: PageRequestMode::Render(mode),
@@ -513,6 +541,7 @@ impl RequestFacts {
 			unreachable!("only a rendered page request invokes a not-found view loader");
 		};
 		ServerNotFoundLoaderCtx {
+			grant,
 			matched_page: matched.clone(),
 			page_render_mode: mode.clone(),
 			state,
@@ -526,15 +555,22 @@ impl RequestFacts {
 		}
 	}
 
-	pub(crate) fn to_api_endpoint_ctx<State, Params, Input>(
+	pub(crate) fn to_api_endpoint_ctx<State, Params, Input, G>(
 		&self,
-		handler_facts: HandlerFacts<State, Params, Input>,
-	) -> ApiEndpointCtx<State, Params, Input> {
+		handler_facts: HandlerFacts<State, Params, Input, G>,
+	) -> ApiEndpointCtx<State, Params, Input, G> {
+		let RequestKind::ApiEndpoint { matched, .. } = &self.kind else {
+			unreachable!("endpoint context requires an endpoint request")
+		};
 		ApiEndpointCtx {
-			last_event_id: match &self.kind {
-				RequestKind::ApiEndpoint { matched, .. } => matched.last_event_id.clone(),
-				_ => unreachable!("endpoint context requires an endpoint request"),
-			},
+			conditional_request: self.conditional_request.clone(),
+			grant: handler_facts.grant,
+			version: matched.version.clone(),
+			request_policy: matched.request_policy,
+			last_event_id: matched
+				.last_event_id
+				.clone()
+				.expect("validated stream cursor"),
 			state: handler_facts.state,
 			params: handler_facts.params,
 			input: handler_facts.input,
@@ -551,10 +587,11 @@ impl RequestFacts {
 }
 
 /// The facts of one server view loader or API endpoint invocation that differ by handler.
-pub(crate) struct HandlerFacts<State, Params, Input> {
+pub(crate) struct HandlerFacts<State, Params, Input, G> {
+	pub(crate) grant: G,
 	pub(crate) state: Arc<State>,
 	pub(crate) params: Params,
 	pub(crate) input: Input,
 	pub(crate) pattern: &'static str,
-	pub(crate) task_ctx: TaskCtx<State>,
+	pub(crate) task_ctx: TaskScope<State>,
 }

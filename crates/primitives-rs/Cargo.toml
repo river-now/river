@@ -1,6 +1,6 @@
 [package]
 name = "primitives-rs"
-version = "0.0.1-pre.18"
+version = "0.0.1-pre.19"
 edition = "2024"
 rust-version = "1.94"
 license = "MIT OR Apache-2.0"
@@ -192,8 +192,10 @@ sse = [
 	"tokio/sync",
 	"tokio-time",
 ]
+state-machine = []
 tasks = [
 	"coherence",
+	"secret-bytes",
 	"dep:futures-util",
 	"dep:tokio",
 	"dep:tokio-util",
@@ -303,7 +305,7 @@ poly1305 = { version = "0.9.1", optional = true, default-features = false, featu
 polyval = { version = "0.7.3", optional = true, default-features = false, features = [
 	"zeroize",
 ] }
-primitives-rs-macros = { path = "../primitives-rs-macros", version = "=0.0.1-pre.18", optional = true }
+primitives-rs-macros = { path = "../primitives-rs-macros", version = "=0.0.1-pre.19", optional = true }
 rand_core = { version = "0.10.1", optional = true }
 rusqlite = { version = "0.43.0", optional = true, features = [
 	"bundled",
@@ -411,6 +413,7 @@ features = [
 	"sqlite-records",
 	"sqlite-transactions",
 	"sse",
+	"state-machine",
 	"tasks",
 	"tokio-time",
 	"totp",

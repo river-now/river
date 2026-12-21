@@ -97,6 +97,11 @@ impl DecodedMatch {
 /// Failure to decode a matched pattern's parameters into its typed struct.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ParamDecodeError {
+	/// A matched segment was not a valid path parameter or splat value.
+	InvalidPath {
+		/// Why the segment could not be decoded.
+		detail: String,
+	},
 	/// A params struct names a param that its pattern match does not have.
 	Missing {
 		/// Parameter name that was absent from the match.
@@ -111,9 +116,17 @@ pub enum ParamDecodeError {
 	},
 }
 
+impl ParamDecodeError {
+	// A missing declared parameter is a server configuration error.
+	pub(crate) fn is_invalid_input(&self) -> bool {
+		matches!(self, Self::Invalid { .. } | Self::InvalidPath { .. })
+	}
+}
+
 impl fmt::Display for ParamDecodeError {
 	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
 		match self {
+			Self::InvalidPath { detail } => formatter.write_str(detail),
 			Self::Missing { name } => {
 				write!(formatter, "the matched pattern has no {name:?} param")
 			}
@@ -125,3 +138,11 @@ impl fmt::Display for ParamDecodeError {
 }
 
 impl std::error::Error for ParamDecodeError {}
+
+impl From<vorma_contract::PathWireError> for ParamDecodeError {
+	fn from(error: vorma_contract::PathWireError) -> Self {
+		Self::InvalidPath {
+			detail: error.to_string(),
+		}
+	}
+}

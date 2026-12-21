@@ -2,11 +2,14 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Atom from "effect/reactivity/Atom";
 import * as Result from "effect/Result";
+import * as Scope from "effect/Scope";
 import * as UiAtom from "effect/ui/UiAtom";
 import {
-	linkStateAtomFamily,
+	coreStateAtom,
+	readLinkSnapshot,
 	patternMatchAtomFamily,
 } from "../engine/atoms.ts";
+import type { ClientCtx } from "../engine/ctx.ts";
 import type { AppContract, RuntimeApp } from "../engine/generated-types.ts";
 import {
 	buildSkewAtom,
@@ -25,13 +28,16 @@ import type {
 	LinkStateRules,
 	NavTarget,
 } from "../engine/public-client.ts";
+import { checkScopeClosed } from "../engine/runtime.ts";
+import { notifyObserver } from "../engine/state.ts";
 import {
 	activeThemeAtom,
 	themeAtom,
 	ThemeUnavailableError,
 } from "../engine/theme.ts";
 import type { ThemePreference } from "../engine/theme.ts";
-import { committedFrameAtom, makeLinkAtomKey } from "../ui-adapter/index.ts";
+import { projectUiAdapterFrame } from "../engine/ui-adapter-api.ts";
+import { makeLinkAtomKey } from "../ui-adapter/index.ts";
 import type {
 	UiAdapterFrame,
 	LinkAtomKey,
@@ -59,6 +65,42 @@ export const effectUiAdapterCtxAtom: Atom.Writable<
 	Atom.keepAlive,
 );
 
+/** The adapter owns its registry slot only for its mount's lifetime. */
+export function mountEffectUiAdapterCtx(
+	ctx: ClientCtx,
+	scope: Scope.Scope,
+	adapter: EffectUiAdapterCtx,
+): void {
+	function requireActiveMount(): void {
+		if (ctx.decisions.lifecycle === "disposed" || checkScopeClosed(scope)) {
+			throw new Error(
+				"Cannot mount Effect UI on a disposed Vorma client.",
+			);
+		}
+	}
+	requireActiveMount();
+	const { registry } = ctx;
+	if (Option.isSome(registry.get(effectUiAdapterCtxAtom))) {
+		throw new Error("An Effect UI adapter already owns this AtomRegistry.");
+	}
+	// Creating the registry node can invoke an observer that ends the session.
+	requireActiveMount();
+	Effect.runSync(
+		Scope.addFinalizer(
+			scope,
+			Effect.sync(() => {
+				notifyObserver(ctx, () =>
+					registry.set(effectUiAdapterCtxAtom, Option.none()),
+				);
+			}),
+		),
+	);
+	notifyObserver(ctx, () =>
+		registry.set(effectUiAdapterCtxAtom, Option.some(adapter)),
+	);
+	requireActiveMount();
+}
+
 /** Internal `UiAtom.share` exposing `effectUiAdapterCtxAtom` to `Link`. */
 export const VormaUiAdapterCtxShared = UiAtom.share(effectUiAdapterCtxAtom, {
 	name: EFFECT_UI_CONTRACT.sharedKeyNames.uiAdapterCtx,
@@ -66,7 +108,7 @@ export const VormaUiAdapterCtxShared = UiAtom.share(effectUiAdapterCtxAtom, {
 
 /** Internal `UiAtom.share` exposing the committed frame revision to `VormaFrameOutlet`. */
 const committedFrameRevisionAtom = Atom.readable(
-	(get) => get(committedFrameAtom)?.revision,
+	(get) => get(coreStateAtom).frame?.revision,
 );
 
 export const VormaCommittedFrameRevision = UiAtom.share(
@@ -76,7 +118,7 @@ export const VormaCommittedFrameRevision = UiAtom.share(
 	},
 );
 
-/** Per-position slice read by `VormaPositionOutlet` so unchanged ancestor layouts do not re-render on child navigations. */
+/** `VormaPositionOutlet` reads one position so that unchanged ancestor layouts do not re-render on child navigations. */
 export type PositionSlotSnapshot = {
 	readonly revision: number;
 	readonly entry: RouteEntry | undefined;
@@ -113,7 +155,7 @@ const positionSlotAtomFamily = Atom.family((key: PositionSlotKey) => {
 		// Only the atom compares slots. Give the renderer a stable reader so
 		// Effect UI never traverses the view and scope graphs for equality.
 		Atom.readable((get): (() => PositionSlotSnapshot) => {
-			const frame = get(committedFrameAtom);
+			const frame = projectUiAdapterFrame(get(coreStateAtom).frame);
 			if (frame === undefined) {
 				return () => EMPTY_POSITION_SLOT;
 			}
@@ -210,10 +252,9 @@ const invalidLinkStateAtomFamily = Atom.family((msg: string) => {
 });
 
 const validLinkStateResultAtomFamily = Atom.family((key: LinkAtomKey) => {
-	const stateAtom = linkStateAtomFamily(key);
 	return Atom.readable(
 		(get): Result.Result<LinkState, InvalidTargetError> => {
-			return Result.succeed(get(stateAtom));
+			return Result.succeed(readLinkSnapshot(get, key).state);
 		},
 	).pipe(Atom.withEquality(equalsLinkStateResult));
 });

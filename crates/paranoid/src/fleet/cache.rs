@@ -176,6 +176,7 @@ impl fmt::Debug for CacheWriter {
 pub struct PgCoalescingCache<T, C, Mode = CacheWriter> {
 	ctx: Arc<RuntimeContext>,
 	key: CoalescingCacheKey,
+	local_key: Option<CoalescingCacheKey>,
 	schema: Arc<StateSchema<T, C>>,
 	mode: Mode,
 }
@@ -185,6 +186,7 @@ impl<T, C, Mode: Clone> Clone for PgCoalescingCache<T, C, Mode> {
 		Self {
 			ctx: Arc::clone(&self.ctx),
 			key: self.key.clone(),
+			local_key: self.local_key.clone(),
 			schema: Arc::clone(&self.schema),
 			mode: self.mode.clone(),
 		}
@@ -211,6 +213,7 @@ impl<T, C> PgCoalescingCache<T, C, CacheReader> {
 		Ok(Self {
 			ctx,
 			key,
+			local_key: None,
 			schema,
 			mode: CacheReader,
 		})
@@ -218,9 +221,16 @@ impl<T, C> PgCoalescingCache<T, C, CacheReader> {
 }
 
 impl<T, C, Mode> PgCoalescingCache<T, C, Mode> {
+	pub(crate) fn bind_scope(mut self, name: String) -> Result<Self, InvalidInputError> {
+		let physical = CoalescingCacheKey(name);
+		cache_lease_key(&physical, &[])?;
+		self.local_key = Some(std::mem::replace(&mut self.key, physical));
+		Ok(self)
+	}
+
 	/// Returns the cache's key.
 	pub fn key(&self) -> &CoalescingCacheKey {
-		&self.key
+		self.local_key.as_ref().unwrap_or(&self.key)
 	}
 
 	/// Reads one entry's value when it is stored and fresh (1 LEFT JOIN SELECT). Grants nothing.
@@ -234,11 +244,7 @@ impl<T, C, Mode> PgCoalescingCache<T, C, Mode> {
 		S: AsRef<str>,
 		I: IntoIterator<Item = S>,
 	{
-		let _work = self
-			.ctx
-			.lifecycle
-			.enter_work()
-			.ok_or_else(ParanoidError::runtime_stopped)?;
+		let _work = self.ctx.lifecycle.enter_database_work(&database)?;
 		let validated_parts = validated_cache_key_parts(key_parts)?;
 		let entry_key = cache_lease_key(&self.key, &validated_parts)?;
 		let cache_key = &self.key;
@@ -249,7 +255,9 @@ impl<T, C, Mode> PgCoalescingCache<T, C, Mode> {
 			read_native_cache_entry(ctx, pool, cache_key, &entry_key).await?
 		} else {
 			ctx.read(database, c::CACHE_FETCH_LABEL, async |tx| {
-				if let Some(v1_entry) = fetch_cache_in_v1(
+				if cache_key.scoped_name().is_some() {
+					tx.storage_mode().require_v2_storage()?;
+				} else if let Some(v1_entry) = fetch_cache_in_v1(
 					tx,
 					ctx,
 					cache_key.as_str(),
@@ -265,7 +273,8 @@ impl<T, C, Mode> PgCoalescingCache<T, C, Mode> {
 				}
 				// Backfill moves each row from legacy to native storage in one transaction.
 				// Read the source first so that a move between statements cannot hide the row.
-				let (legacy_epoch, legacy_entry) = if tx.storage_mode() == RuntimeMode::V2Migrating
+				let (legacy_epoch, legacy_entry) = if cache_key.scoped_name().is_none()
+					&& tx.storage_mode() == RuntimeMode::V2Migrating
 				{
 					let epoch =
 						read_v1_cache_epoch_for_migrating(tx, &ctx.v1_layout, cache_key.as_str())
@@ -322,6 +331,7 @@ impl<T, C> PgCoalescingCache<T, C> {
 		Ok(Self {
 			ctx,
 			key: config.key,
+			local_key: None,
 			schema: config.schema,
 			mode: CacheWriter {
 				fills,
@@ -343,11 +353,7 @@ impl<T, C> PgCoalescingCache<T, C> {
 		S: AsRef<str>,
 		I: IntoIterator<Item = S>,
 	{
-		let _work = self
-			.ctx
-			.lifecycle
-			.enter_work()
-			.ok_or_else(ParanoidError::runtime_stopped)?;
+		let _work = self.ctx.lifecycle.enter_database_work(&database)?;
 		let validated_parts = validated_cache_key_parts(key_parts)?;
 		let entry_key = cache_lease_key(&self.key, &validated_parts)?;
 		let cache_key = &self.key;
@@ -356,6 +362,10 @@ impl<T, C> PgCoalescingCache<T, C> {
 			database,
 			c::CACHE_EVICT_LABEL,
 			async |tx| {
+				if cache_key.scoped_name().is_some() {
+					tx.storage_mode().require_v2_storage()?;
+					return Ok(None);
+				}
 				if let Some(deleted) =
 					delete_cache_entry_in_v1(tx, ctx, cache_key.as_str(), &validated_parts).await?
 				{
@@ -398,11 +408,7 @@ impl<T, C> PgCoalescingCache<T, C> {
 		S: AsRef<str>,
 		I: IntoIterator<Item = S>,
 	{
-		let _work = self
-			.ctx
-			.lifecycle
-			.enter_work()
-			.ok_or_else(ParanoidError::runtime_stopped)?;
+		let _work = self.ctx.lifecycle.enter_database_work(&database)?;
 		let parts = validated_cache_key_parts(key_parts)?;
 		let lease = cache_lease_key(&self.key, &parts)?;
 		let ctx = &self.ctx;
@@ -413,7 +419,7 @@ impl<T, C> PgCoalescingCache<T, C> {
 						"Single-entry invalidation requires V2 cutover because V1 writers cannot enforce it.",
 					));
 				}
-				RuntimeMode::V2Migrating => {
+				RuntimeMode::V2Migrating if self.key.scoped_name().is_none() => {
 					lazy_migrate_cache_entry(tx, ctx, self.key.as_str(), &parts).await?;
 					crate::upgrade::from_v1::fleet::lazy_migrate_lease(
 						tx,
@@ -425,7 +431,7 @@ impl<T, C> PgCoalescingCache<T, C> {
 					)
 					.await?;
 				}
-				RuntimeMode::V2Native => {}
+				RuntimeMode::V2Native | RuntimeMode::V2Migrating => {}
 			}
 			invalidate_entry_v2(tx, &ctx.layout, &self.key, &lease).await
 		})
@@ -440,17 +446,17 @@ impl<T, C> PgCoalescingCache<T, C> {
 		&self,
 		database: impl Database<Write>,
 	) -> Result<(), ParanoidError> {
-		let _work = self
-			.ctx
-			.lifecycle
-			.enter_work()
-			.ok_or_else(ParanoidError::runtime_stopped)?;
+		let _work = self.ctx.lifecycle.enter_database_work(&database)?;
 		let ctx = &self.ctx;
 		let key = &self.key;
 		ctx.write_single(
 			database,
 			c::CACHE_INVALIDATE_ALL_LABEL,
 			async |tx| {
+				if key.scoped_name().is_some() {
+					tx.storage_mode().require_v2_storage()?;
+					return Ok(None);
+				}
 				if invalidate_all_cache_in_v1(tx, ctx, key.as_str())
 					.await?
 					.is_some()
@@ -845,6 +851,10 @@ impl ClaimBackend for CacheClaimBackend {
 			&ctx.app_pool,
 			c::CACHE_FETCH_LABEL,
 			async |tx| {
+				if cache_key.scoped_name().is_some() {
+					tx.storage_mode().require_v2_storage()?;
+					return Ok(None);
+				}
 				if let Some(v1_outcome) = try_acquire_cache_in_v1(
 					tx,
 					ctx,
@@ -950,6 +960,10 @@ impl ClaimBackend for CacheClaimBackend {
 			&ctx.background_pool,
 			c::CACHE_PUBLISH_LABEL,
 			async |tx| {
+				if cache_key.scoped_name().is_some() {
+					tx.storage_mode().require_v2_storage()?;
+					return Ok(None);
+				}
 				if tx.storage_mode() == RuntimeMode::V1Coexisting {
 					return Ok(Some(
 						publish_cache_and_release_in_v1(

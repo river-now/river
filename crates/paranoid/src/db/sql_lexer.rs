@@ -246,6 +246,7 @@ pub(crate) const fn step_lexeme(
 				ProtectedKind::LineComment => LexemeKind::LineComment,
 				ProtectedKind::StringLiteral
 				| ProtectedKind::QuotedIdentifier
+				| ProtectedKind::UnicodeIdentifier
 				| ProtectedKind::BlockComment
 				| ProtectedKind::DollarQuotedString { .. } => LexemeKind::Protected,
 			};
@@ -320,6 +321,7 @@ pub(crate) const fn scan_template_fragment(
 #[derive(Clone, Copy)]
 enum ProtectedKind {
 	StringLiteral,
+	UnicodeIdentifier,
 	QuotedIdentifier,
 	LineComment,
 	BlockComment,
@@ -349,6 +351,13 @@ const fn classify_byte(
 ) -> ByteClassification {
 	match bytes[index] {
 		b'\'' => ByteClassification::Protected(ProtectedKind::StringLiteral),
+		b'U' | b'u'
+			if !matches!(code_end, CodeEnd::Identifier | CodeEnd::NumberWithLetter)
+				&& matches!(byte_at(bytes, index + 1), Some(b'&'))
+				&& matches!(byte_at(bytes, index + 2), Some(b'"')) =>
+		{
+			ByteClassification::Protected(ProtectedKind::UnicodeIdentifier)
+		}
 		b'"' => ByteClassification::Protected(ProtectedKind::QuotedIdentifier),
 		b'-' if matches!(byte_at(bytes, index + 1), Some(b'-')) => {
 			ByteClassification::Protected(ProtectedKind::LineComment)
@@ -401,6 +410,7 @@ const fn protected_end(
 			literal_mode,
 			saw_ordinary_string_backslash,
 		),
+		ProtectedKind::UnicodeIdentifier => quoted_identifier_end(bytes, start + 2),
 		ProtectedKind::QuotedIdentifier => quoted_identifier_end(bytes, start),
 		ProtectedKind::LineComment => Ok(line_comment_end(bytes, start)),
 		ProtectedKind::BlockComment => block_comment_end(bytes, start),
@@ -536,8 +546,8 @@ const fn block_comment_end(bytes: &[u8], start: usize) -> Result<usize, PgLexErr
 		if matches!(byte_at(bytes, index), Some(b'/'))
 			&& matches!(byte_at(bytes, index + 1), Some(b'*'))
 		{
-			// Each nesting increment consumes two bytes of `bytes`, whose length is bounded by
-			// `isize::MAX`, so `depth` can never overflow `usize`.
+			// Each increment consumes two bytes. A slice contains at most
+			// `isize::MAX` bytes, so `depth` cannot overflow `usize`.
 			depth += 1;
 			index += 2;
 		} else if matches!(byte_at(bytes, index), Some(b'*'))

@@ -9,6 +9,10 @@ export type NamedIdentifier =
 	| ESTree.TSThisParameter
 	| ESTree.PrivateIdentifier;
 
+export function withoutLeadingUnderscores(name: string): string {
+	return name.replace(/^_+/, "");
+}
+
 export function getPropertyName(
 	key: ESTree.PropertyKey,
 	computed: boolean,
@@ -20,6 +24,21 @@ export function getPropertyName(
 		return undefined;
 	}
 	return key;
+}
+
+export function unwrapExpression(node: ESTree.Expression): ESTree.Expression {
+	let expression = node;
+	while (
+		expression.type === "ParenthesizedExpression" ||
+		expression.type === "TSAsExpression" ||
+		expression.type === "TSSatisfiesExpression" ||
+		expression.type === "TSTypeAssertion" ||
+		expression.type === "TSNonNullExpression" ||
+		expression.type === "TSInstantiationExpression"
+	) {
+		expression = expression.expression;
+	}
+	return expression;
 }
 
 /**

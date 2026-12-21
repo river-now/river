@@ -4,7 +4,11 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Result from "effect/Result";
 import * as Scope from "effect/Scope";
-import { FETCH_CACHE_NO_STORE, SSE_MEDIA_TYPE } from "primitives-ts/__internal";
+import {
+	FETCH_CACHE_NO_STORE,
+	readSseChunk,
+	SSE_MEDIA_TYPE,
+} from "primitives-ts/__internal";
 import { createSseParser } from "primitives-ts/http/sse";
 import { HTTP_PROTOCOL } from "../protocol/contract.ts";
 import { checkLivePath } from "../protocol/wire.ts";
@@ -17,8 +21,10 @@ import {
 	responseMediaType,
 	sendPreparedRequest,
 } from "./http-transport.ts";
+import { matchesLiveWatch } from "./live-decisions.ts";
 import { registerWriteRevalidation } from "./revalidation.ts";
 import { closeScope } from "./runtime.ts";
+import { installClientEvent } from "./transitions.ts";
 
 const { live } = HTTP_PROTOCOL.coherence;
 const INITIAL_RETRY_MILLIS = 1000;
@@ -42,38 +48,54 @@ type Delivery =
 function subscribe(
 	ctx: ClientCtx,
 	subscription: Subscription,
-	onAcceptedFn: () => void,
+	owner: symbol,
 ): Effect.Effect<Delivery> {
 	return Effect.scoped(
 		Effect.gen(function* () {
 			const metadata = getBootMetadata(ctx);
 			const { requestHeaders, responseHeaders, fetch } = HTTP_PROTOCOL;
-			const request = new Request(
-				new URL(subscription.path, ctx.host.getCurrentHref()),
-				{
-					method: live.method,
-					cache: FETCH_CACHE_NO_STORE,
-					redirect: fetch.redirect.error,
-					headers: {
-						[requestHeaders.accept]: SSE_MEDIA_TYPE,
-						[requestHeaders.contentType]:
-							HTTP_PROTOCOL.mediaTypes.json,
-						[requestHeaders.coherence]: live.header,
-						[requestHeaders.clientBuildId]: metadata.clientBuildId,
-						[requestHeaders.protocolVersion]:
-							metadata.protocolVersion,
-						[requestHeaders.apiVersion]: metadata.apiVersion,
-						[requestHeaders.clientAcceptsRedirect]:
-							HTTP_PROTOCOL.headerFlagValue,
+			const prepared = Result.try(() => {
+				return new Request(
+					new URL(subscription.path, ctx.host.getCurrentHref()),
+					{
+						method: live.method,
+						cache: FETCH_CACHE_NO_STORE,
+						redirect: fetch.redirect.error,
+						headers: {
+							[requestHeaders.accept]: SSE_MEDIA_TYPE,
+							[requestHeaders.contentType]:
+								HTTP_PROTOCOL.mediaTypes.json,
+							[requestHeaders.coherence]: live.header,
+							[requestHeaders.clientBuildId]:
+								metadata.clientBuildId,
+							[requestHeaders.protocolVersion]:
+								metadata.protocolVersion,
+							[requestHeaders.apiVersion]: metadata.liveVersion,
+							[requestHeaders.clientAcceptsRedirect]:
+								HTTP_PROTOCOL.headerFlagValue,
+						},
+						body: subscription.body,
 					},
-					body: subscription.body,
-				},
-			);
+				);
+			});
+			if (Result.isFailure(prepared)) {
+				// A host can fail to supply its current location before any
+				// request exists. Retrying never needs to replace valid proofs.
+				reportFailure(ctx, "live-invalidation", prepared.failure);
+				return { kind: "retry" } as const;
+			}
 			const sent = yield* sendPreparedRequest(ctx, {
-				request,
+				request: prepared.success,
+				onBeforeFetchFn: () => {
+					const active = ctx.decisions.live;
+					return (
+						active.kind === "listening" &&
+						active.owner === owner &&
+						matchesLiveWatch(active.watch, readSubscription(ctx))
+					);
+				},
 				requestKind: "live-invalidation",
 				callId: undefined,
-				liveBody: subscription.body,
 				redirect: fetch.redirect.error,
 			});
 			if (sent.kind === "failed" || sent.response.status >= 500) {
@@ -81,7 +103,11 @@ function subscribe(
 			}
 			const { response } = sent;
 			const { headers, body } = response;
-			if (response.status === 403) {
+			if (
+				response.status === 401 ||
+				response.status === 403 ||
+				response.status === 404
+			) {
 				return { kind: "reauthorize" } as const;
 			}
 			if (
@@ -90,9 +116,17 @@ function subscribe(
 				headers.get(responseHeaders.protocolVersion) !==
 					metadata.protocolVersion ||
 				headers.get(responseHeaders.apiVersion) !==
-					metadata.apiVersion ||
-				headers.has(responseHeaders.apiVersionRejected) ||
-				headers.has(responseHeaders.buildSkew)
+					metadata.liveVersion ||
+				[
+					responseHeaders.apiVersionRejected,
+					responseHeaders.buildSkew,
+					responseHeaders.contractVersion,
+					responseHeaders.runtimeVersion,
+					responseHeaders.apiRedirectVersion,
+					responseHeaders.noOutput,
+					responseHeaders.coherenceToken,
+					responseHeaders.invalidated,
+				].some((field) => headers.has(field))
 			) {
 				return { kind: "refused" } as const;
 			}
@@ -102,6 +136,7 @@ function subscribe(
 			}
 			if (
 				redirect.kind === "invalid" ||
+				headers.has(responseHeaders.clientRedirectStatus) ||
 				body === null ||
 				responseMediaType(headers) !== SSE_MEDIA_TYPE ||
 				headers.get(responseHeaders.clientBuildId) !==
@@ -109,7 +144,15 @@ function subscribe(
 			) {
 				return { kind: "refused" } as const;
 			}
-			onAcceptedFn();
+			// A new denial after acceptance starts a separate authorization attempt.
+			installClientEvent(ctx, {
+				kind: "live",
+				event: {
+					kind: "accepted",
+					owner,
+					current: readSubscription(ctx),
+				},
+			});
 			const parser = Result.getOrThrow(
 				createSseParser({ maxFrameSize: live.maxFrameBytes }),
 			);
@@ -124,7 +167,7 @@ function subscribe(
 			);
 			while (true) {
 				const chunk = yield* Effect.result(
-					Effect.tryPromise(() => reader.read()),
+					readSseChunk(reader, (cause) => cause),
 				);
 				if (Result.isFailure(chunk) || chunk.success.done) {
 					return { kind: "retry" } as const;
@@ -162,27 +205,9 @@ function subscribe(
 	);
 }
 
-type PendingRetry = {
-	readonly kind: "awaiting-proofs";
-	readonly generation: ClientCtx["generation"];
-	readonly deniedBody: string;
-};
-
-type LiveState =
-	| { readonly kind: "idle" | "overflow" }
-	| {
-			readonly kind: "refused" | "reauthorizing";
-			readonly generation: ClientCtx["generation"];
-	  }
-	| PendingRetry
-	| {
-			readonly kind: "listening";
-			readonly subscription: Subscription;
-			readonly scope: Scope.Closeable;
-			retry: PendingRetry | undefined;
-	  };
-
-function readSubscription(ctx: ClientCtx): Subscription | "idle" | "overflow" {
+function readSubscription(
+	ctx: ClientCtx,
+): Subscription | "idle" | "overflow" | "invalid" {
 	const { lifecycle, frame, revalidation } = ctx.coreState;
 	if (
 		lifecycle !== "ready" ||
@@ -200,6 +225,9 @@ function readSubscription(ctx: ClientCtx): Subscription | "idle" | "overflow" {
 	if (tokens.length > live.maxTokens) {
 		return "overflow";
 	}
+	if (!checkLivePath(frame.coherence.livePath)) {
+		return "invalid";
+	}
 	const body = JSON.stringify(tokens);
 	return body.length > live.maxBytes
 		? "overflow"
@@ -210,181 +238,152 @@ function readSubscription(ctx: ClientCtx): Subscription | "idle" | "overflow" {
  * changes, close the old transport before replacement, and compare against
  * the current watch set before accepting even a late synchronous reply. */
 export function createLiveInvalidation(getCtxFn: () => ClientCtx): () => void {
-	let state: LiveState = { kind: "idle" };
 	let scheduled = false;
 	function synchronize(): void {
 		const ctx = getCtxFn();
-		if (
-			(state.kind === "refused" || state.kind === "reauthorizing") &&
-			state.generation === ctx.generation
-		) {
-			return;
-		}
 		const next = readSubscription(ctx);
-		if (state.kind === "listening") {
-			if (
-				typeof next === "object" &&
-				next.path === state.subscription.path &&
-				next.body === state.subscription.body
-			) {
-				return;
-			}
-			const previous = state;
-			state = previous.retry ?? { kind: "idle" };
-			closeScope(previous.scope);
+		// A watch change first detaches the old listener. Its abort handlers
+		// can change the proofs again before the replacement is chosen.
+		const generation = ctx.generation;
+		const previous = ctx.decisions.live;
+		const scope =
+			previous.kind === "listening"
+				? previous.scope
+				: Scope.forkUnsafe(generation.scope, "sequential");
+		const owner = Symbol();
+		const decision = installClientEvent(ctx, {
+			kind: "live",
+			event: { kind: "sync", scope, owner, current: next },
+		});
+		const current = ctx.decisions.live;
+		if (current.kind !== "listening" || current.scope !== scope) {
+			closeScope(scope);
 		}
-		const retry =
-			state.kind === "awaiting-proofs" &&
-			state.generation === ctx.generation
-				? state
-				: undefined;
-		if (
-			retry !== undefined &&
-			(next === "idle" ||
-				(typeof next === "object" && next.body === retry.deniedBody))
-		) {
+		if (decision === "resync") {
+			ctx.syncLiveInvalidation();
 			return;
 		}
-		if (typeof next === "string") {
-			if (next === "overflow" && state.kind !== "overflow") {
-				reportFailure(
-					ctx,
-					"live-invalidation",
-					new Error(
-						"The active data exceeds the live subscription limit.",
-					),
-				);
-			}
-			state = { kind: next };
-			return;
-		}
-		// A host may supply a pre-parsed page outside the wire reader.
-		if (!checkLivePath(next.path)) {
-			state = { kind: "refused", generation: ctx.generation };
+		if (decision === "overflow" || decision === "invalid") {
 			reportFailure(
 				ctx,
 				"live-invalidation",
-				new Error("Invalid live subscription path."),
+				new Error(
+					decision === "overflow"
+						? "The active data exceeds the live subscription limit."
+						: "Invalid live subscription path.",
+				),
 			);
 			return;
 		}
-		const scope = Scope.forkUnsafe(ctx.scope, "sequential");
-		const listening: Extract<LiveState, { kind: "listening" }> = {
-			kind: "listening",
-			subscription: next,
-			scope,
-			retry,
-		};
-		state = listening;
-		ctx.runtime.forkInScope(
-			scope,
-			Effect.gen(function* () {
-				let retryMillis = INITIAL_RETRY_MILLIS;
-				while (true) {
-					const delivery = yield* subscribe(ctx, next, () => {
-						// A new denial after acceptance starts a separate authorization attempt.
-						listening.retry = undefined;
-					});
-					if (delivery.kind !== "retry") {
-						return delivery;
-					}
-					yield* Effect.sleep(Duration.millis(retryMillis));
-					retryMillis = Math.min(MAX_RETRY_MILLIS, retryMillis * 2);
+		if (decision !== "listen" || typeof next === "string") {
+			return;
+		}
+		const listen = Effect.gen(function* () {
+			let retryMillis = INITIAL_RETRY_MILLIS;
+			while (true) {
+				const delivery = yield* subscribe(ctx, next, owner);
+				if (delivery.kind !== "retry") {
+					return delivery;
 				}
-			}),
-			{
-				onExit: (exit) => {
-					if (state !== listening) {
-						return;
-					}
-					state = listening.retry ?? { kind: "idle" };
-					closeScope(scope);
-					const current = readSubscription(ctx);
-					if (
-						typeof current === "string" ||
-						current.path !== next.path ||
-						current.body !== next.body
-					) {
-						ctx.syncLiveInvalidation();
-						return;
-					}
-					if (
-						Exit.isFailure(exit) ||
-						exit.value.kind === "refused" ||
-						exit.value.kind === "reauthorize"
-					) {
-						const canRetry =
-							Exit.isSuccess(exit) &&
-							exit.value.kind === "reauthorize" &&
-							listening.retry === undefined;
-						const admission = {
-							kind: canRetry ? "reauthorizing" : "refused",
-							generation: ctx.generation,
-						} as const;
-						state = admission;
-						const reason = Exit.isFailure(exit)
-							? Cause.squash(exit.cause)
-							: new Error(
-									"The server refused the live invalidation subscription.",
-								);
-						// A retired server key and an identity mismatch both deny
-						// admission. Retry once with newly authorized proofs only.
-						registerWriteRevalidation(ctx, {
-							skipWorkIndicator: true,
-							waiter: (result) => {
-								if (
-									state !== admission ||
-									ctx.generation !== admission.generation
-								) {
-									return;
-								}
-								const fresh = readSubscription(ctx);
-								if (
-									canRetry &&
-									(Exit.isFailure(result) ||
-										result.value.kind === "cancelled" ||
-										typeof fresh === "string" ||
-										fresh.body !== next.body)
-								) {
-									// Redirects can leave the tab without a subscription until
-									// another navigation returns to a tracked page.
-									state = {
-										kind: "awaiting-proofs",
-										generation: ctx.generation,
-										deniedBody: next.body,
-									};
-									ctx.syncLiveInvalidation();
-									return;
-								}
-								state = {
-									kind: "refused",
-									generation: ctx.generation,
-								};
-								reportFailure(ctx, "live-invalidation", reason);
+				yield* Effect.sleep(Duration.millis(retryMillis));
+				retryMillis = Math.min(MAX_RETRY_MILLIS, retryMillis * 2);
+			}
+		});
+		function onExit(exit: Exit.Exit<Delivery>): void {
+			const delivery = Exit.isFailure(exit)
+				? "failed"
+				: exit.value.kind === "refused"
+					? "refused"
+					: exit.value.kind === "reauthorize"
+						? "reauthorize"
+						: "refresh";
+			const action = installClientEvent(ctx, {
+				kind: "live",
+				event: {
+					kind: "reply",
+					owner,
+					current: readSubscription(ctx),
+					delivery,
+				},
+			});
+			if (action === "ignore") {
+				return;
+			}
+			closeScope(scope);
+			if (
+				ctx.generation !== generation ||
+				ctx.decisions.lifecycle !== "ready"
+			) {
+				return;
+			}
+			if (action === "resync") {
+				ctx.syncLiveInvalidation();
+			}
+			if (action === "report" && Exit.isFailure(exit)) {
+				reportFailure(
+					ctx,
+					"live-invalidation",
+					Cause.squash(exit.cause),
+				);
+				return;
+			}
+			if (action === "reauthorize") {
+				const reason = new Error(
+					"The server refused the live invalidation subscription.",
+				);
+				// A retired server key and an identity mismatch both deny
+				// admission. Retry once with newly authorized proofs only.
+				registerWriteRevalidation(ctx, {
+					skipWorkIndicator: true,
+					waiter: (result) => {
+						const resultAction = installClientEvent(ctx, {
+							kind: "live",
+							event: {
+								kind: "reauthorized",
+								owner,
+								current: readSubscription(ctx),
+								cancelled:
+									Exit.isFailure(result) ||
+									result.value.kind === "cancelled",
 							},
 						});
-						return;
-					}
-					registerWriteRevalidation(ctx, {
-						skipWorkIndicator: true,
-						waiter: undefined,
-						...(exit.value.kind === "invalidate"
-							? {
-									invalidation: {
-										source: "live",
-										unaffected: exit.value.unaffected,
-									} as const,
-								}
-							: {}),
-					});
-				},
-			},
+						if (resultAction === "resync") {
+							ctx.syncLiveInvalidation();
+						}
+						if (resultAction === "report") {
+							reportFailure(ctx, "live-invalidation", reason);
+						}
+					},
+				});
+				return;
+			}
+			if (action !== "refresh" || Exit.isFailure(exit)) {
+				return;
+			}
+			registerWriteRevalidation(ctx, {
+				skipWorkIndicator: true,
+				waiter: undefined,
+				...(exit.value.kind === "invalidate"
+					? {
+							invalidation: {
+								source: "live",
+								unaffected: exit.value.unaffected,
+							} as const,
+						}
+					: {}),
+			});
+		}
+		const started = Result.try(() =>
+			ctx.runtime.forkInScope(scope, listen, { onExit }),
 		);
+		if (Result.isFailure(started)) {
+			onExit(Exit.die(started.failure));
+		}
 	}
 	return () => {
 		if (
 			!scheduled &&
-			(state.kind !== "idle" ||
+			(getCtxFn().decisions.live.kind !== "idle" ||
 				getCtxFn().coreState.frame?.coherence?.livePath !== undefined)
 		) {
 			scheduled = true;

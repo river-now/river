@@ -19,9 +19,10 @@ use crate::contract::{
 	CLIENT_DEFINITION_SERVICES_PROP_NAME, CLIENT_DEFINITION_TYPE_NAME, CLIENT_FACTORY_EXPORT_NAME,
 	CLIENT_INTERNAL_MODULE_SPECIFIER, CLIENT_MODULE_FILE_NAME, CORE_BINDINGS, CORE_OPERATIONS,
 	CUSTOM_BINDINGS, DEFAULT_EXPORT_NAME, EFFECT_UI_BINDINGS, EFFECT_UI_OPERATIONS,
-	GENERATED_ASSET_PREFIX, GENERATED_SOURCE_HEADER, GENERATED_TYPES_MODULE_SPECIFIER,
-	NOT_FOUND_VIEW_PATTERN, REACT_BINDINGS, REACT_OPERATIONS, TRANSITION_MODE_BLOCKING,
-	TRANSITION_MODE_IMMEDIATE, TransitionMode, VIEW_CLIENT_LOADER_PROP_NAME,
+	ENDPOINT_BINDING_EXPORT_NAME, GENERATED_ASSET_PREFIX, GENERATED_SOURCE_HEADER,
+	GENERATED_TYPES_MODULE_SPECIFIER, NOT_FOUND_VIEW_PATTERN, REACT_BINDINGS, REACT_OPERATIONS,
+	TRANSITION_MODE_BLOCKING, TRANSITION_MODE_IMMEDIATE, TransitionMode,
+	VIEW_CLIENT_LOADER_PROP_NAME,
 };
 use crate::declaration_contract::{
 	ClientViewContract, DeclarationContractFile, ServerViewLoaderContract, TypeExpressionContract,
@@ -98,14 +99,20 @@ fn render_inputs<'a>(
 	render_field(Some(&intersection), "undefined")
 }
 
+type Versions = vorma_contract::contract::ClientContract;
+
 fn append_api_endpoints(
 	lines: &mut Vec<String>,
 	body: &crate::contract::DeclarationContractBody,
+	versions: &Versions,
 ) -> Result<(), BuildError> {
 	lines.push(format!("type {GEN_API_ENDPOINTS} = {{"));
 	for endpoint in &body.api_endpoints {
-		let key = serde_json::to_string(&format!("{} {}", endpoint.method, endpoint.pattern))
-			.expect("endpoint key serializes");
+		let identity = format!("{} {}", endpoint.method, endpoint.pattern);
+		let version = &versions.endpoint_versions[&identity];
+		let cache_policy =
+			serde_json::to_string(&endpoint.request_policy.cache).expect("cache policy serializes");
+		let key = serde_json::to_string(&identity).expect("endpoint key serializes");
 		let kind_lit = serde_json::to_string(&endpoint.api_endpoint_kind).expect("kind serializes");
 		let response_lit = serde_json::to_string(&endpoint.api_endpoint_response_kind)
 			.expect("response kind serializes");
@@ -120,6 +127,8 @@ fn append_api_endpoints(
 
 		lines.push(format!("\treadonly {key}: {{"));
 		lines.push(format!("\t\treadonly kind: {kind_lit};"));
+		lines.push(format!("\t\treadonly apiVersion: \"{version}\";"));
+		lines.push(format!("\t\treadonly cachePolicy: {cache_policy};"));
 		lines.push(format!("\t\treadonly responseKind: {response_lit};"));
 		lines.push(format!("\t\treadonly {input_prop}: {input_type};"));
 		lines.push(format!("\t\treadonly output: {output_type};"));
@@ -133,7 +142,7 @@ fn append_api_endpoints(
 
 pub(crate) fn render_api_typescript(
 	body: &crate::contract::DeclarationContractBody,
-	api_version: &str,
+	versions: &Versions,
 ) -> Result<String, BuildError> {
 	let mut lines = vec![
 		GENERATED_SOURCE_HEADER.to_owned(),
@@ -149,18 +158,19 @@ pub(crate) fn render_api_typescript(
 		}
 	}
 	lines.extend(declaration_sources(&declarations)?);
-	append_api_endpoints(&mut lines, body)?;
+	append_api_endpoints(&mut lines, body, versions)?;
 	for line in &mut lines[2..] {
 		if !line.is_empty() {
 			*line = format!("\t{}", indent_multiline(line, 1));
 		}
 	}
 	lines.push("}".to_owned());
-	lines.push(format!(
-		"export const apiVersion = {};",
-		serde_json::to_string(api_version).expect("version serializes")
-	));
 	lines.push(crate::contract::API_BINDINGS.to_owned());
+	lines.push(render_endpoint_bindings(
+		body,
+		versions,
+		EndpointModule::StandaloneApi,
+	));
 	Ok(lines.join("\n"))
 }
 
@@ -562,7 +572,10 @@ pub(crate) fn render_generated_types(
 	lines.push("};".to_owned());
 	lines.push(String::new());
 
-	append_api_endpoints(&mut lines, body)?;
+	let versions = body
+		.client_contract()
+		.map_err(|error| BuildError::Contract(error.to_string()))?;
+	append_api_endpoints(&mut lines, body, &versions)?;
 	lines.push(format!(
 		r#"type {GEN_ASSETS} = keyof typeof import("./{ASSET_MODULE_FILE_NAME}");"#
 	));
@@ -591,7 +604,12 @@ pub(crate) fn render_generated_types(
 
 	lines.push("export type { $App as VormaApp };".into());
 	lines.push(CORE_BINDINGS.to_owned());
-	lines.push(render_client_contract(body)?);
+	lines.push(render_client_contract(&versions));
+	lines.push(render_endpoint_bindings(
+		body,
+		&versions,
+		EndpointModule::Application,
+	));
 	if ui_adapter != crate::UiAdapter::Custom {
 		lines.push(crate::contract::GENERATED_CLIENT_FACTORY.to_owned());
 	}
@@ -681,16 +699,60 @@ type $Checked = $CheckedClientModules["{marker}"];
 
 /// The generated module and the tree-shaken facade bind the same immutable
 /// protocol and server types. No pattern table enters the browser.
-pub(crate) fn render_client_contract(
+pub(crate) fn render_client_contract(versions: &Versions) -> String {
+	let contract = serde_json::to_string(versions).expect("client contract serializes");
+	format!("export const clientContract = /* @__PURE__ */ Object.freeze({contract});")
+}
+
+pub(crate) enum EndpointModule {
+	StandaloneApi,
+	Application,
+	BrowserFacade,
+}
+
+pub(crate) fn render_endpoint_bindings(
 	body: &crate::contract::DeclarationContractBody,
-) -> Result<String, BuildError> {
-	let client_contract = body
-		.client_contract()
-		.map_err(|error| BuildError::Contract(error.to_string()))?;
-	let contract = serde_json::to_string(&client_contract).expect("client contract serializes");
-	Ok(format!(
-		"export const clientContract = /* @__PURE__ */ Object.freeze({contract});"
-	))
+	versions: &Versions,
+	module: EndpointModule,
+) -> String {
+	let mut source = String::new();
+	if body.api_endpoints.is_empty() {
+		return source;
+	}
+	let runtime = match module {
+		EndpointModule::StandaloneApi => "$ApiRuntime",
+		EndpointModule::Application => "$CoreRuntime",
+		EndpointModule::BrowserFacade => {
+			source.push_str(&format!(
+				"\nimport * as $CoreRuntime from \"{CLIENT_INTERNAL_MODULE_SPECIFIER}\";\n"
+			));
+			"$CoreRuntime"
+		}
+	};
+	for (index, endpoint) in body.api_endpoints.iter().enumerate() {
+		let identity = format!("{} {}", endpoint.method, endpoint.pattern);
+		let key = serde_json::to_string(&identity).expect("endpoint name serializes");
+		let descriptor = serde_json::to_string(&crate::contract::EndpointBinding {
+			api_version: &versions.endpoint_versions[&identity],
+			kind: endpoint.api_endpoint_kind,
+			method: &endpoint.method,
+			pattern: &endpoint.pattern,
+			cache_policy: endpoint.request_policy.cache,
+			response_kind: endpoint.api_endpoint_response_kind,
+		})
+		.expect("the generated endpoint binding serializes");
+		let parameter = match module {
+			EndpointModule::StandaloneApi => {
+				format!("...args: {runtime}.EndpointArguments<$ApiContract, {key}>")
+			}
+			EndpointModule::Application => {
+				format!("...args: {runtime}.EndpointArguments<$App, {key}>")
+			}
+			EndpointModule::BrowserFacade => "...args".to_owned(),
+		};
+		source.push_str(&format!("\nconst $endpoint{index} = ({parameter}) => {runtime}.{ENDPOINT_BINDING_EXPORT_NAME}({descriptor}, args[0]);\nexport {{ $endpoint{index} as {key} }};\n"));
+	}
+	source
 }
 
 // All applications share the runtime. Specialize its types at the module boundary

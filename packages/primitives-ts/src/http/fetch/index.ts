@@ -1,14 +1,13 @@
-import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import type * as Scope from "effect/Scope";
+import { DOM_EVENT_ABORT, FETCH_CACHE_ONLY_IF_CACHED } from "../../contract.ts";
 import type { FetchRequestOptions } from "../request-init.ts";
 import { withRequestFields } from "../request-init.ts";
+import { FetchError } from "./error.ts";
+import { captureFetchTransport } from "./transport.ts";
 
-/** Failed `Request` construction or underlying `fetch` network error. */
-export class FetchError extends Data.TaggedError("FetchError")<{
-	/** Underlying error thrown while building the `Request` or executing `fetch`. */
-	readonly cause: unknown;
-}> {}
+export { FetchError } from "./error.ts";
+export { readResponseText } from "./read-text.ts";
 
 /** Function signature matching `globalThis.fetch` when called with a `Request`. */
 export type FetchFn = (request: Request) => Promise<Response>;
@@ -19,12 +18,34 @@ export type FetchInput = {
 	readonly request: RequestInfo | URL;
 	/** A native options signal cancels the fetch in addition to the input Request's signal. */
 	readonly options?: FetchRequestOptions | undefined;
-	/** Transport that receives the prepared Request. Defaults to globalThis.fetch. */
+	/** The default transport is globalThis.fetch. Cache-only requests require a
+	 * custom transport that never uses the network for those requests. After delivery,
+	 * custom transports must honor the request signal during body reads. */
 	readonly fetchFn?: FetchFn;
 };
 
+function ownBody(input: {
+	readonly requestSignal: AbortSignal;
+	readonly owner: AbortSignal;
+	readonly body: NonNullable<Response["body"]>;
+}): void {
+	const { body, requestSignal, owner } = input;
+	function cancelBody(): void {
+		// An active reader owns its lock and must cancel its own reads.
+		if (!body.locked) {
+			void body.cancel().catch(() => undefined);
+		}
+	}
+	if (requestSignal.aborted) {
+		cancelBody();
+	} else {
+		owner.addEventListener(DOM_EVENT_ABORT, cancelBody, { once: true });
+	}
+}
+
 function send(input: FetchInput, owner: AbortSignal): Promise<Response> {
-	const { request: source, options, fetchFn } = input;
+	const { request: source, options } = input;
+	const transport = captureFetchTransport(input);
 	const extra = options?.signal;
 	const signals = [owner];
 	const fields: RequestInit = {};
@@ -43,7 +64,48 @@ function send(input: FetchInput, owner: AbortSignal): Promise<Response> {
 	signal.throwIfAborted();
 	fields.signal = signal;
 	const request = new Request(source, withRequestFields({ options, fields }));
-	return fetchFn !== undefined ? fetchFn(request) : globalThis.fetch(request);
+	// Request construction reads options that can cancel the operation.
+	signal.throwIfAborted();
+	// Some Fetch implementations accept cache-only mode and still use the network.
+	if (
+		transport?.kind !== "custom" &&
+		request.cache === FETCH_CACHE_ONLY_IF_CACHED
+	) {
+		throw new TypeError(
+			"A cache-only request requires a custom fetchFn that honors cache-only mode.",
+		);
+	}
+	const fetchFn = transport?.fetchFn;
+	const reply =
+		fetchFn !== undefined ? fetchFn(request) : globalThis.fetch(request);
+	// A custom host may ignore cancellation and never settle. Observe the
+	// combined signal until delivery, even if the host aborts during dispatch.
+	return new Promise<Response>((resolve, reject) => {
+		function abort(): void {
+			reject(signal.reason);
+		}
+		if (signal.aborted) {
+			abort();
+		} else {
+			signal.addEventListener(DOM_EVENT_ABORT, abort, { once: true });
+		}
+		void reply
+			.then((response) => {
+				const body = response.body;
+				signal.removeEventListener(DOM_EVENT_ABORT, abort);
+				// Transfer the body to the Effect owner before resuming the caller.
+				// A long-lived application signal must not retain each response.
+				if (body !== null) {
+					ownBody({ requestSignal: signal, owner, body });
+				}
+				signal.throwIfAborted();
+				resolve(response);
+			})
+			.catch((cause: unknown) => {
+				signal.removeEventListener(DOM_EVENT_ABORT, abort);
+				reject(cause);
+			});
+	});
 }
 
 /**
@@ -63,10 +125,10 @@ export function fetchEffect(
 }
 
 /**
- * Sends a native `Request` with an `AbortSignal` that is bound to the
- * surrounding `Scope`. Closing the scope (including via fiber interruption
- * while reading the response body) aborts both in-flight request headers and
- * subsequent response-body reads such as `response.text()` or `response.body`.
+ * Consume the response inside the surrounding scope. Closing the scope aborts
+ * the native request and cancels unlocked bodies, including late responses
+ * from custom transports. If a custom stream ignores the request signal, its
+ * reader must handle interruption. Use `readResponseText` for text bodies.
  */
 export function fetchScoped(
 	input: FetchInput,

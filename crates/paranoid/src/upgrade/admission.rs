@@ -4,9 +4,9 @@ use primitives_rs::coherence::ReadCollector;
 use primitives_rs::id::time_sortable::SortableId;
 
 use crate::contract::constants as c;
+use crate::db::pool::SavepointDisposition;
 use crate::db::{
-	AccessMode, AuditedSql, Database, Pool, Read, Tx, Write, run_transaction_read,
-	run_transaction_write,
+	AccessMode, Database, Pool, Read, Tx, Write, run_transaction_read, run_transaction_write,
 };
 use crate::installation::InstallationPolicy;
 use crate::installation::context::RuntimeContext;
@@ -254,7 +254,9 @@ impl SharedRuntimeMode {
 	) -> Result<(), ParanoidError> {
 		if tx.has_admission(self) {
 			if let Some(reads) = reads {
-				reads.unprovable();
+				// An earlier operation admitted this transaction. It may
+				// already contain writes that only this transaction can see.
+				reads.hints_only();
 			}
 			return Ok(());
 		}
@@ -673,7 +675,10 @@ impl RuntimeContext {
 			if !D::BORROWS_TRANSACTION || tx.storage_mode() == RuntimeMode::V2Native {
 				return work_fn(tx).await;
 			}
-			in_savepoint(tx, work_fn).await
+			tx.managed_savepoint(c::DB_OPERATION_SAVEPOINT_LABEL, work_fn, |_| {
+				SavepointDisposition::Keep
+			})
+			.await
 		})
 		.await
 	}
@@ -693,59 +698,14 @@ impl RuntimeContext {
 		run_transaction_write(database, label, async |tx| {
 			self.admit(tx).await?;
 			if D::BORROWS_TRANSACTION {
-				in_savepoint(tx, work_fn).await
+				tx.managed_savepoint(c::DB_OPERATION_SAVEPOINT_LABEL, work_fn, |_| {
+					SavepointDisposition::Keep
+				})
+				.await
 			} else {
 				work_fn(tx).await
 			}
 		})
 		.await
 	}
-}
-
-async fn in_savepoint<R, E: crate::db::TransactionFailure>(
-	tx: &mut Tx<'_, Write>,
-	work_fn: impl AsyncFnOnce(&mut Tx<'_, Write>) -> Result<R, E>,
-) -> Result<R, E> {
-	let control = c::DB_OPERATION_SAVEPOINT_LABEL;
-	tx.exec_transaction_control(
-		control,
-		crate::db::TransactionPhase::Savepoint,
-		AuditedSql::from_static(c::DB_OPERATION_SAVEPOINT),
-	)
-	.await
-	.map_err(E::from_database_error)?;
-	let saved_hooks = tx.snapshot_before_commit_hooks();
-	let result = work_fn(tx).await;
-	if let Err(error) = result {
-		if let Err(rollback) = tx
-			.exec_transaction_control(
-				control,
-				crate::db::TransactionPhase::RollbackToSavepoint,
-				AuditedSql::from_static(c::DB_OPERATION_ROLLBACK),
-			)
-			.await
-		{
-			return Err(E::from_rollback_failure(error, rollback));
-		}
-		tx.restore_before_commit_hooks(saved_hooks);
-		if let Err(release) = tx
-			.exec_transaction_control(
-				control,
-				crate::db::TransactionPhase::ReleaseSavepoint,
-				AuditedSql::from_static(c::DB_OPERATION_RELEASE),
-			)
-			.await
-		{
-			return Err(E::from_rollback_failure(error, release));
-		}
-		return Err(error);
-	}
-	tx.exec_transaction_control(
-		control,
-		crate::db::TransactionPhase::ReleaseSavepoint,
-		AuditedSql::from_static(c::DB_OPERATION_RELEASE),
-	)
-	.await
-	.map_err(E::from_database_error)?;
-	result
 }
