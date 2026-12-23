@@ -1,4 +1,4 @@
-# Vorma
+# VORMA
 
 We’re rewriting Vorma in [Blood](https://blood-lang.org/)! 🩸
 
