@@ -1,63 +1,85 @@
-# osh
+# Vorma
 
-The open source home (osh) for Vorma, Paranoid, and more.
+We’re rewriting Vorma in [Blood](https://blood-lang.org/)! 🩸
 
-## Vorma
+Vorma is a full-stack framework for web, desktop, and mobile apps. You’ll be able to write your entire app in Blood.
 
-### Cargo
+And yes, that includes the UI in your browser.
 
-| Package                                             | Version       | Documentation                                              |
-| --------------------------------------------------- | ------------- | ---------------------------------------------------------- |
-| [vorma](https://crates.io/crates/vorma)             | 0.86.0-pre.19 | [docs.rs](https://docs.rs/crate/vorma/0.86.0-pre.19)       |
-| [vorma-build](https://crates.io/crates/vorma-build) | 0.86.0-pre.19 | [docs.rs](https://docs.rs/crate/vorma-build/0.86.0-pre.19) |
+The Blood version is coming very soon.
 
-### npm
+We already have working prototypes of Vorma’s build system. While we finish the rewrite in private, here’s a first look at the API.
 
-| Package                                                 | Version       | Documentation                                                           |
-| ------------------------------------------------------- | ------------- | ----------------------------------------------------------------------- |
-| [@vorma/client](https://npmx.dev/package/@vorma/client) | 0.86.0-pre.19 | [npmx.dev](https://npmx.dev/package-docs/@vorma/client/v/0.86.0-pre.19) |
+If you want the same feature in your web, desktop, and mobile apps, how much of it can you write just once?
 
-## Paranoid
+## Routing and rendering
 
-### Cargo
+When a function on your server already returns what your UI needs, a Vorma route can pass that value straight to the function that renders your UI in the browser.
 
-| Package                                                       | Version      | Documentation                                                  |
-| ------------------------------------------------------------- | ------------ | -------------------------------------------------------------- |
-| [paranoid](https://crates.io/crates/paranoid)                 | 0.0.1-pre.18 | [docs.rs](https://docs.rs/crate/paranoid/0.0.1-pre.18)         |
-| [paranoid-testing](https://crates.io/crates/paranoid-testing) | 0.0.1-pre.18 | [docs.rs](https://docs.rs/crate/paranoid-testing/0.0.1-pre.18) |
+Both functions use the same Blood type, and you don’t have to write a separate API.
 
-## Primitives
+```blood
+pub fn routes(mut app: vorma.Router)
+    needs { MusicLibrary }
+{
+    app.route("/albums/:id", album_view) { id: AlbumId =>
+        try MusicLibrary.album(id)
+    }
+}
 
-### Cargo
+pub fn album_view(album: Album) -> vorma.View {
+    vorma.column([
+        vorma.heading(album.title),
+        vorma.text(album.artist),
+        vorma.list(album.tracks, track_row),
+    ])
+}
+```
 
-| Package                                                 | Version      | Documentation                                               |
-| ------------------------------------------------------- | ------------ | ----------------------------------------------------------- |
-| [primitives-rs](https://crates.io/crates/primitives-rs) | 0.0.1-pre.19 | [docs.rs](https://docs.rs/crate/primitives-rs/0.0.1-pre.19) |
+Even with thousands of routes, the browser never needs the full route table.
 
-### npm
+The server matches nested routes by default. Parent and child views load data concurrently.
 
-| Package                                                 | Version      | Documentation                                                          |
-| ------------------------------------------------------- | ------------ | ---------------------------------------------------------------------- |
-| [primitives-ts](https://npmx.dev/package/primitives-ts) | 0.0.1-pre.19 | [npmx.dev](https://npmx.dev/package-docs/primitives-ts/v/0.0.1-pre.19) |
+You can opt into client-side routing for parts of your app, and the server enforces access rules either way.
 
-## Labs
+## SEO for dynamic apps
 
-### Cargo
+If the browser renders your UI, what can a search engine read without running your app?
 
-| Package                                     | Version     | Documentation                                        |
-| ------------------------------------------- | ----------- | ---------------------------------------------------- |
-| [labs-rs](https://crates.io/crates/labs-rs) | 0.0.1-pre.7 | [docs.rs](https://docs.rs/crate/labs-rs/0.0.1-pre.7) |
+For each public URL, Vorma can include a title, description, Open Graph tags, and JSON-LD in the initial HTML. You can generate them from live data on every request.
 
-### npm
+Even in a highly dynamic app, a route can load data once for SEO, link previews, and the UI.
 
-| Package                                     | Version     | Documentation                                                   |
-| ------------------------------------------- | ----------- | --------------------------------------------------------------- |
-| [labs-ts](https://npmx.dev/package/labs-ts) | 0.0.1-pre.7 | [npmx.dev](https://npmx.dev/package-docs/labs-ts/v/0.0.1-pre.7) |
+Vorma can send that data with the initial HTML, so the browser can render your UI without hydration or a separate API request.
 
-## Other
+## Across devices
 
-### npm
+On the web, a feature might get its data from a server. On your phone, the same feature might need to work offline.
 
-| Package                                                           | Version     | Documentation                                                              |
-| ----------------------------------------------------------------- | ----------- | -------------------------------------------------------------------------- |
-| [@sjcx/repo-tooling](https://npmx.dev/package/@sjcx/repo-tooling) | 0.0.1-pre.3 | [npmx.dev](https://npmx.dev/package-docs/@sjcx/repo-tooling/v/0.0.1-pre.3) |
+Blood’s `needs` and `provide` let each app supply its own implementation of a service. You can share the whole feature, right down to the UI.
+
+```blood
+pub service MusicLibrary {
+    fn album(id: AlbumId) -> Album fails { MusicError };
+}
+
+provide { LocalLibrary(index) } {
+    try open_album(id)
+}
+```
+
+## Distributed systems
+
+Vorma will include durable workflows and other optional tools for building distributed systems on PostgreSQL.
+
+If a server shuts down while a workflow waits for an event, Vorma can resume the workflow on another server when the event arrives, even days later.
+
+## Building with agents
+
+If you can write a feature once, you should be able to change it in one place.
+
+Your coding agent will be able to ask Vorma which apps and background workers depend on a shared function and why. Vorma will automatically verify that they all compile with the agent’s changes.
+
+What would you build if you didn’t have to choose a platform first?
+
+[Give Vorma a star on GitHub](https://github.com/samueljcook/vorma) so it’s easy to find again, and [follow @VormaDev on X](https://x.com/VormaDev) to hear when you can try the Blood version.
